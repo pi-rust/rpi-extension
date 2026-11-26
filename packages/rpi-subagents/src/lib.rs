@@ -83,6 +83,24 @@ fn parse_request(params: &Value) -> Result<Request, String> {
     })
 }
 
+impl Request {
+    fn start_args(&self, tool_call_id: &str) -> Value {
+        let role = &self.role;
+        let turns = self.max_turns;
+        let task = &self.task;
+        let prompt = format!("You are a delegated {role} subagent. Complete the task in at most {turns} turns. Do not delegate, spawn, or ask another agent to do work. Work only in the current project and return a concise final report.\n\nTask:\n{task}");
+        json!({
+            "op": "start",
+            "task": task,
+            "prompt": prompt,
+            "role": role,
+            "maxTurns": turns,
+            "timeoutSeconds": self.timeout_seconds,
+            "toolCallId": tool_call_id,
+        })
+    }
+}
+
 type Action = dyn Fn(Value) -> Result<Value, String> + Send + Sync;
 
 fn host_action(
@@ -148,8 +166,7 @@ fn run_request(
     if cancelled.load(Ordering::Acquire) {
         return Err("subagent cancelled".into());
     }
-    let start = action(json!({"op":"start","task":request.task,"role":request.role,
-        "maxTurns":request.max_turns,"timeoutSeconds":request.timeout_seconds,"toolCallId":tool_call_id}))
+    let start = action(request.start_args(&tool_call_id))
         .map_err(|error| format!("Cannot start a host-managed subagent: {error}. This plugin requires a host supporting ChildAgent; no default-config subprocess fallback is used."))?;
     let id = start
         .get("childId")
