@@ -62,6 +62,7 @@ const capabilities = {
     "history_mutation",
     "provider_auth",
     "session_metadata",
+    "session_bulk_metadata",
     "projects",
     "create_project",
     "session_organization",
@@ -110,6 +111,8 @@ async function mockHost(
       if (await close.count()) await close.click();
     },
   );
+  const bulkMetadataBodies: unknown[] = [];
+  let listSessionCalls = 0;
   const projects = [
     {
       id: "project-a",
@@ -142,6 +145,12 @@ async function mockHost(
       archived: false,
     });
   }
+  (page as Page & { __bulkMetadataBodies?: unknown[] }).__bulkMetadataBodies =
+    bulkMetadataBodies;
+  Object.defineProperty(page, "__listSessionCalls", {
+    configurable: true,
+    get: () => listSessionCalls,
+  });
   await page.route("**/api/v1/**", async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -251,7 +260,34 @@ async function mockHost(
     if (path === "/api/v1/capabilities") {
       return route.fulfill({ json: capabilities });
     }
+    if (path === "/api/v1/sessions/metadata/batch") {
+      const body = request.postDataJSON() as {
+        sessionIds: string[];
+        patch: { archived?: boolean; pinned?: boolean };
+      };
+      bulkMetadataBodies.push(body);
+      const updated: string[] = [];
+      for (const id of body.sessionIds) {
+        const entry = sessions.find((s) => s.sessionId === id);
+        if (!entry) continue;
+        Object.assign(entry ?? {}, body.patch);
+        updated.push(id);
+      }
+      return route.fulfill({
+        json: {
+          updated,
+          updatedSessions: updated.map((id) => ({
+            sessionId: id,
+            pinned: body.patch.pinned ?? false,
+            archived: body.patch.archived ?? false,
+            tags: [],
+          })),
+          skipped: [],
+        },
+      });
+    }
     if (path === "/api/v1/sessions" && request.method() === "GET") {
+      listSessionCalls += 1;
       return route.fulfill({ json: { sessions } });
     }
     if (path === "/api/v1/sessions" && request.method() === "POST") {
@@ -1258,11 +1294,29 @@ test("multi-select session actions pin and archive in bulk", async ({
     .click();
   await page.getByRole("button", { name: "Select all", exact: true }).click();
   await expect(selectionBar).toContainText("3 selected");
+  const listCallsBeforeArchive = (page as Page & { __listSessionCalls: number })
+    .__listSessionCalls;
   await page.getByRole("button", { name: "Archive", exact: true }).click();
   await expect(page.locator(".session-selection-bar")).toHaveCount(0);
   await expect(page.getByRole("checkbox")).toHaveCount(0);
+  // One actual batch write, not one metadata request per checked row.
+  const batches = (page as Page & { __bulkMetadataBodies?: unknown[] })
+    .__bulkMetadataBodies;
+  expect(batches).toHaveLength(2);
+  expect((batches![1] as { sessionIds: string[] }).sessionIds.sort()).toEqual([
+    "session-1",
+    "session-2",
+    "session-3",
+  ]);
+  expect(
+    (batches![1] as { patch: { archived?: boolean } }).patch.archived,
+  ).toBe(true);
+  expect(
+    (page as Page & { __listSessionCalls: number }).__listSessionCalls,
+  ).toBe(listCallsBeforeArchive + 1);
+  // Bulk archive stays on the project view instead of jumping to archived.
   await expect(
-    page.getByRole("button", { name: "Show projects", exact: true }),
+    page.getByRole("button", { name: "Show archived chats", exact: true }),
   ).toBeVisible();
 });
 
@@ -6737,6 +6791,107 @@ test("snapshot overlap neither duplicates committed messages nor downgrades comp
     /language-typescript/,
   );
   await expect(page.locator(".transcript-note")).toHaveText(["Completed once"]);
+});
+
+test("read images show outside tool details on live completion and reload", async ({
+  page,
+}) => {
+  await mockHost(page);
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAA8AAAALQAQAAAAB3DCQZAAAAa0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHgyVF8AAZzfEVQAAAAASUVORK5CYII=";
+  const content = [{ type: "image", data, mimeType: "image/png" }];
+  let finished = false;
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        lastSeq: finished ? 5 : 4,
+        events: [],
+        messages: [
+          {
+            role: "assistant",
+            entryId: "read-image-assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "read-image",
+                name: "read",
+                arguments: { path: "assets/diagram.png" },
+              },
+            ],
+          },
+          ...(finished
+            ? [
+                {
+                  role: "toolResult",
+                  entryId: "read-image-result",
+                  toolCallId: "read-image",
+                  toolName: "read",
+                  content,
+                },
+              ]
+            : []),
+        ],
+      },
+    }),
+  );
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(`**/api/v1/sessions/${sessionId}/events?*`, async (route) => {
+    await started;
+    const event = {
+      type: "tool_execution_end",
+      toolCallId: "read-image",
+      toolName: "read",
+      result: { content },
+    };
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 60000\nid: 5\nevent: tool_execution_end\ndata: ${JSON.stringify(event)}\n\n`,
+    });
+  });
+
+  try {
+    await page.goto("/");
+    const card = page.locator(".tool-card").filter({ hasText: "diagram.png" });
+    const preview = page.getByRole("button", {
+      name: "Enlarge image: diagram.png",
+    });
+    await expect(card).toBeVisible();
+    await expect(preview).toHaveCount(0);
+    release();
+    await expect(card).toHaveClass(/tool-done/);
+    await expect(card).not.toHaveAttribute("open", "");
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveJSProperty("naturalWidth", 960);
+    const thumbnail = await preview.boundingBox();
+    expect(thumbnail!.width).toBeLessThanOrEqual(320);
+    expect(thumbnail!.height).toBeLessThanOrEqual(200);
+    await expect(card.locator("img")).toHaveCount(0);
+    await preview.focus();
+    await preview.press("Enter");
+    const viewer = page.getByRole("dialog", { name: "Image viewer" });
+    const fullImage = viewer.getByRole("img", { name: "diagram.png" });
+    await expect(fullImage).toBeVisible();
+    await expect(fullImage).toHaveJSProperty("naturalWidth", 960);
+    await page.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
+    await expect(preview).toBeFocused();
+    await card.locator("summary").click();
+    await expect(card.locator(".tool-arguments")).toContainText("diagram.png");
+    await expect(card).not.toContainText(data);
+    await expect(preview).toHaveCount(1);
+
+    finished = true;
+    await page.reload();
+    await expect(card).not.toHaveAttribute("open", "");
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveCount(1);
+  } finally {
+    release();
+  }
 });
 
 test("native permission dialog blocks global new-chat shortcuts", async ({
@@ -19135,6 +19290,14 @@ test("startup auto-archives stale sessions by last completed turn", async ({
       return route.fulfill({ json: { sessions } });
     return route.fallback();
   });
+  await page.route(
+    "**/api/v1/sessions/metadata/batch",
+    async (route: Route) => {
+      const body = route.request().postDataJSON() as { sessionIds: string[] };
+      archived.push(...body.sessionIds);
+      return route.fallback();
+    },
+  );
   await page.route(/\/sessions\/[^/]+\/metadata$/, async (route: Route) => {
     const id = new URL(route.request().url()).pathname.split("/")[4];
     archived.push(id);
@@ -19205,6 +19368,10 @@ test("changing auto-archive settings never re-runs startup or moves the chat", a
     if (route.request().method() === "GET")
       return route.fulfill({ json: { sessions: [session, stale] } });
     sessionMutations.push(`${route.request().method()} /sessions`);
+    return route.fallback();
+  });
+  await page.route("**/api/v1/sessions/metadata/batch", (route: Route) => {
+    sessionMutations.push("metadata");
     return route.fallback();
   });
   await page.route(/\/sessions\/[^/]+\/metadata$/, (route: Route) => {
