@@ -207,6 +207,19 @@ fn forwards_deltas_and_returns_delegation_metadata_then_disposes() {
     assert_eq!(calls[0]["maxTurns"], 8);
     assert_eq!(calls[0]["timeoutSeconds"], 300);
     assert_eq!(calls[0]["prompt"], "You are a delegated worker subagent. Complete the task in at most 8 turns. Do not delegate, spawn, or ask another agent to do work. Work only in the current project and return a concise final report.\n\nTask:\ninspect");
+    // Zero is the unlimited-turn form on hosts that accept it: the prompt must
+    // not claim a 0-turn budget for a child that is about to run.
+    let unlimited = Request {
+        task: "inspect".into(),
+        role: "worker".into(),
+        max_turns: 0,
+        timeout_seconds: 300,
+    };
+    let prompt = unlimited.start_args("tool-1")["prompt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!prompt.contains("at most 0 turns"), "{prompt}");
     assert_eq!(calls.last().unwrap()["op"], "dispose");
 }
 

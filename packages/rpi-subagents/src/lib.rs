@@ -88,7 +88,15 @@ impl Request {
         let role = &self.role;
         let turns = self.max_turns;
         let task = &self.task;
-        let prompt = format!("You are a delegated {role} subagent. Complete the task in at most {turns} turns. Do not delegate, spawn, or ask another agent to do work. Work only in the current project and return a concise final report.\n\nTask:\n{task}");
+        // Zero is the operator/model request for an unlimited turn budget (see
+        // the sibling budget-policy change). Telling the child "at most 0
+        // turns" would contradict the run it is about to perform, so the
+        // sentence is omitted for that case.
+        let budget = match turns {
+            0 => String::new(),
+            turns => format!(" Complete the task in at most {turns} turns."),
+        };
+        let prompt = format!("You are a delegated {role} subagent.{budget} Do not delegate, spawn, or ask another agent to do work. Work only in the current project and return a concise final report.\n\nTask:\n{task}");
         json!({
             "op": "start",
             "task": task,
