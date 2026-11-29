@@ -6,7 +6,6 @@
 | --- | --- | --- |
 | `AgentSettled` | 一轮任务完成 | 绿色「任务完成」，摘要为最近一条 assistant 正文 |
 | `MessageEnd`（assistant，`stopReason=error/aborted/length`） | 回复异常终止 | 红色「错误告警」 |
-| `UiPromptStart` | TUI 弹出交互提示等待人工确认 | 橙色「人工介入」 |
 
 ## 构建
 

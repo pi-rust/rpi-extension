@@ -502,36 +502,11 @@ fn on_message_end(event, owner) {
 }
 }
 
-rpi_plugin_sdk::event_handler! {
-fn on_ui_prompt_start(event, owner) {
-    let Some(registration) = crate::lookup(owner) else { return 0; };
-    let Some(sender) = &registration.sender else { return 0; };
-    let _ = event;
-    let session = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "未知目录".into());
-    sender.send(
-        "人工介入",
-        card(
-            "人工介入",
-            &session,
-            "rpi 正在等待人工确认（UI 交互提示已弹出）。".into(),
-            "",
-            "",
-            "待确认",
-            &sender.settings,
-        ),
-    );
-    0
-}
-}
-
 /// 事件订阅清单：`(tag, handler)`，注册与测试共用一份，防止漂移。
 pub(crate) fn registrations() -> Vec<(EventTag, rpi_plugin_sdk::EventHandlerFn)> {
     vec![
         (EventTag::AgentSettled, on_agent_settled),
         (EventTag::MessageEnd, on_message_end),
-        (EventTag::UiPromptStart, on_ui_prompt_start),
     ]
 }
 

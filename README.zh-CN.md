@@ -66,7 +66,7 @@ crates.io 发布并创建各包标签，入口是
 | [rpi-websearch](packages/rpi-websearch/README.md) | 用 `websearch` 进行网络搜索 |
 | [rpi-webfetch](packages/rpi-webfetch/README.md) | 用 `webfetch` 抓取网页内容 |
 | [rpi-im-message](packages/rpi-im-message/README.md) | 运行无头飞书/Lark 服务 |
-| [jianjie-feishu-notify](packages/jianjie-feishu-notify/README.md) | 推送运行事件的飞书交互卡片：任务完成、错误告警、人工介入；可选 LLM 摘要 |
+| [jianjie-feishu-notify](packages/jianjie-feishu-notify/README.md) | 推送运行事件的飞书交互卡片：任务完成、错误告警；可选 LLM 摘要 |
 | [rpi-voice](packages/rpi-voice/README.md) | 用 `/voice` 做语音听写与朗读回复；默认启用离线语音识别 |
 | [rpi-run-stats](packages/rpi-run-stats/README.md) | 在 TUI 中实时显示用量、耗时与成本 |
 | [rpi-langfuse](packages/rpi-langfuse/README.md) | 用 Langfuse 导出 trace 并管理 score 与 prompt |

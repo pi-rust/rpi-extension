@@ -291,7 +291,7 @@
     "name": "jianjie-feishu-notify",
     "nameZh": "jianjie-feishu-notify",
     "nameEn": "jianjie-feishu-notify",
-    "descriptionZh": "订阅 rpi 运行事件并推送飞书群机器人交互卡片：任务完成、错误告警、人工介入；支持 LLM 摘要、脱敏与去重。",
+    "descriptionZh": "订阅 rpi 运行事件并推送飞书群机器人交互卡片：任务完成、错误告警；支持 LLM 摘要、脱敏与去重。",
     "descriptionEn": "Push Feishu group-bot interactive cards for rpi run events: task completed, error alert, human input; optional LLM summary, redaction and dedupe.",
     "description": "Push Feishu group-bot interactive cards for rpi run events: task completed, error alert, human input; optional LLM summary, redaction and dedupe.",
     "version": "0.1.0",
