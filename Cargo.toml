@@ -27,6 +27,7 @@ members = [
     "packages/rpi-ui-adapter",
     "packages/rpi-permission-gate",
     "packages/rpi-langfuse",
+    "packages/jianjie-feishu-notify",
     "packages/rpi-voice",
     "packages/rpi-tts",
     "packages/rpi-providers",
