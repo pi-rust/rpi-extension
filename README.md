@@ -77,6 +77,7 @@ contributors must open an issue before submitting a pull request.
 | [rpi-websearch](packages/rpi-websearch/README.md) | Search the web with `websearch` |
 | [rpi-webfetch](packages/rpi-webfetch/README.md) | Fetch web content with `webfetch` |
 | [rpi-im-message](packages/rpi-im-message/README.md) | Run a headless Feishu/Lark service |
+| [jianjie-feishu-notify](packages/jianjie-feishu-notify/README.md) | Push Feishu interactive cards for run events: task completed, error alert, human input; optional LLM summary |
 | [rpi-voice](packages/rpi-voice/README.md) | Dictation and spoken replies with `/voice`; offline STT enabled by default |
 | [rpi-run-stats](packages/rpi-run-stats/README.md) | Display live usage, timing and cost in the TUI |
 | [rpi-langfuse](packages/rpi-langfuse/README.md) | Export traces and manage scores and prompts with Langfuse |

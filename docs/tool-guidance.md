@@ -47,7 +47,7 @@ uses the existing `StableToolSchema` registration contract, not a new ABI slot.
 
 ## Tool coverage
 
-The guidance review covers 35 tools in these 17 extensions plus the native host:
+The guidance review covers 35 tools in these 17 extensions plus the native host; jianjie-feishu-notify contributes event handlers only (no tools):
 
 | Extension | Tools | Important contract |
 | --- | --- | --- |
@@ -57,6 +57,7 @@ The guidance review covers 35 tools in these 17 extensions plus the native host:
 | rpi-edit-diagnostics | edit | Read first, snapshot-based replacements, exact/normalized matching and failure limits |
 | rpi-goal | goal | Branch-scoped objective, replacement/update and budget semantics |
 | rpi-im-message | im_message_server | External sends, destructive FIFO receive, connection cleanup and uncertain delivery |
+| jianjie-feishu-notify | (no tools; event handlers only) | Feishu webhook cards for AgentSettled / error MessageEnd / UiPromptStart; worker-thread send, redaction and dedupe; never blocks host fan-out |
 | rpi-langfuse | langfuse_score, langfuse_prompt, langfuse_trace | Action requirements, remote writes, named prompt lookup and one-page trace limits |
 | rpi-lens | code_lens | Allowlisted diagnostics, working directory, build side effects and exit-code interpretation |
 | rpi-mcp-adapter | mcp_request, mcp_call, mcp_list, mcp_resource | Raw versus managed sessions, target selection, untrusted remote data and subscription cleanup |
@@ -86,7 +87,7 @@ without contacting external services. Avoid exact full-prose comparisons.
 cargo test --locked -p rpi-ask-user -p rpi-codegraph \
   -p rpi-edit-diagnostics -p rpi-goal -p rpi-im-message -p rpi-langfuse \
   -p rpi-lens -p rpi-mcp-adapter -p rpi-optchat -p rpi-orchestrator \
-  -p rpi-permissions -p rpi-plan-mode -p rpi-server -p rpi-subagents \
+  -p jianjie-feishu-notify -p rpi-permissions -p rpi-plan-mode -p rpi-server -p rpi-subagents \
   -p rpi-todo -p rpi-webfetch -p rpi-websearch
 ```
 
