@@ -113,6 +113,8 @@ async fn serve_with_native(
         rpi_bin: config.rpi_bin.clone(),
         session_dir: config.session_dir.clone(),
         registry: config.registry.clone(),
+        auto_names: config.auto_name,
+        ..BackendConfig::default()
     };
     let backend = match socket {
         Some(socket) => Service::with_local_host_socket(backend_config, socket).await?,

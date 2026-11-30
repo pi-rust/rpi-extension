@@ -45,6 +45,8 @@ pub struct AppConfig {
     pub session_timeout_seconds: Option<u64>,
     /// Maximum number of concurrent API owner operations.
     pub admission_limit: u32,
+    /// Ask a bounded native child for smart session names.
+    pub auto_name: bool,
 }
 
 impl Default for AppConfig {
@@ -63,6 +65,7 @@ impl Default for AppConfig {
             registry: default_registry_path(),
             session_timeout_seconds: None,
             admission_limit: 64,
+            auto_name: true,
         }
     }
 }
@@ -83,6 +86,7 @@ pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Launch, Strin
 fn from_args_at(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Launch, String> {
     let args = args.into_iter().collect::<Vec<_>>();
     let mut config_file = None;
+    let mut config_auto_name_off = false;
     let mut options = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -95,6 +99,7 @@ fn from_args_at(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<La
         match name {
             "--help" | "-h" => return Ok(Launch::Help),
             "--version" | "-V" => return Ok(Launch::Version),
+            "--no-auto-name" => config_auto_name_off = true,
             "--config" | "--project" | "--rpi-bin" | "--bind" | "--port" | "--registry"
             | "--session-dir" | "--session-timeout" | "--admission-limit" | "--add-project"
             | "--projects-root" => {
@@ -146,6 +151,9 @@ fn from_args_at(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<La
             ..AppConfig::default()
         }
     };
+    if config_auto_name_off {
+        config.auto_name = false;
+    }
     for (name, value) in options {
         match name.as_str() {
             "--project" => config.project = resolve(cwd, Path::new(&value)),
@@ -231,6 +239,18 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smart_names_default_on_and_flag_disables_it() {
+        let Launch::Run(config) = from_args(["--no-auto-name".into()]).unwrap() else {
+            panic!("expected server config")
+        };
+        assert!(!config.auto_name);
+        let Launch::Run(config) = from_args(Vec::<String>::new()).unwrap() else {
+            panic!("expected server config")
+        };
+        assert!(config.auto_name);
+    }
+
     #[test]
     fn json_paths_and_cli_precedence_are_independent_of_argument_order() {
         let directory =
