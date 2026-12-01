@@ -195,6 +195,7 @@ import {
   shellCommand,
   shellOutput,
   planInfo,
+  isPlanTool,
   todoInfo,
   editInfo,
   isMarkdownText,
@@ -9017,7 +9018,7 @@ function ToolRowView({
         }
       />
     );
-  const plan = row.name === "plan" ? planInfo(row.args, row.result) : null;
+  const plan = isPlanTool(row.name) ? planInfo(row.args, row.result) : null;
   if (plan)
     return (
       <PlanCard
