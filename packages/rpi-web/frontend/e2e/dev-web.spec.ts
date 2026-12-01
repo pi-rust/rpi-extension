@@ -17474,7 +17474,9 @@ test.describe("delegation tool card", () => {
     let finishDelegation!: () => void;
     const held = new Promise<void>((resolve) => (releaseSnapshot = resolve));
     const textReady = new Promise<void>((resolve) => (sendText = resolve));
-    const terminal = new Promise<void>((resolve) => (finishDelegation = resolve));
+    const terminal = new Promise<void>(
+      (resolve) => (finishDelegation = resolve),
+    );
     let snapshots = 0;
     await page.route(snapshotRoute, async (route) => {
       if (++snapshots === 1) {
@@ -17567,7 +17569,9 @@ test.describe("delegation tool card", () => {
       await expect(card.locator(".delegation-report")).toContainText(progress);
 
       releaseSnapshot();
-      await expect(page.getByText("Prompt restored from snapshot")).toBeVisible();
+      await expect(
+        page.getByText("Prompt restored from snapshot"),
+      ).toBeVisible();
       await expect(estimate).toHaveAttribute("value", "45");
       await expect(card.locator(".delegation-report")).toContainText(progress);
 
@@ -19245,6 +19249,56 @@ test("changing auto-archive settings never re-runs startup or moves the chat", a
   ).resolves.toEqual({ enabled: true, days: 1 });
   await expect(heading).toHaveText("Mock session");
   expect(sessionMutations).toEqual(afterStartup);
+});
+
+test("settings hide a footer readout without touching the values or the details jump", async ({
+  page,
+}) => {
+  await mockHost(page);
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  const metrics = page.locator(".slim-metrics .composer-metric");
+  // The default row keeps all three readouts beside the details jump.
+  await expect(metrics).toHaveCount(3);
+  await expect(metrics.filter({ hasText: /^20%$/ })).toHaveCount(1);
+  await expect(page.locator(".slim-metrics .slim-metrics-more")).toBeVisible();
+
+  await page.keyboard.press("Control+,");
+  const settings = page.getByRole("dialog");
+  await expect(settings).toBeVisible();
+  const cache = settings.getByRole("checkbox", {
+    name: "Cache hit",
+    exact: true,
+  });
+  await expect(cache).toBeChecked();
+  await cache.uncheck();
+  await expect(cache).not.toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Only the toggled readout disappears; the rest and the jump stay.
+  await expect(metrics).toHaveCount(2);
+  await expect(metrics.filter({ hasText: /^20%$/ })).toHaveCount(0);
+  await expect(page.locator(".slim-metrics .slim-metrics-more")).toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.parse(localStorage.getItem("rpi-web-footer-metrics") ?? "null"),
+      ),
+    )
+    .toEqual(["context", "work"]);
+
+  // The choice survives a reload instead of resetting to the default row.
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  await expect(page.locator(".slim-metrics .composer-metric")).toHaveCount(2);
+  await expect(
+    page.locator(".slim-metrics .composer-metric").filter({ hasText: /^20%$/ }),
+  ).toHaveCount(0);
 });
 
 test("settings describe the default service with smart names off", async ({
