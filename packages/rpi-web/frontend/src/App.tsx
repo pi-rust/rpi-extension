@@ -9082,7 +9082,9 @@ function MessageRow({
             <GitBranch size={14} />
           </button>
         )}
-        {row.role === "assistant" && onRewind && (
+        {((row.role === "assistant" ||
+          (row.role === "user" && row.entryId)) &&
+          onRewind) && (
           <button
             type="button"
             className="message-copy message-copy-markdown message-action-icon"
