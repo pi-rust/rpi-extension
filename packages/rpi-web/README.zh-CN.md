@@ -9,7 +9,7 @@
 配置原生 `rpi` 的模型和凭据，在目标项目目录执行以下命令。启动后打开终端显示的 URL，默认监听 `127.0.0.1:3030`。
 
 ```bash
-rpi install rpi-web --github pi-rust/rpi-package
+rpi install rpi-web --github pi-rust/rpi-extension
 rpi --webserver=init
 rpi --webserver
 ```

@@ -351,14 +351,12 @@ and install once more; reinstalling over the old entry keeps the stale icon.
 
 ## Installation
 
-This guide uses the **rpi 0.7.0** native host. Web shares one implementation between a native extension and a standalone executable.
+Web shares one implementation between a native extension and a standalone executable. Install a compatible native rpi from the [host releases](https://github.com/bigfish1913/pi-rust/releases) before starting Web.
 
 ### Native extension
 
-The latest release supports native extension installation (Web 0.1.1 and earlier are standalone only):
-
 ```bash
-rpi install rpi-web --github pi-rust/rpi-package
+rpi install rpi-web --github pi-rust/rpi-extension
 rpi --webserver=init  # Create project .rpi/web.json once.
 rpi --webserver      # Start from that project directory.
 ```
@@ -371,7 +369,7 @@ rpi --webserver=init
 rpi --webserver
 ```
 
-Run the installation command from the `rpi-package` repository root, then start Web from the project you want to use. The extension includes the complete frontend in its library; it needs no standalone Web executable, Node.js, or separate assets directory. Unless `rpiBin` is explicitly configured, sessions use the same `rpi` executable that loaded the extension. RPC children do not start another Web server. Starting with Web 0.1.7, `--webserver` is the preferred entry point; `--web` remains a compatibility alias, including `=init`, `=help`, and `=CONFIG`. Both names use the same `.rpi/web.json`. Use one name per invocation; different values supplied to both names are rejected.
+Run the `--path` installation command from the repository root. Start Web from the project you want to use. The extension includes the complete frontend in its library; it needs no standalone Web executable, Node.js, or separate assets directory. Unless `rpiBin` is explicitly configured, sessions use the same `rpi` executable that loaded the extension. RPC children do not start another Web server. Starting with Web 0.1.7, `--webserver` is the preferred entry point; `--web` remains a compatibility alias, including `=init`, `=help`, and `=CONFIG`. Both names use the same `.rpi/web.json`. Use one name per invocation; different values supplied to both names are rejected.
 
 Both entry points read the same `.rpi/web.json`. Use `rpi --webserver=/absolute/path/to/web.json` to select an explicit file, and `rpi --webserver=help` for help. Keep the host process running; Ctrl+C stops Web, closes streams and session children, and releases the listener. Saved transcripts remain available after restart. Choose one service entry point per process. `--webserver` and `--web` conflict with `--acp`, `--mcp`, `--webui` and `--server`.
 
@@ -408,8 +406,8 @@ After the listener binds successfully, the terminal shows a server status page:
 
 The standalone program remains available for direct execution and container deployments:
 
-1. Download and extract `rpi` for your platform from the [host v0.7.0 release](https://github.com/bigfish1913/pi-rust/releases/tag/v0.7.0).
-2. Download and extract `rpi-web` from the [Web releases](https://github.com/pi-rust/rpi-package/releases?q=rpi-web-v). Builds are available for Windows x64, Linux GNU x64 / ARM64, Linux musl x64, and macOS Intel / Apple Silicon.
+1. Download and extract a compatible `rpi` for your platform from the [host releases](https://github.com/bigfish1913/pi-rust/releases).
+2. Download and extract the `rpi-web-standalone-*` archive from the [Web releases](https://github.com/pi-rust/rpi-extension/releases?q=rpi-web-v). Builds are available for Windows x64, Linux GNU x64 / ARM64, Linux musl x64, and macOS Intel / Apple Silicon.
 3. The archive includes a complete `assets/` directory for external frontend overrides. Place the host executable alongside the Web executable, or select it with an absolute `--rpi-bin` path. The release's `rpi-web-release.json` contains checksums.
 
 The musl extension requires a musl `rpi` host; GNU and musl libraries are not interchangeable. The musl standalone program and extension use the dynamic musl runtime (and `libgcc_s`), rather than a fully static executable. On Alpine, install `libgcc`. Release CI builds both entrypoints with a native musl Rust compiler, tests the packages, loads the extension with a musl `dlopen` fixture, and checks the standalone HTTP listener before publishing. The CDN mirror includes both standalone archives and installable extension archives with their manifests.
@@ -703,7 +701,7 @@ deadline. When the support probe fails, Web retries it on the next check.
 | Symptom | What to check |
 | --- | --- |
 | Cannot start `rpi` | Check `rpi --version` and set an absolute `--rpi-bin` path |
-| `rpi --webserver` opens terminal chat instead of the server | Install the Web extension with `rpi install rpi-web --github pi-rust/rpi-package`, then restart rpi. Check that Web 0.1.7 or newer is installed for `--webserver`; older extensions use `--web`. |
+| `rpi --webserver` opens terminal chat instead of the server | Install the Web extension with `rpi install rpi-web --github pi-rust/rpi-extension`, then restart rpi. Check that Web 0.1.7 or newer is installed for `--webserver`; older extensions use `--web`. |
 | Blank page or JS / CSS 404 | Check that `--assets` contains `index.html` and the nested `assets/` directory; update the complete frontend bundle and refresh |
 | LAN access rejected | Check the bind address, port connectivity, and the Host / port entries in `RPI_WEB_ALLOWED_HOSTS` |
 | Login succeeds but model calls fail | Configure model authorization separately from the Web password; check the service user's credentials and selected model |
@@ -717,7 +715,7 @@ The following sections cover protocol details, persistence, and frontend develop
 
 ### Run from source
 
-From the `rpi-package` repository root, with a native host already installed or built:
+From the repository root, with a native host already installed or built:
 
 ```bash
 cargo run --locked -p rpi-web -- --project /path/to/project --rpi-bin /path/to/rpi --assets packages/rpi-web/assets --port 3030
