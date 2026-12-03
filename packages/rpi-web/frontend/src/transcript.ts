@@ -647,7 +647,13 @@ export function rowsFromMessages(raw: unknown[]): Row[] {
     const before = rows.length;
     try {
     if (role === "user") {
-      rows.push(...rowsFromUser(message, key));
+      rows.push(
+        ...rowsFromUser(
+          message,
+          key,
+          typeof message.entryId === "string" ? message.entryId : undefined,
+        ),
+      );
       return;
     }
 
