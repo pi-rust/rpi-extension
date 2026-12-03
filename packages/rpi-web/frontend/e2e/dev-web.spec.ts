@@ -17941,7 +17941,7 @@ test.describe("delegation tool card", () => {
       }),
     ).toHaveCount(0);
   }
-  test("shows and retains delegate text during a held transcript refresh", async ({
+  test("shows collapsed delegate progress and retains it during transcript refresh", async ({
     page,
   }) => {
     await setup(page, "en");
@@ -18041,14 +18041,19 @@ test.describe("delegation tool card", () => {
       await page.goto("/");
       await expect.poll(() => snapshots).toBe(2);
       await expect(card).toHaveClass(/tool-running/);
-      await card.locator(":scope > summary").click();
-      const estimate = card.getByRole("progressbar", {
+      const summary = card.locator(":scope > summary");
+      const estimate = summary.getByRole("progressbar", {
         name: "Estimated progress",
       });
+      await expect(card).toHaveJSProperty("open", false);
+      await expect(estimate).toBeVisible();
       await expect(estimate).toHaveAttribute("value", "20");
+      await expect(summary.getByText("20%", { exact: true })).toBeVisible();
       await expect(card.locator(".delegation-report")).toHaveCount(0);
       sendText();
       await expect(estimate).toHaveAttribute("value", "45");
+      await expect(card).toHaveJSProperty("open", false);
+      await summary.click();
       await expect(card.locator(".delegation-report")).toContainText(progress);
 
       releaseSnapshot();
@@ -18061,6 +18066,7 @@ test.describe("delegation tool card", () => {
       finishDelegation();
       await expect(card).toHaveClass(/tool-done/);
       await expect(estimate).toHaveAttribute("value", "100");
+      await expect(summary.getByText("100%", { exact: true })).toBeVisible();
       await expect(card.locator(".delegation-report h1")).toHaveText("Report");
     } finally {
       releaseSnapshot();
@@ -18078,7 +18084,7 @@ test.describe("delegation tool card", () => {
       page,
     }) => {
       const mutations = await setup(page, language);
-      const output = JSON.stringify(native());
+      const output = JSON.stringify(native({ progressPercent: 100 }));
       await snapshot(page, [
         { role: "assistant", content: [call("report")] },
         result("report", text(output)),
@@ -18094,6 +18100,12 @@ test.describe("delegation tool card", () => {
         done,
       );
       await expect(summary.locator(".tool-elapsed")).toHaveText("0.0s");
+      await expect(
+        summary.getByRole("progressbar", {
+          name: language === "zh" ? "估算进度" : "Estimated progress",
+        }),
+      ).toBeVisible();
+      await expect(summary.getByText("100%", { exact: true })).toBeVisible();
       await summary.click();
       await expect(card.locator(".delegation-task")).toHaveText(args.task);
       await expect(card.locator(".delegation-role")).toHaveText(args.role);
@@ -18383,6 +18395,7 @@ test.describe("delegation tool card", () => {
         const card = cards.nth(index);
         await expect(card).toHaveClass(/tool-error/);
         await expect(card).not.toHaveClass(/tool-done/);
+        await expect(card.getByRole("progressbar")).toHaveCount(0);
         await expect(card).toHaveJSProperty("open", true);
         await expect(
           card.locator(":scope > summary .tool-status"),
