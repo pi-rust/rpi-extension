@@ -3,6 +3,8 @@ name: PR policy
 # pull_request_target runs the base-branch definition with the base checkout, so
 # a pull request cannot weaken this gate by editing the workflow or the script.
 on:
+  pull_request:
+    types: [opened, synchronize, edited]
   pull_request_target:
     types: [opened, edited, reopened, synchronize, ready_for_review]
   workflow_dispatch:
