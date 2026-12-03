@@ -6899,7 +6899,9 @@ export default function App() {
               project={project}
               language={language}
               tick={settleTick}
+              sessionId={sessionId}
               onClose={() => setWorkbenchOpen(false)}
+              onPreview={(file) => setLinkedPreview(file)}
             />
           )}
           {panel && sessionId && (

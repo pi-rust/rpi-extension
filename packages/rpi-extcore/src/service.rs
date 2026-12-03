@@ -15,8 +15,10 @@ pub use tool_program_queries::{
 pub use tool_program_snapshot::{
     child_snapshot, child_snapshot_for_host, ChildSnapshot, ChildSnapshotQuery,
 };
+mod related_files;
 mod resources;
 mod retirement;
+pub use related_files::{RelatedFilesPage, RelatedFilesQuery};
 #[cfg(test)]
 #[path = "service_retirement_tests.rs"]
 mod service_retirement_tests;
@@ -524,6 +526,13 @@ pub async fn project_status(state: &Service, id: String) -> workspace::Reply {
 }
 pub async fn project_diff(state: &Service, id: String, query: FileQuery) -> workspace::Reply {
     workspace::diff(&project_by_id(state, &id).await?, &query.path, query.staged).await
+}
+pub async fn project_related_files(
+    state: &Service,
+    id: String,
+    query: RelatedFilesQuery,
+) -> ServiceReply {
+    related_files::related_files(state, id, query).await
 }
 
 #[derive(Debug, Deserialize)]
