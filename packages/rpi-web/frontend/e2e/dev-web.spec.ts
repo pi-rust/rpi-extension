@@ -9397,7 +9397,7 @@ test("bash card folds a multiline command into one line and strips ANSI output",
             toolName: "bash",
             isError: false,
             content: [
-              { type: "text", text: "^[[32mok^[[0m\n2 passing" },
+              { type: "text", text: "\u001b[32mok\u001b[0m\n2 passing" },
             ],
           },
         ],
@@ -9420,7 +9420,7 @@ test("bash card folds a multiline command into one line and strips ANSI output",
   await page.locator(".shell-card summary").click();
   await expect(page.locator(".shell-input")).toContainText("detectOpenHandles");
   await expect(page.locator(".shell-output")).toHaveText("ok 2 passing");
-  await expect(page.locator(".tool-card")).not.toContainText("^[");
+  await expect(page.locator(".tool-card")).not.toContainText("\u001b");
   await page.setViewportSize({ width: 390, height: 844 });
   expect(
     await page.evaluate(
