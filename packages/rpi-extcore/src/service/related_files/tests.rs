@@ -56,6 +56,7 @@ async fn fixture(
                 session_id: "session".into(),
                 project_id: Some(project_id.clone()),
                 title: None,
+                title_source: None,
                 parent_session_id: None,
                 fork_entry_id: None,
                 relation: None,
