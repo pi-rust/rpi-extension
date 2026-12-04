@@ -109,7 +109,7 @@ import {
   isDelegationTool,
   retainDelegationProgress,
 } from "./delegation";
-import { queueDeliverAs } from "./queueKind";
+import { isGoalDispatchPrompt, queueDeliverAs } from "./queueKind";
 import {
   api,
   type UpdateInfo,
@@ -4062,15 +4062,16 @@ export default function App() {
           navigation !== navigationRevision.current
         )
           return;
-        // Native context entries are deferred transcript writes, such as Goal
-        // notices. Only delivery queues belong in the composer and queue panel.
-        const items = (value.items ?? []).filter(
-          (item) => item.queue !== "context",
+        const items = value.items ?? [];
+        // Keep deferred transcript writes and Goal-owned turns out of the
+        // composer queue and its history.
+        const userItems = items.filter(
+          (item) => item.queue !== "context" && !isGoalDispatchPrompt(item.text),
         );
         const displayed =
           readDelivery && !showQueueHistory
-            ? items.filter(isEditableQueueItem)
-            : items;
+            ? userItems.filter(isEditableQueueItem)
+            : userItems;
         setQueueItems((previous) =>
           displayed.length === 0 && queueSubmission.current.has(id)
             ? previous.filter(isEditableQueueItem)
