@@ -53,6 +53,8 @@
 }
 .delegation-card .tool-summary-meta {
   max-inline-size: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .delegation-summary-meta,
 .delegation-progress {

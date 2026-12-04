@@ -18621,6 +18621,11 @@ test.describe("delegation tool card", () => {
       await page.goto("/");
       const card = page.locator(".delegation-card"),
         summary = card.locator(":scope > summary");
+      // Older reports can carry a long role without a progress value.
+      const roleMeta = summary.locator(".tool-summary-meta");
+      await expect(roleMeta).toHaveText(input.role);
+      await expect(roleMeta).toHaveCSS("overflow", "hidden");
+      await expect(roleMeta).toHaveCSS("text-overflow", "ellipsis");
       await summary.click();
       await card.locator(".delegation-execution > summary").click();
       await card.locator(".delegation-raw > summary").click();
