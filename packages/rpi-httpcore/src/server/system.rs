@@ -50,8 +50,22 @@ pub(super) async fn capabilities(State(state): State<AppState>) -> Json<Value> {
 #[serde(deny_unknown_fields)]
 pub(super) struct NamingSettingsRequest {
     enabled: Option<bool>,
-    /// `null` follows the session model; `"provider/model"` pins one.
+    /// `null` follows the session model, `"provider/model"` pins one, and an
+    /// absent key leaves the current choice alone. serde collapses `null` and
+    /// an absent key into `None` by default, which would make "follow the
+    /// session model" impossible to select once a model was pinned.
+    #[serde(default, deserialize_with = "deserialize_some")]
     model: Option<Option<String>>,
+}
+
+/// Wrap a present-but-`null` value so it stays distinguishable from an absent
+/// key; `#[serde(default)]` supplies the absent case.
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Merge the two naming preferences into `<project>/.rpi/web.json`, keeping
@@ -113,17 +127,19 @@ pub(super) async fn put_naming_settings(
         Ok(model) => model,
         Err(response) => return response,
     };
-    // The service mutation is spawned rather than awaited here: it joins the
-    // handler only for persistence, which the response below already reports.
-    let backend = state.backend.clone();
-    let live_model = model.clone();
-    tokio::spawn(async move {
-        if let Err(error) = backend.set_naming_settings(enabled, live_model).await {
-            eprintln!("rpi-httpcore: cannot apply the naming settings: {error}");
-        }
-    });
+    // Persist first, then apply: a failed write must leave the running service
+    // untouched instead of reporting a choice it cannot keep. Both steps are
+    // awaited so two quick clicks cannot land out of order.
     if persist_naming_web_json(&state, enabled, model.clone()).is_err() {
         return internal_error_response("cannot persist the naming settings");
+    }
+    if let Err(error) = state
+        .backend
+        .set_naming_settings(enabled, model.clone())
+        .await
+    {
+        eprintln!("rpi-httpcore: cannot apply the naming settings: {error}");
+        return internal_error_response("cannot apply the naming settings");
     }
     (
         StatusCode::OK,
@@ -226,7 +242,174 @@ pub(super) fn routes() -> axum::Router<AppState> {
         .route("/api/v1/capabilities", axum::routing::get(capabilities))
         .route(
             "/api/v1/naming-settings",
-            axum::routing::post(put_naming_settings),
+            axum::routing::put(put_naming_settings),
         )
         .route("/api/v1/tts", axum::routing::post(tts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{app_state, secured_routes};
+    use crate::{config::AppConfig, security::Security};
+    use axum::{body::Body, http::StatusCode};
+    use rpi_extcore::service::{BackendConfig, Service};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        router: axum::Router,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("rpi-naming-settings-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let config = AppConfig {
+                project: root.clone(),
+                registry: root.join("registry.json"),
+                ..AppConfig::default()
+            };
+            let backend = Service::new(BackendConfig {
+                project: config.project.clone(),
+                registry: config.registry.clone(),
+                ..BackendConfig::default()
+            })
+            .unwrap();
+            let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+            let mut state = app_state(backend, &config, receiver);
+            // The Host allowlist and password come from the environment at
+            // startup; pin both so an operator's RPI_WEB_* variables cannot
+            // change what these tests exercise.
+            state.security = Arc::new(Security::new(vec!["localhost:3030".into()], None));
+            Self {
+                root,
+                router: secured_routes(state, None),
+            }
+        }
+
+        async fn put(&self, body: Value) -> (StatusCode, Value) {
+            let request = axum::http::Request::put("/api/v1/naming-settings")
+                .header("Host", "localhost:3030")
+                .header("X-Rpi-Web", "1")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        fn persisted(&self) -> Value {
+            let text = std::fs::read_to_string(self.root.join(".rpi/web.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The page writes this preference with `PUT`; registering the handler as
+    /// `POST` made every Settings change fail with 405 and left the picker
+    /// unusable.
+    #[tokio::test]
+    async fn the_naming_settings_route_answers_put_and_rejects_post() {
+        let fixture = Fixture::new();
+        let (status, body) = fixture.put(json!({"enabled": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let request = axum::http::Request::post("/api/v1/naming-settings")
+            .header("Host", "localhost:3030")
+            .header("X-Rpi-Web", "1")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"enabled": true}).to_string()))
+            .unwrap();
+        let response = fixture.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            response
+                .headers()
+                .get("allow")
+                .and_then(|v| v.to_str().ok()),
+            Some("PUT")
+        );
+    }
+
+    /// `{"model": null}` means "follow the session model" and must clear a
+    /// pinned model both live and on disk; serde's default `Option<Option<_>>`
+    /// reading would treat it as "unchanged".
+    #[tokio::test]
+    async fn an_explicit_null_model_clears_the_pin() {
+        let fixture = Fixture::new();
+        let (status, body) = fixture
+            .put(json!({"model": "anthropic/claude-sonnet"}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namingModel"], "anthropic/claude-sonnet");
+        assert_eq!(
+            fixture.persisted()["namingModel"],
+            "anthropic/claude-sonnet"
+        );
+
+        let (status, body) = fixture.put(json!({"model": null})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namingModel"], Value::Null);
+        assert_eq!(fixture.persisted()["namingModel"], Value::Null);
+
+        let (status, body) = fixture.put(json!({"model": "  openai/gpt-5  "})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namingModel"], "openai/gpt-5");
+    }
+
+    /// The Settings toggle sends only `enabled`; an omitted model keeps the
+    /// current pin so re-enabling naming does not reset the picker.
+    #[tokio::test]
+    async fn an_omitted_model_keeps_the_pinned_choice() {
+        let fixture = Fixture::new();
+        fixture
+            .put(json!({"model": "anthropic/claude-sonnet"}))
+            .await;
+
+        let (status, body) = fixture.put(json!({"enabled": false})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namingModel"], "anthropic/claude-sonnet");
+        assert_eq!(
+            fixture.persisted()["namingModel"],
+            "anthropic/claude-sonnet"
+        );
+
+        let (status, body) = fixture.put(json!({"enabled": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namingModel"], "anthropic/claude-sonnet");
+        assert_eq!(
+            fixture.persisted()["namingModel"],
+            "anthropic/claude-sonnet"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_model_is_rejected_without_persisting() {
+        let fixture = Fixture::new();
+        fixture
+            .put(json!({"model": "anthropic/claude-sonnet"}))
+            .await;
+
+        let (status, body) = fixture.put(json!({"model": "torn"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            fixture.persisted()["namingModel"],
+            "anthropic/claude-sonnet"
+        );
+    }
 }

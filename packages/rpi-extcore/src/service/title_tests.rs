@@ -938,6 +938,34 @@ async fn a_runtime_naming_model_override_reaches_the_naming_child() {
 }
 
 #[tokio::test]
+async fn a_pinned_naming_model_survives_disabling_and_reenabling() {
+    let fixture = Fixture::new(None, true, json!({"messages":[]})).await;
+    let pinned = Some(("anthropic".to_string(), "claude-sonnet".to_string()));
+    fixture
+        .service
+        .set_naming_settings(true, pinned.clone())
+        .await
+        .unwrap();
+    // Turning naming off keeps the model preference: the Settings panel sends
+    // only `enabled` for the toggle, so dropping the model here would silently
+    // reset the picker on the next enable.
+    fixture
+        .service
+        .set_naming_settings(false, pinned.clone())
+        .await
+        .unwrap();
+    assert_eq!(fixture.service.naming_settings().await, (false, pinned.clone()));
+    fixture
+        .service
+        .set_naming_settings(true, pinned.clone())
+        .await
+        .unwrap();
+    let settings = fixture.service.naming_settings().await;
+    fixture.cleanup().await;
+    assert_eq!(settings, (true, pinned));
+}
+
+#[tokio::test]
 async fn runtime_disable_drops_new_naming_jobs_but_keeps_the_placeholder() {
     let fixture = Fixture::new(None, true, json!({"messages":[]})).await;
     fixture

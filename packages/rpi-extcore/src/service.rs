@@ -510,7 +510,9 @@ impl Service {
     /// sessions, and no queued prompt. Enabling materializes the generator
     /// this service started without (the `rpi --print` child source); disabling
     /// leaves already-queued jobs to their bounded outcome because a silent,
-    /// non-blocking name is the contract.
+    /// non-blocking name is the contract. The model override is a separate
+    /// preference: it is stored even while naming is off, so turning naming
+    /// back on keeps the model the user picked.
     pub async fn set_naming_settings(
         &self,
         enabled: bool,
@@ -519,7 +521,7 @@ impl Service {
         if !enabled {
             self.naming_enabled
                 .store(false, std::sync::atomic::Ordering::Release);
-            *self.naming_model_override.write().await = None;
+            *self.naming_model_override.write().await = model;
             return Ok(());
         }
         // Materialize the generator inside a plain block so the std mutex guard

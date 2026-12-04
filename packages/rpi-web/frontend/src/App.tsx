@@ -853,6 +853,7 @@ export default function App() {
   // and the default is on.
   const [namingEnabled, setNamingEnabled] = useState<boolean | null>(null);
   const [namingModel, setNamingModel] = useState("follow-session");
+  const namingSaveRevision = useRef(0);
   const [namingError, setNamingError] = useState("");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -3163,17 +3164,23 @@ export default function App() {
   const saveNamingSettings = useCallback(
     async (patch: { enabled?: boolean; model?: string | null }) => {
       setNamingError("");
+      // Two quick clicks must not land out of order: a slower earlier reply
+      // would otherwise overwrite the newer choice on screen.
+      const revision = ++namingSaveRevision.current;
       try {
         const result = await api.namingSettings(patch);
+        if (revision !== namingSaveRevision.current) return;
         setNamingEnabled(result.enabled);
         setNamingModel(result.namingModel ?? "follow-session");
         try {
-          setCapabilities(await api.capabilities());
+          const next = await api.capabilities();
+          if (revision === namingSaveRevision.current) setCapabilities(next);
         } catch {
           // The values above already reflect the write; only the static command
           // inventory refresh failed, which must not undo the user's choice.
         }
       } catch (cause) {
+        if (revision !== namingSaveRevision.current) return;
         setNamingError(cause instanceof Error ? cause.message : String(cause));
       }
     },
@@ -6835,6 +6842,9 @@ export default function App() {
                       model: value === "follow-session" ? null : value,
                     })
                   }
+                  // A pinned model stays selectable and visible even while
+                  // naming is off or the session does not list it: the
+                  // preference belongs to the service, not to this session.
                   disabled={namingEnabled !== true}
                   options={[
                     {
@@ -6844,9 +6854,9 @@ export default function App() {
                           ? "沿用会话模型"
                           : "Use session model",
                     },
-                    ...models.map((entry) => ({
-                      value: `${entry.provider}/${entry.id}`,
-                      label: `${entry.provider}/${entry.id}`,
+                    ...namingModelOptions(models, namingModel).map((entry) => ({
+                      value: entry.value,
+                      label: entry.label,
                     })),
                   ]}
                 />
@@ -8488,6 +8498,32 @@ function DialogOverlay({
       </form>
     </div>
   );
+}
+
+/// Naming-model options: the session's model list, plus the currently pinned
+/// `provider/model` when that list does not contain it.
+///
+/// The pin is a service preference stored in `web.json`, so it survives page
+/// reloads, logins and sessions. The picker must therefore render it even when
+/// the active session lists a different provider set; otherwise the trigger
+/// falls back to the "—" placeholder and the user cannot see or keep the
+/// choice they made.
+function namingModelOptions(
+  models: ModelDescriptor[],
+  pinned: string,
+): { value: string; label: string }[] {
+  const options = models.map((entry) => ({
+    value: `${entry.provider}/${entry.id}`,
+    label: `${entry.provider}/${entry.id}`,
+  }));
+  if (
+    pinned &&
+    pinned !== "follow-session" &&
+    !options.some((option) => option.value === pinned)
+  ) {
+    options.unshift({ value: pinned, label: pinned });
+  }
+  return options;
 }
 
 function groupModels(models: ModelDescriptor[]): [string, ModelDescriptor[]][] {

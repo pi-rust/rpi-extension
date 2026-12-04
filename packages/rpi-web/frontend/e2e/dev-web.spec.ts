@@ -19636,15 +19636,16 @@ test("settings replace shortcut hints with session auto-archive controls", async
   // the sweep will act on, not the next preset above it.
   await expect(trigger).toHaveText("15 天");
   await expect(settings.getByText("Ctrl / ⌘ N")).toHaveCount(0);
-  // The page describes the service's naming setting; it has no toggle.
+  // The page describes the service's naming setting and now lets the user
+  // retune it; the toggle reflects the live value reported by capabilities.
   await expect(
     settings.getByText(
       /模型会在首条提示词、压缩或分叉后的首条提示词后为会话命名/,
     ),
   ).toBeVisible();
   await expect(
-    settings.getByRole("button", { name: "智能会话命名", exact: true }),
-  ).toHaveCount(0);
+    settings.getByRole("checkbox", { name: "智能会话命名", exact: true }),
+  ).toBeChecked();
   // The visible label must name the control: clicking it opens the menu.
   await settings.getByText("自动归档不活跃的聊天", { exact: true }).click();
   const options = page.getByRole("listbox", {
@@ -19678,6 +19679,109 @@ test("settings replace shortcut hints with session auto-archive controls", async
       JSON.parse(localStorage.getItem("rpi-session-auto-archive") ?? "null"),
     ),
   ).resolves.toEqual({ enabled: false, days: 30 });
+});
+
+test("the naming model picker writes PUT and keeps the choice after reload", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("rpi-web-language", "en");
+  });
+  await mockHost(page);
+  // The service answers `/capabilities` from its live state, so the mock has
+  // to do the same: a real service reports the value it just persisted.
+  let naming: { autoName: boolean; namingModel: string | null } = {
+    autoName: true,
+    namingModel: null,
+  };
+  const writes: { method: string; body: unknown }[] = [];
+  await page.route("**/api/v1/capabilities", (route) =>
+    route.fulfill({
+      json: {
+        ...capabilities,
+        ...naming,
+        supportedCommands: [
+          ...capabilities.supportedCommands,
+          "get_available_models",
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/v1/naming-settings", (route) => {
+    const request = route.request();
+    if (request.method() !== "PUT")
+      return route.fulfill({
+        status: 405,
+        headers: { allow: "PUT" },
+        body: "",
+      });
+    const body = request.postDataJSON() as {
+      enabled?: boolean;
+      model?: string | null;
+    };
+    writes.push({ method: request.method(), body });
+    if (body.enabled !== undefined) naming.autoName = body.enabled;
+    if ("model" in body) naming.namingModel = body.model ?? null;
+    route.fulfill({
+      json: { enabled: naming.autoName, namingModel: naming.namingModel },
+    });
+  });
+  await page.route("**/api/v1/sessions/*/commands", (route) => {
+    const body = route.request().postDataJSON();
+    if (body.type === "get_available_models")
+      return route.fulfill({
+        json: response(
+          {
+            models: [
+              { id: "model", name: "Model", provider: "mock" },
+              { id: "other", name: "Other", provider: "mock" },
+            ],
+          },
+          body.type,
+        ),
+      });
+    return route.fallback();
+  });
+
+  await page.goto("/?session=session-1");
+  // The Settings shortcut is only bound once bootstrap has settled.
+  await expect(page.locator(".toolbar h1")).toHaveText("Mock session");
+  await page.keyboard.press("Control+,");
+  const settings = page.getByRole("dialog");
+  await expect(settings).toBeVisible();
+  const picker = settings.getByRole("button", {
+    name: "Naming model",
+    exact: true,
+  });
+  await expect(picker).toHaveText("Use session model");
+
+  await picker.click();
+  await page
+    .getByRole("listbox", { name: "Naming model", exact: true })
+    .getByRole("option", { name: "mock/other", exact: true })
+    .click();
+  await expect(picker).toHaveText("mock/other");
+  expect(writes).toEqual([{ method: "PUT", body: { model: "mock/other" } }]);
+
+  // A reload must show the service's stored choice, not the session default.
+  await page.reload();
+  await page.keyboard.press("Control+,");
+  await expect(
+    page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Naming model", exact: true }),
+  ).toHaveText("mock/other");
+
+  // "Use session model" sends an explicit null so the server clears the pin.
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Naming model", exact: true })
+    .click();
+  await page
+    .getByRole("listbox", { name: "Naming model", exact: true })
+    .getByRole("option", { name: "Use session model", exact: true })
+    .click();
+  expect(writes.at(-1)).toEqual({ method: "PUT", body: { model: null } });
 });
 
 test("changing auto-archive settings never re-runs startup or moves the chat", async ({
