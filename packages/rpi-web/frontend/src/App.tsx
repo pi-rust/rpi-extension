@@ -4066,7 +4066,9 @@ export default function App() {
         // Keep deferred transcript writes and Goal-owned turns out of the
         // composer queue and its history.
         const userItems = items.filter(
-          (item) => item.queue !== "context" && !isGoalDispatchPrompt(item.text),
+          (item) =>
+            item.queue !== "context" &&
+            !(item.queue === "steer" && isGoalDispatchPrompt(item.text)),
         );
         const displayed =
           readDelivery && !showQueueHistory
@@ -5601,15 +5603,22 @@ export default function App() {
       const result = await commandData<AbortResult>(targetSession, "abort");
       acknowledged = true;
       if (navigation !== navigationRevision.current) return;
-      // The native host drains both queues as part of the cancel and hands the
-      // messages back (`steer` + `followUp`). Dropping that reply is what made
-      // staged input disappear after a stop, so put it back in the composer.
-      const reclaimed = [...(result.steer ?? []), ...(result.followUp ?? [])];
+      // The legacy host drains both queues. Restore the user's staged input
+      // and leave Goal's text-only steering prompts out of the draft.
+      const steering = result.steer ?? [];
+      const followUp = result.followUp ?? [];
+      const reclaimed = [
+        ...steering.filter(
+          (message) =>
+            message.images?.length || !isGoalDispatchPrompt(message.text ?? ""),
+        ),
+        ...followUp,
+      ];
       // A stop drains the native queue: a pending send-now acknowledgement has
       // nothing left to wait for.
       trackQueuedSend(null);
       setSendNowSent(null);
-      if (reclaimed.length === 0) return;
+      if (steering.length === 0 && followUp.length === 0) return;
       const queuedText = reclaimed
         .map((message) => message.text ?? "")
         .filter((text) => text.trim().length > 0)
