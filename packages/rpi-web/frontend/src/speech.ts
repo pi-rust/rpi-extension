@@ -17,12 +17,19 @@ export const MIN_SPEECH_CHARS = 24;
 
 /** Read the prose of the same CommonMark and GFM structures shown in chat. */
 export function speakableText(markdown: string): string {
-  return speechNode(speechMarkdown.parse(markdown))
+  return (
+    speechNode(speechMarkdown.parse(markdown))
+      // Chinese punctuation can leave emphasis as literal text, including a
+      // pair split across an autolink and the text node immediately after it.
+      .replace(/(\*{1,3}|~~|==)(?=\S)([^*\n]*?\S)\1/g, "$2")
+      // The parser may already have consumed the closing stars as emphasis.
+    .replace(/(?<=[。！？；，：])\*{2,3}(?=\p{Script=Han})/gu, "")
     .replace(/^[ \t]*[*#]+[ \t]*$/gm, "")
-    .replace(/[ \t]+/g, " ")
-    .replace(/ *\n */g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+      .replace(/[ \t]+/g, " ")
+      .replace(/ *\n */g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+  );
 }
 
 function speechNode(node: Root | RootContent): string {
@@ -55,10 +62,7 @@ function speechNode(node: Root | RootContent): string {
     case "delete":
       return node.children.map(speechNode).join("");
     case "text":
-      // CommonMark can leave a paired delimiter in prose around CJK punctuation.
-      return node.value
-        .replace(/(\*{2,3}|~~|==)(?=\S)([^*\n]*?\S)\1/g, "$2")
-        .replace(/^#{1,6}(?=\p{Script=Han})/gmu, "");
+      return node.value.replace(/^#{1,6}(?=\p{Script=Han})/gmu, "");
     case "break":
       return "\n";
     case "html": {

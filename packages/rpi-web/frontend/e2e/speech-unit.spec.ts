@@ -76,6 +76,13 @@ test("nested headings, emphasis and dividers leave the final Chinese sentence in
   );
 });
 
+test("Chinese emphasis survives autolink boundaries without speaking the stars", () => {
+  expect(
+    speakableText("正文：*注意：*下载 https://example.com。**最后一句。**"),
+  ).toBe("正文：注意：下载 。最后一句。");
+  expect(speakableText("算式 2 * 3 和 4 * 5。")).toBe("算式 2 * 3 和 4 * 5。");
+});
+
 test("an unterminated fence is dropped to the end", () => {
   const spoken = speakableText("说明\n\n```bash\nrm -rf /\n");
   expect(spoken).toBe("说明");
