@@ -1579,6 +1579,7 @@ pub async fn snapshot_with_options(
         "sessionId": id,
         "messages": data["messages"].clone(),
         "supportedCommands": session.ready()["supportedCommands"].clone(),
+        "promptStreamingBehavior": session.ready()["semantics"]["promptStreamingBehavior"].clone(),
         "status": host_snapshot.status,
         "total": data["total"].clone(),
         "truncated": data["truncated"].clone(),

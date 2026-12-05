@@ -309,6 +309,7 @@ export interface MessageWindowPage {
   leafId: string | null;
 }
 export interface SnapshotFrame {
+  promptStreamingBehavior?: "v1" | null;
   supportedCommands?: string[] | null;
   sessionId: string;
   status?: string;
