@@ -2,8 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- *(web)* re-edit the newest prompt and re-send it: the branch is rewound to
+  that prompt's parent entry first, so the old answer is replaced instead of
+  duplicated (needs `history_mutation` + `navigate` and a host-reported
+  `parentId`)
+
 ### Fixed
 
+- *(web)* the prompt edit action no longer reuses the copy icon and no longer
+  only fills the composer without rewriting the turn
 - *(web)* render plan-mode and orchestrator plans as structured cards instead of raw result text
 
 ## [0.1.115](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.114...rpi-web-v0.1.115) - 2026-12-05
