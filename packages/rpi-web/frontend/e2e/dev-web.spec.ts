@@ -6402,8 +6402,11 @@ test.describe("mobile fork regression", () => {
     await mockHost(page);
     // Two turns: the newest prompt's parent is the first assistant answer, so
     // the rewind must target that entry rather than the branch root.
-    await page.route(snapshotRoute, (route) =>
-      route.fulfill({
+    await page.route(snapshotRoute, (route) => {
+      expect(
+        new URL(route.request().url()).searchParams.get("includeParentIds"),
+      ).toBe("true");
+      return route.fulfill({
         json: {
           sessionId,
           lastSeq: 4,
@@ -6435,8 +6438,8 @@ test.describe("mobile fork regression", () => {
             },
           ],
         },
-      }),
-    );
+      });
+    });
     const commands: Array<Record<string, unknown>> = [];
     await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
       const body = route.request().postDataJSON() as Record<string, unknown>;
