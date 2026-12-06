@@ -425,6 +425,7 @@ const UPDATE_POLL_BUDGET = 900;
 const FAST_SNAPSHOT_OPTIONS = {
   limit: 40,
   includeHistory: false,
+  includeParentIds: true,
 } as const;
 
 /**
@@ -440,6 +441,7 @@ async function snapshotOf(
   options: {
     limit?: number;
     includeHistory?: boolean;
+    includeParentIds?: boolean;
     signal?: AbortSignal;
   } = FAST_SNAPSHOT_OPTIONS,
 ) {

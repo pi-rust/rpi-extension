@@ -1174,6 +1174,7 @@ export const api = {
     params: {
       limit?: number;
       includeHistory?: boolean;
+      includeParentIds?: boolean;
       signal?: AbortSignal;
     } = {},
   ) => {
@@ -1181,6 +1182,7 @@ export const api = {
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     if (params.includeHistory !== undefined)
       query.set("includeHistory", String(params.includeHistory));
+    if (params.includeParentIds) query.set("includeParentIds", "true");
     const suffix = query.toString() ? `?${query}` : "";
     return request<SnapshotFrame>(`/sessions/${id}/snapshot${suffix}`, {
       signal: params.signal,
