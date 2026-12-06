@@ -22,7 +22,7 @@ fallback. It also shows the configured native host's version when the backend
 can read it. Language, appearance, tool names and manual chat refresh are in
 **Settings**.
 
-The sidebar keeps one entry point per action: **New session**, **Search chats / 搜索会话** (Ctrl / Cmd + K, matching session titles, project names and tags across projects) and **Recent chats / 最近会话**, an inline list capped at **ten** rows that the heading collapses and restores with one click (kept inline because a floating copy duplicated the tree row for row). Running, starting and answer-blocked sessions pin to the top of that list so live work is never pushed below finished chats by the completed-turn order. Archived sessions are a filter on the same project tree. Hidden row actions (`+`, `…`) keep `pointer-events: none` while invisible and reveal on hover or `:focus-visible`, so a click can no longer pin or trigger a control that is not visible.
+The sidebar keeps one entry point per action: **New session**, **Search chats / 搜索会话** (Ctrl / Cmd + K, matching session titles, project names and tags across projects) and **Recent chats / 最近会话**, an inline list capped at **ten** rows that the heading collapses and restores with one click (kept inline because a floating copy duplicated the tree row for row). Running, starting and answer-blocked sessions pin to the top of that list so live work is never pushed below finished chats by the completed-turn order. Archived sessions are a filter on the same project tree. Hidden row actions (`+`, `…`) keep `pointer-events: none` while invisible and reveal on hover or `:focus-visible`, so a click can no longer pin or trigger a control that is not visible. Every chat row also carries the same `…` session actions menu in the search window as in the project tree: an active chat offers its full management set, while an archived chat is limited to **Restore chat** and **Delete permanently**, since the other actions are rejected for archived chats.
 
 Open **Project files** or **Execution trace** from the chat toolbar. The files
 panel starts closed on desktop and mobile. **Message search / 搜索消息** is
@@ -119,14 +119,20 @@ changes their model; without a preference, native configuration remains the
 default. Only provider/model IDs are stored—no credentials or node configuration
 changes. Storage is optional, with a tab-local memory fallback when unavailable.
 
-**Runtime settings → Clear model preference (future native defaults)** /
-**运行时设置 → 清除模型偏好（未来使用原生默认值）** affects future new sessions only,
-not the current model. An unsuccessful explicit choice is not remembered. If
-applying a remembered model fails (for example, a temporarily unavailable
-provider), the new session remains reachable with an actionable notice; the
-preference is retained. Choose an available model in Runtime settings before
-sending, or clear the preference for future sessions. No retry or prompt is
-sent automatically.
+**Runtime settings → New-session defaults** / **运行时设置 → 新会话默认值**
+lets you pick the **Default model** and **Default thinking level** directly
+instead of relying on whatever was last used. Choosing one is a preference
+write only: it never changes the current session's model or thinking level,
+and takes effect on the next new session. Select **Native default** / **默认档位**
+(or **Restore native defaults**) to let new sessions start from native
+configuration again. Defaults are per project and per browser origin.
+
+An unsuccessful explicit choice is not remembered. If applying a remembered
+default fails (for example, a temporarily unavailable provider), the new
+session remains reachable with an actionable notice; the preference is retained.
+Choose an available model in Runtime settings before sending, or use the notice's
+**Use native default** / **Use default level** action to reset the default in one
+step. No retry or prompt is sent automatically.
 
 ### Web presentation tools
 
