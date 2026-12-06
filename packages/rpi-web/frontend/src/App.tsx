@@ -1409,6 +1409,7 @@ export default function App() {
     setWorkbenchOpen(snapshot.workbenchOpen);
   }
   immersiveActionsRef.current = { exit: exitImmersive };
+  const [seen, setSeen] = useState(0);
   const [settleTick, setSettleTick] = useState(0);
   // Compaction settlements carry a legacy `stats` snapshot describing the
   // pre-compaction context. Mark them so the post-settlement get_state can
@@ -2962,6 +2963,7 @@ export default function App() {
       // Replay and live fan-out overlap on purpose; sequence numbers dedupe them.
       if (seq && seq <= lastSeq.current) return;
       if (seq) lastSeq.current = seq;
+      setSeen((count) => count + 1);
       applyEvent(event, seq);
     },
     [applyEvent],
@@ -3526,6 +3528,7 @@ export default function App() {
       trackQueuedSend(null);
     setSendNowSent(null);
     setLevels([]);
+    setSeen(0);
     setError(initialSelectionError.current);
     initialSelectionError.current = "";
     setConnectionFailed(false);
@@ -3992,6 +3995,7 @@ export default function App() {
           replaySnapshot(snapshot);
           after = snapshot.lastSeq;
           eventEpoch = snapshot.eventEpoch;
+          setSeen(snapshot.events.length);
         }
       } catch (cause) {
         failConnection(cause);
@@ -8423,9 +8427,13 @@ export default function App() {
             <SessionDetailsPanel
               key={`${sessionId}:${navigationRevision.current}`}
               language={language}
+              sessionId={sessionId}
               runtime={runtime}
               project={project ?? null}
+              supported={supported}
               capabilities={capabilities}
+              seen={seen}
+              leafId={leafId}
               rows={rows}
               historyData={historyData}
               displayStats={displayStats}
@@ -10143,16 +10151,20 @@ function RuntimePanel({
 
 /**
  * Read-only companion to RuntimePanel: everything that is observed rather
- * than adjusted. Usage, the resolved model, tool/extension resources,
- * diagnostics and the execution trace live here; nothing in this panel
- * mutates host state.
+ * than adjusted. Usage, the resolved model, what the first turn injected,
+ * where tools/extensions/MCP come from, diagnostics, resources and the
+ * execution trace live here; nothing in this panel mutates host state.
  */
 function SessionDetailsPanel({
   language,
+  sessionId,
   runtime,
   context: contextProp,
   project,
+  supported,
   capabilities,
+  seen,
+  leafId,
   rows,
   historyData,
   displayStats,
@@ -10162,10 +10174,14 @@ function SessionDetailsPanel({
   onManageProviders,
 }: {
   language: Language;
+  sessionId: string;
   runtime: RuntimeState | null;
   context?: ContextUsage | null;
   project: Project | null;
+  supported: Set<string>;
   capabilities: Capabilities | null;
+  seen: number;
+  leafId: string;
   rows: Row[];
   historyData: HistoryResponse | null;
   displayStats: RuntimeState["stats"];
@@ -10182,11 +10198,6 @@ function SessionDetailsPanel({
   const provider = runtime?.provider ?? null;
   const level = normalizeLevel(runtime?.thinkingLevel);
   const toolCalls = rows.filter((row) => row.kind === "tool").length;
-  const inputTokens = displayStats ? inputTokenCount(displayStats) : null;
-  const outputTokens = displayStats ? outputTokenCount(displayStats) : null;
-  const cachedTokens = displayStats ? cachedTokenCount(displayStats) : null;
-  const cacheHit = displayStats ? cacheHitRatio(displayStats) : null;
-  const cost = displayStats ? costTotal(displayStats) : null;
   return (
     <aside className="inspector">
       <div className="panel-heading">
@@ -10243,10 +10254,11 @@ function SessionDetailsPanel({
       </h3>
       <div className="stat-row">
         <span>{zh ? "模型" : "Model"}</span>
-        <strong>
-          {modelId ?? "—"}
-          {provider ? ` · ${provider}` : ""}
-        </strong>
+        <strong>{modelId ?? "—"}</strong>
+      </div>
+      <div className="stat-row">
+        <span>{zh ? "供应商" : "Provider"}</span>
+        <strong>{provider ?? "—"}</strong>
       </div>
       <div className="stat-row">
         <span>{zh ? "思考深度" : "Thinking level"}</span>
@@ -10304,6 +10316,10 @@ function SessionDetailsPanel({
               </strong>
             </div>
           )}
+          <div className="stat-row">
+            <span>{t("mcpItem")}</span>
+            <strong>{supported.has("get_available_tools") ? "—" : "—"}</strong>
+          </div>
         </div>
       </details>
 
@@ -10317,6 +10333,22 @@ function SessionDetailsPanel({
             <strong>{capabilities?.protocol ?? "—"}</strong>
           </div>
           <div className="stat-row">
+            <span>{t("settlement")}</span>
+            <strong>agent_settled</strong>
+          </div>
+          <div className="stat-row">
+            <span>{t("session")}</span>
+            <strong>{sessionId.slice(0, 8) || "—"}</strong>
+          </div>
+          <div className="stat-row">
+            <span>{t("leaf")}</span>
+            <strong>{leafId ? leafId.slice(0, 8) : "—"}</strong>
+          </div>
+          <div className="stat-row">
+            <span>{t("eventsObserved")}</span>
+            <strong>{seen}</strong>
+          </div>
+          <div className="stat-row">
             <span>{t("toolCalls")}</span>
             <strong>{toolCalls}</strong>
           </div>
@@ -10326,19 +10358,54 @@ function SessionDetailsPanel({
           </div>
           {displayStats && (
             <>
-              <p className="muted">
-                {t("inputTokens")}{inputTokens == null ? "" : formatTokens(inputTokens)}{" "}
-                · {t("outputTokens")}{" "}
-                {outputTokens == null ? "—" : formatTokens(outputTokens)}{" "}
-                · {t("cachedTokens")}{" "}
-                {cachedTokens == null ? "—" : formatTokens(cachedTokens)}
-              </p>
-              <p className="muted">
-                {t("cacheHit")}{" "}
-                {cacheHit == null ? "—" : `${Math.round(cacheHit * 100)}%`}{" "}
-                · {t("cost")}{" "}
-                {cost == null ? "—" : `$${cost.toFixed(4)}`}
-              </p>
+              <div className="stat-row">
+                <span>{t("tokens")}</span>
+                <strong>
+                  {totalTokenCount(displayStats) == null
+                    ? "—"
+                    : formatTokens(totalTokenCount(displayStats)!)}
+                </strong>
+              </div>
+              <div className="stat-row">
+                <span>{t("inputTokens")}</span>
+                <strong>
+                  {inputTokenCount(displayStats) == null
+                    ? "—"
+                    : formatTokens(inputTokenCount(displayStats)!)}
+                </strong>
+              </div>
+              <div className="stat-row">
+                <span>{t("outputTokens")}</span>
+                <strong>
+                  {outputTokenCount(displayStats) == null
+                    ? "—"
+                    : formatTokens(outputTokenCount(displayStats)!)}
+                </strong>
+              </div>
+              <div className="stat-row">
+                <span>{t("cachedTokens")}</span>
+                <strong>
+                  {cachedTokenCount(displayStats) == null
+                    ? "—"
+                    : formatTokens(cachedTokenCount(displayStats)!)}
+                </strong>
+              </div>
+              <div className="stat-row">
+                <span>{t("cost")}</span>
+                <strong>
+                  {costTotal(displayStats) == null
+                    ? "—"
+                    : `$${costTotal(displayStats)!.toFixed(4)}`}
+                </strong>
+              </div>
+              <div className="stat-row">
+                <span>{t("cacheHit")}</span>
+                <strong>
+                  {cacheHitRatio(displayStats) == null
+                    ? "—"
+                    : `${Math.round(cacheHitRatio(displayStats)! * 100)}%`}
+                </strong>
+              </div>
               <div className="stats-breakdown">
                 <div className="muted">
                   {displayStats.provider ?? t("unknownProvider")} ·{" "}
