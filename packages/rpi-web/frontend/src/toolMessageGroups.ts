@@ -39,7 +39,7 @@ function groupAction(name: string): GroupAction {
   if (isShellTool(tool)) return "command";
   if (["delegate_task", "subagent", "dispatch"].includes(tool))
     return "delegation";
-  return fileToolKind(tool) ?? toolResultSummaryKind(tool) ?? "other";
+  return fileToolKind(name) ?? toolResultSummaryKind(tool) ?? "other";
 }
 
 export function summarizeToolGroup(tools: ToolRow[], language: Language) {
@@ -48,9 +48,15 @@ export function summarizeToolGroup(tools: ToolRow[], language: Language) {
     const action = groupAction(row.name);
     counts.set(action, (counts.get(action) ?? 0) + 1);
   }
-  return Array.from(counts, ([action, count]) =>
-    translate(language, summaryKeys[action], { count }),
-  ).join(" · ");
+  const actions = [...counts];
+  const visibleActions = actions.slice(0, 2);
+  const describe = (items: typeof actions) =>
+    items.map(([action, count]) => translate(language, summaryKeys[action], { count })).join(" · ");
+  return {
+    label: describe(visibleActions),
+    fullLabel: describe(actions),
+    remaining: actions.slice(2).reduce((total, [, count]) => total + count, 0),
+  };
 }
 
 // Keep thinking between calls in chronological order. Trailing thinking and

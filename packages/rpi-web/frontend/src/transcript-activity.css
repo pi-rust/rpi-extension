@@ -649,8 +649,13 @@
 .workspace .tool-message-group > summary > [role="img"] {
   display: flex;
 }
-.workspace .tool-message-group > summary > .tool-group-running {
-  margin-inline: 3px;
+.tool-group-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 14px;
+  block-size: 14px;
+}
+.tool-group-icon > .tool-group-running {
   animation: tool-group-pulse 1.6s ease-in-out infinite;
 }
 @keyframes tool-group-pulse {
@@ -665,12 +670,22 @@
 .workspace .tool-message-group > summary > .tool-chevron {
   margin-inline-start: 0;
 }
-.workspace .tool-message-group > summary > .tool-group-label {
+.tool-group-description {
+  display: flex;
+  align-items: baseline;
   flex: 1;
+  gap: 4px;
+  min-width: 0;
+}
+.tool-group-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tool-group-more {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 .workspace .tool-message-group[open] > summary > .tool-chevron {
   transform: rotate(90deg);
@@ -719,7 +734,7 @@
   .workspace .tool-message-group > summary > .tool-chevron {
     transition: none;
   }
-  .workspace .tool-message-group > summary > .tool-group-running {
+  .tool-group-icon > .tool-group-running {
     animation: none;
   }
 }

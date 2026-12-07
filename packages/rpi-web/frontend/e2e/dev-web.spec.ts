@@ -8845,6 +8845,10 @@ test("tool message grouping is on by default and remembers opting out on mobile"
       result("group-second", 1300, true, "functions.read_file"),
       call("group-search", "rg", { path: "src/" + "long-path/".repeat(25) }),
       result("group-search", 500, false, "rg"),
+      call("group-edit", "edit"),
+      result("group-edit", 500, false, "edit"),
+      call("group-write", "write"),
+      result("group-write", 500, false, "write"),
       { role: "assistant", content: [{ type: "text", text: "Files inspected" }] },
       call("separate-call"),
       result("separate-call", 500),
@@ -8870,7 +8874,12 @@ test("tool message grouping is on by default and remembers opting out on mobile"
   const description = header.locator(".tool-group-label");
   await expect(description).toHaveText("读取 2 次 · 搜索 1 次");
   await expect(description).toHaveCSS("white-space", "nowrap");
-  await expect(header.getByLabel("工具累计耗时 2.5s")).toBeVisible();
+  await expect(header.locator(".tool-group-more")).toHaveText("+2");
+  await expect(header.locator(".tool-group-description")).toHaveAttribute(
+    "title",
+    "读取 2 次 · 搜索 1 次 · 编辑 1 次 · 写入 1 次",
+  );
+  await expect(header.getByLabel("工具累计耗时 3.5s")).toBeVisible();
   await expect(header.getByRole("img", { name: "失败" })).toBeVisible();
   await expect(group).toHaveJSProperty("open", false);
   await expect(first).toBeHidden();
@@ -8879,7 +8888,7 @@ test("tool message grouping is on by default and remembers opting out on mobile"
   await expect(first).toBeVisible();
   await expect(second).toBeVisible();
   await expect(group.locator(".thinking-row")).toBeVisible();
-  await expect(group.locator(".tool-card")).toHaveCount(3);
+  await expect(group.locator(".tool-card")).toHaveCount(5);
   const search = group.locator('[data-transcript-row="call-group-search"]');
   await expect(search.locator(".tool-summary-text")).toHaveCSS("flex-direction", "row");
   await expect(search.locator(".tool-target")).toHaveCSS("text-overflow", "ellipsis");
@@ -8929,6 +8938,7 @@ test("a tool message group keeps its disclosure and updates elapsed time during 
     });
   });
   try {
+    await page.setViewportSize({ width: 320, height: 844 });
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.goto("/");
     releases[0]();
@@ -8950,6 +8960,12 @@ test("a tool message group keeps its disclosure and updates elapsed time during 
     await page.emulateMedia({ reducedMotion: "reduce" });
     await expect(runningDot).toBeVisible();
     await expect(runningDot).toHaveCSS("animation-name", "none");
+    const slot = header.locator(".tool-group-icon");
+    await expect(slot).toHaveCSS("flex-basis", "14px");
+    const dotBounds = (await runningDot.boundingBox())!;
+    const titleBounds = (await header.locator(".tool-group-description").boundingBox())!;
+    expect(dotBounds.width).toBeGreaterThan(0);
+    expect(dotBounds.x + dotBounds.width).toBeLessThan(titleBounds.x);
     const elapsed = header.locator(".tool-elapsed");
     const initial = await elapsed.innerText();
     await expect(elapsed).not.toHaveText(initial);

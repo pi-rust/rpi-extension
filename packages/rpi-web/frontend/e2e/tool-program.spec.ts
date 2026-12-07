@@ -116,6 +116,7 @@ async function fixture(page: Page, status = 200, transcriptToolName = "program")
   const unexpected: string[] = [];
   await page.addInitScript(() => {
     localStorage.setItem("rpi-web-language", "en");
+    localStorage.setItem("rpi-web-group-tool-messages", "individual");
     // Ordinary transcript SSE is separate; no child events enter it.
     class MockSource extends EventTarget {
       close() {}

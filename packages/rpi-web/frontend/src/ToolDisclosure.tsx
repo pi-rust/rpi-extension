@@ -281,7 +281,7 @@ export function toolSummary(
   const path = field("path", "filePath", "file_path", "directory");
   const active = status === "running" || status === "pending";
   const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
-  const fileKind = fileToolKind(tool);
+  const fileKind = fileToolKind(name);
   if (fileKind === "read") {
     // Only explicit SKILL.md reads identify a skill. Never infer one from output,
     // a directory argument, or a lower-priority path after a malformed field.

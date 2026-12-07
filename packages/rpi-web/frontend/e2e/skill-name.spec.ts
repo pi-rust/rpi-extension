@@ -24,6 +24,7 @@ test("skill name detection uses explicit read aliases and preserves the parent n
             skillName,
             action: skillName,
             target: path,
+            targetIsPath: true,
           });
         }
       }
@@ -101,6 +102,7 @@ test("skill summaries keep the same original name across languages and execution
         skillName: "Router-原名",
         action: "Router-原名",
         target: path,
+        targetIsPath: true,
       });
     }
   }
@@ -122,6 +124,7 @@ test("skill summaries do not rename ordinary reads or change their status mappin
               ? "正在读取"
               : "已读取",
         target: "src/readme.md",
+        targetIsPath: true,
       });
     }
   }
