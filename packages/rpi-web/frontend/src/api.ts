@@ -62,6 +62,8 @@ export interface Capabilities {
   piCompatibilityTarget?: string;
   supportedCommands: string[];
   supportedActions?: string[];
+  sessionWebSocket?: boolean;
+  sessionPush?: boolean;
   semantics?: Record<string, unknown>;
   limits?: Record<string, unknown>;
   /**
@@ -1148,7 +1150,7 @@ export const api = {
     return response.blob();
   },
 
-  listSessions: (filters: SessionListFilters = {}) => {
+  listSessions: (filters: SessionListFilters = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) {
       if (value !== undefined && value !== "") params.set(key, String(value));
@@ -1156,6 +1158,7 @@ export const api = {
     const query = params.toString();
     return request<{ sessions: SessionSummary[] }>(
       `/sessions${query ? `?${query}` : ""}`,
+      { signal },
     );
   },
   createSession: async (projectId?: string) => {
