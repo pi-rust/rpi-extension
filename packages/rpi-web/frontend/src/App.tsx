@@ -153,6 +153,7 @@ import { openSessionEventStream } from "./sessionEventStream";
 import {
   coalesceRefresh,
   isPushInvalidation,
+  isRetryablePushRead,
   SESSION_PUSH_EVENTS,
 } from "./sessionPush";
 import { restoreRowsWithNotes } from "./localNotes";
@@ -3136,6 +3137,7 @@ export default function App() {
       const revision = ++sessionListRevision.current;
       const latest = () =>
         sessionListRequest.current ?? sessionListValue.current;
+      let transientError: unknown;
       const pending = api
         .listSessions({}, scope?.signal)
         .then(
@@ -3215,6 +3217,10 @@ export default function App() {
           (cause) => {
             if (obsolete()) return null;
             if (revision !== sessionListRevision.current) return latest();
+            if (scope && isRetryablePushRead(cause)) {
+              transientError = cause;
+              return null;
+            }
             sessionListValue.current = null;
             if (cause instanceof ApiError && cause.status === 401)
               clearAccess();
@@ -3227,7 +3233,12 @@ export default function App() {
             sessionListRequest.current = null;
         });
       sessionListRequest.current = pending;
-      return pending;
+      // Navigation can await the shared request. Only the push caller retries.
+      if (!scope) return pending;
+      return pending.then((list) => {
+        if (transientError && !obsolete()) throw transientError;
+        return list;
+      });
     },
     [clearAccess, notifySessionCompletion],
   );
@@ -3615,6 +3626,24 @@ export default function App() {
     const invalidate = coalesceRefresh(requests.signal, () =>
       refreshSessions(true, { signal: requests.signal, isCurrent }),
     );
+    let accessProbed = false;
+    const probeAccess = coalesceRefresh(requests.signal, async () => {
+      if (!isCurrent()) return;
+      try {
+        const access = await api.auth(requests.signal);
+        if (
+          !requests.signal.aborted &&
+          isCurrent() &&
+          access.required &&
+          !access.authenticated
+        )
+          clearAccess();
+      } catch (error) {
+        if (requests.signal.aborted || !isCurrent()) return;
+        if (error instanceof ApiError && error.status === 401) clearAccess();
+        else throw error;
+      }
+    });
     const stream = openSessionEventStream({
       push: true,
       useWebSocket: sessionWebSocket,
@@ -3623,8 +3652,14 @@ export default function App() {
       onEvent: (event) => {
         if (isCurrent() && isPushInvalidation(event)) invalidate();
       },
-      onOpen: () => {},
-      onError: () => {},
+      onOpen: () => {
+        accessProbed = false;
+      },
+      onError: () => {
+        if (accessProbed) return;
+        accessProbed = true;
+        probeAccess();
+      },
     });
     return () => {
       requests.abort();
@@ -3634,6 +3669,7 @@ export default function App() {
     authChecked,
     authRequired,
     authenticated,
+    clearAccess,
     needsInventoryStream,
     refreshSessions,
     sessionId,
@@ -4337,7 +4373,8 @@ export default function App() {
           clearAccess();
           return;
         }
-        // Any other failure keeps the last known list until the next refresh.
+        if (signal && isCurrent() && isRetryablePushRead(cause)) throw cause;
+        // Keep the last known list until a refresh succeeds.
       } finally {
         signal?.removeEventListener("abort", abort);
         if (queueAbort.current === controller) queueAbort.current = null;

@@ -924,6 +924,114 @@ test("session list keeps receiving push after the selected host closes", async (
   await expect(rows(page)).toHaveText([`History ${A}`]);
 });
 
+test("a failed list or queue read retries without another push", async ({
+  page,
+  host,
+}) => {
+  host.sessionWebSocket = true;
+  host.sessionPush = true;
+  host.snapshots[A] = snapshot(A, { status: "running", eventEpoch: epoch });
+  const now = new Date("2026-01-01T00:00:00Z");
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now);
+  const connected = deferred<WebSocketRoute>();
+  await page.routeWebSocket(socketPattern, (socket) => connected.release(socket));
+  await start(page, host);
+  const socket = await connected.promise;
+  await hydrated(page, host);
+
+  host.queueItems = [
+    { entryId: "queued-item", text: "Will be delivered", queue: "followUp", status: "queued" },
+  ];
+  socketFrame(socket, { type: "queue_changed" });
+  await expect.poll(async () => {
+    await page.clock.runFor(50);
+    return host.count(A, "get_queue");
+  }).toBe(1);
+  const item = page.locator(".composer-queue-item").filter({ hasText: "Will be delivered" });
+  await expect(item).toBeVisible();
+  host.queueItems = [];
+
+  let listAttempts = 0;
+  const listBefore = host.listReads;
+  await page.route((url) => url.pathname === "/api/v1/sessions", (route) => {
+    listAttempts++;
+    if (listAttempts === 1)
+      return route.fulfill({ status: 503, json: { error: "temporary list failure" } });
+    return route.fallback();
+  });
+  const queueFailure = host.hold(A, "get_queue", 2, {
+    status: 503,
+    json: { error: "temporary queue failure" },
+  });
+  socketFrame(socket, { type: "sessions_changed" });
+  socketFrame(socket, { type: "queue_changed" });
+  await expect.poll(async () => {
+    await page.clock.runFor(50);
+    return host.count(A, "get_queue");
+  }).toBe(2);
+  queueFailure.release();
+  await queueFailure.finished.promise;
+
+  await expect.poll(async () => {
+    await page.clock.runFor(250);
+    return { list: host.listReads, queue: host.count(A, "get_queue") };
+  }).toEqual({ list: listBefore + 1, queue: 3 });
+  await expect(item).toHaveCount(0);
+  await page.clock.runFor(20_000);
+  expect(listAttempts).toBe(2);
+  expect(host.count(A, "get_queue")).toBe(3);
+
+  const failedReads = [4, 5, 6].map((ordinal) => {
+    const failed = host.hold(A, "get_queue", ordinal, {
+      status: 503,
+      json: { error: "queue temporarily unavailable" },
+    });
+    failed.release();
+    return failed.finished.promise;
+  });
+  socketFrame(socket, { type: "queue_changed" });
+  await expect.poll(async () => {
+    await page.clock.runFor(250);
+    return host.count(A, "get_queue");
+  }).toBe(6);
+  await Promise.all(failedReads);
+  await page.clock.runFor(20_000);
+  expect(host.count(A, "get_queue")).toBe(6);
+});
+
+test("a revoked inventory stream returns to the login screen", async ({
+  page,
+  host,
+}) => {
+  host.sessionWebSocket = true;
+  host.sessionPush = true;
+  const selected = deferred<WebSocketRoute>();
+  const inventory = deferred<WebSocketRoute>();
+  let revoked = false;
+  let authReads = 0;
+  await page.routeWebSocket(socketPattern, (socket) => selected.release(socket));
+  await page.routeWebSocket(/\/api\/v1\/live\/socket\?/, (socket) => inventory.release(socket));
+  await page.route("**/api/v1/auth", (route) => {
+    authReads++;
+    return route.fulfill({ json: { required: true, authenticated: !revoked } });
+  });
+  await page.route(/\/api\/v1\/live\/events\?/, (route) =>
+    route.fulfill({ status: 401, json: { error: "revoked" } }),
+  );
+  await start(page, host);
+  await hydrated(page, host);
+  socketFrame(await selected.promise, { type: "host_closed" }, 11);
+  const live = await inventory.promise;
+  const before = authReads;
+  revoked = true;
+  await live.close({ code: 4001 });
+
+  await expect(page.locator(".login-screen")).toBeVisible();
+  expect(authReads).toBe(before + 1);
+  await expect(rows(page)).toHaveCount(0);
+});
+
 test("session WebSocket falls back to SSE at the accepted cursor without duplicate rows", async ({
   page,
   host,

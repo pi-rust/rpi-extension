@@ -1110,7 +1110,7 @@ export const api = {
     request<{ path: string; patch: string }>(
       `/projects/${projectId}/git/diff?${new URLSearchParams({ path, staged: String(staged) })}`,
     ),
-  auth: () => request<AuthState>("/auth"),
+  auth: (signal?: AbortSignal) => request<AuthState>("/auth", { signal }),
   login: (password: string) =>
     request<AuthState>("/auth", {
       method: "POST",

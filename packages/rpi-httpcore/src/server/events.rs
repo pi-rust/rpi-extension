@@ -42,6 +42,30 @@ struct LiveQuery {
     push: Option<String>,
 }
 
+enum SubscriptionError {
+    InvalidEpoch,
+    MissingSession,
+    Terminal,
+}
+
+impl IntoResponse for SubscriptionError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::InvalidEpoch => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid event epoch","code":"invalid_event_epoch"})),
+            )
+                .into_response(),
+            Self::MissingSession => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"session not found"})),
+            )
+                .into_response(),
+            Self::Terminal => StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+}
+
 async fn events(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -56,7 +80,7 @@ async fn events(
         .or(query.after);
     match subscribe(&state, &id, after, query).await {
         Ok(frames) => sse_response(state, lease, frames),
-        Err(response) => response,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -67,7 +91,7 @@ async fn live_events(
 ) -> Response {
     match live_frames(&state, query) {
         Ok(frames) => sse_response(state, lease, frames),
-        Err(response) => response,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -98,32 +122,20 @@ async fn subscribe(
     id: &str,
     after: Option<u64>,
     query: EventQuery,
-) -> Result<impl Stream<Item = SessionEventFrame> + Send, Response> {
+) -> Result<impl Stream<Item = SessionEventFrame> + Send, SubscriptionError> {
     let expected_epoch = query
         .event_epoch
         .as_deref()
         .map(uuid::Uuid::parse_str)
         .transpose()
-        .map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":"invalid event epoch","code":"invalid_event_epoch"})),
-            )
-                .into_response()
-        })?;
+        .map_err(|_| SubscriptionError::InvalidEpoch)?;
     let subscription = state
         .backend
         .subscribe_shared_events(id, after, expected_epoch)
         .await
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error":"session not found"})),
-            )
-                .into_response()
-        })?;
+        .ok_or(SubscriptionError::MissingSession)?;
     if subscription.terminal && subscription.replay.is_empty() && !subscription.gap {
-        return Err(StatusCode::NO_CONTENT.into_response());
+        return Err(SubscriptionError::Terminal);
     }
     let use_push = query.push.as_deref() == Some("1");
     let push = if use_push {
@@ -176,9 +188,9 @@ fn keep_session_active(
 fn live_frames(
     state: &AppState,
     query: LiveQuery,
-) -> Result<impl Stream<Item = SessionEventFrame> + Send, Response> {
+) -> Result<impl Stream<Item = SessionEventFrame> + Send, StatusCode> {
     if query.push.as_deref() != Some("1") {
-        return Err(StatusCode::BAD_REQUEST.into_response());
+        return Err(StatusCode::BAD_REQUEST);
     }
     let changes = state.backend.subscribe_session_changes();
     Ok(stream::iter([push_frame(SESSIONS_CHANGED)])
@@ -205,7 +217,7 @@ async fn socket(
     };
     match subscribe(&state, &id, query.after, query).await {
         Ok(frames) => socket_response(state, lease, upgrade, frames).await,
-        Err(response) => response,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -222,7 +234,7 @@ async fn live_socket(
     };
     match live_frames(&state, query) {
         Ok(frames) => socket_response(state, lease, upgrade, frames).await,
-        Err(response) => response,
+        Err(error) => error.into_response(),
     }
 }
 
