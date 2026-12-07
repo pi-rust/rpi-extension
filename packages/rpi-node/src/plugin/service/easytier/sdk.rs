@@ -6,7 +6,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Once,
     },
 };
 
@@ -21,6 +21,7 @@ pub(super) struct Library {
     _handle: DynamicLibrary,
     start: Start,
     retain: Retain,
+    pin: Once,
 }
 
 impl Library {
@@ -40,6 +41,7 @@ impl Library {
                 _handle: handle,
                 start,
                 retain,
+                pin: Once::new(),
             }))
         }
     }
@@ -48,6 +50,10 @@ impl Library {
         INSTANCE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "An EasyTier instance is already owned by rpi-node")?;
+        // EasyTier joins its launcher, but the launcher's shutdown_background()
+        // can leave blocking tasks (such as DNS) executing in this library.
+        // Keep one reference mapped for the process lifetime, even if start fails.
+        self.pin.call_once(|| std::mem::forget(Arc::clone(self)));
         // SAFETY: `config` is a NUL-terminated buffer valid for the call. The SDK copies it.
         if unsafe { (self.start)(config.as_ptr()) } != 0 {
             INSTANCE.store(false, Ordering::Release);
@@ -66,10 +72,9 @@ pub(super) struct Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         // SAFETY: The SDK accepts a null pointer for zero retained instances.
-        // It drops the instance and joins its network worker before returning.
+        // It drops the instance and joins its launcher thread.
         if unsafe { (self.library.retain)(ptr::null(), 0) } != 0 {
-            // Keep the code mapped if the SDK could not stop its worker.
-            std::mem::forget(self.library.clone());
+            // Retain ownership if the SDK could not stop its instance.
             eprintln!("rpi-node could not stop its EasyTier SDK instance");
         } else {
             INSTANCE.store(false, Ordering::Release);

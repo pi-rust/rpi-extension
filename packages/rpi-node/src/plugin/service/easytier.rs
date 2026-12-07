@@ -1,7 +1,8 @@
 //! Optional userspace mesh inside the rpi-node extension.
 use std::{
     ffi::CString,
-    io::Read as _,
+    fs::{self, File},
+    io::{self, Read as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -52,30 +53,59 @@ impl Supervisor {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut instance = None;
+        let mut generation = None;
         let mut next_start = Instant::now();
         loop {
             interval.tick().await;
-            if !requested.is_file() {
-                // Retaining no instances stops and joins the SDK worker.
+            let desired = RequestedProfile::read(&requested);
+            if desired != generation {
+                // Stop before applying a replacement, even if both reads saw a
+                // file. WorkrPi can remove and recreate it between our ticks.
                 instance = None;
+                generation = desired;
                 next_start = Instant::now();
-                continue;
             }
             if instance.is_some() || Instant::now() < next_start {
                 continue;
             }
-            next_start = Instant::now() + Duration::from_secs(3);
-            match instance_config(&requested, &self.relay)
-                .and_then(|config| self.sdk.start(&config))
-            {
-                Ok(running) => instance = Some(running),
-                Err(error) => eprintln!("rpi-node could not enable EasyTier: {error}"),
+            if let Some(request) = &generation {
+                next_start = Instant::now() + Duration::from_secs(3);
+                match instance_config(&request.profile, &self.relay)
+                    .and_then(|config| self.sdk.start(&config))
+                {
+                    Ok(running) => instance = Some(running),
+                    Err(error) => eprintln!("rpi-node could not enable EasyTier: {error}"),
+                }
             }
         }
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(PartialEq)]
+struct RequestedProfile {
+    // Keeping the old handle open prevents its identity from being reused
+    // after a delete. It also distinguishes replacements with identical JSON.
+    file: same_file::Handle,
+    profile: Profile,
+}
+
+impl RequestedProfile {
+    fn read(path: &Path) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        let file = same_file::Handle::from_file(File::open(path).ok()?).ok()?;
+        let mut bytes = Vec::new();
+        file.as_file().take(2049).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 2048 {
+            return None;
+        }
+        let profile = serde_json::from_slice(&bytes).ok()?;
+        Some(Self { file, profile })
+    }
+}
+
+#[derive(serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     relay: String,
@@ -84,11 +114,7 @@ struct Profile {
     port: u16,
 }
 
-fn instance_config(request: &Path, relay: &str) -> Result<CString, &'static str> {
-    let file =
-        std::fs::File::open(request).map_err(|_| "Could not read the WorkrPi tunnel profile")?;
-    let profile: Profile =
-        serde_json::from_reader(file.take(2048)).map_err(|_| "Invalid WorkrPi tunnel profile")?;
+fn instance_config(profile: &Profile, relay: &str) -> Result<CString, &'static str> {
     let hex = |value: &str, length| {
         value.len() == length
             && value
@@ -156,12 +182,58 @@ fn library_path(directory: &Path) -> Result<PathBuf, String> {
     if BUNDLED.is_empty() {
         return Err("This rpi-node build has no bundled EasyTier SDK".into());
     }
+    materialize_bundled_library(directory).map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn materialize_bundled_library(directory: &Path) -> io::Result<PathBuf> {
     let path = directory.join(format!(
         "{}easytier_ffi{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
-    std::fs::write(&path, BUNDLED).map_err(|error| error.to_string())?;
+    fs::write(&path, BUNDLED)?;
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn materialize_bundled_library(_: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write as _;
+
+    // Windows keeps a loaded DLL locked. Cache the exact SDK separately so
+    // shutdown can remove the private profile directory, and reuse the DLL on
+    // later starts instead of leaving a new locked temporary file each time.
+    let directory = crate::plugin::identity_path()
+        .map_err(io::Error::other)?
+        .with_file_name("easytier-sdk");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("easytier_ffi-{:x}.dll", Sha256::digest(BUNDLED)));
+    if !path.try_exists()? {
+        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.write_all(BUNDLED)?;
+        match staged.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.error),
+        }
+    }
+    let mut cached = io::BufReader::new(File::open(&path)?);
+    let mut buffer = [0; 8192];
+    for chunk in BUNDLED.chunks(buffer.len()) {
+        let read = &mut buffer[..chunk.len()];
+        cached.read_exact(read)?;
+        if read != chunk {
+            return Err(io::Error::other(
+                "Cached EasyTier SDK does not match the bundled library",
+            ));
+        }
+    }
+    if cached.read(&mut buffer[..1])? != 0 {
+        return Err(io::Error::other(
+            "Cached EasyTier SDK does not match the bundled library",
+        ));
+    }
     Ok(path)
 }
 
@@ -181,7 +253,8 @@ mod tests {
             "port": 13033,
         });
         std::fs::write(&request, profile.to_string()).unwrap();
-        let config = instance_config(&request, relay).unwrap();
+        let config =
+            instance_config(&RequestedProfile::read(&request).unwrap().profile, relay).unwrap();
         let config = config.to_str().unwrap();
         assert!(config.contains("no_tun = true"));
         assert!(config.contains("listeners = []"));
@@ -190,6 +263,27 @@ mod tests {
 
         profile["relay"] = serde_json::json!("tcp://127.0.0.1:12000");
         std::fs::write(&request, profile.to_string()).unwrap();
-        assert!(instance_config(&request, relay).is_err());
+        assert!(
+            instance_config(&RequestedProfile::read(&request).unwrap().profile, relay).is_err()
+        );
+    }
+
+    #[test]
+    fn reopening_with_the_same_profile_has_a_new_generation() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workrpi.json");
+        let data = serde_json::json!({
+            "relay": "tcp://127.0.0.1:11010",
+            "network": format!("work-{}", "a".repeat(32)),
+            "secret": "b".repeat(64),
+            "port": 13033,
+        })
+        .to_string();
+        fs::write(&path, &data).unwrap();
+        let first = RequestedProfile::read(&path).unwrap();
+        assert!(RequestedProfile::read(&path).unwrap() == first);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &data).unwrap();
+        assert!(RequestedProfile::read(&path).unwrap() != first);
     }
 }

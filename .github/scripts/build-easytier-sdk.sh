@@ -5,7 +5,7 @@ set -euo pipefail
 revision=8428a89d2dabc94c97d370ec607c6ca142473626
 output=${1:?Pass an output directory}
 mkdir -p "$output"
-build_dir=$(mktemp -d)
+build_dir=$(mktemp -d "${TMPDIR:-/tmp}/rpi-easytier-sdk.XXXXXX")
 trap 'rm -rf -- "$build_dir"' EXIT
 source_dir="$build_dir/source"
 mkdir "$source_dir"
@@ -19,7 +19,7 @@ unset RUSTFLAGS
 export CARGO_PROFILE_RELEASE_LTO=false
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 cargo +stable build --locked --release --manifest-path "$source_dir/Cargo.toml" \
-  --target-dir "$build_dir/target" -p easytier-ffi
+  --target-dir "$build_dir/target" -p easytier-ffi >&2
 case "$(uname -s)" in
   Darwin) library=libeasytier_ffi.dylib ;;
   Linux) library=libeasytier_ffi.so ;;
@@ -27,5 +27,11 @@ case "$(uname -s)" in
   *) echo 'Unsupported EasyTier SDK build host' >&2; exit 1 ;;
 esac
 cp "$build_dir/target/release/$library" "$output/$library"
-cp "$source_dir/LICENSE" "$output/LICENSE-EasyTier"
+{
+  printf 'EasyTier v2.6.4 is bundled under the GNU LGPL version 3.\n'
+  printf 'Corresponding source and build files: https://github.com/EasyTier/EasyTier/tree/%s\n\n' "$revision"
+  cat "$source_dir/LICENSE"
+  printf '\n\n'
+  cat "$(dirname "$0")/GPL-3.0-only.txt"
+} > "$output/LICENSE-EasyTier"
 python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_posix())' "$output/$library"

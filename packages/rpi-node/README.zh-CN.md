@@ -29,6 +29,8 @@ Rust 嵌入方可以用 `NodeHost` 管理节点，并把实例交给协议适配
 
 ## EasyTier 转发
 
-通过 `--features easy-tier` 构建后，`rpi --node=service` 通过 EasyTier 官方 FFI 动态库 在扩展进程内运行用户态转发。用 `RPI_NODE_BUILTIN_EASYTIER` 指定构建时随包嵌入的库，也可以用 `RPI_NODE_EASYTIER_LIBRARY` 指定本机库的绝对路径。构建或启动扩展时，可以用 `RPI_NODE_EASYTIER_RELAY` 指定组网中继，例如 `tcp://relay.example:11010`。受管服务在扩展提供的私有目录中提交节点配对配置。共享关闭或宿主退出时，扩展释放 EasyTier 实例。
+通过 `--features easy-tier` 构建后，可用 `rpi --node=service --node-easytier` 或 `RPI_NODE_EASYTIER=1` 启用 EasyTier。独立启动时默认关闭。`RPI_NODE_EASYTIER_RELAY` 可在构建或启动时指定组网中继，例如 `tcp://relay.example:11010`。未配置中继时继续使用局域网连接。
 
-发行构建从固定上游提交单独编译 EasyTier FFI，需要 `protoc`。EasyTier 根据 LGPL-3.0 分发。启用该能力的扩展对应源码和构建入口见[上游 EasyTier v2.6.4](https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626)。
+用 `RPI_NODE_BUILTIN_EASYTIER` 指定构建时嵌入的 FFI 动态库，或在运行时用 `RPI_NODE_EASYTIER_LIBRARY` 指定替换库的绝对路径。受管服务通过扩展提供的私有目录提交 WorkrPi 配对配置。关闭共享或退出宿主会停止转发实例。SDK 代码会保留到进程退出，以便其后台任务可以安全结束。Windows 将嵌入的 DLL 缓存在节点身份目录旁，配对控制目录仍随服务清理。
+
+发行构建从固定的上游提交单独编译 SDK，需要 `protoc`。包含 SDK 的发行归档附带 LGPL-3.0、GPL-3.0 和对应源码地址，见归档中的 `LICENSE-EasyTier`。[上游 EasyTier v2.6.4](https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626)
