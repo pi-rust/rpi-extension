@@ -276,6 +276,13 @@ export function readOutput(result: unknown): string | null {
   }
   return null;
 }
+export function fileToolKind(name: string) {
+  const tool = name.trim().toLowerCase().replace(/^functions\./, "");
+  if (["read", "read_file", "readfile", "cat"].includes(tool)) return "read";
+  if (["write", "write_file", "writefile"].includes(tool)) return "write";
+  if (["edit", "apply_patch"].includes(tool)) return "edit";
+}
+
 export function toolResultSummaryKind(name: string) {
   const tool = name.trim().toLowerCase().replace(/^functions\./, "");
   if (["ls", "list", "list_files", "list_directory"].includes(tool)) return "directory";

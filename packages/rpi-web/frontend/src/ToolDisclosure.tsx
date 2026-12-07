@@ -33,7 +33,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { translate, type Language } from "./i18n";
-import { isShellTool, toolResultSummaryKind, type ToolStatus } from "./transcript";
+import { fileToolKind, isShellTool, toolResultSummaryKind, type ToolStatus } from "./transcript";
 
 export type ToolNameMode = "native" | "mapped";
 export const TOOL_NAME_MODE_KEY = "rpi-web-tool-name-mode";
@@ -281,7 +281,8 @@ export function toolSummary(
   const path = field("path", "filePath", "file_path", "directory");
   const active = status === "running" || status === "pending";
   const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
-  if (["read", "read_file", "readfile", "cat"].includes(tool)) {
+  const fileKind = fileToolKind(tool);
+  if (fileKind === "read") {
     // Only explicit SKILL.md reads identify a skill. Never infer one from output,
     // a directory argument, or a lower-priority path after a malformed field.
     const key = ["path", "filePath", "file_path"].find((key) =>
@@ -301,7 +302,7 @@ export function toolSummary(
     }
     return {
       action: t(active ? "toolReading" : "toolRead"),
-      target: path || name,
+      target: path,
       targetIsPath: !!path,
     };
   }
@@ -313,7 +314,7 @@ export function toolSummary(
       target:
         [field("query", "pattern", "glob", "search"), path]
           .filter(Boolean)
-          .join(" · ") || name,
+          .join(" · "),
     };
   if (resultKind === "directory")
     return {
@@ -322,24 +323,24 @@ export function toolSummary(
       target: path || (tool === "ls" ? "." : undefined),
       targetIsPath: !!path,
     };
-  if (["write", "write_file", "writefile"].includes(tool))
+  if (fileKind === "write")
     return {
       action: t(active ? "toolWriting" : "toolWrote"),
-      target: path || name,
+      target: path,
       targetIsPath: !!path,
     };
-  if (["edit", "apply_patch"].includes(tool))
+  if (fileKind === "edit")
     return {
       action: t(active ? "toolEditing" : "toolEdited"),
       outputHeading: tool === "apply_patch" ? "toolPatchOutput" as const : undefined,
-      target: path || name,
+      target: path,
       targetIsPath: !!path,
     };
   if (resultKind === "page")
     return {
       action: t(active ? "toolFetching" : "toolFetched"),
       outputHeading: "toolPageExcerpt" as const,
-      target: field("url") || name,
+      target: field("url"),
     };
   const description = field("description", "task", "title");
   return {

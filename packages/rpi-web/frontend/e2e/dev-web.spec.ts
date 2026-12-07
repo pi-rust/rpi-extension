@@ -3,6 +3,7 @@ import {
   chooseMenuOption,
   clickRowAction,
   openRuntimePanel,
+  openSettings,
   refreshChats,
 } from "./controls";
 import { writeFile } from "node:fs/promises";
@@ -97,8 +98,15 @@ async function mockHost(
     snapshotMessages?: unknown[];
     messageSummaries?: unknown[];
     nativeMessageQueries?: boolean;
+    useDefaultToolGrouping?: boolean;
   } = {},
 ) {
+  // The individual-card tests exercise the layout available with grouping off.
+  if (!options.useDefaultToolGrouping) {
+    await page.addInitScript(() => {
+      localStorage.setItem("rpi-web-group-tool-messages", "individual");
+    });
+  }
   // Completion notices are covered by session-loading.spec.ts. Keep this
   // broader interaction fixture from letting an overlay steal unrelated
   // clicks while testing timeline and tool-card behavior.
@@ -8811,6 +8819,151 @@ test("model menu runtime entry uses the weight of an unselected model row", asyn
   expect(await weight(selected)).toBeGreaterThan(runtimeWeight);
 });
 
+test("tool message grouping is on by default and remembers opting out on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem("rpi-web-language", "zh"));
+  const call = (id: string, name = "read", args = { path: `${id}.ts` }) => ({
+    role: "assistant",
+    content: [{ type: "toolCall", id, name, arguments: args }],
+  });
+  const result = (id: string, elapsedMs: number, isError = false, toolName = "read") => ({
+    role: "toolResult",
+    toolCallId: id,
+    toolName,
+    content: [{ type: "text", text: id }],
+    webTiming: { elapsedMs, running: false },
+    isError,
+  });
+  await mockHost(page, {
+    useDefaultToolGrouping: true,
+    snapshotMessages: [
+      { role: "user", content: "Inspect the source" },
+      call("group-first"),
+      result("group-first", 700),
+      { role: "assistant", content: [{ type: "thinking", thinking: "Read the next file" }] },
+      call("group-second", "functions.read_file", { path: "group-first.ts" }),
+      result("group-second", 1300, true, "functions.read_file"),
+      call("group-search", "rg", { path: "src/" + "long-path/".repeat(25) }),
+      result("group-search", 500, false, "rg"),
+      { role: "assistant", content: [{ type: "text", text: "Files inspected" }] },
+      call("separate-call"),
+      result("separate-call", 500),
+    ],
+  });
+  await page.goto("/");
+  const groups = page.locator(".tool-message-group");
+  const first = page.locator('[data-transcript-row="call-group-first"]');
+  const second = page.locator('[data-transcript-row="call-group-second"]');
+  const toggle = async (enabled: boolean) => {
+    const dialog = await openSettings(page);
+    await dialog.getByRole("checkbox", { name: "工具消息分组" }).setChecked(enabled);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  };
+
+  await expect(groups).toHaveCount(2);
+  const settings = await openSettings(page);
+  await expect(settings.getByRole("checkbox", { name: "工具消息分组" })).toBeChecked();
+  await page.keyboard.press("Escape");
+  const group = groups.first();
+  const header = group.locator(":scope > summary");
+  const description = header.locator(".tool-group-label");
+  await expect(description).toHaveText("读取 2 次 · 搜索 1 次");
+  await expect(description).toHaveCSS("white-space", "nowrap");
+  await expect(header.getByLabel("工具累计耗时 2.5s")).toBeVisible();
+  await expect(header.getByRole("img", { name: "失败" })).toBeVisible();
+  await expect(group).toHaveJSProperty("open", false);
+  await expect(first).toBeHidden();
+  await expect(page.getByText("Files inspected", { exact: true })).toBeVisible();
+  await header.press("Enter");
+  await expect(first).toBeVisible();
+  await expect(second).toBeVisible();
+  await expect(group.locator(".thinking-row")).toBeVisible();
+  await expect(group.locator(".tool-card")).toHaveCount(3);
+  const search = group.locator('[data-transcript-row="call-group-search"]');
+  await expect(search.locator(".tool-summary-text")).toHaveCSS("flex-direction", "row");
+  await expect(search.locator(".tool-target")).toHaveCSS("text-overflow", "ellipsis");
+  await expect(groups.last()).toHaveJSProperty("open", false);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+
+  await page.evaluate(() => localStorage.setItem("rpi-web-group-tool-messages", "0"));
+  await page.reload();
+  await expect(groups).toHaveCount(2);
+  await expect(groups.first()).toHaveJSProperty("open", false);
+  await toggle(false);
+  await expect(groups).toHaveCount(0);
+  await expect(first).toBeVisible();
+  await expect(second).toBeVisible();
+  await page.reload();
+  await expect(first).toBeVisible();
+  await expect(groups).toHaveCount(0);
+  await toggle(true);
+  await expect(groups).toHaveCount(2);
+});
+
+test("a tool message group keeps its disclosure and updates elapsed time during live execution", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("rpi-web-language", "en"));
+  await mockHost(page, { useDefaultToolGrouping: true });
+  const releases: Array<() => void> = [];
+  const gates = Array.from({ length: 3 }, () => new Promise<void>((resolve) => releases.push(resolve)));
+  let stream = 0;
+  await page.route(`**/api/v1/sessions/${sessionId}/events?*`, async (route) => {
+    const index = stream++;
+    if (index >= gates.length) {
+      return route.fulfill({ contentType: "text/event-stream", body: "retry: 60000\n\n" });
+    }
+    await gates[index];
+    const running = index === 1;
+    const type = running ? "tool_execution_start" : "tool_execution_end";
+    const data = {
+      type,
+      toolCallId: index === 0 ? "group-live-1" : "group-live-2",
+      toolName: "read",
+      args: { path: "src/live.ts" },
+      ...(running ? {} : { result: "Read the file", isError: false }),
+      webTiming: { elapsedMs: [800, 100, 1700][index], running },
+    };
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 10\nid: ${10 + index}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`,
+    });
+  });
+  try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.goto("/");
+    releases[0]();
+    const groups = page.locator(".tool-message-group");
+    const group = groups.first();
+    const header = group.locator(":scope > summary");
+    const chevron = header.locator(".tool-chevron.lucide-chevron-right");
+    await expect(header.locator(".tool-group-label")).toHaveText("Read ×1");
+    await expect(group).toHaveJSProperty("open", false);
+    await expect(chevron).toHaveCSS("transform", "none");
+    await header.click();
+    await expect(chevron).toHaveCSS("transform", "matrix(0, 1, -1, 0, 0, 0)");
+    releases[1]();
+    await expect(header.locator(".tool-group-label")).toHaveText("Read ×2");
+    const runningDot = header.getByRole("img", { name: "running" });
+    await expect(runningDot).toBeVisible();
+    await expect(runningDot).toHaveCSS("animation-name", "tool-group-pulse");
+    await expect(runningDot).toHaveCSS("background-color", "rgb(33, 129, 71)");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(runningDot).toBeVisible();
+    await expect(runningDot).toHaveCSS("animation-name", "none");
+    const elapsed = header.locator(".tool-elapsed");
+    const initial = await elapsed.innerText();
+    await expect(elapsed).not.toHaveText(initial);
+    await expect(group).toHaveJSProperty("open", true);
+    releases[2]();
+    await expect(elapsed).toHaveText("2.5s");
+    await expect(header.getByRole("img", { name: "running" })).toHaveCount(0);
+    await expect(group).toHaveJSProperty("open", true);
+    await expect(groups).toHaveCount(1);
+  } finally {
+    releases.forEach((release) => release());
+  }
+});
+
 test("file change cards show the diff once and keep readable native results", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const line = "export const writtenOnce = true;";
@@ -10814,6 +10967,109 @@ test.describe("run timing regressions", () => {
     await expect(
       metrics.getByLabel("会话工作时长: 2m 20s", { exact: true }),
     ).toBeVisible();
+  });
+
+  test("the current turn clock ticks and settles to recorded time", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockHost(page, { useDefaultToolGrouping: true });
+    const messages = [finalMessage()];
+    const liveRun = "current-run";
+    const now = new Date("2026-11-27T12:00:00Z");
+    const historyData = {
+      records: [],
+      hasMore: false,
+      openOperations: [
+        {
+          id: liveRun,
+          lane: "main",
+          intent: { kind: "run" },
+          timestamp: now.getTime() - 20_000,
+        },
+      ],
+    };
+    const nativeStart = gate();
+    const refresh = gate();
+    const completion = gate();
+    let refreshed = false;
+    let settled = false;
+    await page.clock.install({ time: now });
+    await page.route(snapshotRoute, (route) =>
+      route.fulfill({
+        json: {
+          sessionId,
+          messages: refreshed
+            ? [...messages, finalMessage("refreshed", "Refreshed transcript")]
+            : messages,
+          events: [],
+          lastSeq: settled ? 6 : refreshed ? 5 : 4,
+          status: settled ? "ready" : "running",
+        },
+      }),
+    );
+    await page.route(`**/api/v1/sessions/${sessionId}/open`, (route) =>
+      route.fulfill({ json: session }),
+    );
+    await page.route(`**/api/v1/sessions/${sessionId}/commands`, async (route) => {
+      if (route.request().postDataJSON().type !== "get_history")
+        return route.fallback();
+      await nativeStart.promise;
+      return route.fulfill({ json: response(historyData) });
+    });
+    await page.route(timingRoute, (route) =>
+      route.fulfill({
+        json: timingPage([
+          nativeTiming(undefined, "previous-run", "completed", 2_000),
+          ...(settled ? [nativeTiming("refreshed", liveRun, "completed", 36_000)] : []),
+        ]),
+      }),
+    );
+    await page.route(`**/api/v1/sessions/${sessionId}/events?*`, async (route) => {
+      if (!refreshed) {
+        await refresh.promise;
+        refreshed = true;
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: 'retry: 100\nid: 5\nevent: agent_start\ndata: {"type":"agent_start"}\n\n',
+        });
+      }
+      await completion.promise;
+      const event = { type: "agent_settled", runId: liveRun, outcome: "completed" };
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: `retry: 60000\nid: 6\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      });
+    });
+
+    try {
+      await page.goto(`/?session=${sessionId}`);
+      const turn = page.locator(".working-indicator .run-live-elapsed");
+      await expect(turn).toHaveText(/^≈\d+s$/);
+      await expect(turn).toHaveAttribute(
+        "title",
+        "Estimated elapsed since this page detected the run",
+      );
+      nativeStart.release();
+      await expect(turn).toHaveAttribute("title", "Elapsed since the native run started");
+      await expect(turn).toHaveText(/^2\d+s$/);
+      refresh.release();
+      await expect(page.getByText("Refreshed transcript")).toBeVisible();
+      const turnBefore = await turn.innerText();
+      await page.clock.runFor(2500);
+      await expect(turn).not.toHaveText(turnBefore);
+      settled = true;
+      completion.release();
+      await expect(turn).toHaveCount(0);
+      const footer = page.locator(`.run-elapsed[data-run-id="${liveRun}"]`);
+      await expect(footer).toHaveText("Worked for 36s");
+      await page.clock.runFor(3000);
+      await expect(footer).toHaveText("Worked for 36s");
+    } finally {
+      nativeStart.release();
+      refresh.release();
+      completion.release();
+    }
   });
 
   test("composer footer shows unknown work when native timings are unavailable", async ({

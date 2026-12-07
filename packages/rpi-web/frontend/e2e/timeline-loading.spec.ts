@@ -1,5 +1,6 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { translate } from "../src/i18n";
+import { openSettings } from "./controls";
 
 const transcript = (page: Page) => page.locator(".transcript");
 const historicalMessage = (page: Page, index: number) =>
@@ -1435,6 +1436,63 @@ test("native local timeline selection cancels pending historical paging", async 
   await expect(historyPages(page).getByRole("button", { name: "Later page", exact: true })).toBeEnabled();
   expect(host.queryReads.filter(read => read.type === "message-window")).toHaveLength(2);
   expect(host.reads).toHaveLength(0);
+});
+
+test("a historical tool group counts as one entry when closed or expanded", async ({ page, host }) => {
+  await page.setViewportSize({ width: 390, height: 860 });
+  enableNative(host);
+  const original = nativeWindowPage(10, 1);
+  const read = (id: string) => [
+    {
+      entryId: `${id}-call`, role: "assistant",
+      content: [{ type: "toolCall", id, name: "read", arguments: { path: `${id}.ts` } }],
+    },
+    {
+      entryId: `${id}-result`, role: "toolResult", toolCallId: id, toolName: "read",
+      content: [{ type: "text", text: "File contents" }],
+    },
+  ];
+  host.windows.push({ data: {
+    ...original,
+    messages: [
+      ...original.messages,
+      ...read("historical-read-a"),
+      ...read("historical-read-b"),
+      { entryId: "historical-answer", role: "assistant", content: [{ type: "text", text: "Files checked" }] },
+    ],
+    lastId: "historical-answer",
+    nextAfterId: "historical-answer",
+  } }, { data: nativeWindowPage(12, 2, false) });
+  await open(page, 10);
+  await nodes(page).first().click();
+
+  const count = historyPages(page).locator(".history-window-count");
+  const items = transcript(page).locator("[data-transcript-item]");
+  const group = transcript(page).locator(".tool-message-group");
+  await expect(count).toHaveText("· 3 shown");
+  await expect(items).toHaveCount(3);
+  await expect(group).toHaveJSProperty("open", false);
+  await group.locator(":scope > summary").click();
+  await expect(group.locator(".tool-card").first()).toBeVisible();
+  await expect(group.locator(".tool-card")).toHaveCount(2);
+  await expect(count).toHaveText("· 3 shown");
+  await expect(items).toHaveCount(3);
+
+  const dialog = await openSettings(page);
+  await dialog.getByRole("checkbox", { name: "Group tool messages" }).uncheck();
+  await page.keyboard.press("Escape");
+  await expect(group).toHaveCount(0);
+  await expect(count).toHaveText("· 4 shown");
+  await expect(items).toHaveCount(4);
+
+  await historyPages(page).getByRole("button", { name: "Later page" }).click();
+  await expect(historicalMessage(page, 12)).toBeVisible();
+  await expect(count).toHaveText("· 2 shown");
+  await expect(items).toHaveCount(2);
+  expect(host.queryReads.filter((read) => read.type === "message-window").map((read) => read.params)).toEqual([
+    { limit: "48", anchorId: "native-10", leafId: "native-pinned-leaf" },
+    { limit: "48", afterId: "historical-answer", leafId: "native-pinned-leaf" },
+  ]);
 });
 
 test("native historical footer looks up only authoritative metadata for the displayed window", async ({ page, host }) => {

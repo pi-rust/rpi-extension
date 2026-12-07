@@ -18,7 +18,9 @@ export function useTranscriptViewport(
       return;
     }
     const top = node.getBoundingClientRect().top;
-    const rows = node.querySelectorAll<HTMLElement>("[data-transcript-row]");
+    const rows = node.querySelectorAll<HTMLElement>(
+      "[data-tool-group-anchor], [data-transcript-row]:not(.tool-message-group:not([open]) *)",
+    );
     // Rows are in document order; avoid measuring every loaded row on each scroll.
     let left = 0;
     let right = rows.length;
@@ -44,8 +46,11 @@ export function useTranscriptViewport(
     }
     const saved = anchor.current;
     if (!saved || !node.contains(saved.element)) return;
+    const element =
+      saved.element.closest(".tool-message-group:not([open])")
+        ?.firstElementChild ?? saved.element;
     const delta =
-      saved.element.getBoundingClientRect().top -
+      element.getBoundingClientRect().top -
       node.getBoundingClientRect().top -
       saved.offset;
     if (Math.abs(delta) > 0.5) node.scrollTop += delta;

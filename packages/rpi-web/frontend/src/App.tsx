@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { BrandLogo } from "./BrandLogo";
 import {
+  Fragment,
   memo,
   useCallback,
   useContext,
@@ -23,6 +24,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleAlert,
+  Clock,
   Code2,
   Copy,
   Database,
@@ -136,13 +138,19 @@ import { goalDispatchNotice } from "./goalWait";
 import { goalToolResult, isGoalTool } from "./goalTool";
 import { GoalWaitNotice } from "./GoalWaitNotice";
 import { GoalStateNotice } from "./GoalStateNotice";
-import { RunElapsed } from "./RunElapsed";
+import { LiveRunElapsed, RunElapsed } from "./RunElapsed";
 import { ExecutionTrace } from "./ExecutionTracePanel";
 import {
   ToolProgramChildren,
   ToolProgramProvider,
 } from "./ToolProgramChildren";
 import { parentToolCallId } from "./toolProgram";
+import {
+  groupToolMessages,
+  summarizeToolGroup,
+  TOOL_MESSAGE_GROUPING_KEY,
+  type ToolMessageGroup,
+} from "./toolMessageGroups";
 import { orchestrationProgress, retainToolProgress } from "./orchestrationProgress";
 import { useExecutionTrace } from "./useExecutionTrace";
 import { traceView } from "./executionTrace";
@@ -184,6 +192,7 @@ import {
   toolTiming,
   isShellTool,
   readOutput,
+  fileToolKind,
   toolResultMetadata,
   toolResultSummaryKind,
   shellCommand,
@@ -296,6 +305,10 @@ const EVENT_TYPES = [
 ] as const;
 
 type ToolRow = Extract<Row, { kind: "tool" }>;
+
+function isVisibleTranscriptRow(row: Row) {
+  return row.kind !== "boundary" && !isHiddenCompletionNote(row);
+}
 
 type UiDialogOption = {
   title?: string;
@@ -884,6 +897,14 @@ export default function App() {
       return "native";
     }
   });
+  const [groupToolCalls, setGroupToolCalls] = useState(() => {
+    try {
+      // The preview wrote "0" for both its default and an explicit opt-out.
+      return localStorage.getItem(TOOL_MESSAGE_GROUPING_KEY) !== "individual";
+    } catch {
+      return true;
+    }
+  });
   const [mobileSessionPicker, setMobileSessionPicker] = useState(false);
   const [mobileSessionQuery, setMobileSessionQuery] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
@@ -1321,10 +1342,30 @@ export default function App() {
         : null,
     [displayedTimings],
   );
+  // Fast transcript refreshes omit native history. Keep the start tied to the
+  // selected session and run boundary independently of the diagnostics page.
+  const runClockBinding = `${traceBinding}:${settleTick}`;
+  const [nativeRunStart, setNativeRunStart] = useState<{
+    binding: string;
+    timestamp: number;
+  }>();
+  const runStartedAt = nativeRunStart?.binding === runClockBinding
+    ? nativeRunStart.timestamp
+    : undefined;
   const runFooters = useMemo(
     () => timingByRow(displayedRows, displayedTimings),
     [displayedRows, displayedTimings],
   );
+  const displayedBlocks = useMemo(
+    () =>
+      groupToolCalls ? groupToolMessages(displayedRows, runFooters) : displayedRows,
+    [groupToolCalls, displayedRows, runFooters],
+  );
+  const historicalItemCount = historical.active
+    ? displayedBlocks.filter((block) =>
+        block.kind === "tool-message-group" || isVisibleTranscriptRow(block),
+      ).length
+    : 0;
   useEffect(() => {
     messageSearchAbort.current?.abort();
     setMessageSearchHistory([]);
@@ -1434,7 +1475,7 @@ export default function App() {
     followingRef,
     `${sessionId}:${connectionRevision}:${assistantStreamRevision}`,
     Boolean(capabilities),
-    displayedRows,
+    displayedBlocks,
     status,
   );
   useLayoutEffect(() => {
@@ -1445,11 +1486,14 @@ export default function App() {
         ? historical.cursor.anchorId
         : null;
     const row = historical.rows.find((row) => row.entryId === anchorId);
-    const target =
+    const rowElement =
       row &&
       Array.from(
         node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
       ).find((element) => element.dataset.transcriptRow === row.id);
+    const target =
+      rowElement?.closest(".tool-message-group:not([open])")?.firstElementChild ??
+      rowElement;
     followingRef.current = false;
     setFollowing(false);
     node.scrollTop = target
@@ -2792,6 +2836,16 @@ export default function App() {
       /* optional display preference */
     }
   }, [toolNameMode]);
+  function changeToolGrouping(enabled: boolean) {
+    setGroupToolCalls(enabled);
+    try {
+      if (enabled) localStorage.removeItem(TOOL_MESSAGE_GROUPING_KEY);
+      else localStorage.setItem(TOOL_MESSAGE_GROUPING_KEY, "individual");
+    } catch {
+      /* optional display preference */
+    }
+  }
+
   useEffect(() => {
     writeSessionAutoArchivePreference(autoArchive);
   }, [autoArchive]);
@@ -3630,6 +3684,21 @@ export default function App() {
         jobs.push(async () => {
           const value = await api.history(id, {}, controller.signal);
           if (!current()) return;
+          if (runActive) {
+            const timestamp = value.openOperations?.find((record) => {
+              const intent = record.intent as
+                | { kind?: unknown }
+                | null
+                | undefined;
+              return record.lane === "main" && intent?.kind === "run";
+            })?.timestamp;
+            if (
+              typeof timestamp === "number" &&
+              Number.isSafeInteger(timestamp) &&
+              timestamp > 0
+            )
+              setNativeRunStart({ binding: runClockBinding, timestamp });
+          }
           setHistory(value);
           setHistoryHasMore(value.hasMore);
         });
@@ -3673,6 +3742,7 @@ export default function App() {
       showQueueHistory,
       clearAccess,
       runActive,
+      runClockBinding,
       refreshQueue,
     ],
   );
@@ -5786,6 +5856,46 @@ export default function App() {
     </>
   ) : null;
 
+  const renderRunFooters = (rowId: string) =>
+    runFooters.get(rowId)?.map((timing) => (
+      <RunElapsed key={timing.runId} timing={timing} language={language} />
+    ));
+
+  function renderTranscriptRow(row: Row, inGroup = false) {
+    const parent = row.kind === "tool" ? parentToolCallId(row) : null;
+    return (
+      <div
+        className="transcript-row"
+        data-transcript-row={row.id}
+        data-transcript-item={!inGroup && isVisibleTranscriptRow(row) ? "" : undefined}
+        key={row.id}
+      >
+        <RowView
+          row={row}
+          language={language}
+          onSpeak={speakMessage}
+          readingRowId={readingRowId}
+          onFork={(entryId) => void forkCurrent(entryId)}
+          forkPending={forkPending}
+          assistantStreamRevision={assistantStreamRevision}
+          thinkingStreaming={
+            !historical.active &&
+            streamingAssistant.current !== null &&
+            row.id.startsWith(`${streamingAssistant.current}:`)
+          }
+        />
+        {parent && row.kind === "tool" && (
+          <ToolProgramChildren
+            rootCallId={parent}
+            rootToolName={row.name}
+            language={language}
+          />
+        )}
+        {!inGroup && renderRunFooters(row.id)}
+      </div>
+    );
+  }
+
   return (
     <div
       className={`workspace${immersive ? " workspace--immersive" : ""}`}
@@ -6052,6 +6162,14 @@ export default function App() {
                 {t("mappedToolNames")}
               </button>
             </div>
+            <label className="settings-toggle">
+              <input
+                type="checkbox"
+                checked={groupToolCalls}
+                onChange={(event) => changeToolGrouping(event.target.checked)}
+              />
+              {t("groupToolMessages")}
+            </label>
             <div className="auto-archive-settings">
               <label htmlFor="settings-auto-archive-days">
                 {language === "zh" ? "自动会话归档" : "Auto-archive sessions"}
@@ -6711,7 +6829,14 @@ export default function App() {
                         >
                           {t("historyContextEarlier")}
                         </button>
-                        <span>{t("historyContextTitle")}</span>
+                        <span>
+                          {t("historyContextTitle")}
+                          {historical.page && (
+                            <span className="history-window-count">
+                              {" · "}{t("historyContextCount", { count: historicalItemCount })}
+                            </span>
+                          )}
+                        </span>
                         <button
                           type="button"
                           onClick={historical.later}
@@ -6735,7 +6860,7 @@ export default function App() {
                           </button>
                         </p>
                       )}
-                      {historical.page && !historical.rows.length && (
+                      {historical.page && historicalItemCount === 0 && (
                         <p>{t("historyContextEmpty")}</p>
                       )}
                     </div>
@@ -6865,43 +6990,17 @@ export default function App() {
                         sessionId={sessionId}
                         enabled={!loadingSession && !connectionFailed}
                       >
-                        {displayedRows.map((row) => {
-                          const parent = row.kind === "tool" ? parentToolCallId(row) : null;
+                        {displayedBlocks.map((block) => {
+                          if (block.kind !== "tool-message-group")
+                            return renderTranscriptRow(block);
+                          const lastRow = block.rows[block.rows.length - 1];
                           return (
-                            <div
-                              className="transcript-row"
-                              data-transcript-row={row.id}
-                              key={row.id}
-                            >
-                              <RowView
-                                row={row}
-                                language={language}
-                                onSpeak={speakMessage}
-                                readingRowId={readingRowId}
-                                onFork={(entryId) => void forkCurrent(entryId)}
-                                forkPending={forkPending}
-                                assistantStreamRevision={assistantStreamRevision}
-                                thinkingStreaming={
-                                  !historical.active &&
-                                  streamingAssistant.current !== null &&
-                                  row.id.startsWith(`${streamingAssistant.current}:`)
-                                }
-                              />
-                              {parent && row.kind === "tool" && (
-                                <ToolProgramChildren
-                                  rootCallId={parent}
-                                  rootToolName={row.name}
-                                  language={language}
-                                />
-                              )}
-                              {runFooters.get(row.id)?.map((timing) => (
-                                <RunElapsed
-                                  key={timing.runId}
-                                  timing={timing}
-                                  language={language}
-                                />
-                              ))}
-                            </div>
+                            <Fragment key={`tool-message-group:${block.id}`}>
+                              <ToolMessageGroupView group={block} language={language}>
+                                {block.rows.map((row) => renderTranscriptRow(row, true))}
+                              </ToolMessageGroupView>
+                              {renderRunFooters(lastRow.id)}
+                            </Fragment>
                           );
                         })}
                       </ToolProgramProvider>
@@ -6912,6 +7011,13 @@ export default function App() {
                     <div className="working-indicator">
                       <Loader2 size={14} className="spin" />{" "}
                       {dialog ? t("waitingForAnswer") : t("waiting")}
+                      {runActive && !loadingSession && !connectionFailed && (
+                        <LiveRunElapsed
+                          key={runClockBinding}
+                          startedAt={runStartedAt}
+                          language={language}
+                        />
+                      )}
                     </div>
                   )}
                 </div>
@@ -8217,12 +8323,7 @@ function ToolRowView({
         : null
   );
   const formattedJson = !goalTool && resultText ? formattedToolJson(resultText) : undefined;
-  const isRead = ["read", "read_file", "readfile", "cat"].includes(
-    row.name
-      .trim()
-      .toLowerCase()
-      .replace(/^functions\./, ""),
-  );
+  const isRead = fileToolKind(row.name) === "read";
   const readResultText =
     isRead && row.status !== "error" ? readOutput(row.result) : null;
   const readPath = isRead ? pathOfArgs(row.args) : "";
@@ -8704,22 +8805,86 @@ function ShellCard({
   );
 }
 
+function ToolMessageGroupView({
+  group,
+  language,
+  children,
+}: {
+  group: ToolMessageGroup;
+  language: Language;
+  children: ReactNode;
+}) {
+  const count = group.tools.length;
+  const label = summarizeToolGroup(group.tools, language);
+  const timings = group.tools.flatMap((row) => (row.timing ? [row.timing] : []));
+  const running = group.tools.some((row) => row.status === "running");
+  const pending = !running && group.tools.some((row) => row.status === "pending");
+  const failed = group.tools.some((row) => row.status === "error");
+  return (
+    <details className="tool-message-group" data-transcript-item="">
+      <summary data-tool-group-anchor="">
+        <Layers size={14} aria-hidden="true" />
+        <span className="tool-group-label" title={label}>{label}</span>
+        {running && (
+          <span
+            className="status-dot tool-group-running"
+            role="img"
+            aria-label={translate(language, "toolRunning")}
+          />
+        )}
+        {pending && (
+          <span role="img" aria-label={translate(language, "toolPending")}>
+            <Clock size={13} aria-hidden="true" />
+          </span>
+        )}
+        {failed && (
+          <span
+            className="tool-group-error"
+            role="img"
+            aria-label={translate(language, "toolError")}
+          >
+            <CircleAlert size={13} aria-hidden="true" />
+          </span>
+        )}
+        {timings.length > 0 && (
+          <ToolElapsed
+            timing={timings}
+            language={language}
+            label={
+              timings.length === count ? "toolGroupElapsed" : "toolGroupRecordedElapsed"
+            }
+          />
+        )}
+        <ChevronRight className="tool-chevron" size={14} aria-hidden="true" />
+      </summary>
+      <div className="tool-message-group-body">{children}</div>
+    </details>
+  );
+}
+
 function ToolElapsed({
   timing,
   language,
+  label = "toolElapsed",
 }: {
-  timing: ToolTiming;
+  timing: ToolTiming | ToolTiming[];
   language: Language;
+  label?: "toolElapsed" | "toolGroupElapsed" | "toolGroupRecordedElapsed";
 }) {
   const [, tick] = useState(0);
+  const running = Array.isArray(timing)
+    ? timing.some((item) => item.running)
+    : timing.running;
   useEffect(() => {
-    if (!timing.running) return;
+    if (!running) return;
     const interval = window.setInterval(() => tick((value) => value + 1), 100);
     return () => window.clearInterval(interval);
-  }, [timing]);
-  const milliseconds = elapsedMs(timing);
+  }, [running]);
+  const milliseconds = Array.isArray(timing)
+    ? timing.reduce((total, item) => total + elapsedMs(item), 0)
+    : elapsedMs(timing);
   const seconds = milliseconds / 1000;
-  const showHundredths = !timing.running && seconds > 0 && seconds < 1;
+  const showHundredths = !running && seconds > 0 && seconds < 1;
   const shortDuration = showHundredths && seconds < 0.01
     ? "<0.01s"
     : seconds.toFixed(showHundredths ? 2 : 1).replace(/(\.\d)0$/, "$1") + "s";
@@ -8729,10 +8894,12 @@ function ToolElapsed({
       : seconds < 3600
         ? `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`
         : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m ${Math.floor(seconds % 60)}s`;
+  const description = translate(language, label, { duration });
   return (
     <span
       className="tool-elapsed"
-      aria-label={translate(language, "toolElapsed", { duration })}
+      aria-label={description}
+      title={label === "toolElapsed" ? undefined : description}
     >
       {duration}
     </span>

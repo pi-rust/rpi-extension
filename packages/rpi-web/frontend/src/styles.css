@@ -2155,6 +2155,14 @@ details[open] > summary:before {
   white-space: nowrap;
   pointer-events: none;
 }
+.working-indicator > .run-live-elapsed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline-start: 7px;
+  border-inline-start: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
 .transcript-notice {
   max-width: 760px;
   margin: 15px auto;
@@ -4411,6 +4419,10 @@ details[open] > summary:before {
   flex-shrink: 0;
   max-width: 80%;
   overflow-wrap: anywhere;
+}
+.run-elapsed-label > svg {
+  margin-inline-end: 5px;
+  vertical-align: -2px;
 }
 .run-elapsed-line {
   height: 1px;
