@@ -1235,7 +1235,7 @@ export default function App() {
     visibleQueueItems.splice(pendingSend.index, 0, pendingSend.item);
   const pendingQueueItems = visibleQueueItems.filter(isEditableQueueItem);
   const [showQueueHistory] = useState(false);
-  const [, setQueueDraft] = useState("");
+  const [queueDraft, setQueueDraft] = useState("");
   const queueInputRef = useRef<HTMLInputElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const composerComposing = useRef(false);
@@ -4396,6 +4396,46 @@ export default function App() {
     loadingSession,
     sessionHydrated,
   ]);
+
+  async function queuePrompt() {
+    if (
+      !canWriteSession() ||
+      !queueDraft.trim() ||
+      !supported.has("queue_message")
+    )
+      return;
+    if (queueSubmission.current.has(sessionId)) return;
+    const message = queueDraft.trim();
+    const draftRevision = queueDraftRevision.current;
+    const editingId = queueEditId;
+    queueSubmission.current.add(sessionId);
+    const navigation = navigationRevision.current;
+    try {
+      if (editingId) {
+        await api.cancelQueued(sessionId, editingId);
+        if (!canWriteSession()) return;
+      }
+      const queued = await api.queueMessage(sessionId, message, "followUp");
+      if (navigation !== navigationRevision.current) return;
+      setQueueItems((previous) => [
+        ...previous.filter((item) => item.entryId !== editingId),
+        {
+          entryId: queued.entryId,
+          queue: queued.queue || "followUp",
+          text: message,
+          status: "queued",
+        },
+      ]);
+      if (queueDraftRevision.current === draftRevision) setQueueDraft("");
+      setQueueEditId(null);
+      await refreshSessionDiagnostics();
+    } catch (cause) {
+      if (navigation !== navigationRevision.current) return;
+      setError(errorText(cause));
+    } finally {
+      queueSubmission.current.delete(sessionId);
+    }
+  }
 
   async function refreshSessionDiagnostics() {
     if (sessionId) await refreshDiagnostics(sessionId);
@@ -8175,6 +8215,31 @@ export default function App() {
               }}
               onClose={() => setPanel(false)}
             >
+              {supported.has("queue_message") && !queueEditId && (
+                <div className="queue-compose">
+                  <input
+                    ref={queueInputRef}
+                    value={queueDraft}
+                    disabled={!liveReady}
+                    onChange={(event) => {
+                      queueDraftRevision.current++;
+                      setQueueDraft(event.target.value);
+                    }}
+                    placeholder={t("queuePlaceholder")}
+                    aria-label={t("queuePlaceholder")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void queuePrompt();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void queuePrompt()}
+                    disabled={!liveReady || !queueDraft.trim()}
+                  >
+                    {t("queue")}
+                  </button>
+                </div>
+              )}
               {traceHidden ? null : (
                 <ExecutionTrace
                   key={traceBinding}
