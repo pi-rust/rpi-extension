@@ -1335,9 +1335,7 @@ export default function App() {
   // The details sheet embeds the execution trace; its own Close only hides the
   // trace section (the sheet itself stays). Reset whenever the sheet reopens or
   // the session/navigation binding changes.
-  // Reset on navigation; its only reader (the embedded trace toggle in the
-  // details sheet) is gone, the writers keep the flag at its default.
-  const [, setTraceHidden] = useState(false);
+  const [traceHidden, setTraceHidden] = useState(false);
   // Deep link: open the provider manager from the details sheet (hosts without
   // set_model hide the composer model menu, so this is their only entry).
   const [providersRequested, setProvidersRequested] = useState(false);
@@ -4324,6 +4322,11 @@ export default function App() {
             )
               setNativeRunStart({ binding: runClockBinding, timestamp });
           }
+        });
+      }
+      if (actions.has("provider_auth") && supported.has("get_auth_status")) {
+        jobs.push(async () => {
+          await api.authStatus(id, controller.signal);
         });
       }
       try {
@@ -8172,6 +8175,15 @@ export default function App() {
               }}
               onClose={() => setPanel(false)}
             >
+              {traceHidden ? null : (
+                <ExecutionTrace
+                  key={traceBinding}
+                  view={executionTrace}
+                  language={language}
+                  variant="embedded"
+                  onClose={() => setTraceHidden(true)}
+                />
+              )}
               {panel === "details" && project && sessionId ? (
                 <ResourcePanel
                   key={`${sessionId}:${navigationRevision.current}`}
