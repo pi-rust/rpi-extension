@@ -1,6 +1,11 @@
 import type { ReactNode } from "react";
 import { MarkdownBody } from "./MarkdownBody";
-import { ToolDisclosure, type ToolExpansion } from "./ToolDisclosure";
+import {
+  ToolDetailDisclosure,
+  ToolDisclosure,
+  ToolOutputPane,
+  type ToolExpansion,
+} from "./ToolDisclosure";
 import { translate, valueLabel, type Language, type MessageKey } from "./i18n";
 import type { Row } from "./transcript";
 import { delegationRaw, type DelegationInfo } from "./delegation";
@@ -24,8 +29,23 @@ export function DelegationCard({
 }) {
   const t = (key: MessageKey) => translate(language, key);
   const waiting = row.status === "pending" || row.status === "running";
+  const progress = row.status === "error" ? undefined : info.progressPercent;
+  const hasReport = Boolean(info.report.trim());
+  const heading = t(
+    row.status === "error"
+      ? "delegateError"
+      : waiting
+        ? "delegateProgress"
+        : info.structured && hasReport
+          ? "delegateReport"
+          : "output",
+  );
+  const progressLabel = t("delegateProgressEstimate");
   const metadata: Array<[MessageKey, string | number | undefined]> = [
-    ["delegateMaxTurns", info.maxTurns],
+    [
+      "delegateMaxTurns",
+      info.maxTurns === 0 ? t("delegateUnlimitedTurns") : info.maxTurns,
+    ],
     [
       "delegateTimeout",
       info.timeoutSeconds === undefined ? undefined : `${info.timeoutSeconds}s`,
@@ -33,13 +53,38 @@ export function DelegationCard({
     ["delegateChildId", info.childId || undefined],
     ["delegateSessionId", info.sessionId || undefined],
   ];
+  const showExecution = hasReport || metadata.some(([, value]) => value !== undefined);
   return (
     <ToolDisclosure
       expansion={expansion}
       toolName={row.name}
       action={t("delegateTask")}
       target={info.task}
-      meta={info.role || undefined}
+      targetIsProse
+      meta={
+        (Boolean(info.role) || progress !== undefined) && (
+          <span className="delegation-summary-meta">
+            {info.role && (
+              <span className="delegation-summary-role" title={info.role}>
+                {info.role}
+              </span>
+            )}
+            {progress !== undefined && (
+              <span className="delegation-progress" title={progressLabel}>
+                <span className="delegation-progress-track">
+                  <progress aria-label={progressLabel} value={progress} max={100} />
+                  <span
+                    className="delegation-progress-fill"
+                    aria-hidden="true"
+                    style={{ transform: `scaleX(${progress / 100})` }}
+                  />
+                </span>
+                <span aria-hidden="true">{progress}%</span>
+              </span>
+            )}
+          </span>
+        )
+      }
       status={row.status}
       doneLabel={t("delegateCallDone")}
       language={language}
@@ -47,10 +92,25 @@ export function DelegationCard({
       timing={timing}
     >
       <div className="tool-detail delegation-detail">
-        <section>
-          <h4>{t("delegateTaskLabel")}</h4>
-          <p className="delegation-task">{info.task}</p>
-        </section>
+        <ToolOutputPane
+          title={heading}
+          className={[hasReport && "delegation-report", row.status === "error" && "delegation-error"].filter(Boolean).join(" ")}
+        >
+          {hasReport ? (
+            <MarkdownBody text={info.report} language={language} />
+          ) : (
+            <p className="muted delegation-empty">
+              {t(
+                info.unknownResult
+                  ? "delegateUnknown"
+                  : waiting
+                    ? "delegateWaiting"
+                    : "delegateNoReport",
+              )}
+            </p>
+          )}
+        </ToolOutputPane>
+        {!showExecution && <p className="delegation-task">{info.task}</p>}
         <dl className="delegation-overview">
           {info.role && (
             <div>
@@ -76,38 +136,13 @@ export function DelegationCard({
         {info.turnLimited && (
           <p className="delegation-limit">{t("delegateTurnLimit")}</p>
         )}
-        {info.report.trim() ? (
-          <section
-            className={`delegation-report ${row.status === "error" ? "delegation-error" : ""}`}
-          >
-            <h4>
-              {t(
-                row.status === "error"
-                  ? "delegateError"
-                  : waiting
-                    ? "delegateProgress"
-                    : info.structured
-                      ? "delegateReport"
-                      : "output",
-              )}
-            </h4>
-            <MarkdownBody text={info.report} language={language} />
-          </section>
-        ) : (
-          <p className="muted delegation-empty">
-            {t(
-              info.unknownResult
-                ? "delegateUnknown"
-                : waiting
-                  ? "delegateWaiting"
-                  : "delegateNoReport",
-            )}
-          </p>
-        )}
-        {metadata.some(([, value]) => value !== undefined) && (
-          <details className="delegation-execution">
-            <summary>{t("delegateExecution")}</summary>
+        {showExecution && (
+          <ToolDetailDisclosure label={t("delegateExecution")} className="delegation-execution">
             <dl>
+              <div>
+                <dt>{t("delegateTaskLabel")}</dt>
+                <dd className="delegation-task">{info.task}</dd>
+              </div>
               {metadata
                 .filter(([, value]) => value !== undefined)
                 .map(([key, value]) => (
@@ -117,12 +152,11 @@ export function DelegationCard({
                   </div>
                 ))}
             </dl>
-          </details>
+          </ToolDetailDisclosure>
         )}
-        <details className="delegation-raw">
-          <summary>{t("delegateRaw")}</summary>
+        <ToolDetailDisclosure label={t("delegateRaw")} className="delegation-raw">
           <pre>{delegationRaw(row.args, row.result)}</pre>
-        </details>
+        </ToolDetailDisclosure>
       </div>
     </ToolDisclosure>
   );

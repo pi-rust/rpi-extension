@@ -1,0 +1,633 @@
+.workspace .transcript-row {
+  --transcript-tool-inset: 4px;
+  --transcript-tool-gap: 8px;
+}
+.workspace .transcript-row:has(> .tool-card) {
+  container: tool-row / inline-size;
+}
+.workspace .transcript-row :is(.tool-card, .read-image-previews) {
+  --tool-summary-inline-padding: var(--transcript-tool-inset);
+  --tool-summary-gap: var(--transcript-tool-gap);
+}
+/* A disclosure changes height immediately. The short reveal only animates paint. */
+.workspace .transcript-row > .tool-card {
+  margin-block: 0;
+  border-bottom-color: light-dark(#ecece8, #333331);
+}
+.workspace .transcript-row .tool-card > summary {
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr) minmax(0, auto) 14px;
+  gap: 9px;
+  min-height: 36px;
+  padding: 5px 5px 5px 2px;
+}
+.workspace .transcript-row .tool-summary-text {
+  gap: 8px;
+}
+.workspace .transcript-row .tool-summary-facts {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+.workspace .transcript-row .tool-summary-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: inherit;
+}
+.todo-summary-count {
+  font-variant-numeric: tabular-nums;
+}
+.todo-summary-count > span {
+  margin-inline: 0.2ch;
+}
+.workspace .transcript-row .tool-row-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.workspace .transcript-row .tool-card .tool-status {
+  color: inherit;
+  opacity: 1;
+}
+.workspace .transcript-row .tool-running .tool-row-state {
+  color: light-dark(#736043, #d6b486);
+}
+.workspace .transcript-row .tool-error .tool-row-state {
+  color: var(--danger);
+}
+.workspace .transcript-row .tool-row-state .tool-status-text {
+  color: inherit;
+  font-size: inherit;
+}
+.workspace .transcript-row .tool-card > summary > .tool-chevron {
+  margin-inline-start: 0;
+}
+.workspace .transcript-row .tool-card[open] > summary,
+.workspace .transcript-row .goal-wait-notice[open] > summary {
+  background: light-dark(#efefec, #30302e);
+}
+@media (hover: hover) {
+  .workspace .transcript-row .tool-card > summary:hover,
+  .workspace .transcript-row .goal-wait-notice > summary:hover {
+    background: light-dark(#efefec, #30302e);
+  }
+}
+.workspace .transcript-row .tool-card .tool-action {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+}
+.workspace .transcript-row .tool-card .tool-action[data-name-mode="mapped"] {
+  font-family: inherit;
+}
+.workspace .transcript-row .tool-card .tool-target {
+  color: var(--muted);
+}
+.workspace .transcript-row .tool-card .tool-elapsed {
+  margin-inline-start: 0;
+  min-inline-size: 4.2ch;
+  text-align: end;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.workspace .transcript-row .tool-card[open] > summary > .tool-chevron {
+  transform: rotate(90deg);
+}
+.workspace .transcript-row .tool-card > summary > .tool-chevron,
+.workspace .transcript-row .goal-wait-notice > summary > .tool-chevron,
+.workspace .transcript-row .thinking-row > summary > .tool-chevron {
+  transition: transform 140ms ease-out;
+}
+.workspace
+  .transcript-row
+  :is(.tool-card, .goal-wait-notice, .thinking-row)[open]
+  > :is(.tool-detail, .goal-wait-details, .prose) {
+  animation: transcript-detail-reveal 140ms ease-out both;
+}
+.workspace .transcript-row .thinking-row > summary::before {
+  content: none;
+}
+.workspace .transcript-row .thinking-row > summary > .tool-chevron {
+  margin-inline-start: 0;
+}
+.workspace .transcript-row .thinking-row[open] > summary > .tool-chevron {
+  transform: rotate(90deg);
+}
+@keyframes transcript-detail-reveal {
+  from {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.workspace .transcript-row .goal-wait-notice > summary {
+  border-radius: 5px;
+  padding-inline: 4px;
+}
+.workspace .transcript-row .goal-wait-notice .goal-wait-status,
+.tool-goal-state[data-goal-state="active"],
+.tool-goal-state[data-goal-state="waiting"],
+.tool-goal-state[data-goal-state="paused"] {
+  color: var(--amber);
+}
+.workspace .transcript-row .goal-wait-notice .goal-wait-status {
+  font-weight: 550;
+}
+.workspace .transcript-row .goal-wait-notice .goal-wait-title {
+  color: var(--text);
+}
+.workspace .transcript-row .goal-wait-details {
+  margin-inline-start: 10px;
+  padding-inline-start: 15px;
+  border-inline-start: 1px solid var(--line);
+}
+.tool-goal-state[data-goal-state="complete"] {
+  color: var(--green);
+}
+.tool-goal-state:is(
+  [data-goal-state="blocked"],
+  [data-goal-state="usage_limited"],
+  [data-goal-state="budget_limited"]
+) {
+  color: var(--danger);
+}
+
+.workspace .transcript-row > .transcript-note[data-notice] {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.workspace .transcript-row > .transcript-note[data-notice] > svg {
+  flex-shrink: 0;
+  align-self: center;
+}
+.workspace .transcript-row > .transcript-note[data-notice]:is([data-notice="settlement"], [data-notice="assistant-error"]) > svg {
+  color: var(--danger);
+}
+
+.delegation-card .delegation-progress-track {
+  display: block;
+  position: relative;
+  width: 48px;
+  height: 5px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--line);
+}
+.delegation-card .delegation-progress-track progress {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+}
+.delegation-progress-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--muted);
+  transform-origin: left center;
+  transition: transform 180ms ease-out;
+}
+.delegation-progress > span:last-child {
+  min-inline-size: 4ch;
+  text-align: end;
+}
+@container tool-row (max-width: 480px) {
+  .workspace .transcript-row :is(.tool-card, .read-image-previews) {
+    --tool-summary-gap: 5px;
+  }
+  .workspace .transcript-row .tool-card > summary {
+    grid-template-columns: 14px minmax(0, 1fr) auto 14px;
+    column-gap: 6px;
+    min-height: 43px;
+  }
+  .workspace .transcript-row .tool-summary-facts {
+    display: grid;
+    grid-template-columns: auto auto;
+    justify-items: end;
+    gap: 1px 5px;
+  }
+  .workspace .transcript-row .tool-summary-facts > .tool-row-state {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .workspace .transcript-row .tool-summary-facts > .tool-summary-meta {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-inline-size: 90px;
+  }
+  .workspace .transcript-row .tool-summary-facts > .tool-elapsed {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .workspace .transcript-row .tool-summary-text {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .workspace
+    .transcript-row
+    .tool-summary-text
+    :is(.tool-action, .tool-target) {
+    max-width: 100%;
+  }
+  .workspace .transcript-row .tool-path-target {
+    direction: rtl;
+    align-self: stretch;
+    text-align: left;
+  }
+  .workspace .transcript-row .delegation-card .delegation-progress-track {
+    width: 30px;
+  }
+  .workspace
+    .transcript-row
+    .delegation-summary-meta:has(.delegation-progress)
+    .delegation-summary-role {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .workspace .transcript-row .tool-card > summary,
+  .workspace .transcript-row .goal-wait-notice > summary {
+    min-height: 44px;
+  }
+}
+@media (forced-colors: active) {
+  .delegation-card .delegation-progress-track progress {
+    opacity: 1;
+  }
+  .delegation-progress-fill {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace .transcript-row .tool-card > summary,
+  .workspace .transcript-row .goal-wait-notice > summary,
+  .workspace .transcript-row .thinking-row > summary,
+  .workspace .transcript-row summary > .tool-chevron,
+  .delegation-progress-fill {
+    transition: none;
+  }
+  .workspace
+    .transcript-row
+    :is(.tool-card, .goal-wait-notice, .thinking-row)[open]
+    > :is(.tool-detail, .goal-wait-details, .prose),
+  .workspace .transcript-row .tool-state.spin {
+    animation: none;
+  }
+}
+
+/* Goal entries arrive independently of a tool result. Keep their source one click away. */
+.workspace .transcript-row .goal-state-notice {
+  border-inline-start: 0;
+  padding-inline-start: 0;
+}
+.workspace .transcript-row p.goal-state-notice,
+.workspace .transcript-row .goal-state-notice > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px;
+  border-radius: 5px;
+  min-width: 0;
+  color: var(--muted);
+}
+.workspace .transcript-row .goal-state-notice > summary::before {
+  content: none;
+}
+.workspace .transcript-row .goal-state-notice[open] > summary {
+  background: var(--soft);
+}
+.workspace .transcript-row .goal-state-notice > summary .tool-chevron {
+  transition: transform 140ms ease-out;
+}
+.workspace .transcript-row .goal-state-notice[open] > summary .tool-chevron {
+  transform: rotate(90deg);
+}
+.goal-state-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.goal-state-label {
+  flex-shrink: 0;
+  font-weight: 550;
+}
+.goal-state-notice[data-tone="waiting"] .goal-state-label {
+  color: var(--amber);
+}
+.goal-state-notice[data-tone="success"] .goal-state-label {
+  color: var(--green);
+}
+.goal-state-notice[data-tone="attention"] .goal-state-label {
+  color: var(--danger);
+}
+.goal-state-detail {
+  margin: 4px 0 8px 10px;
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 14px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.goal-state-detail p {
+  margin: 0;
+}
+
+.workspace .transcript-row .tool-card .tool-prose-target {
+  font-family: inherit;
+}
+.tool-status-text {
+  font-size: 10px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.tool-error .tool-status-text {
+  color: var(--danger);
+}
+.tool-running .tool-status-text {
+  color: var(--blue-text);
+}
+/* The expanded tools share the same quiet rail and result surface. */
+.workspace .transcript-row .tool-card > .tool-detail {
+  min-width: 0;
+  margin: 3px 0 10px 7px;
+  padding: 0 0 0 16px;
+}
+.workspace .transcript-row .tool-card .tool-arguments {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 6px 9px;
+}
+.workspace .transcript-row .tool-output-pane,
+.workspace .transcript-row .read-code .markdown-code-block,
+.workspace .transcript-row .shell-card .shell-window {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.workspace .transcript-row .tool-output-pane > h4,
+.workspace .transcript-row .edit-content-heading {
+  margin: 0;
+  padding: 4px 9px;
+  border-block-end: 1px solid var(--line);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .tool-output-body {
+  min-width: 0;
+  padding: 5px 9px;
+}
+.workspace .transcript-row .tool-output-body > pre {
+  padding: 0;
+  background: transparent;
+}
+.tool-output-body .prose {
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.tool-detail-disclosure {
+  margin-top: 4px;
+}
+.workspace .tool-detail-disclosure > summary {
+  width: fit-content;
+  min-height: 25px;
+  gap: 4px;
+  padding: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.workspace .tool-detail-disclosure > summary::before {
+  content: none;
+}
+.tool-detail-disclosure > summary > svg {
+  flex-shrink: 0;
+}
+.tool-detail-disclosure[open] > summary > svg {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool-detail-disclosure > summary > svg {
+    transition: transform 140ms ease-out;
+  }
+}
+@media (pointer: coarse) {
+  .workspace .tool-detail-disclosure > summary {
+    min-height: 44px;
+  }
+}
+.read-code-file {
+  display: inline-flex;
+  align-items: baseline;
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+}
+.read-code-file .read-code-path,
+.edit-content-heading .edit-path {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@container tool-row (max-width: 480px) {
+  .workspace .transcript-row .read-code .markdown-code-block pre,
+  .workspace .transcript-row .read-code .markdown-code-block pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+.read-code-syntax,
+.edit-content-count {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.read-image-caption {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .edit-content-body {
+  padding: 0;
+}
+.workspace .transcript-row .edit-hunk {
+  border: 0;
+  border-radius: 0;
+}
+.workspace .transcript-row .edit-hunk + .edit-hunk {
+  margin: 0;
+  border-block-start: 1px solid var(--line);
+}
+.workspace .transcript-row .edit-line {
+  width: 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .edit-line code {
+  flex-shrink: 1;
+}
+.workspace .transcript-row .edit-result {
+  margin-block-start: 3px;
+}
+.workspace .transcript-row .shell-card .shell-window {
+  padding: 0;
+}
+.workspace .transcript-row .shell-command-heading {
+  align-items: baseline;
+  flex-wrap: wrap;
+  padding: 4px 9px;
+  gap: 4px 8px;
+}
+.shell-command-line {
+  display: flex;
+  flex: 1 1 130px;
+  align-items: baseline;
+  min-width: 0;
+  gap: 6px;
+}
+.shell-command-line .shell-prompt {
+  flex-shrink: 0;
+  font-family: var(--mono);
+}
+.shell-command-text {
+  min-width: 0;
+  flex: 1;
+}
+.shell-command-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-inline-start: auto;
+  min-width: 0;
+}
+.shell-command-actions .shell-meta {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .shell-card .shell-window :is(.shell-input, .shell-output, .shell-empty) {
+  padding: 0;
+  border: 0;
+}
+/* The header supplies its own insets, so the command preview has no padding. */
+.workspace .transcript-row .shell-card .shell-window .shell-command-preview {
+  max-height: 6.4em;
+  background: transparent;
+}
+.workspace .transcript-row .shell-card .shell-window .shell-command-preview.expanded {
+  max-height: none;
+}
+.workspace .transcript-row .shell-card .shell-body {
+  padding: 5px 9px;
+}
+.workspace .transcript-row .shell-card .shell-window .shell-output {
+  color: var(--text);
+}
+.workspace .transcript-row .shell-card .shell-command-heading .shell-copy {
+  flex-shrink: 0;
+}
+.workspace .transcript-row :is(.plan-outline, .todo-list) {
+  margin: 0;
+}
+.workspace .transcript-row .plan-outline {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  gap: 3px;
+}
+.workspace .transcript-row .plan-outline-index {
+  background: transparent;
+}
+.workspace .transcript-row .plan-detail > .prose {
+  margin-block-start: 5px;
+  font-size: 12px;
+}
+.workspace .transcript-row .todo-list li {
+  padding: 3px 0;
+  min-height: 24px;
+}
+.workspace .transcript-row .todo-check {
+  flex-basis: 14px;
+  height: 14px;
+  border-radius: 50%;
+}
+.workspace .transcript-row .todo-list .done .todo-check {
+  border-color: transparent;
+}
+.workspace .transcript-row .todo-list li.done {
+  text-decoration: none;
+}
+.workspace .transcript-row .tool-program {
+  margin: -3px 0 10px 24px;
+}
+.workspace .transcript-row .tool-program-window {
+  padding: 4px 7px 5px;
+  border-inline-start: 1px solid var(--line);
+}
+.workspace .transcript-row .tool-program-child > summary {
+  padding: 5px 8px;
+  gap: 5px 8px;
+}
+.workspace .transcript-row .tool-program-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 1;
+  color: var(--muted);
+}
+.tool-program-toggle[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+
+.workspace .transcript-row > .transcript-image[data-image-author] {
+  width: fit-content;
+  border-radius: 8px;
+  margin-block: 5px 12px;
+}
+.workspace .transcript-row > .transcript-image[data-image-author="user"] {
+  max-width: min(88%, 650px);
+  margin-inline-start: auto;
+}
+.transcript-image[data-image-author] > figcaption {
+  border-block-start: 1px solid var(--line);
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.workspace .transcript-row .run-elapsed.run-failed .run-elapsed-outcome {
+  color: var(--danger);
+}
+@media (pointer: coarse) {
+  .workspace .transcript-row .goal-state-notice > summary {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .workspace .transcript-row .goal-state-notice[open] > .goal-state-detail {
+    animation: transcript-detail-reveal 140ms ease-out both;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace .transcript-row .goal-state-notice > summary .tool-chevron {
+    transition: none;
+  }
+}

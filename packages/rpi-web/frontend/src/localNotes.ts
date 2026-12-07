@@ -2,6 +2,17 @@ import type { Row } from "./transcript";
 
 type Span = { first: number; last: number };
 
+export function isHiddenCompletionNote(row: Row): boolean {
+  if (row.kind !== "note") return false;
+  const { key, values } = row.translation ?? {};
+  return (
+    (key === "liveRun" || key === "restoredRun") &&
+    values?.outcome === "completed" &&
+    !values.aborted &&
+    !values.reason
+  );
+}
+
 /**
  * Restore authoritative message rows without moving browser-only notices to
  * the tail on every snapshot. Notices stay in their previous message gap;
@@ -52,6 +63,11 @@ export function restoreRowsWithNotes(
       return;
     }
     if (row.kind !== "note" || rows.has(row.id) || retained.has(row.id)) return;
+    // Assistant outcomes are native messages. A live row may have a temporary
+    // ID, so leave the snapshot and its event replay to recreate it.
+    const key = row.translation?.key;
+    if (key === "assistantResponseFailed" || key === "assistantResponseAborted")
+      return;
     retained.add(row.id);
     // Clamp to a monotone gap so local notices cannot reverse each other if
     // compaction or a replacement page removed their original neighbours.

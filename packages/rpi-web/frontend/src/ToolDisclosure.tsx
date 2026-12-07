@@ -10,23 +10,78 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Clock,
+  ClipboardList,
+  FilePlus2,
+  FileSearch,
   FileText,
+  FolderOpen,
   Globe,
+  History,
   ListChecks,
+  ListTodo,
   Loader2,
   MessageCircleQuestion,
   Network,
   Pencil,
   Search,
+  SearchCode,
+  Target,
   Terminal,
+  Workflow,
   Wrench,
+  type LucideIcon,
 } from "lucide-react";
 import { translate, type Language } from "./i18n";
-import { isShellTool, type ToolStatus } from "./transcript";
+import { isShellTool, toolResultSummaryKind, type ToolStatus } from "./transcript";
 
 export type ToolNameMode = "native" | "mapped";
 export const TOOL_NAME_MODE_KEY = "rpi-web-tool-name-mode";
 export const ToolNameModeContext = createContext<ToolNameMode>("native");
+
+const toolIcons = new Map<string, LucideIcon>([
+  ["ask", MessageCircleQuestion],
+  ["ask_user", MessageCircleQuestion],
+  ["cat", FileText],
+  ["delegate_task", Network],
+  ["dispatch", Workflow],
+  ["docs", BookOpen],
+  ["durable", ClipboardList],
+  ["edit", Pencil],
+  ["apply_patch", Pencil],
+  ["fetch", Globe],
+  ["file_search", FileSearch],
+  ["find", FileSearch],
+  ["glob", FileSearch],
+  ["goal", Target],
+  ["goal_blocked", Target],
+  ["goal_complete", Target],
+  ["goal_wait", Target],
+  ["grep", Search],
+  ["http_get", Globe],
+  ["list", FolderOpen],
+  ["list_directory", FolderOpen],
+  ["list_files", FolderOpen],
+  ["ls", FolderOpen],
+  ["open_url", Globe],
+  ["plan", ListChecks],
+  ["program", Workflow],
+  ["read", FileText],
+  ["read_file", FileText],
+  ["readfile", FileText],
+  ["rg", Search],
+  ["search", Search],
+  ["search_files", FileSearch],
+  ["todo", ListTodo],
+  ["web_fetch", Globe],
+  ["web_search", Globe],
+  ["webfetch", Globe],
+  ["websearch", Globe],
+  ["write", FilePlus2],
+  ["write_file", FilePlus2],
+  ["writefile", FilePlus2],
+  ["zoom", History],
+]);
 
 function iconForTool(name: string) {
   const tool = name
@@ -34,35 +89,8 @@ function iconForTool(name: string) {
     .toLowerCase()
     .replace(/^functions\./, "");
   if (isShellTool(tool)) return Terminal;
-  if (tool === "delegate_task") return Network;
-  if (["read", "read_file", "readfile", "cat"].includes(tool)) return FileText;
-  if (
-    ["edit", "apply_patch", "write", "write_file", "writefile"].includes(tool)
-  )
-    return Pencil;
-  if (["plan", "todo"].includes(tool)) return ListChecks;
-  if (["ask_user", "ask"].includes(tool)) return MessageCircleQuestion;
-  if (["fetch", "webfetch", "web_fetch", "http_get", "open_url"].includes(tool))
-    return Globe;
-  if (
-    [
-      "grep",
-      "glob",
-      "find",
-      "search",
-      "search_files",
-      "file_search",
-      "rg",
-      "websearch",
-      "web_search",
-      "ls",
-      "list",
-      "list_files",
-      "list_directory",
-    ].includes(tool)
-  )
-    return Search;
-  return Wrench;
+  if (tool.startsWith("codegraph_")) return SearchCode;
+  return toolIcons.get(tool) ?? Wrench;
 }
 
 export function useToolExpansion(status: ToolStatus) {
@@ -89,6 +117,9 @@ export function ToolDisclosure({
   language,
   className = "",
   targetClassName = "",
+  targetIsPath = false,
+  targetIsProse = false,
+  toolIcon,
   timing,
   meta,
   children,
@@ -103,14 +134,22 @@ export function ToolDisclosure({
   language: Language;
   className?: string;
   targetClassName?: string;
+  targetIsPath?: boolean;
+  targetIsProse?: boolean;
+  toolIcon?: LucideIcon;
   timing?: ReactNode;
   meta?: ReactNode;
   children: ReactNode;
 }) {
   const { open, setOpen } = expansion;
   const nameMode = useContext(ToolNameModeContext);
-  const displayName = skillName ?? (nameMode === "native" ? toolName : action);
-  const Icon = skillName ? BookOpen : iconForTool(toolName);
+  const displayName = skillName
+    ? `skills:${skillName}`
+    : nameMode === "native"
+      ? toolName
+      : action;
+  const Icon = toolIcon ?? (skillName ? BookOpen : iconForTool(toolName));
+  const targetText = target?.replace(/\s+/g, " ").trim();
   const label =
     status === "done" && doneLabel
       ? doneLabel
@@ -124,6 +163,9 @@ export function ToolDisclosure({
                 ? "toolError"
                 : "toolDone",
         );
+  const stateText = status === "running"
+    ? translate(language, "toolRowRunning")
+    : status === "pending" ? translate(language, "toolRowPending") : label;
   return (
     <details
       className={`tool-card tool-${status} ${status === "error" ? "failed" : ""} ${className}`}
@@ -132,34 +174,85 @@ export function ToolDisclosure({
     >
       <summary>
         <span className="tool-status" title={label}>
-          {status === "running" || status === "pending" ? (
-            <Loader2 size={14} className="spin" aria-hidden="true" />
-          ) : status === "error" ? (
-            <CircleAlert size={14} aria-hidden="true" />
-          ) : (
-            <Icon size={14} aria-hidden="true" />
-          )}
+          <Icon size={14} aria-hidden="true" />
           <span className="sr-only">{label}</span>
         </span>
         <span className="tool-summary-text">
           <span
             className="tool-action"
+            data-name-mode={skillName ? "native" : nameMode}
             title={skillName ? toolName : displayName}
           >
             {displayName}
           </span>
-          {target && (
-            <code className={`tool-target ${targetClassName}`} title={target}>
-              {target.replace(/\s+/g, " ").trim()}
+          {targetText && (
+            <code
+              className={`tool-target ${targetClassName}${targetIsPath ? " tool-path-target" : ""}${targetIsProse ? " tool-prose-target" : ""}`}
+              title={target}
+            >
+              {targetIsPath ? <bdi dir="ltr">{targetText}</bdi> : targetText}
             </code>
           )}
         </span>
-        {meta && <span className="tool-summary-meta">{meta}</span>}
-        {timing}
-        {status === "done" && (
-          <Check size={12} className="tool-success-mark" aria-hidden="true" />
-        )}
+        <span className="tool-summary-facts">
+          {meta != null && meta !== false && <span className="tool-summary-meta">{meta}</span>}
+          {timing}
+          <span className="tool-row-state" aria-hidden="true">
+            {status === "running" && (
+              <Loader2 size={12} className="tool-state spin" aria-hidden="true" />
+            )}
+            {status === "pending" && (
+              <Clock size={12} className="tool-state" aria-hidden="true" />
+            )}
+            {status === "error" && (
+              <CircleAlert size={12} className="tool-state" aria-hidden="true" />
+            )}
+            {status === "done" && (
+              <Check size={12} className="tool-success-mark" aria-hidden="true" />
+            )}
+            {status !== "done" && <span className="tool-status-text">{stateText}</span>}
+          </span>
+        </span>
         <ChevronRight size={14} className="tool-chevron" aria-hidden="true" />
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+export function ToolOutputPane({
+  title,
+  children,
+  className = "",
+  headingClassName,
+}: {
+  title: ReactNode;
+  children: ReactNode;
+  className?: string;
+  headingClassName?: string;
+}) {
+  return (
+    <section className={"tool-output-pane " + className}>
+      <h4 className={headingClassName}>{title}</h4>
+      <div className="tool-output-body">{children}</div>
+    </section>
+  );
+}
+
+export function ToolDetailDisclosure({
+  label,
+  children,
+  className = "",
+}: {
+  label: string;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <details className={"tool-detail-disclosure " + className}>
+      <summary>
+        <ChevronRight size={12} aria-hidden="true" />
+        {label}
       </summary>
       {children}
     </details>
@@ -204,55 +297,54 @@ export function toolSummary(
         !/^(?:\.{1,2}|[a-z]:)$/i.test(skillName) &&
         !/[\r\n\0]/.test(skillName)
       )
-        return { skillName, action: skillName, target: skillPath };
+        return { skillName, action: skillName, target: skillPath, targetIsPath: true };
     }
     return {
       action: t(active ? "toolReading" : "toolRead"),
       target: path || name,
+      targetIsPath: !!path,
     };
   }
-  if (
-    [
-      "grep",
-      "glob",
-      "find",
-      "search",
-      "search_files",
-      "file_search",
-      "rg",
-      "websearch",
-      "web_search",
-    ].includes(tool)
-  )
+  const resultKind = toolResultSummaryKind(tool);
+  if (resultKind === "search")
     return {
       action: t(active ? "toolSearching" : "toolSearched"),
+      outputHeading: "toolMatches" as const,
       target:
         [field("query", "pattern", "glob", "search"), path]
           .filter(Boolean)
           .join(" · ") || name,
     };
-  if (["ls", "list", "list_files", "list_directory"].includes(tool))
+  if (resultKind === "directory")
     return {
       action: t(active ? "toolListing" : "toolListed"),
-      target: path || name,
+      outputHeading: "toolDirectoryContents" as const,
+      target: path || (tool === "ls" ? "." : undefined),
+      targetIsPath: !!path,
     };
   if (["write", "write_file", "writefile"].includes(tool))
     return {
       action: t(active ? "toolWriting" : "toolWrote"),
       target: path || name,
+      targetIsPath: !!path,
     };
   if (["edit", "apply_patch"].includes(tool))
     return {
       action: t(active ? "toolEditing" : "toolEdited"),
+      outputHeading: tool === "apply_patch" ? "toolPatchOutput" as const : undefined,
       target: path || name,
+      targetIsPath: !!path,
     };
-  if (["fetch", "webfetch", "web_fetch", "http_get", "open_url"].includes(tool))
+  if (resultKind === "page")
     return {
       action: t(active ? "toolFetching" : "toolFetched"),
+      outputHeading: "toolPageExcerpt" as const,
       target: field("url") || name,
     };
+  const description = field("description", "task", "title");
   return {
     action: name,
-    target: field("description", "query", "path", "filePath", "url", "action"),
+    target: description || field("query", "path", "filePath", "url", "action"),
+    targetIsProse: Boolean(description),
   };
 }

@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import {
   createContext,
   useContext,
@@ -118,6 +119,7 @@ export function ToolProgramChildren({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
+        <ChevronRight size={12} aria-hidden="true" />
         {open ? t.hide : t.inspect}
       </button>
       {open && (
@@ -202,7 +204,7 @@ function ChildWindow({
     ) ?? [];
   return (
     <div className="tool-program-window">
-      <p className="muted">{t.scope}</p>
+      <p className="sr-only">{t.scope}</p>
       {live.status !== "live" && (
         <p role={live.status === "error" ? "alert" : "status"}>
           {t[live.status]}

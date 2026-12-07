@@ -1545,6 +1545,20 @@ details[open] > summary:before {
   object-fit: contain;
 }
 
+.read-image-previews {
+  padding-inline-start: calc(
+    var(--tool-summary-inline-padding) + var(--tool-status-width) +
+      var(--tool-summary-gap)
+  );
+}
+.read-image-previews .transcript-image {
+  width: fit-content;
+  max-width: min(100%, 320px);
+}
+.read-image-previews img {
+  max-height: 200px;
+}
+
 .zoomable-image {
   cursor: zoom-in;
   touch-action: manipulation;
@@ -1624,11 +1638,18 @@ details[open] > summary:before {
   margin: 0 auto;
 }
 
-/* Codex-style activity rows: quiet summaries, one toggle, indented details. */
-.tool-card {
+/* Compact tool summaries and indented details. */
+.tool-card,
+.read-image-previews {
+  --tool-summary-inline-padding: 4px;
+  --tool-status-width: 14px;
+  --tool-summary-gap: 8px;
   width: min(100%, 760px);
   max-width: 100%;
-  margin: 0 auto 2px;
+  margin-inline: auto;
+}
+.tool-card {
+  margin-block: 0 2px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -1638,8 +1659,8 @@ details[open] > summary:before {
   width: 100%;
   min-width: 0;
   min-height: 34px;
-  gap: 8px;
-  padding: 5px 4px;
+  gap: var(--tool-summary-gap);
+  padding: 5px var(--tool-summary-inline-padding);
   border-radius: 5px;
   color: var(--muted);
 }
@@ -1656,12 +1677,12 @@ details[open] > summary:before {
   outline-offset: -2px;
 }
 .tool-chevron {
-  margin-left: auto;
+  margin-inline-start: auto;
   flex-shrink: 0;
   transition: transform 0.15s;
 }
-.tool-card[open] > summary .tool-chevron {
-  transform: rotate(90deg);
+.tool-card[open] > summary > .tool-chevron {
+  transform: rotate(180deg);
 }
 .tool-summary-text {
   display: flex;
@@ -1679,8 +1700,11 @@ details[open] > summary:before {
   font-size: 12px;
   font-weight: 450;
 }
-.tool-success-mark {
+.tool-success-mark,
+.tool-state {
   flex-shrink: 0;
+}
+.tool-success-mark {
   color: var(--green);
 }
 .tool-target {
@@ -1703,19 +1727,22 @@ details[open] > summary:before {
 .tool-summary-meta {
   color: var(--muted);
 }
+.tool-progress-summary {
+  display: block;
+  max-width: 26vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .tool-status {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
+  width: var(--tool-status-width, 14px);
   height: 14px;
   color: var(--muted);
 }
 .tool-done .tool-status {
   opacity: 0.55;
-}
-.tool-card.failed .tool-status {
-  color: var(--danger);
 }
 .tool-detail {
   margin: 2px 0 12px 10px;
@@ -1996,19 +2023,6 @@ details[open] > summary:before {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   transform: translateY(-1px);
-}
-.todo-history {
-  margin-top: 12px;
-  min-width: 0;
-}
-.todo-history > summary {
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-.todo-history > .tool-card {
-  margin: 6px 0 0;
 }
 .todo-list {
   margin: 0;
@@ -2937,7 +2951,8 @@ details[open] > summary:before {
   .message-list,
   .message,
   .message-body,
-  .tool-card {
+  .tool-card,
+  .read-image-previews {
     width: 100%;
     min-width: 0;
     max-width: 100%;

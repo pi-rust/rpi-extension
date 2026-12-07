@@ -21,6 +21,8 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronRight,
+  CircleAlert,
   Code2,
   Copy,
   Database,
@@ -29,6 +31,8 @@ import {
   Gauge,
   GitBranch,
   History,
+  Image as ImageIcon,
+  Layers,
   ListOrdered,
   ListTodo,
   Loader2,
@@ -126,9 +130,12 @@ import { ProjectContext } from "./ProjectContext";
 import { ZoomableImage } from "./ZoomableImage";
 import { ProjectImageContext, projectImageSource } from "./projectImages";
 import { useTranscriptViewport } from "./useTranscriptViewport";
-import { restoreRowsWithNotes } from "./localNotes";
+import { isHiddenCompletionNote, restoreRowsWithNotes } from "./localNotes";
 import { useRunTimings, timingByRow } from "./useRunTimings";
-import { groupTodoUpdates, isTodoTool } from "./todoGroups";
+import { goalDispatchNotice } from "./goalWait";
+import { goalToolResult, isGoalTool } from "./goalTool";
+import { GoalWaitNotice } from "./GoalWaitNotice";
+import { GoalStateNotice } from "./GoalStateNotice";
 import { RunElapsed } from "./RunElapsed";
 import { ExecutionTrace } from "./ExecutionTracePanel";
 import {
@@ -136,11 +143,14 @@ import {
   ToolProgramProvider,
 } from "./ToolProgramChildren";
 import { parentToolCallId } from "./toolProgram";
+import { orchestrationProgress, retainToolProgress } from "./orchestrationProgress";
 import { useExecutionTrace } from "./useExecutionTrace";
 import { traceView } from "./executionTrace";
 import { AttachmentCard, UserMessageBody } from "./AttachmentCard";
 import {
   ToolDisclosure,
+  ToolDetailDisclosure,
+  ToolOutputPane,
   TOOL_NAME_MODE_KEY,
   ToolNameModeContext,
   toolSummary,
@@ -174,11 +184,16 @@ import {
   toolTiming,
   isShellTool,
   readOutput,
+  toolResultMetadata,
+  toolResultSummaryKind,
   shellCommand,
-  shellOutput,
+  shellResult,
+  resultOf,
   planInfo,
+  isTodoTool,
   todoInfo,
   editInfo,
+  formattedToolJson,
   isMarkdownText,
   imageBlocksOf,
   type ImageBlock,
@@ -476,12 +491,20 @@ function ReadCode({
   text: string;
   language: Language;
 }) {
+  const syntax = syntaxForPath(path);
+  const filename = path.split(/[/\\]/).at(-1);
+  const title = filename === "SKILL.md" ? filename : path;
   return (
     <div className="read-code">
-      {path && <div className="read-code-path">{path}</div>}
       <MarkdownBody
-        text={fencedCode(text, syntaxForPath(path))}
+        text={fencedCode(text, syntax)}
         language={language}
+        codeHeader={title ? (
+          <span className="read-code-file">
+            <span className="read-code-path" title={path}>{title}</span>
+            {syntax !== "text" && <span className="read-code-syntax">{syntax.toUpperCase()}</span>}
+          </span>
+        ) : undefined}
       />
     </div>
   );
@@ -1241,6 +1264,7 @@ export default function App() {
   const earlierRequest = useRef<{
     navigation: number;
     beforeId: string;
+    controller: AbortController;
   } | null>(null);
   const autoEarlierCursor = useRef<string | null>(null);
   const continueEarlier = useRef<number | null>(null);
@@ -1405,31 +1429,6 @@ export default function App() {
     () => traceView(traceState, runTimings),
     [traceState, runTimings],
   );
-  const todoOwners = useRef<{
-    sessionId: string;
-    ids: ReadonlySet<string>;
-  } | null>(null);
-  const todoGroups = useMemo(
-    () =>
-      groupTodoUpdates(
-        displayedRows,
-        runFooters,
-        todoOwners.current?.sessionId === sessionId
-          ? todoOwners.current.ids
-          : undefined,
-      ),
-    [displayedRows, runFooters, sessionId],
-  );
-  // Commit display ownership, not task state. A prepend keeps an existing
-  // card's React instance/reading anchor; removed groups retain no cache.
-  useLayoutEffect(() => {
-    todoOwners.current = {
-      sessionId,
-      ids: new Set(
-        [...todoGroups].filter(([, group]) => group !== null).map(([id]) => id),
-      ),
-    };
-  }, [todoGroups, sessionId]);
   const rememberTranscriptPosition = useTranscriptViewport(
     transcriptRef,
     followingRef,
@@ -1960,6 +1959,7 @@ export default function App() {
 
   const lastSeq = useRef(0);
   const noteSeq = useRef(0);
+  const snapshotMessageIds = useRef(new Set<string>());
   const currentAssistant = useRef<string | null>(null);
   const currentUser = useRef<string | null>(null);
   const credentialRevision = useRef(0);
@@ -2161,8 +2161,35 @@ export default function App() {
     setDialog(next);
   }, []);
 
+  const applyToolExecution = useCallback((event: SeqEvent, seq: number) => {
+    const started = event.type === "tool_execution_start";
+    const ended = event.type === "tool_execution_end";
+    const result = ended ? event.result : event.partialResult;
+    const id =
+      typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+    setRows((previous) =>
+      upsertTool(previous, String(event.toolCallId ?? seq), {
+        nativeToolCallId: id,
+        name: typeof event.toolName === "string" ? event.toolName : undefined,
+        args: ended ? undefined : event.args,
+        result: started ? undefined : result,
+        images: result == null ? undefined : imageBlocksOf(result),
+        timing: toolTiming(event.webTiming),
+        status: ended ? (event.isError ? "error" : "done") : "running",
+      }),
+    );
+  }, []);
+
   const applyEvent = useCallback(
     (event: SeqEvent, seq: number) => {
+      if (
+        typeof event.messageId === "string" &&
+        snapshotMessageIds.current.has(event.messageId) &&
+        (event.type === "message_start" ||
+          event.type === "message_update" ||
+          event.type === "message_end")
+      )
+        return;
       // Presentation only: observe the same deduplicated data, never the protocol cursor.
       traceEvent(event, seq);
       // Dialog controls may already have been shown while transcript I/O was
@@ -2192,6 +2219,10 @@ export default function App() {
           setError("");
           break;
         case "agent_settled": {
+          if (streamingAssistant.current !== null) {
+            streamingAssistant.current = null;
+            setAssistantStreamRevision((revision) => revision + 1);
+          }
           setRows(stopToolTimers);
           setRunActive(false);
           if (freshDialogEvent) {
@@ -2338,7 +2369,11 @@ export default function App() {
               markSendNowSent(sentNow.sessionId, sentNow.entryId);
             const prefix = `u${seq}`;
             currentUser.current = prefix;
-            const initial = rowsFromUser(event.message, prefix);
+            const initial = rowsFromUser(
+              event.message,
+              prefix,
+              typeof event.messageId === "string" ? event.messageId : undefined,
+            );
             if (initial.length > 0)
               setRows((previous) => {
                 const optimistic = previous.find(
@@ -2370,12 +2405,51 @@ export default function App() {
         }
         case "message_update":
         case "message_end": {
-          if (roleOf(event.message) === "user") {
+          const role = roleOf(event.message);
+          if (event.type === "message_end" && role === "toolResult") {
+            const message = event.message as Record<string, unknown>;
+            const id = message.toolCallId;
+            if (typeof id !== "string" || !id) break;
+            const result = resultOf(message);
+            const images = imageBlocksOf(message);
+            setRows((previous) => {
+              const completed = previous.find(
+                (row): row is ToolRow =>
+                  row.kind === "tool" &&
+                  row.nativeToolCallId === id &&
+                  (row.status === "done" || row.status === "error"),
+              );
+              // Keep extra fields from the execution event, such as stderr.
+              // The native message also works on its own.
+              return upsertTool(previous, id, {
+                nativeToolCallId: id,
+                name:
+                  typeof message.toolName === "string"
+                    ? message.toolName
+                    : undefined,
+                result:
+                  completed?.result == null || completed.result === ""
+                    ? result
+                    : undefined,
+                images: images.length ? images : undefined,
+                timing: toolTiming(message.webTiming),
+                status: message.isError ? "error" : "done",
+              });
+            });
+            break;
+          }
+          if (role === "user") {
             if (event.type === "message_end") {
               const text = textOf(event.message);
               const prefix = currentUser.current ?? `u${seq}`;
               currentUser.current = null;
-              const rebuilt = rowsFromUser(event.message, prefix);
+              const rebuilt = rowsFromUser(
+                event.message,
+                prefix,
+                typeof event.messageId === "string"
+                  ? event.messageId
+                  : undefined,
+              );
               if (rebuilt.length > 0)
                 setRows((previous) => {
                   const optimistic = previous.find(
@@ -2395,7 +2469,7 @@ export default function App() {
             }
             break;
           }
-          if (roleOf(event.message) !== "assistant") break;
+          if (role !== "assistant") break;
           if (event.type === "message_end") {
             const stats = latestMessageStats([event.message]);
             if (stats)
@@ -2405,6 +2479,9 @@ export default function App() {
           currentAssistant.current = prefix;
           if (event.type === "message_end") {
             streamingAssistant.current = null;
+            setAssistantStreamRevision((revision) => revision + 1);
+          } else if (streamingAssistant.current !== prefix) {
+            streamingAssistant.current = prefix;
             setAssistantStreamRevision((revision) => revision + 1);
           }
           const rebuilt = rowsFromAssistant(
@@ -2437,55 +2514,15 @@ export default function App() {
           break;
         }
         case "tool_execution_start":
-          setRows((previous) =>
-            upsertTool(previous, String(event.toolCallId ?? seq), {
-              nativeToolCallId:
-                typeof event.toolCallId === "string"
-                  ? event.toolCallId
-                  : undefined,
-              name: String(event.toolName ?? "tool"),
-              args: event.args,
-              timing: toolTiming(event.webTiming),
-              status: "running",
-            }),
-          );
-          break;
         case "tool_execution_update":
-          setRows((previous) =>
-            upsertTool(previous, String(event.toolCallId ?? seq), {
-              nativeToolCallId:
-                typeof event.toolCallId === "string"
-                  ? event.toolCallId
-                  : undefined,
-              name: String(event.toolName ?? "tool"),
-              args: event.args,
-              result: event.partialResult,
-              images: imageBlocksOf(event.partialResult),
-              timing: toolTiming(event.webTiming),
-              status: "running",
-            }),
-          );
-          break;
         case "tool_execution_end":
-          setRows((previous) =>
-            upsertTool(previous, String(event.toolCallId ?? seq), {
-              nativeToolCallId:
-                typeof event.toolCallId === "string"
-                  ? event.toolCallId
-                  : undefined,
-              name: String(event.toolName ?? "tool"),
-              result: event.result,
-              images: imageBlocksOf(event.result),
-              timing: toolTiming(event.webTiming),
-              status: event.isError ? "error" : "done",
-            }),
-          );
+          applyToolExecution(event, seq);
           break;
         default:
           break;
       }
     },
-    [notifySessionCompletion, showNextDialog, traceEvent],
+    [applyToolExecution, notifySessionCompletion, showNextDialog, traceEvent],
   );
 
   const handleEvent = useCallback(
@@ -3054,6 +3091,7 @@ export default function App() {
     setFirstId("");
     setHasMore(false);
     lastSeq.current = 0;
+    snapshotMessageIds.current.clear();
     currentAssistant.current = null;
     currentUser.current = null;
     streamingAssistant.current = null;
@@ -3078,6 +3116,7 @@ export default function App() {
     let stream: EventSource | null = null;
     let refreshingTranscript = false;
     let bufferedEvents: MessageEvent[] = [];
+    let snapshotWindow: Pick<Awaited<ReturnType<typeof snapshotOf>>, "firstId" | "messages"> | null = null;
     const failConnection = (cause: unknown) => {
       if (!isCurrent()) return;
       if (cause instanceof ApiError && cause.status === 401) {
@@ -3126,6 +3165,21 @@ export default function App() {
       }
     };
 
+    const replaySnapshot = (snapshot: Awaited<ReturnType<typeof snapshotOf>>) => {
+      snapshotWindow = { firstId: snapshot.firstId, messages: snapshot.messages };
+      // History can see a committed entry before its final event reaches SSE.
+      // Use native entry IDs across replay and the subsequent live stream.
+      const committed = new Set<string>();
+      for (const message of snapshot.messages) {
+        const entryId = (message as { entryId?: unknown } | null)?.entryId;
+        if (typeof entryId === "string" && entryId) committed.add(entryId);
+      }
+      snapshotMessageIds.current = committed;
+      for (const entry of eventsAfterSnapshot(snapshot.messages, snapshot.events))
+        applyEvent(entry.event, entry.seq);
+      lastSeq.current = snapshot.lastSeq;
+    };
+
     // Direct prompts are persisted by the native harness without user message
     // events. Refresh at run boundaries so every open page sees that input.
     const refreshTranscript = async () => {
@@ -3147,11 +3201,45 @@ export default function App() {
         currentUser.current = null;
         streamingAssistant.current = null;
         setAssistantStreamRevision((revision) => revision + 1);
+        if (snapshotWindow && snapshotWindow.firstId !== snapshot.firstId) {
+          const cached = earlierPage.current;
+          const firstId = snapshot.firstId;
+          const overlap = cached && firstId
+            ? snapshotWindow.messages.findIndex(
+                (message) => (message as { entryId?: unknown } | null)?.entryId === firstId,
+              )
+            : -1;
+          if (cached && overlap >= 0) {
+            // Keep the entries that rolled out of the latest window between
+            // the manually loaded history and the new snapshot.
+            earlierPage.current = {
+              ...cached,
+              rows: prependRows(
+                cached.rows,
+                rowsFromMessages(snapshotWindow.messages.slice(0, overlap)),
+              ),
+            };
+          } else {
+            // With no shared cursor, page from the new snapshot so any gap
+            // stays reachable through the normal bounded history reads.
+            earlierPage.current = null;
+            earlierRequest.current?.controller.abort();
+            earlierRequest.current = null;
+            continueEarlier.current = null;
+            autoEarlierCursor.current = null;
+            setLoadingEarlier(false);
+          }
+        }
         const restored = prependRows(
           earlierPage.current?.rows ?? [],
           rowsFromMessages(snapshot.messages),
         );
-        setRows((previous) => restoreRowsWithNotes(restored, previous));
+        setRows((previous) =>
+          retainToolProgress(
+            restoreRowsWithNotes(restored, previous),
+            previous,
+          ),
+        );
         setPersistedHistory(snapshot.history ?? null);
         setLeafId(snapshot.leafId ?? "");
         setInterrupted(Boolean(snapshot.pendingResume));
@@ -3165,12 +3253,7 @@ export default function App() {
         setRecoveryNoticeDismissed(false);
         setFirstId(earlierPage.current?.firstId ?? snapshot.firstId ?? "");
         setHasMore(earlierPage.current?.hasMore ?? Boolean(snapshot.hasMore));
-        for (const entry of eventsAfterSnapshot(
-          snapshot.messages,
-          snapshot.events,
-        ))
-          applyEvent(entry.event, entry.seq);
-        lastSeq.current = snapshot.lastSeq;
+        replaySnapshot(snapshot);
       } catch (cause) {
         if (!isCurrent()) return;
         if (cause instanceof ApiError && cause.status === 401) {
@@ -3224,16 +3307,25 @@ export default function App() {
           if (!isCurrent()) return;
           const event = raw as MessageEvent;
           if (refreshingTranscript) {
-            // Answering must remain available even when a history read is slow.
-            // Keep the frame for ordered replay without advancing its cursor.
-            if (name === "ui_dialog_request" || name === "ui_dialog_closed") {
+            // Dialogs and delegate cards remain interactive during a slow
+            // snapshot. Keep frames for ordered replay without advancing the cursor.
+            const dialog =
+              name === "ui_dialog_request" || name === "ui_dialog_closed";
+            const seq = Number(event.lastEventId);
+            if (
+              seq > lastSeq.current &&
+              (dialog || name.startsWith("tool_execution_"))
+            ) {
               try {
-                const control = JSON.parse(event.data) as SeqEvent;
-                if (
-                  control.type === name &&
-                  Number(event.lastEventId) > lastSeq.current
-                )
-                  applyEvent(control, Number(event.lastEventId));
+                const update = JSON.parse(event.data) as SeqEvent;
+                if (update.type === name) {
+                  if (dialog) applyEvent(update, seq);
+                  else if (
+                    typeof update.toolName === "string" &&
+                    isDelegationTool(update.toolName)
+                  )
+                    applyToolExecution(update, seq);
+                }
               } catch {
                 // Malformed frames are ignored by the normal event reader too.
               }
@@ -3351,13 +3443,7 @@ export default function App() {
         }
         if (snapshot) {
           restoreSnapshotStatus(snapshot);
-          for (const entry of eventsAfterSnapshot(
-            snapshot.messages,
-            snapshot.events,
-          )) {
-            applyEvent(entry.event, entry.seq);
-          }
-          lastSeq.current = snapshot.lastSeq;
+          replaySnapshot(snapshot);
           after = snapshot.lastSeq;
           setSeen(snapshot.events.length);
         }
@@ -3426,6 +3512,7 @@ export default function App() {
     return () => {
       cancelled = true;
       requests.abort();
+      earlierRequest.current?.controller.abort();
       if (sessionReadsAbort.current === requests)
         sessionReadsAbort.current = null;
       diagnosticsAbort.current?.abort();
@@ -3434,6 +3521,7 @@ export default function App() {
     };
   }, [
     applyEvent,
+    applyToolExecution,
     capabilities,
     clearAccess,
     handleEvent,
@@ -4277,17 +4365,19 @@ export default function App() {
         !supported.has("get_messages")
       )
         return;
-      const request = { navigation, beforeId: firstId };
+      const controller = new AbortController();
+      const request = { navigation, beforeId: firstId, controller };
       earlierRequest.current = request;
       continueEarlier.current = null;
       // A failed/no-progress cursor is retried only after leaving the top or by button.
       autoEarlierCursor.current = `${navigation}:${sessionId}:${firstId}`;
       setLoadingEarlier(true);
       try {
-        const page = await api.messages(sessionId, {
-          beforeId: firstId,
-          limit: 48,
-        });
+        const page = await api.messages(
+          sessionId,
+          { beforeId: firstId, limit: 48 },
+          controller.signal,
+        );
         if (
           navigation !== navigationRevision.current ||
           earlierRequest.current !== request
@@ -6570,7 +6660,7 @@ export default function App() {
                   if (
                     !(event.target instanceof Element) ||
                     !event.target.closest(
-                      ".tool-card > summary, .message-attachment > summary",
+                      "details > summary, .tool-program-toggle",
                     )
                   )
                     return;
@@ -6776,50 +6866,34 @@ export default function App() {
                         enabled={!loadingSession && !connectionFailed}
                       >
                         {displayedRows.map((row) => {
-                          // A historical window may begin mid-run, without all run
-                          // boundaries. Keep every update visible instead of folding
-                          // separate executions into an apparently current todo card.
-                          const group = historical.active
-                            ? undefined
-                            : todoGroups.get(row.id);
+                          const parent = row.kind === "tool" ? parentToolCallId(row) : null;
                           return (
                             <div
                               className="transcript-row"
                               data-transcript-row={row.id}
                               key={row.id}
                             >
-                              {group !== null && (
-                                <RowView
-                                  row={group?.latest ?? row}
-                                  todoHistory={group?.previous}
+                              <RowView
+                                row={row}
+                                language={language}
+                                onSpeak={speakMessage}
+                                readingRowId={readingRowId}
+                                onFork={(entryId) => void forkCurrent(entryId)}
+                                forkPending={forkPending}
+                                assistantStreamRevision={assistantStreamRevision}
+                                thinkingStreaming={
+                                  !historical.active &&
+                                  streamingAssistant.current !== null &&
+                                  row.id.startsWith(`${streamingAssistant.current}:`)
+                                }
+                              />
+                              {parent && row.kind === "tool" && (
+                                <ToolProgramChildren
+                                  rootCallId={parent}
+                                  rootToolName={row.name}
                                   language={language}
-                                  onSpeak={speakMessage}
-                                  readingRowId={readingRowId}
-                                  onFork={(entryId) =>
-                                    void forkCurrent(entryId)
-                                  }
-                                  forkPending={forkPending}
-                                  assistantStreamRevision={
-                                    assistantStreamRevision
-                                  }
-                                  thinkingStreaming={
-                                    !historical.active &&
-                                    streamingAssistant.current !== null &&
-                                    row.id.startsWith(
-                                      `${streamingAssistant.current}:`,
-                                    )
-                                  }
                                 />
                               )}
-                              {group !== null &&
-                                row.kind === "tool" &&
-                                parentToolCallId(row) && (
-                                  <ToolProgramChildren
-                                    rootCallId={parentToolCallId(row)!}
-                                    rootToolName={row.name}
-                                    language={language}
-                                  />
-                                )}
                               {runFooters.get(row.id)?.map((timing) => (
                                 <RunElapsed
                                   key={timing.runId}
@@ -7844,9 +7918,11 @@ function ThinkingPicker({
 function ImagePreview({
   image,
   language,
+  author,
 }: {
   image: ImageBlock;
   language: Language;
+  author?: "user" | "assistant";
 }) {
   const project = useContext(ProjectImageContext);
   const source = projectImageSource(
@@ -7870,8 +7946,9 @@ function ImagePreview({
   )
     return null;
   return (
-    <figure className="transcript-image">
+    <figure className="transcript-image" data-image-author={author}>
       <ZoomableImage src={source} alt={image.alt ?? ""} language={language} />
+      {author && <figcaption>{translate(language, author === "user" ? "userTranscriptImage" : "assistantTranscriptImage")}</figcaption>}
     </figure>
   );
 }
@@ -7879,7 +7956,6 @@ function ImagePreview({
 const RowView = memo(function RowView({
   row,
   language,
-  todoHistory,
   onSpeak,
   readingRowId,
   onFork,
@@ -7889,7 +7965,6 @@ const RowView = memo(function RowView({
 }: {
   row: Row;
   language: Language;
-  todoHistory?: ToolRow[];
   onSpeak?: (rowId: string, text: string) => void;
   readingRowId?: string | null;
   onFork?: (entryId: string) => void;
@@ -7901,19 +7976,45 @@ const RowView = memo(function RowView({
   const t = (key: MessageKey) => translate(language, key);
   if (row.kind === "boundary") return null;
   if (row.kind === "note") {
-    const values = row.translation?.values;
-    const isRunStatus =
-      row.translation?.key === "liveRun" ||
-      row.translation?.key === "restoredRun";
-    if (
-      isRunStatus &&
-      values?.outcome === "completed" &&
-      !values.aborted &&
-      !values.reason
-    )
-      return null;
+    const translationKey = row.translation?.key;
+    const emptyAssistant =
+      translationKey === "assistantResponseFailed" ||
+      translationKey === "assistantResponseAborted";
+    const assistantReason = emptyAssistant ? shortReason(row.text.trim()) : "";
+    const values = emptyAssistant
+      ? { reason: assistantReason ? ` · ${assistantReason}` : "" }
+      : row.translation?.values;
+    const isRunStatus = translationKey === "liveRun" || translationKey === "restoredRun";
+    if (isHiddenCompletionNote(row)) return null;
+    if (row.goalWait)
+      return <GoalWaitNotice wait={row.goalWait} language={language} />;
+    if (row.goalNotice)
+      return <GoalStateNotice notice={row.goalNotice} language={language} />;
+    const notice = isRunStatus
+      ? "settlement"
+      : translationKey === "assistantResponseFailed"
+        ? "assistant-error"
+        : translationKey === "assistantResponseAborted"
+          ? "assistant-aborted"
+          : translationKey === "retryMessage"
+            ? "retry"
+            : translationKey === "compactedMessage"
+              ? "compaction"
+              : undefined;
+    const NoticeIcon = notice && {
+      settlement: CircleAlert,
+      "assistant-error": CircleAlert,
+      "assistant-aborted": CircleAlert,
+      retry: RotateCcw,
+      compaction: Layers,
+    }[notice];
     return (
-      <p className={`transcript-note muted${isRunStatus ? " run-status" : ""}`}>
+      <p
+        className={`transcript-note muted${isRunStatus ? " run-status" : ""}`}
+        data-notice={notice}
+        title={emptyAssistant && row.text ? row.text : undefined}
+      >
+        {NoticeIcon && <NoticeIcon size={13} aria-hidden="true" />}
         {row.translation
           ? translate(
               language,
@@ -7936,7 +8037,7 @@ const RowView = memo(function RowView({
   }
 
   if (row.kind === "image") {
-    return <ImagePreview image={row.image} language={language} />;
+    return <ImagePreview image={row.image} language={language} author={row.role} />;
   }
   if (row.kind === "thinking") {
     // A streamed thinking block is replaced on every message_update. Letting
@@ -7950,6 +8051,7 @@ const RowView = memo(function RowView({
       <details className="thinking-row">
         <summary>
           <Sparkles size={13} /> {t("thinking")}
+          <ChevronRight className="tool-chevron" size={13} aria-hidden="true" />
         </summary>
         <MarkdownBody text={row.text} language={language} />
       </details>
@@ -7957,9 +8059,10 @@ const RowView = memo(function RowView({
   }
 
   if (row.kind === "tool")
-    return (
-      <ToolRowView row={row} language={language} todoHistory={todoHistory} />
-    );
+    return <ToolRowView row={row} language={language} />;
+
+  const dispatch = row.role === "user" ? goalDispatchNotice(row.text) : undefined;
+  if (dispatch) return <GoalStateNotice notice={dispatch} language={language} />;
 
   return (
     <MessageRow
@@ -8016,31 +8119,12 @@ function StreamingThinkingRow({
 function ToolRowView({
   row,
   language,
-  todoHistory,
 }: {
   row: ToolRow;
   language: Language;
-  todoHistory?: ToolRow[];
 }) {
   const expansion = useToolExpansion(row.status);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const t = (key: MessageKey) => translate(language, key);
-  const history = todoHistory?.length ? (
-    <details
-      className="todo-history"
-      open={historyOpen}
-      onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
-    >
-      <summary>
-        {translate(language, "todoEarlierUpdates", {
-          count: todoHistory.length,
-        })}
-      </summary>
-      {todoHistory.map((previous) => (
-        <ToolRowView key={previous.id} row={previous} language={language} />
-      ))}
-    </details>
-  ) : null;
   const delegation =
     isDelegationTool(row.name) && !row.images?.length
       ? delegationInfo(row.args, row.result)
@@ -8088,12 +8172,11 @@ function ToolRowView({
         row={row}
         todo={todos}
         language={language}
-        history={history}
       />
     );
   if (isShellTool(row.name))
     return <ShellCard expansion={expansion} row={row} language={language} />;
-  const edits = editInfo(row.name, row.args);
+  const edits = editInfo(row.name, row.args, row.result);
   if (edits)
     return (
       <EditCard
@@ -8103,7 +8186,37 @@ function ToolRowView({
         language={language}
       />
     );
-  const resultText = typeof row.result === "string" ? row.result : null;
+  const progress = orchestrationProgress(
+    row.name,
+    row.status,
+    row.result,
+    language,
+  );
+  const goalTool = isGoalTool(row.name);
+  const goal =
+    row.status === "error" ? undefined : goalToolResult(row.name, row.result);
+  const goalTarget =
+    goal?.heading === "goalList" ? "list · " + t("goalList") : goal?.target;
+  const resultKind = toolResultSummaryKind(row.name);
+  const resultMetadata = row.status === "done" && resultKind
+    ? toolResultMetadata(row.name, resultKind, row.result)
+    : undefined;
+  const formatMetadata = (metadata: NonNullable<typeof resultMetadata>) => {
+    if (metadata.key === "toolHttpStatus")
+      return translate(language, metadata.key, { code: metadata.code });
+    const key = metadata.count !== 1
+      ? metadata.key
+      : metadata.key === "toolEntryCount" ? "toolSingleEntry" : "toolSingleMatch";
+    return translate(language, key, { count: metadata.count });
+  };
+  const resultText = goal?.text ?? (
+    progress || goalTool || resultKind
+      ? readOutput(row.result)
+      : typeof row.result === "string"
+        ? row.result
+        : null
+  );
+  const formattedJson = !goalTool && resultText ? formattedToolJson(resultText) : undefined;
   const isRead = ["read", "read_file", "readfile", "cat"].includes(
     row.name
       .trim()
@@ -8112,55 +8225,82 @@ function ToolRowView({
   );
   const readResultText =
     isRead && row.status !== "error" ? readOutput(row.result) : null;
-  const readResult = readResultText !== null;
   const readPath = isRead ? pathOfArgs(row.args) : "";
-  const summary = toolSummary(row.name, row.args, row.status, language);
-  return (
-    <ToolDisclosure
-      expansion={expansion}
-      toolName={row.name}
-      {...summary}
-      status={row.status}
+  const showReadImages =
+    isRead && row.status !== "error" && !!row.images?.length;
+  const filename = readPath.split(/[\\/]/).pop();
+  const images = row.images?.map((image, index) => (
+    <ImagePreview
+      key={`${row.id}-image-${index}`}
+      image={showReadImages && !image.alt ? { ...image, alt: filename } : image}
       language={language}
-      timing={
-        row.timing && <ToolElapsed timing={row.timing} language={language} />
-      }
-    >
-      <div className="tool-detail">
-        {row.images?.map((image, index) => (
-          <ImagePreview
-            key={`${row.id}-image-${index}`}
-            image={image}
-            language={language}
-          />
-        ))}
-        {row.args !== undefined && (
-          <>
-            <h4>{t("input")}</h4>
-            <pre className="tool-arguments">{safeJson(row.args)}</pre>
-          </>
-        )}
-        <h4>{t("output")}</h4>
-        {readResult ? (
-          <ReadCode
-            path={readPath}
-            text={readResultText ?? ""}
-            language={language}
-          />
-        ) : resultText !== null ? (
-          isMarkdownText(resultText) ? (
-            <MarkdownBody text={resultText} language={language} />
-          ) : (
-            <pre className="tool-result-pre">{resultText}</pre>
-          )
-        ) : row.result !== undefined ? (
-          <pre>{safeJson(row.result)}</pre>
-        ) : (
-          <pre className="muted">{t("noOutput")}</pre>
-        )}
-        {history}
-      </div>
-    </ToolDisclosure>
+    />
+  ));
+  const summary = toolSummary(row.name, row.args, row.status, language);
+  const outputHeading = goal?.heading ?? summary.outputHeading ??
+    (formattedJson && row.name.startsWith("mcp__") ? "toolStructuredOutput" : "output");
+  return (
+    <>
+      <ToolDisclosure
+        expansion={expansion}
+        toolName={row.name}
+        {...summary}
+        target={goalTarget || summary.target}
+        targetIsProse={Boolean(goalTarget) || summary.targetIsProse}
+        toolIcon={showReadImages ? ImageIcon : undefined}
+        status={row.status}
+        language={language}
+        meta={goal?.status && row.status === "done" ? (
+          <span className="tool-goal-state" data-goal-state={goal.status}>{t(goal.label)}</span>
+        ) : progress ? (
+          <span className="tool-progress-summary" title={progress.detail}>
+            {progress.label}
+          </span>
+        ) : resultMetadata && formatMetadata(resultMetadata)}
+        timing={
+          row.timing && <ToolElapsed timing={row.timing} language={language} />
+        }
+      >
+        <div className="tool-detail">
+          {!showReadImages && (
+            readResultText !== null ? (
+              <ReadCode path={readPath} text={readResultText} language={language} />
+            ) : (
+              <ToolOutputPane title={t(outputHeading)}>
+                {resultText !== null && resultText.trim() ? (
+                  !formattedJson && (goal || isMarkdownText(resultText)) ? (
+                    <MarkdownBody text={resultText} language={language} />
+                  ) : (
+                    <pre className="tool-result-pre">{formattedJson ?? resultText}</pre>
+                  )
+                ) : resultText === null && row.result !== undefined ? (
+                  <pre>{safeJson(row.result)}</pre>
+                ) : !images?.length && (
+                  <pre className="muted">{t("noOutput")}</pre>
+                )}
+                {images}
+              </ToolOutputPane>
+            )
+          )}
+          {row.args !== undefined && (
+            <ToolDetailDisclosure
+              label={t("toolCallArguments")}
+              className={goalTool ? "goal-tool-arguments" : undefined}
+            >
+              <pre className="tool-arguments">{safeJson(row.args)}</pre>
+            </ToolDetailDisclosure>
+          )}
+        </div>
+      </ToolDisclosure>
+      {showReadImages && (
+        <div className="read-image-previews">
+          {images}
+          {readResultText?.trim() && (
+            <p className="read-image-caption">{readResultText}</p>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -8262,31 +8402,39 @@ function PlanCard({
   language: Language;
 }) {
   const t = (key: MessageKey) => translate(language, key);
+  const { target } = toolSummary(row.name, row.args, row.status, language);
   return (
     <ToolDisclosure
       expansion={expansion}
       toolName={row.name}
       className="plan-card"
       action={t("plan")}
+      target={target}
+      targetIsProse
       status={row.status}
       language={language}
-      meta={plan.active ? t("planActive") : t("planDone")}
+      meta={row.status === "done" ? t(plan.active ? "planActive" : "planDone") : undefined}
       timing={
         row.timing && <ToolElapsed timing={row.timing} language={language} />
       }
     >
       <div className="tool-detail plan-detail">
-        {plan.outline.length > 0 && (
-          <ol className="plan-outline">
-            {plan.outline.map((step, index) => (
-              <li key={`${index}-${step.slice(0, 16)}`}>
-                <span className="plan-outline-index">{index + 1}</span>
-                <span>{step}</span>
-              </li>
-            ))}
-          </ol>
+        <ToolOutputPane title={t("toolPlanOutline")}>
+          {plan.outline.length > 0 && (
+            <ol className="plan-outline">
+              {plan.outline.map((step, index) => (
+                <li key={`${index}-${step.slice(0, 16)}`}>
+                  <span className="plan-outline-index">{index + 1}</span>
+                  <span>{step}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+          {!plan.outline.length && <MarkdownBody text={plan.plan} language={language} />}
+        </ToolOutputPane>
+        {plan.outline.length > 0 && plan.plan.trim() && (
+          <MarkdownBody text={plan.plan} language={language} />
         )}
-        <MarkdownBody text={plan.plan} language={language} />
       </div>
     </ToolDisclosure>
   );
@@ -8297,85 +8445,90 @@ function TodoCard({
   row,
   todo,
   language,
-  history,
 }: {
   expansion: ToolExpansion;
   row: ToolRow;
   todo: TodoInfo;
   language: Language;
-  history?: ReactNode;
 }) {
   const t = (key: MessageKey, values?: Record<string, string | number>) =>
     translate(language, key, values);
   const { items, done, total } = todo;
+  const { target } = toolSummary(row.name, row.args, row.status, language);
   return (
     <ToolDisclosure
       expansion={expansion}
       toolName={row.name}
       className="todo-card"
       action={t("todos")}
+      target={target}
+      targetIsProse
       status={row.status}
       doneLabel={t("todoCallDone")}
       language={language}
-      meta={t("todoDone", { done, total })}
+      meta={
+        <>
+          <span className="todo-summary-count" aria-hidden="true">
+            {done}<span>/</span>{total}
+          </span>
+          <span className="sr-only">{t("todoDone", { done, total })}</span>
+        </>
+      }
       timing={
         row.timing && <ToolElapsed timing={row.timing} language={language} />
       }
     >
       <div className="tool-detail todo-detail">
-        {items.length > 0 && items.length < total && (
-          <p className="muted todo-scope">
-            {t("todoListed", { shown: items.length, total })}
-          </p>
-        )}
-        {items.length === 0 && (
-          <p
-            className={`muted ${total > 0 ? "todo-summary-only" : "todo-empty"}`}
-          >
-            {t(total > 0 ? "todoSummaryOnly" : "todoEmpty")}
-          </p>
-        )}
-        {items.length > 0 && (
-          <ul className="todo-list">
-            {items.map((item, index) => (
-              <li
-                key={`${index}-${item.text.slice(0, 16)}`}
-                className={
-                  item.done ? "done" : item.inProgress ? "in-progress" : ""
-                }
-              >
-                <span className="todo-check" aria-hidden="true">
-                  {item.done ? (
-                    <Check size={12} />
-                  ) : item.inProgress ? (
-                    <Loader2 size={12} className="spin" />
-                  ) : null}
-                </span>
-                <span>
-                  <span className="sr-only">
-                    {t(
-                      item.done
-                        ? "todoCompleted"
-                        : item.inProgress
-                          ? "todoInProgress"
-                          : "todoPending",
-                    )}
-                    {": "}
+        <ToolOutputPane title={t("toolTaskList")}>
+          {items.length > 0 && items.length < total && (
+            <p className="muted todo-scope">
+              {t("todoListed", { shown: items.length, total })}
+            </p>
+          )}
+          {items.length === 0 && (
+            <p
+              className={`muted ${total > 0 ? "todo-summary-only" : "todo-empty"}`}
+            >
+              {t(total > 0 ? "todoSummaryOnly" : "todoEmpty")}
+            </p>
+          )}
+          {items.length > 0 && (
+            <ul className="todo-list">
+              {items.map((item, index) => (
+                <li
+                  key={`${index}-${item.text.slice(0, 16)}`}
+                  className={
+                    item.done ? "done" : item.inProgress ? "in-progress" : ""
+                  }
+                >
+                  <span className="todo-check" aria-hidden="true">
+                    {item.done ? (
+                      <Check size={12} />
+                    ) : item.inProgress ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : null}
                   </span>
-                  {item.text}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {history}
+                  <span>
+                    <span className="sr-only">
+                      {t(
+                        item.done
+                          ? "todoCompleted"
+                          : item.inProgress
+                            ? "todoInProgress"
+                            : "todoPending",
+                      )}
+                      {": "}
+                    </span>
+                    {item.text}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </ToolOutputPane>
       </div>
     </ToolDisclosure>
   );
-}
-
-function editLines(text: string): string[] {
-  return text ? text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n") : [];
 }
 
 function EditCard({
@@ -8391,13 +8544,20 @@ function EditCard({
 }) {
   const t = (key: MessageKey, values?: Record<string, string | number>) =>
     translate(language, key, values);
-  const added = edits.edits.reduce(
-    (n, edit) => n + editLines(edit.newText).length,
-    0,
-  );
-  const removed = edits.edits.reduce(
-    (n, edit) => n + editLines(edit.oldText).length,
-    0,
+  const lines = edits.edits.flat();
+  const added = lines.filter((line) => line.kind === "add").length;
+  const removed = lines.filter((line) => line.kind === "remove").length;
+  const result = row.result;
+  const hasContentBlocks =
+    result !== null &&
+    typeof result === "object" &&
+    Array.isArray((result as { content?: unknown }).content);
+  // The diff is already shown above the result. Present the tool's message
+  // without repeating the patch and bookkeeping from its native envelope.
+  const output = readOutput(result) ?? (
+    result == null || typeof result === "string" || hasContentBlocks
+      ? ""
+      : safeJson(result)
   );
   const summary = toolSummary(row.name, row.args, row.status, language);
   return (
@@ -8405,14 +8565,15 @@ function EditCard({
       expansion={expansion}
       toolName={row.name}
       {...summary}
+      target={summary.target || edits.path}
       status={row.status}
       language={language}
       className="edit-card"
       targetClassName="edit-summary-path"
       meta={
         <span className="edit-count">
-          <span className="add">+{added}</span>
-          <span className="remove">−{removed}</span>
+          {added > 0 && <span className="add">+{added}</span>}
+          {removed > 0 && <span className="remove">−{removed}</span>}
         </span>
       }
       timing={
@@ -8420,10 +8581,9 @@ function EditCard({
       }
     >
       <div className="tool-detail edit-detail">
-        {edits.path && <div className="edit-path">{edits.path}</div>}
-        <div className="edit-content">
+        <section className="tool-output-pane edit-content">
           <div className="edit-content-heading">
-            <span className="edit-content-label">{t("editDiff")}</span>
+            <code className="edit-path">{edits.path || t("editDiff")}</code>
             <span className="edit-content-count">
               {t(edits.edits.length === 1 ? "editChange" : "editChanges", {
                 count: edits.edits.length,
@@ -8431,42 +8591,21 @@ function EditCard({
             </span>
           </div>
           <div className="edit-content-body">
-            {edits.edits.map((edit, index) => {
-              const oldLines = editLines(edit.oldText);
-              const newLines = editLines(edit.newText);
-              return (
-                <div
-                  className="edit-hunk"
-                  key={`${index}-${edit.oldText.slice(0, 12)}-${edit.newText.slice(0, 12)}`}
-                >
-                  {oldLines.map((line, lineIndex) => (
-                    <div className="edit-line remove" key={`o-${lineIndex}`}>
-                      <span className="edit-marker" aria-hidden="true">
-                        -
-                      </span>
-                      <code>{line || " "}</code>
-                    </div>
-                  ))}
-                  {newLines.map((line, lineIndex) => (
-                    <div className="edit-line add" key={`n-${lineIndex}`}>
-                      <span className="edit-marker" aria-hidden="true">
-                        +
-                      </span>
-                      <code>{line || " "}</code>
-                    </div>
-                  ))}
-                </div>
-              );
-            })}
-            {row.result !== undefined && (
-              <pre className="edit-result">
-                {typeof row.result === "string"
-                  ? row.result
-                  : safeJson(row.result)}
-              </pre>
-            )}
+            {edits.edits.map((hunk, index) => (
+              <div className="edit-hunk" key={index}>
+                {hunk.map(({ kind, text }, lineIndex) => (
+                  <div className={"edit-line " + kind} key={lineIndex}>
+                    <span className="edit-marker" aria-hidden="true">
+                      {kind === "add" ? "+" : kind === "remove" ? "−" : " "}
+                    </span>
+                    <code>{text || " "}</code>
+                  </div>
+                ))}
+              </div>
+            ))}
           </div>
-        </div>
+        </section>
+        {output.trim() && <pre className="edit-result">{output}</pre>}
       </div>
     </ToolDisclosure>
   );
@@ -8483,25 +8622,11 @@ function ShellCard({
 }) {
   const t = (key: MessageKey) => translate(language, key);
   const { command, meta } = shellCommand(row.args);
-  const output = shellOutput(row.result);
-  const resultObj =
-    row.result && typeof row.result === "object" && !Array.isArray(row.result)
-      ? (row.result as Record<string, unknown>)
-      : null;
-  const exitCode =
-    resultObj && typeof resultObj.exitCode === "number"
-      ? String(resultObj.exitCode)
-      : resultObj && typeof resultObj.code === "number"
-        ? String(resultObj.code)
-        : "";
-  const hasStderr =
-    resultObj &&
-    typeof resultObj.stderr === "string" &&
-    !!resultObj.stderr.trim();
+  const { output, exitCode, stderr } = shellResult(row.result);
   const metaParts = [
     meta,
-    exitCode ? `exit ${exitCode}` : "",
-    hasStderr ? "stderr" : "",
+    exitCode === undefined ? "" : "exit " + exitCode,
+    stderr ? "stderr" : "",
   ].filter(Boolean);
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -8539,33 +8664,41 @@ function ShellCard({
       <div className="tool-detail shell-detail">
         <div className="shell-window">
           <div className="shell-command-heading">
-            <span className="shell-branch" aria-hidden="true">
-              └
-            </span>
-            <span className="shell-title">{row.name}</span>
-            {command && (
-              <button
-                type="button"
-                className="shell-copy"
-                onClick={() => void copyCommand()}
-              >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-                {copied ? t("copied") : t("copyCommand")}
-              </button>
-            )}
+            {command ? (
+              <div className="shell-command-line">
+                <span className="shell-prompt" aria-hidden="true">❯</span>
+                <div className="shell-command-text">
+                  <ShellCommand command={command} language={language} />
+                </div>
+              </div>
+            ) : <span className="shell-title">{row.name}</span>}
+            <div className="shell-command-actions">
+              {metaParts.length > 0 && (
+                <span className="shell-meta">{metaParts.join(" · ")}</span>
+              )}
+              {command && (
+                <button
+                  type="button"
+                  className="shell-copy"
+                  aria-label={t(copied ? "copied" : "copyCommand")}
+                  title={t(copied ? "copied" : "copyCommand")}
+                  onClick={() => void copyCommand()}
+                >
+                  {copied ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              )}
+            </div>
           </div>
           <div className="shell-body">
-            {command && <ShellCommand command={command} language={language} />}
             {output ? (
               <pre className="shell-output">{output}</pre>
             ) : (
-              <pre className="shell-empty muted">{t("noOutput")}</pre>
+              <pre className="shell-empty muted">
+                {t(row.status === "pending" ? "toolWaitingToStart" : row.status === "running" ? "toolWaitingForOutput" : "noOutput")}
+              </pre>
             )}
           </div>
         </div>
-        {metaParts.length > 0 && (
-          <p className="shell-meta">{metaParts.join(" · ")}</p>
-        )}
       </div>
     </ToolDisclosure>
   );
@@ -8586,9 +8719,13 @@ function ToolElapsed({
   }, [timing]);
   const milliseconds = elapsedMs(timing);
   const seconds = milliseconds / 1000;
+  const showHundredths = !timing.running && seconds > 0 && seconds < 1;
+  const shortDuration = showHundredths && seconds < 0.01
+    ? "<0.01s"
+    : seconds.toFixed(showHundredths ? 2 : 1).replace(/(\.\d)0$/, "$1") + "s";
   const duration =
     seconds < 60
-      ? `${seconds.toFixed(1)}s`
+      ? shortDuration
       : seconds < 3600
         ? `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`
         : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m ${Math.floor(seconds % 60)}s`;

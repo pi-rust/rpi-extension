@@ -74,9 +74,11 @@ function codeText(value: ReactNode): string {
 
 function CodeBlock({
   children,
+  header,
   language,
 }: {
   children?: ReactNode;
+  header?: ReactNode;
   language: Language;
 }) {
   const [copied, setCopied] = useState(false);
@@ -96,7 +98,7 @@ function CodeBlock({
   return (
     <div className="markdown-code-block">
       <div className="markdown-code-heading">
-        <span>{translate(language, "code")}</span>
+        {header ?? <span>{translate(language, "code")}</span>}
         <button
           type="button"
           className="markdown-copy"
@@ -109,9 +111,7 @@ function CodeBlock({
           }
         >
           {copied ? <Check size={12} /> : <Copy size={12} />}
-          {copied
-            ? translate(language, "copied")
-            : translate(language, "copyCode")}
+          {!header && translate(language, copied ? "copied" : "copyCode")}
         </button>
       </div>
       <pre>{children}</pre>
@@ -124,9 +124,11 @@ export const MarkdownBody = memo(function MarkdownBody({
   text,
   language,
   streaming = false,
+  codeHeader,
 }: {
   text: string;
   language: Language;
+  codeHeader?: ReactNode;
   /** Hold the rendered height while a streamed message keeps growing. */
   streaming?: boolean;
 }) {
@@ -236,11 +238,11 @@ export const MarkdownBody = memo(function MarkdownBody({
         ) ? (
           <MermaidBlock source={codeText(children)} language={language} />
         ) : (
-          <CodeBlock language={language}>{children}</CodeBlock>
+          <CodeBlock language={language} header={codeHeader}>{children}</CodeBlock>
         );
       },
     }),
-    [base, language, project, owner],
+    [base, codeHeader, language, project, owner],
   );
 
   return (

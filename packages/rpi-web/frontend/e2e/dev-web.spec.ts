@@ -6642,6 +6642,7 @@ test("user and tool result events preserve assistant replies and synchronize ano
       message: {
         role: "toolResult",
         toolCallId: "tool-1",
+        toolName: "inventory",
         content: [{ type: "text", text: "Tool-only result" }],
       },
     },
@@ -6666,6 +6667,10 @@ test("user and tool result events preserve assistant replies and synchronize ano
   await expect(page.locator(".message.assistant")).not.toContainText(
     "Tool-only result",
   );
+  const card = page.locator('[data-transcript-row="call-tool-1"] .tool-card');
+  await expect(card).toHaveClass(/tool-done/);
+  await card.locator(":scope > summary").click();
+  await expect(card.locator(".tool-detail")).toContainText("Tool-only result");
 });
 
 test("snapshot overlap neither duplicates committed messages nor downgrades completed tools", async ({
@@ -6689,7 +6694,7 @@ test("snapshot overlap neither duplicates committed messages nor downgrades comp
     route.fulfill({
       json: {
         sessionId,
-        lastSeq: 9,
+        lastSeq: 10,
         messages: [
           { ...assistant, entryId: "durable-1" },
           {
@@ -6750,6 +6755,18 @@ test("snapshot overlap neither duplicates committed messages nor downgrades comp
           {
             seq: 9,
             event: {
+              type: "message_end",
+              message: {
+                role: "toolResult",
+                toolCallId: "call-1",
+                isError: true,
+                content: [{ type: "text", text: "Redundant tool result" }],
+              },
+            },
+          },
+          {
+            seq: 10,
+            event: {
               type: "agent_settled",
               runId: "run-overlap",
               summary: "Completed once",
@@ -6762,14 +6779,211 @@ test("snapshot overlap neither duplicates committed messages nor downgrades comp
   await page.goto("/");
   await expect(page.locator(".message.assistant")).toHaveCount(1);
   await expect(page.locator(".tool-card.tool-done")).toHaveCount(1);
-  await page.locator(".tool-card summary").click();
+  await page.locator(".tool-card > summary").click();
   await expect(page.locator(".tool-card")).toContainText("const value = 1;");
   await expect(page.locator(".tool-card")).not.toContainText('"content"');
+  await expect(page.locator(".tool-card")).not.toContainText("Redundant tool result");
   await expect(page.locator(".read-code-path")).toHaveText("src/main.ts");
   await expect(page.locator(".read-code pre code")).toHaveClass(
     /language-typescript/,
   );
   await expect(page.locator(".transcript-note")).toHaveText(["Completed once"]);
+});
+
+test("snapshot and live events share committed assistant message IDs", async ({
+  page,
+}) => {
+  await mockHost(page);
+  const thinking = { type: "thinking", thinking: "**Checking staging**" };
+  const assistant = {
+    role: "assistant",
+    timestamp: 42,
+    content: [thinking, { type: "text", text: "Saved assistant response" }],
+  };
+  const committedEvent = {
+    messageId: "saved-assistant",
+    message: assistant,
+  };
+  await page.route(`**/api/v1/sessions/${sessionId}/open`, (route) =>
+    route.fulfill({ json: { ...session, status: "running" } }),
+  );
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        status: "running",
+        messages: [{ ...assistant, entryId: committedEvent.messageId }],
+        events: [{ seq: 5, event: { type: "message_update", ...committedEvent } }],
+        lastSeq: 5,
+      },
+    }),
+  );
+
+  let release!: () => void;
+  const live = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(`**/api/v1/sessions/${sessionId}/events?*`, async (route) => {
+    await live;
+    const events = [
+      { type: "message_end", ...committedEvent },
+      {
+        type: "message_start",
+        messageId: "new-assistant",
+        message: { role: "assistant", content: [] },
+      },
+      {
+        type: "message_end",
+        messageId: "new-assistant",
+        message: {
+          role: "assistant",
+          timestamp: 43,
+          content: [thinking, { type: "text", text: "New assistant response" }],
+        },
+      },
+    ];
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body:
+        "retry: 60000\n" +
+        events
+          .map(
+            (event, index) =>
+              `id: ${6 + index}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+          )
+          .join(""),
+    });
+  });
+
+  try {
+    await page.goto(`/?session=${sessionId}`);
+    const thoughts = page.locator(".thinking-row");
+    const saved = page.getByText("Saved assistant response", { exact: true });
+    await expect(saved).toHaveCount(1);
+    await expect(thoughts).toHaveCount(1);
+    release();
+    await expect(
+      page.getByText("New assistant response", { exact: true }),
+    ).toBeVisible();
+    await expect(saved).toHaveCount(1);
+    await expect(thoughts).toHaveCount(2);
+  } finally {
+    release();
+  }
+});
+
+test("read images show outside tool details on live completion and reload", async ({
+  page,
+}) => {
+  await mockHost(page);
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAA8AAAALQAQAAAAB3DCQZAAAAa0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHgyVF8AAZzfEVQAAAAASUVORK5CYII=";
+  const content = [{ type: "image", data, mimeType: "image/png" }];
+  let finished = false;
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        lastSeq: finished ? 5 : 4,
+        events: [],
+        messages: [
+          {
+            role: "assistant",
+            entryId: "read-image-assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "read-image",
+                name: "read",
+                arguments: { path: "assets/diagram.png" },
+              },
+            ],
+          },
+          ...(finished
+            ? [
+                {
+                  role: "toolResult",
+                  entryId: "read-image-result",
+                  toolCallId: "read-image",
+                  toolName: "read",
+                  content,
+                },
+              ]
+            : []),
+        ],
+      },
+    }),
+  );
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(`**/api/v1/sessions/${sessionId}/events?*`, async (route) => {
+    await started;
+    const event = {
+      type: "tool_execution_end",
+      toolCallId: "read-image",
+      toolName: "read",
+      result: { content },
+    };
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 60000\nid: 5\nevent: tool_execution_end\ndata: ${JSON.stringify(event)}\n\n`,
+    });
+  });
+
+  try {
+    await page.goto("/");
+    const card = page.locator(".tool-card").filter({ hasText: "diagram.png" });
+    const preview = page.getByRole("button", {
+      name: "Enlarge image: diagram.png",
+    });
+    await expect(card).toBeVisible();
+    await expect(preview).toHaveCount(0);
+    release();
+    await expect(card).toHaveClass(/tool-done/);
+    await expect(card).not.toHaveAttribute("open", "");
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveJSProperty("naturalWidth", 960);
+    const figure = preview.locator("..");
+    const label = card.locator(".tool-summary-text");
+    expect((await figure.boundingBox())!.x).toBeCloseTo(
+      (await label.boundingBox())!.x,
+    );
+    const thumbnail = await preview.boundingBox();
+    expect(thumbnail!.width).toBeLessThanOrEqual(320);
+    expect(thumbnail!.height).toBeLessThanOrEqual(200);
+    await expect(card.locator("img")).toHaveCount(0);
+    await preview.focus();
+    await preview.press("Enter");
+    const viewer = page.getByRole("dialog", { name: "Image viewer" });
+    const fullImage = viewer.getByRole("img", { name: "diagram.png" });
+    await expect(fullImage).toBeVisible();
+    await expect(fullImage).toHaveJSProperty("naturalWidth", 960);
+    await page.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
+    await expect(preview).toBeFocused();
+    await card.locator(":scope > summary").click();
+    await expect(card.locator(".read-code")).toHaveCount(0);
+    await expect(card.locator(".tool-arguments")).toBeHidden();
+    await card.locator(".tool-detail-disclosure > summary").click();
+    await expect(card.locator(".tool-arguments")).toContainText("diagram.png");
+    await expect(card.locator(".tool-arguments")).toBeVisible();
+    await expect(card).not.toContainText(data);
+    await expect(preview).toHaveCount(1);
+
+    finished = true;
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(card).not.toHaveAttribute("open", "");
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveCount(1);
+    expect((await figure.boundingBox())!.x).toBeCloseTo(
+      (await label.boundingBox())!.x,
+    );
+  } finally {
+    release();
+  }
 });
 
 test("native permission dialog blocks global new-chat shortcuts", async ({
@@ -8275,7 +8489,7 @@ for (const outcome of ["done", "error", "closed"] as const) {
     if (outcome !== "closed") await expect(timer).toHaveText("1.2s");
     if (outcome !== "closed") {
       if (outcome !== "error")
-        await page.locator(".shell-card summary").click();
+        await page.locator(".shell-card > summary").click();
       await expect(page.locator(".shell-output")).toHaveText("command output");
     }
     const frozen = await timer.innerText();
@@ -8344,7 +8558,7 @@ test("bash card folds a multiline command into one line and strips ANSI output",
   await expect(page.locator(".shell-meta")).toContainText(
     "description=Run tests",
   );
-  await page.locator(".shell-card summary").click();
+  await page.locator(".shell-card > summary").click();
   await expect(page.locator(".shell-input")).toContainText("detectOpenHandles");
   await expect(page.locator(".shell-output")).toHaveText("ok 2 passing");
   await expect(page.locator(".tool-card")).not.toContainText("\u001b");
@@ -8597,6 +8811,82 @@ test("model menu runtime entry uses the weight of an unselected model row", asyn
   expect(await weight(selected)).toBeGreaterThan(runtimeWeight);
 });
 
+test("file change cards show the diff once and keep readable native results", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const line = "export const writtenOnce = true;";
+  const result = {
+    content: [{ type: "text", text: "Wrote src/new.ts" }],
+    details: {
+      patch: `--- src/new.ts\n+++ src/new.ts\n@@ -1,2 +1,2 @@\n-old line\n+${line}\n kept line\n`,
+      first_changed_line: 1,
+      line_changes: { added: 1, removed: 1 },
+    },
+    usage: null,
+    addedToolNames: [],
+    terminate: false,
+  };
+  await mockHost(page, {
+    snapshotMessages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "write-envelope", name: "write", arguments: { path: "src/new.ts", content: line + "\nkept line" } },
+          { type: "toolCall", id: "edit-envelope", name: "edit", arguments: { path: "src/other.ts", oldText: "before", newText: "after" } },
+          { type: "toolCall", id: "write-empty-result", name: "write", arguments: { path: "src/empty-result.ts", content: line } },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "write-envelope",
+        toolName: "write",
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "write-empty-result",
+        toolName: "write",
+        content: [{ type: "text", text: "" }],
+      },
+    ],
+  });
+  await page.route(`**/api/v1/sessions/${sessionId}/events**`, (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 60000\nid: 5\nevent: tool_execution_end\ndata: ${JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "edit-envelope",
+        toolName: "edit",
+        isError: true,
+        result: {
+          ...result,
+          details: { first_changed_line: 1 },
+          content: [{ type: "text", text: "File changed before the edit could be applied." }],
+        },
+      })}\n\n`,
+    }),
+  );
+  await page.goto("/");
+  const write = page.locator('[data-transcript-row="call-write-envelope"] .edit-card');
+  await write.locator("summary").click();
+  await expect(write.locator(".edit-line.add code")).toHaveText(line);
+  await expect(write.locator(".edit-line.remove code")).toHaveText("old line");
+  await expect(write.locator(".edit-line.context code")).toHaveText("kept line");
+  await expect(write.locator(".edit-count")).toHaveText("+1−1");
+  await expect(write.getByText(line, { exact: false })).toHaveCount(1);
+  await expect(write.locator(".edit-result")).toHaveText("Wrote src/new.ts");
+  await expect(write).not.toContainText("addedToolNames");
+
+  const edit = page.locator('[data-transcript-row="call-edit-envelope"] .edit-card');
+  await expect(edit).toHaveJSProperty("open", true);
+  await expect(edit.locator(".edit-result")).toHaveText("File changed before the edit could be applied.");
+  await expect(edit).not.toContainText("first_changed_line");
+
+  const empty = page.locator('[data-transcript-row="call-write-empty-result"] .edit-card');
+  await empty.locator("summary").click();
+  await expect(empty.locator(".edit-line.add code")).toBeVisible();
+  await expect(empty.locator(".edit-result")).toHaveCount(0);
+});
+
 test("edit tool renders a file diff and powershell renders as a terminal", async ({
   page,
 }) => {
@@ -8648,6 +8938,8 @@ test("edit tool renders a file diff and powershell renders as a terminal", async
             role: "toolResult",
             toolCallId: "ps-1",
             toolName: "powershell",
+            isError: true,
+            details: { exit_code: 23 },
             content: [{ type: "text", text: "Mode  LastWriteTime  Name" }],
           },
         ],
@@ -8663,6 +8955,8 @@ test("edit tool renders a file diff and powershell renders as a terminal", async
   await expect(page.locator(".edit-line.remove")).toContainText("const a = 1;");
   await expect(page.locator(".edit-line.add")).toContainText("const a = 2;");
   await expect(page.locator(".shell-card")).toBeVisible();
+  await expect(page.locator(".shell-card .shell-meta")).toHaveText("exit 23");
+  await expect(page.locator(".shell-card .shell-output")).toHaveText("Mode  LastWriteTime  Name");
   const transcriptBox = await page.locator(".transcript").boundingBox();
   const shellBox = await page.locator(".shell-card").boundingBox();
   expect(transcriptBox).not.toBeNull();
@@ -8680,8 +8974,8 @@ test("edit tool renders a file diff and powershell renders as a terminal", async
   await expect(page.locator(".shell-card .shell-command")).toContainText(
     "rg -n",
   );
-  await page.locator(".shell-card summary").click();
-  await expect(page.locator(".shell-card .shell-branch")).toHaveText("└");
+  await page.locator(".shell-card > summary").click();
+  await expect(page.locator(".shell-command-heading .shell-prompt")).toHaveText("❯");
 });
 
 for (const mode of [
@@ -9608,6 +9902,9 @@ test("unknown tool preserves its real name and exposes full arguments and result
   await page.keyboard.press("Enter");
   await expect(card).toHaveJSProperty("open", true);
   const args = card.locator("pre.tool-arguments");
+  await expect(args).toBeHidden();
+  await card.locator(".tool-detail-disclosure > summary").press("Enter");
+  await expect(card).toHaveJSProperty("open", true);
   await expect(args).toBeVisible();
   expect(JSON.parse((await args.textContent()) ?? "null")).toEqual({
     warehouse: "north-depot",
@@ -9678,7 +9975,7 @@ test("multiline edit opens in one click with real diff lines and addition/remova
   await expect(summary.locator(".tool-action")).toHaveText("edit");
   await expect(summary.locator(".edit-count")).toContainText("+3");
   await expect(summary.locator(".edit-count")).toContainText("−2");
-  await expect(card.locator("summary")).toHaveCount(1);
+  await expect(card.locator(":scope > summary")).toHaveCount(1);
   await summary.click();
   await expect(card).toHaveJSProperty("open", true);
   const removed = card.locator(".edit-line.remove");
@@ -12029,6 +12326,8 @@ test.describe("Codex tool summary layout", () => {
     name: string;
     args: Record<string, unknown>;
     result: string;
+    details?: Record<string, unknown>;
+    elapsedMs?: number;
     state?: "done" | "pending" | "running" | "error";
   };
 
@@ -12052,7 +12351,7 @@ test.describe("Codex tool summary layout", () => {
                 name: tool.name,
                 arguments: tool.args,
                 webTiming: {
-                  elapsedMs: 1234,
+                  elapsedMs: tool.elapsedMs ?? 1234,
                   running: tool.state === "running",
                 },
               })),
@@ -12067,7 +12366,8 @@ test.describe("Codex tool summary layout", () => {
                       toolName: tool.name,
                       isError: tool.state === "error",
                       content: [{ type: "text", text: tool.result }],
-                      webTiming: { elapsedMs: 1234, running: false },
+                      details: tool.details,
+                      webTiming: { elapsedMs: tool.elapsedMs ?? 1234, running: false },
                     },
                   ],
             ),
@@ -12088,11 +12388,12 @@ test.describe("Codex tool summary layout", () => {
     const geometry = await summary.evaluate((node) => {
       const box = (element: Element) => {
         const rect = element.getBoundingClientRect();
-        return { x: rect.x, right: rect.right, width: rect.width };
+        return { x: rect.x, right: rect.right, width: rect.width, y: rect.y };
       };
       return {
         bounds: box(node),
         viewport: window.innerWidth,
+        stackedMeta: getComputedStyle(node.querySelector(".tool-summary-facts")!).display === "grid",
         parts: [
           // Measure the stable icon slot, not a spinner's rotating SVG bounds.
           ".tool-status",
@@ -12104,7 +12405,7 @@ test.describe("Codex tool summary layout", () => {
           ".tool-chevron",
         ].flatMap((selector) => {
           const element = node.querySelector(selector);
-          return element ? [{ selector, ...box(element) }] : [];
+          return element && getComputedStyle(element).display !== "none" ? [{ selector, ...box(element) }] : [];
         }),
       };
     });
@@ -12120,6 +12421,9 @@ test.describe("Codex tool summary layout", () => {
       );
       if (index > 0) {
         const previous = geometry.parts[index - 1];
+        if (geometry.stackedMeta &&
+          [previous.selector, part.selector].includes(".tool-summary-meta")) continue;
+        if (previous.selector === ".tool-action" && part.selector === ".tool-target" && part.y > previous.y + 8) continue;
         expect(
           part.x,
           `${previous.selector} precedes ${part.selector}`,
@@ -12141,12 +12445,165 @@ test.describe("Codex tool summary layout", () => {
     );
   }
 
-  test("completed tool icons lead and native chevrons trail at desktop and mobile widths", async ({
+  test("shows native directory, search and HTTP facts in their own collapsed rows", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("rpi-web-language", "zh"));
+    const directory = "packages/rpi-web/frontend/";
+    const listing = "src/\ne2e/\npublic/\npackage.json";
+    const tools: SummaryTool[] = [
+      { name: "ls", args: { path: directory }, result: listing, elapsedMs: 20 },
+      { name: "ls", args: {}, result: "(empty directory)" },
+      { name: "ls", args: { limit: 1 }, result: "src/\n\n[1 entries limit reached. Use limit=2 for more]", details: { entry_limit_reached: 1 } },
+      { name: "rg", args: { pattern: "queue-actions", path: "src/" }, result: "src/App.tsx:42:queue-actions\nsrc/App.tsx-43- context\nsrc/styles.css:12: .queue-actions" },
+      { name: "grep", args: { pattern: "absent" }, result: "No matches found" },
+      { name: "web_fetch", args: { url: "https://example.com" }, result: "Page excerpt", details: { status_code: 200 } },
+      { name: "web_fetch", args: { url: "https://example.com" }, result: "Page excerpt mentions HTTP 200" },
+    ];
+    await summarySnapshot(page, tools);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto("/");
+      const cards = page.locator(".transcript-row > .tool-card");
+      await expect(cards).toHaveCount(tools.length);
+      await expect(cards.locator(":scope > summary .tool-summary-meta")).toHaveText([
+        "4 项", "0 项", "2 处", "0 处", "HTTP 200",
+      ]);
+      const first = cards.first();
+      const header = first.locator(":scope > summary");
+      await expect(header.locator(".tool-status .lucide-folder-open")).toBeVisible();
+      await expect(header.locator(".tool-action")).toHaveText("ls");
+      await expect(header.locator(".tool-target")).toHaveText(directory);
+      await expect(header.locator(".tool-elapsed")).toHaveText("0.02s");
+      await expectSummaryGeometry(header);
+      await expect(cards.nth(3).locator(".tool-status .lucide-search")).toBeVisible();
+      await expect(cards.nth(5).locator(".tool-status .lucide-globe")).toBeVisible();
+      await header.press("Enter");
+      await expect(first.locator(".tool-output-pane h4")).toHaveText("目录内容");
+      await expect(first.locator(".tool-result-pre")).toHaveText(listing);
+      await expect(cards.nth(1)).toHaveJSProperty("open", false);
+    }
+  });
+
+  test("shows individual tool rows and updates native progress in place", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await summarySnapshot(page, [
+      { name: "read", args: { path: "src/a.ts" }, result: "const a = 1;" },
+      { name: "read", args: { path: "src/b.ts" }, result: "const b = 2;" },
+      {
+        name: "dispatch",
+        args: { maxParallel: 2 },
+        result: "",
+        state: "running",
+      },
+      {
+        name: "subagent",
+        args: { role: "reviewer" },
+        result: "",
+        state: "running",
+      },
+    ]);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let connection = 0;
+    const update = (toolName: string, index: number, text: string) => ({
+      type: "tool_execution_update",
+      toolName,
+      toolCallId: `codex-summary-${index}`,
+      partialResult: { content: [{ type: "text", text }] },
+    });
+    await page.route(
+      `**/api/v1/sessions/${sessionId}/events?*`,
+      async (route) => {
+        const index = connection++;
+        if (index > 1) return route.fallback();
+        if (index === 1) await pending;
+        const events =
+          index === 0
+            ? [
+                update(
+                  "dispatch",
+                  2,
+                  "[dispatch] running 2 node(s): review, check",
+                ),
+                update("subagent", 3, "[subagent] running (role=reviewer)…"),
+              ]
+            : [
+                update("dispatch", 2, "[dispatch] running 1 node(s): final"),
+                {
+                  type: "tool_execution_end",
+                  toolName: "dispatch",
+                  toolCallId: "codex-summary-2",
+                  result: {
+                    content: [
+                      { type: "text", text: "dispatched 3 node(s)\n\n2/3 done" },
+                    ],
+                  },
+                },
+                {
+                  type: "tool_execution_end",
+                  toolName: "subagent",
+                  toolCallId: "codex-summary-3",
+                  isError: true,
+                  result: { text: "Worker failed" },
+                },
+              ];
+        await route.fulfill({
+          contentType: "text/event-stream",
+          body:
+            "retry: 25\n\n" +
+            events
+              .map(
+                (event, i) =>
+                  `id: ${10 + index * 2 + i}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+              )
+              .join(""),
+        });
+      },
+    );
+    try {
+      await page.goto("/");
+      const cards = page.locator(".transcript-row > .tool-card");
+      await expect(cards).toHaveCount(4);
+      await expect(page.locator(".tool-batch, .tool-read-group")).toHaveCount(0);
+      const [first, second, dispatch, subagent] = await cards.all();
+      await expect(first.locator(".tool-target")).toHaveText("src/a.ts");
+      await expect(second.locator(".tool-target")).toHaveText("src/b.ts");
+      await first.locator(":scope > summary").click();
+      await expect(second).toHaveJSProperty("open", false);
+      await expect(dispatch.locator(".tool-progress-summary")).toHaveText(
+        "Running tasks (2)",
+      );
+      await expect(subagent.locator(".tool-progress-summary")).toHaveText(
+        "Running · reviewer",
+      );
+      await dispatch.locator(":scope > summary").click();
+      release();
+      await expect(dispatch.locator(".tool-progress-summary")).toHaveText(
+        "Tasks dispatched (3)",
+      );
+      await expect(dispatch).toHaveJSProperty("open", true);
+      await expect(dispatch.locator(".tool-result-pre")).toContainText(
+        "2/3 done",
+      );
+      await expect(subagent.locator(".tool-progress-summary")).toHaveCount(0);
+      await expect(
+        subagent.locator(":scope > summary .tool-state.lucide-circle-alert"),
+      ).toBeVisible();
+    } finally {
+      release();
+    }
+  });
+
+  test("tool icons lead and chevrons trail at desktop and mobile widths", async ({
     page,
   }) => {
     const tools: Array<SummaryTool & { icon: string }> = [
       {
         name: "read",
+        elapsedMs: 60,
         args: { path: "src/example.ts" },
         result: "export const answer = 42;",
         icon: "file-text",
@@ -12170,13 +12627,13 @@ test.describe("Codex tool summary layout", () => {
         name: "write",
         args: { path: "src/write.ts", content: "new" },
         result: "Wrote src/write.ts",
-        icon: "pencil",
+        icon: "file-plus2",
       },
       {
         name: "websearch",
         args: { query: "summary layout" },
         result: "Search result",
-        icon: "search",
+        icon: "globe",
       },
       {
         name: "plan",
@@ -12188,7 +12645,7 @@ test.describe("Codex tool summary layout", () => {
         name: "todo",
         args: {},
         result: "1/2 completed\n[✓] #0: Inspect icons\n[ ] #1: Verify layout",
-        icon: "list-checks",
+        icon: "list-todo",
       },
       {
         name: "webfetch",
@@ -12204,7 +12661,7 @@ test.describe("Codex tool summary layout", () => {
       },
     ];
     await summarySnapshot(page, tools);
-    for (const width of [1280, 390]) {
+    for (const width of [1280, 768, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
       await page.goto("/");
       const cards = page.locator(".tool-card");
@@ -12220,7 +12677,7 @@ test.describe("Codex tool summary layout", () => {
         await expect(summary.locator(".tool-success-mark")).toHaveCount(1);
         await expect(
           summary.locator(
-            ":scope > .tool-success-mark + .tool-chevron:last-child",
+            ":scope > .tool-summary-facts:has(.tool-success-mark) + .tool-chevron:last-child",
           ),
         ).toHaveCount(1);
         await expect(summary.locator(".tool-success-mark")).toBeVisible();
@@ -12230,10 +12687,12 @@ test.describe("Codex tool summary layout", () => {
         );
         await expect(
           summary.locator(
-            ".tool-status .spin, .tool-status .lucide-circle-alert",
+            ".tool-state.spin, .tool-state.lucide-circle-alert",
           ),
         ).toHaveCount(0);
-        await expect(summary.locator(".tool-elapsed")).toHaveText("1.2s");
+        await expect(summary.locator(".tool-elapsed")).toHaveText(
+          tool.elapsedMs === 60 ? "0.06s" : "1.2s",
+        );
         await expectSummaryGeometry(summary);
       }
       // Metadata is still in the middle, not replaced by either icon.
@@ -12332,7 +12791,7 @@ test.describe("Codex tool summary layout", () => {
           await expect(card).toHaveClass(new RegExp(`tool-${state}`));
           await expect(card).toHaveJSProperty("open", state === "error");
           await expect(summary.locator(".tool-action")).toHaveText(
-            names[index],
+            `skills:${names[index]}`,
           );
           await expect(summary.locator(".tool-action")).toHaveAttribute(
             "title",
@@ -12351,16 +12810,19 @@ test.describe("Codex tool summary layout", () => {
           );
           await expect(
             summary.locator(".tool-status .lucide-book-open"),
-          ).toHaveCount(state === "done" ? 1 : 0);
-          await expect(summary.locator(".tool-status .spin")).toHaveCount(
-            state === "running" || state === "pending" ? 1 : 0,
+          ).toHaveCount(1);
+          await expect(summary.locator(".tool-state.spin")).toHaveCount(
+            state === "running" ? 1 : 0,
+          );
+          await expect(summary.locator(".tool-state.lucide-clock")).toHaveCount(
+            state === "pending" ? 1 : 0,
           );
           await expect(
-            summary.locator(".tool-status .lucide-circle-alert"),
+            summary.locator(".tool-state.lucide-circle-alert"),
           ).toHaveCount(state === "error" ? 1 : 0);
           await expect(
             summary.locator(
-              ":scope > .tool-success-mark + .tool-chevron:last-child",
+              ":scope > .tool-summary-facts:has(.tool-success-mark) + .tool-chevron:last-child",
             ),
           ).toHaveCount(state === "done" ? 1 : 0);
           await expectSummaryGeometry(summary);
@@ -12459,14 +12921,18 @@ test.describe("Codex tool summary layout", () => {
         state: "error",
       },
       {
-        name: "read",
-        args: { path: "queued.txt" },
+        name: "ls",
+        args: { path: "queued" },
         result: "",
         state: "pending",
       },
     ]);
-    for (const width of [1280, 390]) {
-      await page.setViewportSize({ width, height: 844 });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await page.setViewportSize({
+        width: colorScheme === "light" ? 1280 : 390,
+        height: 844,
+      });
       await page.goto("/");
       const running = page.locator(".tool-card.tool-running");
       const error = page.locator(".tool-card.tool-error");
@@ -12477,31 +12943,39 @@ test.describe("Codex tool summary layout", () => {
       const pending = page.locator(".tool-card.tool-pending");
       await expect(pending).toHaveJSProperty("open", false);
       await expect(
-        pending.locator("summary .tool-status > svg.spin"),
+        pending.locator("summary .tool-state.lucide-clock"),
       ).toHaveCount(1);
+      await expect(pending.locator("summary .tool-state.spin")).toHaveCount(0);
       await expect(page.locator(".tool-success-mark")).toHaveCount(0);
       await expectSummaryGeometry(pending.locator(":scope > summary"));
       await expect(
-        runningSummary.locator(".tool-status > svg.spin"),
+        runningSummary.locator(".tool-state.spin"),
       ).toHaveCount(1);
       await expect(
         runningSummary.locator(".tool-status .lucide-terminal"),
-      ).toHaveCount(0);
-      await expect(
-        errorSummary.locator(".tool-status > svg.lucide-circle-alert"),
       ).toHaveCount(1);
-      await expect(
-        errorSummary.locator(
-          ".tool-status .lucide-file-text, .tool-status .spin",
-        ),
-      ).toHaveCount(0);
+      const errorIcon = errorSummary.locator(".tool-state.lucide-circle-alert");
+      const toolIcon = errorSummary.locator(".tool-status .lucide-file-text");
+      const chevron = errorSummary.locator(".tool-chevron.lucide-chevron-right");
+      await expect(errorIcon).toHaveCount(1);
+      await expect(errorIcon).toHaveCSS(
+        "color",
+        colorScheme === "light" ? "rgb(189, 45, 38)" : "rgb(255, 140, 132)",
+      );
+      await expect(toolIcon).toHaveCSS(
+        "color",
+        await errorSummary.evaluate((summary) => getComputedStyle(summary).color),
+      );
+      await expect(chevron).toHaveCSS("transform", "matrix(0, 1, -1, 0, 0, 0)");
+      await expect(errorSummary.locator(".tool-state.spin")).toHaveCount(0);
       await expectSummaryGeometry(runningSummary);
       await expectSummaryGeometry(errorSummary);
       await expect(
         error.getByText("Missing file: summary regression", { exact: false }),
       ).toBeVisible();
-      await errorSummary.locator(":scope > .tool-chevron:last-child").click();
+      await chevron.click();
       await expect(error).toHaveJSProperty("open", false);
+      await expect(chevron).toHaveCSS("transform", "none");
       await expect(
         error.getByText("Missing file: summary regression", { exact: false }),
       ).toBeHidden();
@@ -13760,7 +14234,7 @@ test.describe("tool name display preference", () => {
         );
         if (index % 2 === 0)
           await expect(
-            card.locator("summary .tool-status svg.spin"),
+            card.locator("summary .tool-state.spin"),
           ).toHaveCount(1);
         else
           await expect(card.locator("summary .tool-elapsed")).toHaveText(
@@ -15351,26 +15825,15 @@ test.describe("todo progress regression", () => {
       ]);
       await page.goto("/");
       const cards = page.locator(".transcript-row > .todo-card");
-      await expect(cards).toHaveCount(1);
-      const latest = cards.first();
-      await expect(latest).toHaveJSProperty("open", false);
-      await latest.locator(":scope > summary").click();
-      const history = latest.locator(".todo-history");
-      await expect(history).toHaveJSProperty("open", false);
-      await expect(history.locator(":scope > summary")).toHaveText(
-        language === "zh" ? "先前 2 次更新" : "2 earlier updates",
-      );
-      await expect(history.locator(".todo-card").first()).toBeHidden();
-      await history.locator(":scope > summary").click();
-      // Previous full and filtered results keep their own original cards.
-      const originals = history.locator(".todo-card");
-      await expect(originals).toHaveCount(2);
+      await expect(cards).toHaveCount(3);
+      for (const card of await cards.all())
+        await expect(card).toHaveJSProperty("open", false);
       for (let index = 0; index < 3; index++) {
-        const card = index < 2 ? originals.nth(index) : latest;
+        const card = cards.nth(index);
         const summary = card.locator(":scope > summary");
         await expect(card).toHaveClass(/tool-done/);
-        await expect(card).toHaveJSProperty("open", index === 2);
-        await expect(summary.locator(".tool-summary-meta")).toHaveText(
+        await expect(card).toHaveJSProperty("open", false);
+        await expect(summary.locator(".tool-summary-meta .sr-only")).toHaveText(
           summaryText(language, 6, 7),
         );
         await expect(summary).not.toContainText("0/1");
@@ -15383,24 +15846,24 @@ test.describe("todo progress regression", () => {
         );
         await expect(summary.locator(".tool-elapsed")).toHaveText("0.0s");
         await expect(summary.locator(".tool-elapsed")).not.toContainText("~");
-        if (index < 2) await summary.click();
+        await summary.click();
         const detail = card.locator(":scope > .todo-detail");
-        await expect(detail.locator(":scope > .todo-list li")).toHaveCount(
+        await expect(detail.locator(".todo-list li")).toHaveCount(
           index === 1 ? 1 : 7,
         );
-        await expect(detail.locator(":scope > .todo-list li.done")).toHaveCount(
+        await expect(detail.locator(".todo-list li.done")).toHaveCount(
           index === 1 ? 0 : 6,
         );
         await expect(
           detail.locator("input, button, [role=checkbox]"),
         ).toHaveCount(0);
         if (index === 1) {
-          await expect(detail.locator(":scope > .todo-scope")).toHaveText(
+          await expect(detail.locator(".todo-scope")).toHaveText(
             scopeText(language, 1, 7),
           );
-          await expect(detail.locator(":scope > .todo-scope")).toBeVisible();
+          await expect(detail.locator(".todo-scope")).toBeVisible();
         } else {
-          await expect(detail.locator(":scope > .todo-scope")).toHaveCount(0);
+          await expect(detail.locator(".todo-scope")).toHaveCount(0);
         }
       }
       expect(
@@ -15501,7 +15964,7 @@ test.describe("todo progress regression", () => {
         const card = cards.nth(index);
         if (entry.generic) {
           await expect(card).not.toHaveClass(/todo-card/);
-          await expect(card.locator("summary .tool-summary-meta")).toHaveCount(
+          await expect(card.locator("summary .tool-summary-meta .sr-only")).toHaveCount(
             0,
           );
           await expect(card.locator(".todo-list, .todo-scope")).toHaveCount(0);
@@ -15519,7 +15982,7 @@ test.describe("todo progress regression", () => {
           continue;
         }
         await expect(card).toHaveClass(/todo-card/);
-        await expect(card.locator("summary .tool-summary-meta")).toHaveText(
+        await expect(card.locator("summary .tool-summary-meta .sr-only")).toHaveText(
           summaryText(language, entry.done!, entry.total!),
         );
         await card.locator(":scope > summary").click();
@@ -15676,8 +16139,10 @@ test.describe("todo progress regression", () => {
           "title",
           language === "zh" ? "执行中" : "running",
         );
-        await expect(status.locator("svg.spin")).toHaveCount(1);
-        await expect(live.locator("summary .tool-summary-meta")).toHaveText(
+        await expect(
+          live.locator(":scope > summary .tool-state.spin"),
+        ).toHaveCount(1);
+        await expect(live.locator("summary .tool-summary-meta .sr-only")).toHaveText(
           summaryText(language, 6, 7),
         );
         await expect(live.locator("li.in-progress")).toHaveCount(1);
@@ -15686,20 +16151,24 @@ test.describe("todo progress regression", () => {
         );
         releaseDone();
         await expect(live).toHaveClass(/tool-done/);
-        await expect(live.locator("summary .tool-success-mark")).toBeVisible();
+        await expect(
+          live.locator(":scope > summary .tool-success-mark"),
+        ).toBeVisible();
         await expect(live).toHaveJSProperty("open", true);
         await expect(status).toHaveAttribute("title", operationDone(language));
         await expect(status.locator(".sr-only")).toHaveText(
           operationDone(language),
         );
-        await expect(status.locator("svg.spin")).toHaveCount(0);
+        await expect(
+          live.locator(":scope > summary .tool-state.spin"),
+        ).toHaveCount(0);
         await expect(
           live.locator("li.in-progress .todo-check svg.spin"),
         ).toHaveCount(1);
         await expect(live.locator("li.in-progress .sr-only")).toHaveText(
           language === "zh" ? "任务进行中: " : "Task in progress: ",
         );
-        await expect(live.locator("summary .tool-summary-meta")).toHaveText(
+        await expect(live.locator("summary .tool-summary-meta .sr-only")).toHaveText(
           summaryText(language, 6, 7),
         );
         await expect(live.locator(".tool-elapsed")).toHaveText("0.0s");
@@ -15713,12 +16182,12 @@ test.describe("todo progress regression", () => {
           language === "zh" ? "失败" : "failed",
         );
         await expect(
-          error.locator("summary .tool-status svg.lucide-circle-alert"),
+          error.locator("summary .tool-state.lucide-circle-alert"),
         ).toHaveCount(1);
         await expect(error.locator("summary .tool-success-mark")).toHaveCount(
           0,
         );
-        await expect(error.locator("summary")).not.toContainText(
+        await expect(error.locator(":scope > summary")).not.toContainText(
           operationDone(language),
         );
         await live.locator(":scope > summary").click();
@@ -15726,7 +16195,7 @@ test.describe("todo progress regression", () => {
         reloaded = true;
         await page.reload();
         await expect(page.locator(".todo-card")).toHaveCount(2);
-        await expect(live.locator("summary .tool-summary-meta")).toHaveText(
+        await expect(live.locator("summary .tool-summary-meta .sr-only")).toHaveText(
           summaryText(language, 6, 7),
         );
         await expect(live).toHaveJSProperty("open", false);
@@ -15948,9 +16417,7 @@ test.describe("ask tool card", () => {
         await expect(
           single.locator(".ask-options li").nth(index),
         ).not.toHaveClass(/selected/);
-      await expect(single.locator(".ask-answer .ask-values li")).toHaveText([
-        "Linux",
-      ]);
+      await expect(single.locator(".ask-answer .ask-values li")).toHaveCount(0);
       await expect(single.locator(".ask-result p")).toHaveText(
         "Selected Linux for the server build.",
       );
@@ -15960,10 +16427,7 @@ test.describe("ask tool card", () => {
       await expect(
         cards.nth(1).locator(".ask-options li").nth(1),
       ).not.toHaveClass(/selected/);
-      await expect(cards.nth(1).locator(".ask-values li")).toHaveText([
-        "Unit",
-        "Browser",
-      ]);
+      await expect(cards.nth(1).locator(".ask-values li")).toHaveCount(0);
       await expect(cards.nth(1).locator(".ask-answer-text")).toHaveText(
         "Only against staging",
       );
@@ -15986,9 +16450,7 @@ test.describe("ask tool card", () => {
         await expect(
           questions.nth(index).locator(".ask-options li.selected"),
         ).toContainText(value);
-        await expect(questions.nth(index).locator(".ask-values li")).toHaveText(
-          [value],
-        );
+        await expect(questions.nth(index).locator(".ask-values li")).toHaveCount(0);
         await expect(
           questions.nth(index).locator(".ask-answer-text"),
         ).toHaveText(comment);
@@ -16283,9 +16745,7 @@ test.describe("ask tool card", () => {
       await expect(card.locator(".ask-answer-text")).toHaveText(
         `${hostile}\n${token}`,
       );
-      await expect(card.locator(".ask-result p")).toHaveText(
-        `${hostile}\n${token}`,
-      );
+      await expect(card.locator(".ask-result")).toHaveCount(0);
       await expect(card.locator("img, script, iframe, [onerror]")).toHaveCount(
         0,
       );
@@ -16531,7 +16991,7 @@ test.describe("ask tool card", () => {
           "title",
           zh ? "执行中" : "running",
         );
-        await expect(card.locator("summary .tool-status svg.spin")).toHaveCount(
+        await expect(card.locator("summary .tool-state.spin")).toHaveCount(
           1,
         );
         await expect(card.locator(".ask-empty")).toBeVisible();
@@ -16543,7 +17003,7 @@ test.describe("ask tool card", () => {
           "title",
           zh ? "已完成" : "done",
         );
-        await expect(card.locator("summary .tool-status svg.spin")).toHaveCount(
+        await expect(card.locator("summary .tool-state.spin")).toHaveCount(
           0,
         );
         await expect(card.locator(".tool-elapsed")).toHaveText("0.0s");
@@ -16569,7 +17029,7 @@ test.describe("ask tool card", () => {
         await expect(card).toHaveJSProperty("open", false);
         await card.locator(":scope > summary").click();
         await expect(card.locator(".ask-options li.selected")).toHaveCount(1);
-        await expect(card.locator(".ask-values li")).toHaveText(["Linux"]);
+        await expect(card.locator(".ask-values li")).toHaveCount(0);
         await expect(card.locator(".ask-answer-text")).toHaveText(
           "Staging only",
         );
@@ -16586,10 +17046,8 @@ test.describe("ask tool card", () => {
   }
 });
 
-import { groupTodoUpdates } from "../src/todoGroups";
-import type { Row } from "../src/transcript";
 
-test.describe("todo update grouping", () => {
+test.describe("individual Todo calls", () => {
   const timing = { elapsedMs: 0, running: false };
   const full = `9/9 completed\n${Array.from({ length: 9 }, (_, index) => `[✓] #${index}: Completed task ${index}`).join("\n")}`;
   const partial = "9/10 completed\n[ ] #9: Verify remaining task";
@@ -16623,8 +17081,6 @@ test.describe("todo update grouping", () => {
     language === "zh"
       ? `9/${total} 项任务已完成`
       : `9/${total} tasks completed`;
-  const earlier = (language: "en" | "zh", count: number) =>
-    language === "zh" ? `先前 ${count} 次更新` : `${count} earlier updates`;
   async function snapshot(page: Page, entries: unknown[], extra = {}) {
     await page.route(snapshotRoute, (route) =>
       route.fulfill({
@@ -16669,7 +17125,7 @@ test.describe("todo update grouping", () => {
   }
 
   for (const language of ["en", "zh"] as const) {
-    test(`9/9 → 9/10 → 9/11 keeps one latest card with collapsed original history in ${language}`, async ({
+    test(`9/9 → 9/10 → 9/11 keeps three independently expandable cards in ${language}`, async ({
       page,
     }) => {
       await page.setViewportSize({
@@ -16697,79 +17153,26 @@ test.describe("todo update grouping", () => {
       });
       const reads = historyReads(page);
       await page.goto("/");
-      const latest = topCards(page);
-      await expect(latest).toHaveCount(1);
-      await expect(latest).toHaveClass(/todo-card/);
-      await expect(latest).toHaveClass(/tool-done/);
-      await expect(latest).toHaveJSProperty("open", false);
-      await expect(
-        latest.locator(":scope > summary .tool-summary-meta"),
-      ).toHaveText(progress(language, 11));
-      // Projection replaces only RowView; native call/result wrappers survive.
-      for (const id of ["first", "second", "latest"]) {
-        await expect(
-          page.locator(`[data-transcript-row="call-group-${id}"]`),
-        ).toHaveCount(1);
-        await expect(
-          page.locator(`[data-transcript-row="group-${id}-result:end"]`),
-        ).toHaveCount(1);
-      }
-      await expect(
-        page.locator('[data-transcript-row="call-group-first"] > .tool-card'),
-      ).toHaveCount(1);
-      await expect(
-        page.locator(
-          '[data-transcript-row="call-group-second"] > .tool-card, [data-transcript-row="call-group-latest"] > .tool-card',
-        ),
-      ).toHaveCount(0);
-      await latest.locator(":scope > summary").click();
-      const history = latest.locator(".todo-history");
-      await expect(history).toHaveJSProperty("open", false);
-      await expect(history.locator(":scope > summary")).toHaveText(
-        earlier(language, 2),
+      const cards = topCards(page);
+      await expect(cards).toHaveCount(3);
+      await expect(cards.locator(":scope > summary .tool-summary-meta .sr-only")).toHaveText(
+        [9, 10, 11].map((total) => progress(language, total)),
       );
-      const originals = history.locator(".todo-card");
-      await expect(originals).toHaveCount(2);
-      for (const original of await originals.all()) {
-        await expect(original).toHaveJSProperty("open", false);
-        await expect(original).toBeHidden();
+      for (const [index, id] of ["first", "second", "latest"].entries()) {
+        const row = page.locator('[data-transcript-row="call-group-' + id + '"]');
+        const card = row.locator(":scope > .todo-card");
+        await expect(card).toHaveClass(/tool-done/);
+        await expect(card).toHaveJSProperty("open", false);
+        await expect(card.locator(".tool-elapsed")).toHaveText("0.0s");
+        await expect(page.locator('[data-transcript-row="group-' + id + '-result:end"]')).toHaveCount(1);
+        await card.locator(":scope > summary").click();
+        await expect(card.locator(".todo-list li")).toHaveCount([9, 1, 2][index]);
       }
-      await expect(
-        latest.locator(":scope > .todo-detail > .todo-list li"),
-      ).toHaveCount(2);
-      await expect(
-        latest.locator(":scope > .todo-detail > .todo-scope"),
-      ).toHaveText(
-        language === "zh"
-          ? "本次结果仅列出 2/11 项任务，进度包含全部任务。"
-          : "This result lists 2 of 11 tasks. Progress includes the entire list.",
-      );
-      await latest.screenshot({
-        path: test
-          .info()
-          .outputPath(`todo-latest-history-collapsed-${language}.png`),
-      });
-      await history.locator(":scope > summary").click();
-      for (let index = 0; index < 2; index++) {
-        const original = originals.nth(index);
-        await expect(original).toBeVisible();
-        await expect(original).toHaveJSProperty("open", false);
-        await expect(
-          original.locator(":scope > summary .tool-summary-meta"),
-        ).toHaveText(progress(language, index + 9));
-        await expect(
-          original.locator(":scope > summary .tool-elapsed"),
-        ).toHaveText("0.0s");
-        await original.locator(":scope > summary").click();
-        await expect(original.locator(".todo-list li")).toHaveCount(
-          index === 0 ? 9 : 1,
-        );
-        await expect(original.locator(".todo-list li.done")).toHaveCount(
-          index === 0 ? 9 : 0,
-        );
-      }
-      await history.locator(":scope > summary").click();
-      await expect(originals.first()).toBeHidden();
+      await cards.nth(1).locator(":scope > summary").click();
+      await expect(cards.nth(1)).toHaveJSProperty("open", false);
+      await expect(cards.first()).toHaveJSProperty("open", true);
+      await expect(cards.last()).toHaveJSProperty("open", true);
+      await expect(page.locator(".todo-history")).toHaveCount(0);
       await readonly(page);
       // The existing 450ms diagnostics timer may read get_history once per load.
       // Expanding cards must not fetch message pages or submit mutations.
@@ -16785,7 +17188,7 @@ test.describe("todo update grouping", () => {
       ).toBe(true);
     });
 
-    test(`SSE pending → running → done preserves latest expansion, history toggle and zero timing in ${language}`, async ({
+    test(`SSE pending → running → done preserves independent expansion and timing in ${language}`, async ({
       page,
     }) => {
       await page.setViewportSize({
@@ -16865,63 +17268,36 @@ test.describe("todo update grouping", () => {
       );
       try {
         await page.goto("/");
-        const latest = topCards(page);
-        await expect(latest).toHaveCount(1);
-        await latest.locator(":scope > summary").click();
-        await expect(latest).toHaveJSProperty("open", true);
+        const cards = topCards(page);
+        const first = cards.first();
+        const latest = page.locator('[data-transcript-row="call-group-latest"] > .tool-card');
+        await expect(cards).toHaveCount(2);
+        await first.locator(":scope > summary").click();
+        await expect(first).toHaveJSProperty("open", true);
         releases[0]();
+        await expect(cards).toHaveCount(3);
         await expect(latest).toHaveClass(/tool-pending/);
-        await expect(latest).toHaveJSProperty("open", true);
-        const history = latest.locator(".todo-history");
-        await expect(history.locator(":scope > summary")).toHaveText(
-          earlier(language, 2),
-        );
-        await expect(history).toHaveJSProperty("open", false);
-        await history.locator(":scope > summary").click();
-        await expect(history).toHaveJSProperty("open", true);
-        await expect(history.locator(".todo-card")).toHaveCount(2);
-        await history.locator(":scope > summary").click();
+        await expect(latest).toHaveJSProperty("open", false);
+        await latest.locator(":scope > summary").click();
         releases[1]();
         await expect(latest).toHaveClass(/tool-running/);
         await expect(latest).toHaveClass(/todo-card/);
         await expect(latest).toHaveJSProperty("open", true);
-        await expect(history).toHaveJSProperty("open", false);
-        await expect(
-          latest.locator(":scope > summary .tool-summary-meta"),
-        ).toHaveText(progress(language, 11));
-        await history.locator(":scope > summary").click();
-        await expect(history.locator(".todo-card").first()).toHaveJSProperty(
-          "open",
-          false,
-        );
+        await expect(latest.locator(".tool-summary-meta .sr-only")).toHaveText(progress(language, 11));
         releases[2]();
         await expect(latest).toHaveClass(/tool-done/);
         await expect(latest).toHaveJSProperty("open", true);
-        await expect(history).toHaveJSProperty("open", true);
-        await expect(
-          latest.locator(":scope > summary .tool-elapsed"),
-        ).toHaveText("0.0s");
-        await expect(history.locator(".tool-elapsed")).toHaveText([
-          "0.0s",
-          "0.0s",
-        ]);
+        await expect(first).toHaveJSProperty("open", true);
+        await expect(cards.locator(".tool-elapsed")).toHaveText(["0.0s", "0.0s", "0.0s"]);
         await readonly(page);
         expect(snapshots).toBe(1);
         reloaded = true;
         await page.reload();
-        await expect(latest).toHaveCount(1);
+        await expect(cards).toHaveCount(3);
         await expect(latest).toHaveJSProperty("open", false);
-        await expect(
-          latest.locator(":scope > summary .tool-summary-meta"),
-        ).toHaveText(progress(language, 11));
-        await latest.locator(":scope > summary").click();
-        await expect(history).toHaveJSProperty("open", false);
-        await history.locator(":scope > summary").click();
-        await expect(history.locator(".todo-card")).toHaveCount(2);
-        await expect(history.locator(".tool-elapsed")).toHaveText([
-          "0.0s",
-          "0.0s",
-        ]);
+        await expect(cards.locator(".tool-summary-meta .sr-only")).toHaveText(
+          [9, 10, 11].map((total) => progress(language, total)),
+        );
         expect(snapshots).toBe(2);
         expect(reads.filter((body) => body.type !== "get_history")).toEqual([]);
         expect(
@@ -16999,7 +17375,7 @@ test.describe("todo update grouping", () => {
     }
   });
 
-  test("paged adjacent todo prepend merges without extra reads and preserves the reading anchor", async ({
+  test("paged adjacent Todo calls prepend individually and preserve the reading anchor", async ({
     page,
   }) => {
     await mockHost(page);
@@ -17056,21 +17432,18 @@ test.describe("todo update grouping", () => {
       await expect(
         page.locator('[data-transcript-row="call-group-latest"] > .todo-card'),
       ).toHaveCount(1);
-      await expect(topCards(page)).toHaveCount(1);
+      await expect(topCards(page)).toHaveCount(3);
       await expectPagingAnchor(page, anchor);
       await expect(
         page.getByRole("button", { name: "Load earlier messages" }),
       ).toHaveCount(0);
-      const latest = topCards(page);
+      const latest = topCards(page).last();
       await expect(
-        latest.locator(":scope > summary .tool-summary-meta"),
+        latest.locator(":scope > summary .tool-summary-meta .sr-only"),
       ).toHaveText(progress("en", 11));
-      await latest.locator(":scope > summary").click();
-      await expect(latest.locator(".todo-history > summary")).toHaveText(
-        "2 earlier updates",
+      await expect(topCards(page).locator(".tool-summary-meta .sr-only")).toHaveText(
+        [9, 10, 11].map((total) => progress("en", total)),
       );
-      await latest.locator(".todo-history > summary").click();
-      await expect(latest.locator(".todo-history .todo-card")).toHaveCount(2);
       await expect(page.locator(".message.user")).toHaveCount(20);
       expect(requests).toMatchObject([
         { type: "get_history" },
@@ -17123,7 +17496,7 @@ test.describe("todo update grouping", () => {
       await latest.locator(":scope > summary").click();
       await expect(latest).toHaveJSProperty("open", true);
       await expect(
-        latest.locator(":scope > .todo-detail > .todo-list li"),
+        latest.locator(":scope > .todo-detail .todo-list li"),
       ).toHaveCount(36);
       const originalWrapper = await wrapper.elementHandle();
       const originalCard = await latest.elementHandle();
@@ -17146,13 +17519,10 @@ test.describe("todo update grouping", () => {
         ),
       ).toBe(true);
       release();
-      await expect(latest.locator(".todo-history > summary")).toHaveText(
-        "2 earlier updates",
-      );
-      await expect(topCards(page)).toHaveCount(1);
+      await expect(topCards(page)).toHaveCount(3);
       await expect(
         page.locator('[data-transcript-row="call-group-first"] > .todo-card'),
-      ).toHaveCount(0);
+      ).toHaveCount(1);
       expect(
         await wrapper.evaluate(
           (element, original) => element === original,
@@ -17179,11 +17549,7 @@ test.describe("todo update grouping", () => {
       await expect
         .poll(async () => Math.abs((await offset()) - anchor.offset))
         .toBeLessThanOrEqual(2);
-      await latest.locator(".todo-history > summary").click();
-      await expect(latest.locator(".todo-history .todo-card")).toHaveCount(2);
-      await expect(
-        latest.locator(".todo-history .todo-card").first(),
-      ).toBeVisible();
+      await expect(topCards(page).first()).toHaveJSProperty("open", false);
       await expect(
         page.getByRole("button", { name: "Load earlier messages" }),
       ).toHaveCount(0);
@@ -17203,7 +17569,7 @@ test.describe("todo update grouping", () => {
     }
   });
 
-  test("native footer on an invisible result wrapper stays between independently grouped runs", async ({
+  test("native footer on an invisible result wrapper stays between independent tool rows", async ({
     page,
   }) => {
     await mockHost(page);
@@ -17234,13 +17600,10 @@ test.describe("todo update grouping", () => {
     await page.goto("/");
     const footer = page.locator('.run-elapsed[data-run-id="todo-footer-run"]');
     await expect(footer).toBeVisible();
-    await expect(topCards(page)).toHaveCount(2);
-    await expect(
-      topCards(page).nth(0).locator(":scope > summary .tool-summary-meta"),
-    ).toHaveText(progress("en", 10));
-    await expect(
-      topCards(page).nth(1).locator(":scope > summary .tool-summary-meta"),
-    ).toHaveText(progress("en", 11));
+    await expect(topCards(page)).toHaveCount(3);
+    await expect(topCards(page).locator(".tool-summary-meta .sr-only")).toHaveText(
+      [9, 10, 11].map((total) => progress("en", total)),
+    );
     const wrapper = page.locator(
       '[data-transcript-row="group-second-result:end"]',
     );
@@ -17254,261 +17617,8 @@ test.describe("todo update grouping", () => {
         .locator(".todo-card"),
     ).toHaveCount(1);
     await expect(page.locator(".tool-card .run-elapsed")).toHaveCount(0);
-    await topCards(page).first().locator(":scope > summary").click();
-    await expect(
-      topCards(page).first().locator(".todo-history > summary"),
-    ).toHaveText("1 earlier updates");
   });
 
-  const tool = (
-    id: string,
-    overrides: Partial<Extract<Row, { kind: "tool" }>> = {},
-  ): Extract<Row, { kind: "tool" }> => ({
-    kind: "tool",
-    id,
-    name: "todo",
-    status: "done",
-    result: full,
-    ...overrides,
-  });
-
-  test("pure projection anchors at the first row, normalizes aliases, skips invisible boundaries and never mutates input", () => {
-    const first = tool("first");
-    const second = tool("second", { name: " FUNCTIONS.TODO " });
-    const last = tool("last");
-    const rows: Row[] = [
-      first,
-      { kind: "boundary", id: "native-result" },
-      second,
-      last,
-    ];
-    const before = JSON.stringify(rows);
-    for (const row of rows) Object.freeze(row);
-    Object.freeze(rows);
-    const footers: ReadonlyMap<string, unknown> = new Map();
-    const grouped = groupTodoUpdates(rows, footers);
-    expect([...grouped.keys()]).toEqual(["first", "second", "last"]);
-    expect(grouped.get("first")?.latest).toBe(last);
-    expect(grouped.get("first")?.previous).toEqual([first, second]);
-    expect(grouped.get("first")?.previous[0]).toBe(first);
-    expect(grouped.get("second")).toBeNull();
-    expect(grouped.get("last")).toBeNull();
-    expect(grouped.has("native-result")).toBe(false);
-    expect(JSON.stringify(rows)).toBe(before);
-    expect(footers.size).toBe(0);
-    expect(groupTodoUpdates(rows, footers)).toEqual(grouped);
-    expect(grouped.get("first")?.previous).toHaveLength(2);
-    expect(groupTodoUpdates([], footers).size).toBe(0);
-  });
-
-  test("pure projection preserves an existing owner across prepends without mutating rows or owners", () => {
-    const first = tool("first");
-    const second = tool("second");
-    const current = tool("current");
-    const owners: ReadonlySet<string> = Object.freeze(new Set(["current"]));
-    const rows: Row[] = [
-      first,
-      { kind: "boundary", id: "native-result" },
-      second,
-      current,
-    ];
-    const before = JSON.stringify(rows);
-    for (const row of rows) Object.freeze(row);
-    Object.freeze(rows);
-    const footers: ReadonlyMap<string, unknown> = new Map();
-    expect(groupTodoUpdates([current], footers, owners).get("current")).toEqual(
-      { latest: current, previous: [] },
-    );
-    const grouped = groupTodoUpdates(rows, footers, owners);
-    expect(grouped.get("current")).toEqual({
-      latest: current,
-      previous: [first, second],
-    });
-    expect(grouped.get("current")?.latest).toBe(current);
-    expect(grouped.get("first")).toBeNull();
-    expect(grouped.get("second")).toBeNull();
-    expect(grouped.has("native-result")).toBe(false);
-    expect(groupTodoUpdates(rows, footers, owners)).toEqual(grouped);
-    // A stale preserved ID cannot own a group after its native row disappears.
-    const removed = groupTodoUpdates(rows.slice(0, -1), footers, owners);
-    expect(removed.get("first")).toEqual({ latest: second, previous: [first] });
-    expect(removed.get("second")).toBeNull();
-    expect(removed.has("current")).toBe(false);
-    expect(JSON.stringify(rows)).toBe(before);
-    expect([...owners]).toEqual(["current"]);
-    expect(footers.size).toBe(0);
-  });
-
-  const barriers: Array<{ label: string; row: Row }> = [
-    {
-      label: "error even with parsed todo output",
-      row: tool("barrier", { status: "error" }),
-    },
-    {
-      label: "unparsed finished result",
-      row: tool("barrier", { result: "Unknown todo output" }),
-    },
-    {
-      label: "missing finished result",
-      row: tool("barrier", { result: undefined }),
-    },
-    {
-      label: "todo carrying an image",
-      row: tool("barrier", { images: [{ url: "data:image/png;base64,AA==" }] }),
-    },
-    {
-      label: "pending todo carrying an image",
-      row: tool("barrier", {
-        status: "pending",
-        images: [{ url: "image.png" }],
-      }),
-    },
-    {
-      label: "user prose",
-      row: { kind: "text", id: "barrier", role: "user", text: "Continue" },
-    },
-    {
-      label: "assistant prose",
-      row: {
-        kind: "text",
-        id: "barrier",
-        role: "assistant",
-        text: "Next step",
-      },
-    },
-    {
-      label: "thinking",
-      row: { kind: "thinking", id: "barrier", text: "Consider next step" },
-    },
-    {
-      label: "note",
-      row: { kind: "note", id: "barrier", text: "Run stopped" },
-    },
-    {
-      label: "standalone image",
-      row: {
-        kind: "image",
-        id: "barrier",
-        role: "assistant",
-        image: { url: "image.png" },
-      },
-    },
-    { label: "other tool", row: tool("barrier", { name: "read" }) },
-    {
-      label: "noncanonical suffix",
-      row: tool("barrier", { name: "other.todo" }),
-    },
-  ];
-  for (const { label, row } of barriers) {
-    test(`pure projection breaks at ${label}`, () => {
-      const first = tool("first");
-      const last = tool("last");
-      const grouped = groupTodoUpdates([first, row, last], new Map());
-      expect([...grouped.keys()]).toEqual(["first", "last"]);
-      expect(grouped.get("first")).toEqual({ latest: first, previous: [] });
-      expect(grouped.get("last")).toEqual({ latest: last, previous: [] });
-      const second = tool("second");
-      const later = tool("later");
-      const owners: ReadonlySet<string> = new Set(["later"]);
-      const preserved = groupTodoUpdates(
-        [first, second, row, last, later],
-        new Map(),
-        owners,
-      );
-      // An existing owner in the later group must not absorb earlier calls
-      // across this visible/semantic barrier.
-      expect(preserved.get("first")).toEqual({
-        latest: second,
-        previous: [first],
-      });
-      expect(preserved.get("second")).toBeNull();
-      expect(preserved.get("last")).toBeNull();
-      expect(preserved.get("later")).toEqual({
-        latest: later,
-        previous: [last],
-      });
-      expect([...owners]).toEqual(["later"]);
-    });
-  }
-
-  for (const footerAt of ["first", "native-result", "second"]) {
-    test(`pure projection breaks after native footer at ${footerAt}`, () => {
-      const first = tool("first");
-      const second = tool("second");
-      const third = tool("third");
-      const rows: Row[] = [
-        first,
-        { kind: "boundary", id: "native-result" },
-        second,
-        third,
-      ];
-      const footers: ReadonlyMap<string, unknown> = new Map([
-        [footerAt, Object.freeze({ runId: "native-run" })],
-      ]);
-      const grouped = groupTodoUpdates(rows, footers);
-      if (footerAt === "second") {
-        expect(grouped.get("first")).toEqual({
-          latest: second,
-          previous: [first],
-        });
-        expect(grouped.get("second")).toBeNull();
-        expect(grouped.get("third")).toEqual({ latest: third, previous: [] });
-      } else {
-        expect(grouped.get("first")).toEqual({ latest: first, previous: [] });
-        expect(grouped.get("second")).toEqual({
-          latest: third,
-          previous: [second],
-        });
-        expect(grouped.get("third")).toBeNull();
-      }
-      const owners: ReadonlySet<string> = new Set(["third"]);
-      const preserved = groupTodoUpdates(rows, footers, owners);
-      if (footerAt === "second") {
-        expect(preserved.get("first")).toEqual({
-          latest: second,
-          previous: [first],
-        });
-        expect(preserved.get("second")).toBeNull();
-        expect(preserved.get("third")).toEqual({ latest: third, previous: [] });
-      } else {
-        expect(preserved.get("first")).toEqual({ latest: first, previous: [] });
-        expect(preserved.get("second")).toBeNull();
-        expect(preserved.get("third")).toEqual({
-          latest: third,
-          previous: [second],
-        });
-      }
-      expect([...owners]).toEqual(["third"]);
-      expect([...footers.keys()]).toEqual([footerAt]);
-    });
-  }
-
-  for (const status of ["pending", "running"] as const) {
-    test(`pure projection includes ${status} unparsed todo but never hides an earlier active call`, () => {
-      const first = tool("first");
-      const active = tool("active", { status, result: undefined });
-      const later = tool("later", {
-        status,
-        result: undefined,
-        name: "functions.todo",
-      });
-      const finished = tool("finished");
-      const grouped = groupTodoUpdates(
-        [first, active, later, finished],
-        new Map(),
-      );
-      expect(grouped.get("first")).toEqual({
-        latest: active,
-        previous: [first],
-      });
-      expect(grouped.get("active")).toBeNull();
-      expect(grouped.get("later")).toEqual({ latest: later, previous: [] });
-      expect(grouped.get("finished")).toEqual({
-        latest: finished,
-        previous: [],
-      });
-    });
-  }
 });
 
 test.describe("delegation tool card", () => {
@@ -17603,6 +17713,136 @@ test.describe("delegation tool card", () => {
       }),
     ).toHaveCount(0);
   }
+  test("shows collapsed delegate progress and retains it during transcript refresh", async ({
+    page,
+  }) => {
+    await setup(page, "en");
+    const progress = "Checking the resource directory";
+    const id = "live-delegate|native-call";
+    const tool = { toolCallId: id, toolName: "delegate_task", args };
+    const assistant = {
+      role: "assistant",
+      content: [{ ...call(id), webTiming: { elapsedMs: 200, running: true } }],
+    };
+    let releaseSnapshot!: () => void;
+    let sendText!: () => void;
+    let finishDelegation!: () => void;
+    const held = new Promise<void>((resolve) => (releaseSnapshot = resolve));
+    const textReady = new Promise<void>((resolve) => (sendText = resolve));
+    const terminal = new Promise<void>((resolve) => (finishDelegation = resolve));
+    let snapshots = 0;
+    await page.route(snapshotRoute, async (route) => {
+      if (++snapshots === 1) {
+        return route.fulfill({
+          json: {
+            sessionId,
+            status: "ready",
+            messages: [],
+            events: [],
+            lastSeq: 4,
+          },
+        });
+      }
+      await held;
+      return route.fulfill({
+        json: {
+          sessionId,
+          status: "running",
+          messages: [
+            { role: "user", content: "Prompt restored from snapshot" },
+            assistant,
+          ],
+          events: [],
+          lastSeq: 8,
+        },
+      });
+    });
+    let streams = 0;
+    const partial = (body: string, percent: number) => ({
+      content: text(body),
+      details: { kind: "rpi-delegation-progress", progressPercent: percent },
+    });
+    const frame = (seq: number, type: string, data: Record<string, unknown>) =>
+      `id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    await page.route(
+      `**/api/v1/sessions/${sessionId}/events?*`,
+      async (route) => {
+        if (++streams === 1) {
+          return route.fulfill({
+            contentType: "text/event-stream",
+            body:
+              "retry: 10\n\n" +
+              frame(5, "agent_start", {}) +
+              frame(6, "tool_execution_start", tool) +
+              frame(7, "tool_execution_update", {
+                ...tool,
+                partialResult: partial("", 20),
+              }),
+          });
+        }
+        if (streams === 2) {
+          await textReady;
+          return route.fulfill({
+            contentType: "text/event-stream",
+            body:
+              "retry: 10\n\n" +
+              frame(8, "tool_execution_update", {
+                ...tool,
+                partialResult: partial(progress, 45),
+              }),
+          });
+        }
+        await terminal;
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body:
+            "retry: 60000\n\n" +
+            frame(9, "tool_execution_end", {
+              ...tool,
+              result: {
+                content: text(JSON.stringify(native({ progressPercent: 100 }))),
+              },
+            }),
+        });
+      },
+    );
+    const card = page.locator(".delegation-card");
+    try {
+      await page.goto("/");
+      await expect.poll(() => snapshots).toBe(2);
+      await expect(card).toHaveClass(/tool-running/);
+      const summary = card.locator(":scope > summary");
+      const estimate = summary.getByRole("progressbar", {
+        name: "Estimated progress",
+      });
+      await expect(card).toHaveJSProperty("open", false);
+      await expect(estimate).toBeVisible();
+      await expect(estimate).toHaveAttribute("value", "20");
+      await expect(summary.getByText("20%", { exact: true })).toBeVisible();
+      await expect(card.locator(".delegation-report")).toHaveCount(0);
+      sendText();
+      await expect(estimate).toHaveAttribute("value", "45");
+      await expect(card).toHaveJSProperty("open", false);
+      await summary.click();
+      await expect(card.locator(".delegation-report")).toContainText(progress);
+
+      releaseSnapshot();
+      await expect(page.getByText("Prompt restored from snapshot")).toBeVisible();
+      await expect(estimate).toHaveAttribute("value", "45");
+      await expect(card.locator(".delegation-report")).toContainText(progress);
+
+      finishDelegation();
+      await expect(card).toHaveClass(/tool-done/);
+      await expect(estimate).toHaveAttribute("value", "100");
+      await expect(summary.getByText("100%", { exact: true })).toBeVisible();
+      await expect(card.locator(".delegation-report h1")).toHaveText("Report");
+    } finally {
+      releaseSnapshot();
+      sendText();
+      finishDelegation();
+    }
+  });
+
   for (const language of ["en", "zh"] as const) {
     const done =
       language === "zh" ? "委派调用已完成" : "Delegation call completed";
@@ -17613,7 +17853,7 @@ test.describe("delegation tool card", () => {
       page,
     }) => {
       const mutations = await setup(page, language);
-      const output = JSON.stringify(native());
+      const output = JSON.stringify(native({ progressPercent: 100 }));
       await snapshot(page, [
         { role: "assistant", content: [call("report")] },
         result("report", text(output)),
@@ -17629,6 +17869,12 @@ test.describe("delegation tool card", () => {
         done,
       );
       await expect(summary.locator(".tool-elapsed")).toHaveText("0.0s");
+      await expect(
+        summary.getByRole("progressbar", {
+          name: language === "zh" ? "估算进度" : "Estimated progress",
+        }),
+      ).toBeVisible();
+      await expect(summary.getByText("100%", { exact: true })).toBeVisible();
       await summary.click();
       await expect(card.locator(".delegation-task")).toHaveText(args.task);
       await expect(card.locator(".delegation-role")).toHaveText(args.role);
@@ -17653,7 +17899,9 @@ test.describe("delegation tool card", () => {
       await expect(raw).toHaveJSProperty("open", false);
       await expect(raw.locator("pre")).toBeHidden();
       await execution.locator("summary").click();
+      await expect(execution.locator(".delegation-task")).toBeVisible();
       await expect(execution.locator("dd")).toHaveText([
+        args.task,
         "8",
         "300s",
         "child-1",
@@ -17808,7 +18056,7 @@ test.describe("delegation tool card", () => {
       await setup(page, language);
       const input = JSON.stringify({
         task: "Inspect unknown result",
-        maxTurns: 0,
+        maxTurns: -1,
         timeoutSeconds: 1,
       });
       const outputs: unknown[] = [
@@ -17867,6 +18115,30 @@ test.describe("delegation tool card", () => {
       }
     });
 
+    test(`displays the effective unlimited turn budget in ${language}`, async ({
+      page,
+    }) => {
+      await setup(page, language);
+      await snapshot(page, [
+        { role: "assistant", content: [call("unlimited")] },
+        result("unlimited", text(JSON.stringify(native({ maxTurns: 0 })))),
+      ]);
+      await page.goto("/");
+      const card = page.locator(".delegation-card");
+      await card.locator(":scope > summary").click();
+      const execution = card.locator(".delegation-execution");
+      await execution.locator(":scope > summary").click();
+      const turnBudget = execution.locator("dl > div").filter({
+        has: page.getByText(language === "zh" ? "最大轮数" : "Maximum turns", {
+          exact: true,
+        }),
+      });
+      await expect(turnBudget.locator("dd")).toHaveText(
+        language === "zh" ? "无限制" : "Unlimited",
+      );
+      await expect(card.locator(".delegation-limit")).toHaveCount(0);
+    });
+
     test(`stdout errors, cancellation and timeout are not success; turnLimited is only a warning in ${language}`, async ({
       page,
     }) => {
@@ -17894,6 +18166,7 @@ test.describe("delegation tool card", () => {
         const card = cards.nth(index);
         await expect(card).toHaveClass(/tool-error/);
         await expect(card).not.toHaveClass(/tool-done/);
+        await expect(card.getByRole("progressbar")).toHaveCount(0);
         await expect(card).toHaveJSProperty("open", true);
         await expect(
           card.locator(":scope > summary .tool-status"),
@@ -18354,11 +18627,11 @@ test.describe("todo summary-only results", () => {
       );
       await page.goto("/");
       const cards = page.locator(".transcript-row > .todo-card");
-      await expect(cards).toHaveCount(cases.length);
+      await expect(cards).toHaveCount(cases.length + 1);
       for (const [i, entry] of cases.entries()) {
-        const card = cards.nth(i);
+        const card = cards.nth(i + 1);
         await expect(
-          card.locator(":scope > summary .tool-summary-meta"),
+          card.locator(":scope > summary .tool-summary-meta .sr-only"),
         ).toHaveText(progress(language, entry.done, entry.total));
         await expect(card.locator(":scope > summary .tool-elapsed")).toHaveText(
           "0.0s",
@@ -18366,40 +18639,30 @@ test.describe("todo summary-only results", () => {
         await card.locator(":scope > summary").click();
         const current = card.locator(":scope > .todo-detail");
         await expect(
-          current.locator(":scope > .todo-list, :scope > .todo-scope"),
+          current.locator(".todo-list, .todo-scope"),
         ).toHaveCount(0);
         if (entry.total) {
           await expect(
-            current.locator(":scope > .todo-summary-only"),
+            current.locator(".todo-summary-only"),
           ).toHaveText(noDetails(language));
-          await expect(current.locator(":scope > .todo-empty")).toHaveCount(0);
+          await expect(current.locator(".todo-empty")).toHaveCount(0);
         } else {
-          await expect(current.locator(":scope > .todo-empty")).toHaveText(
+          await expect(current.locator(".todo-empty")).toHaveText(
             language === "zh" ? "暂无待办任务。" : "No tasks.",
           );
           await expect(
-            current.locator(":scope > .todo-summary-only"),
+            current.locator(".todo-summary-only"),
           ).toHaveCount(0);
         }
       }
-      const latest = cards.first(),
-        history = latest.locator(".todo-history");
-      await expect(history).toHaveJSProperty("open", false);
-      await expect(history.locator(".todo-list")).toBeHidden();
-      await latest.screenshot({
-        path: test.info().outputPath(`todo-summary-${language}.png`),
-      });
-      await history.locator(":scope > summary").click();
-      const previous = history.locator(".todo-card");
-      await expect(
-        previous.locator(":scope > summary .tool-summary-meta"),
-      ).toHaveText(progress(language, 0, 4));
+      const previous = cards.first();
+      await expect(previous.locator(":scope > summary .tool-summary-meta .sr-only")).toHaveText(
+        progress(language, 0, 4),
+      );
       await previous.locator(":scope > summary").click();
       await expect(previous.locator(".todo-list li")).toHaveCount(4);
       await expect(previous.locator(".todo-list li.done")).toHaveCount(0);
-      await expect(
-        latest.locator(":scope > .todo-detail > .todo-list"),
-      ).toHaveCount(0);
+      await expect(cards.nth(1).locator(".todo-list")).toHaveCount(0);
       expect(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth,
@@ -18491,7 +18754,7 @@ test.describe("todo summary-only results", () => {
         await page.reload();
         await card.locator(":scope > summary").click();
         await expect(
-          card.locator(":scope > summary .tool-summary-meta"),
+          card.locator(":scope > summary .tool-summary-meta .sr-only"),
         ).toHaveText(progress(language, 4, 4));
         await expect(card.locator(".todo-summary-only")).toHaveText(
           noDetails(language),
@@ -19210,3 +19473,403 @@ test("changing auto-archive settings never re-runs startup or moves the chat", a
   await expect(heading).toHaveText("Mock session");
   expect(sessionMutations).toEqual(afterStartup);
 });
+
+test("Goal wait notices appear individually on restore and settlement", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() =>
+    localStorage.setItem("rpi-web-language", "zh"),
+  );
+  const title = "验收桌面端 Token 用量仪表盘和插件能力";
+  function wait(entryId: string, goalId: string, reason: string, flat = false) {
+    const data = {
+      customType: "goal",
+      details: { goalId, title, status: "active" },
+    };
+    return {
+      entryId,
+      role: "custom",
+      content: [
+        {
+          type: "text",
+          text: `⏳ Goal waiting: ${title}. ${reason} Wakes on external input.`,
+        },
+      ],
+      ...(flat ? data : { data }),
+    };
+  }
+  const initial = [
+    wait("wait-1", "goal-a", "502: Access token expired."),
+    wait("wait-2", "goal-a", "502: Access token expired."),
+    wait("wait-3", "goal-a", "502: Saved account missing."),
+  ];
+  const settled = [
+    ...initial,
+    wait(
+      "wait-4",
+      "goal-a",
+      `http error 403: ${"routing permission ".repeat(16)}`,
+      true,
+    ),
+    wait("wait-5", "goal-b", "A different goal is waiting."),
+    { entryId: "user", role: "user", content: "继续验证" },
+    wait("wait-6", "goal-b", "A later update after user input."),
+    {
+      entryId: "custom",
+      role: "custom",
+      content: "⏳ Goal waiting: ordinary custom notice",
+    },
+  ];
+  await mockHost(page, { snapshotMessages: initial });
+  let sent = false;
+  let settle!: () => void;
+  const settlement = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  await page.route(
+    `**/api/v1/sessions/${sessionId}/events**`,
+    async (route) => {
+      if (sent) return route.fallback();
+      await settlement;
+      sent = true;
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 60000\nid: 5\nevent: agent_settled\ndata: {"type":"agent_settled","outcome":"completed"}\n\n',
+      });
+    },
+  );
+  await page.route(snapshotRoute, (route) =>
+    sent
+      ? route.fulfill({
+          json: { sessionId, messages: settled, events: [], lastSeq: 5 },
+        })
+      : route.fallback(),
+  );
+  await page.goto("/");
+  const notices = page.locator(".goal-wait-notice");
+  const first = page.locator('[data-transcript-row="wait-1"] .goal-wait-notice');
+  const second = page.locator('[data-transcript-row="wait-2"] .goal-wait-notice');
+  await expect(notices).toHaveCount(3);
+  await first.locator("summary").click();
+  await expect(first.locator(".goal-wait-details")).toContainText("Access token expired.");
+  await expect(first.locator(".goal-wait-details")).toBeVisible();
+  await expect(second.locator(".goal-wait-details")).toBeHidden();
+  settle();
+  await expect(notices).toHaveCount(6);
+  await expect(first.locator(".goal-wait-details")).toBeVisible();
+  await expect(second.locator(".goal-wait-details")).toBeHidden();
+  const fourth = page.locator('[data-transcript-row="wait-4"] .goal-wait-notice');
+  await fourth.locator("summary").click();
+  await expect(fourth.locator(".goal-wait-details")).toContainText("http error 403");
+  await expect(fourth.locator(".goal-wait-details")).toBeVisible();
+  expect(await fourth.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(page.getByText("继续验证", { exact: true })).toBeVisible();
+  await expect(page.getByText("⏳ Goal waiting: ordinary custom notice")).toBeVisible();
+  await page.reload();
+  await expect(notices).toHaveCount(6);
+  await expect(first).toHaveJSProperty("open", false);
+  await expect(fourth).toHaveJSProperty("open", false);
+});
+
+test("tool messages render individually in order with Goal states and reduced motion", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const goalTitle = "Wait for device validation";
+  const waiting = {
+    kind: "goal",
+    action: "goal_wait",
+    goal: {
+      title: goalTitle,
+      status: "active",
+      waiting: { reason: "Device not ready" },
+    },
+  };
+  const done = {
+    kind: "goal",
+    action: "goal_complete",
+    goal: { title: goalTitle, status: "complete" },
+  };
+  const markdown = (text: string) => [{ type: "text", text }];
+  const call = (name: string, id: string, args: unknown = {}) => ({
+    type: "toolCall", name, id, arguments: args,
+  });
+  await mockHost(page, {
+    snapshotMessages: [
+      { role: "assistant", content: [call("read", "activity-read", { path: "src/settings.ts" })] },
+      { role: "toolResult", toolCallId: "activity-read", toolName: "read", content: markdown("const settings = {};") },
+      { role: "assistant", content: [call("goal_wait", "activity-wait")] },
+      { role: "toolResult", toolCallId: "activity-wait", toolName: "goal_wait", details: waiting, content: markdown("## Device not ready") },
+      { role: "custom", customType: "goal", details: { goalId: "test", title: goalTitle },
+        content: "⏳ Goal waiting: " + goalTitle + ". Device not ready." },
+      { role: "assistant", content: [call("goal_complete", "activity-done"), call("custom_plugin", "activity-custom"), call("goal", "activity-goal")] },
+      { role: "toolResult", toolCallId: "activity-done", toolName: "goal_complete",
+        content: markdown(JSON.stringify({ details: done, content: markdown("## Validated on device") })) },
+      { role: "toolResult", toolCallId: "activity-custom", toolName: "custom_plugin", content: markdown("Unrecognized tool output") },
+      { role: "toolResult", toolCallId: "activity-goal", toolName: "goal",
+        details: { kind: "goal", action: "show", goal: { title: goalTitle, status: "paused" } },
+        content: markdown("## Paused goal") },
+      { role: "assistant", content: [call("goal", "activity-update", { action: "update", notes: "Verify landscape and portrait" })] },
+      { role: "toolResult", toolCallId: "activity-update", toolName: "goal",
+        details: { kind: "goal", action: "update", goal: { title: goalTitle, status: "active" } },
+        content: markdown("## 🎯 Goal updated\n\n**" + goalTitle + "**\n\nVerify landscape and portrait") },
+    ],
+  });
+  await page.goto("/");
+  const toolNames = page.locator(".transcript-row > .tool-card > summary .tool-action");
+  await expect(toolNames).toHaveText(["read", "goal_wait", "goal_complete", "custom_plugin", "goal", "goal"]);
+  await expect(page.locator("[data-tool-activity], .transcript-tool-heading")).toHaveCount(0);
+  const status = page.locator("[data-transcript-row='call-activity-goal']");
+  await expect(status.locator(".tool-target")).toHaveText("show · " + goalTitle);
+  await expect(status.locator(".tool-goal-state")).toHaveText("Paused");
+  const wait = page.locator("[data-transcript-row='call-activity-wait']");
+  const complete = page.locator("[data-transcript-row='call-activity-done']");
+  await expect(wait.locator(".tool-goal-state")).toHaveText("Goal waiting");
+  await expect(complete.locator(".tool-goal-state")).toHaveText("Goal complete");
+  await expect(page.locator(".goal-wait-notice")).toBeVisible();
+  await expect(wait.locator(".tool-card")).toHaveJSProperty("open", false);
+  await wait.locator(".tool-card > summary").press("Enter");
+  await expect(wait.getByRole("heading", { name: "Device not ready" })).toBeVisible();
+  await expect(wait.locator(".tool-detail")).toHaveCSS("animation-name", "none");
+  await expect(wait.locator(".tool-chevron")).toHaveCSS("transition-property", "none");
+  await expect(complete.locator(".tool-card")).toHaveJSProperty("open", false);
+  await complete.locator(".tool-card > summary").click();
+  await expect(complete.getByRole("heading", { name: "Validated on device" })).toBeVisible();
+  const update = page.locator("[data-transcript-row='call-activity-update']");
+  await update.locator(".tool-card > summary").press("Enter");
+  await expect(update.getByRole("heading", { name: "Goal updated" })).toHaveCount(1);
+  await expect(update.locator(".tool-output-body strong")).toHaveText(goalTitle);
+  await expect(update.locator(".tool-output-body")).toContainText("Verify landscape and portrait");
+  const callArguments = update.locator(".goal-tool-arguments");
+  await expect(callArguments).toHaveJSProperty("open", false);
+  await expect(callArguments.locator("pre")).toBeHidden();
+  await callArguments.locator("summary").press("Enter");
+  await expect(callArguments.locator("pre")).toBeVisible();
+  await expect(callArguments.locator("pre")).toContainText('"notes": "Verify landscape and portrait"');
+
+  const custom = page.locator("[data-transcript-row='call-activity-custom']");
+  await custom.locator(".tool-card > summary").click();
+  await expect(custom.getByText("Unrecognized tool output")).toBeVisible();
+});
+
+test("native Goal status notes and continuation stay compact and preserve their details", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 804 });
+  const title = "Validate device layout";
+  const note = (status: string, text: string) => ({
+    role: "custom",
+    data: { customType: "goal", details: { goalId: "goal-a", title, status } },
+    content: text,
+  });
+  const continuation = [
+    "Continue the active goal until it is complete. This is automatic continuation #3; the full objective persists across turns.",
+    "",
+    "<goal_objective>",
+    "Confirm width &lt; 390px &amp; full tool output",
+    "</goal_objective>",
+    "",
+    "<goal_id>",
+    "goal-a",
+    "</goal_id>",
+    "This goal_id is only the stale-turn guard for Goal tools.",
+    "",
+    "Goal-mode rules:",
+    "- Original native prompt.",
+  ].join("\n");
+  await mockHost(page, {
+    snapshotMessages: [
+      note("active", "🎯 Active goal: " + title + "."),
+      note("paused", "⏸️ Paused goal: " + title + " — Waiting for review."),
+      note("budget_limited", "⛔ goal — Turn budget reached: " + title + ". Raise the budget and resume with /goal resume."),
+      note("complete", "✅ Goal completed: " + title + "."),
+      note("complete", '✅ Verifier passed the goal "' + title + '" (1 verdict recorded).'),
+      note("active", '🔁 Verifier rejected the goal "' + title + '" — Device missing; the queued next action will run next.'),
+      { role:"custom", content:"🎯 Active goal: ordinary unmatched notice." },
+      { role:"user", content:continuation.replace(/^[^\n]+/, "The user explicitly resumed the paused goal. Continue working toward it.") },
+      { role:"user", content:continuation },
+      { role:"user", content:"Check the screenshots for Goal." },
+    ],
+  });
+  await page.goto("/");
+  const notices = page.locator(".goal-state-notice");
+  await expect(notices).toHaveCount(8);
+  await expect(notices.locator(".goal-state-label")).toHaveText([
+    "Active", "Paused", "Budget limit", "Goal complete",
+    "Verification passed", "Verification rejected", "Goal resumed", "Goal continuing",
+  ]);
+  await expect(page.locator(".message.user")).toHaveCount(1);
+  await expect(page.getByText("🎯 Active goal: ordinary unmatched notice.")).toBeVisible();
+  const dispatch = notices.last();
+  await expect(dispatch.locator(".goal-state-title")).toHaveText("Confirm width < 390px & full tool output");
+  await expect(dispatch.locator(".goal-state-detail")).toBeHidden();
+  await dispatch.locator(":scope > summary").press("Enter");
+  await expect(dispatch.locator(".goal-state-detail")).toContainText("Original native prompt.");
+  await expect(dispatch.locator(".goal-state-detail")).toBeVisible();
+  await notices.filter({ hasText: "Verification rejected" }).locator("summary").click();
+  await expect(page.getByText(/Device missing/)).toBeVisible();
+  expect(await notices.last().evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+});
+
+test("failed and stopped assistant outcomes survive native history with or without partial text", async ({ page }) => {
+  const failed = {
+    entryId: "empty-assistant-error",
+    role: "assistant",
+    content: [],
+    stopReason: "error",
+    errorMessage: "Provider could not find the selected model.\nAdditional native detail.",
+  };
+  const stopped = {
+    entryId: "empty-assistant-abort",
+    role: "assistant",
+    content: [],
+    stopReason: "aborted",
+    errorMessage: "Operation aborted",
+  };
+  await mockHost(page, {
+    snapshotMessages: [
+      { role: "user", content: "Check the tools" },
+      failed,
+      { role: "assistant", content: [{ type: "text", text: "Tested a tool." }] },
+      stopped,
+      {
+        ...stopped,
+        entryId: "partial-assistant-abort",
+        content: [{ type: "text", text: "Printed part of an answer." }],
+        errorMessage: "Stopped before the remaining answer.",
+      },
+      { role: "assistant", content: [], stopReason: "stop" },
+    ],
+  });
+  await page.goto("/");
+  const outcomes = page.locator(".transcript-note[data-notice^='assistant-']");
+  await expect(outcomes).toHaveText([
+    "Assistant response failed · Provider could not find the selected model.",
+    "Assistant response was stopped · Operation aborted",
+    "Assistant response was stopped · Stopped before the remaining answer.",
+  ]);
+  await expect(outcomes.first()).toHaveAttribute("title", failed.errorMessage);
+  await expect(page.getByText("Tested a tool.")).toBeVisible();
+  await expect(page.getByText("Printed part of an answer.")).toBeVisible();
+  await page.reload();
+  await expect(outcomes).toHaveCount(3);
+});
+
+test("a live empty assistant failure is replaced by its native entry on refresh", async ({ page }) => {
+  const message = {
+    role: "assistant",
+    timestamp: 1_700_000_000_200,
+    content: [],
+    stopReason: "error",
+    errorMessage: "Model unavailable.",
+  };
+  await mockHost(page);
+  let settled = false;
+  let settle!: () => void;
+  const settlement = new Promise<void>((resolve) => { settle = resolve; });
+  await page.route(`**/api/v1/sessions/${sessionId}/events**`, async (route) => {
+    if (settled) return route.fallback();
+    await settlement;
+    settled = true;
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: 'retry: 60000\nid: 6\nevent: agent_settled\ndata: {"type":"agent_settled","outcome":"error"}\n\n',
+    });
+  });
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        messages: settled ? [{ ...message, entryId: "native-failure" }] : [],
+        events: settled ? [] : [{ seq: 5, event: { type: "message_end", message } }],
+        lastSeq: settled ? 6 : 5,
+        status: "ready",
+      },
+    }),
+  );
+  try {
+    await page.goto("/");
+    const outcome = page.locator(".transcript-note[data-notice='assistant-error']");
+    await expect(outcome).toHaveText("Assistant response failed · Model unavailable.");
+    settle();
+    await expect(page.locator('[data-transcript-row="native-failure:outcome"]')).toBeVisible();
+    await expect(outcome).toHaveCount(1);
+  } finally {
+    settle();
+  }
+});
+
+for (const overlapping of [true, false]) {
+  test(`earlier history stays reachable after a ${overlapping ? "shifted" : "disjoint"} snapshot`, async ({ page }) => {
+    const messages = Array.from({ length: 8 }, (_, index) => ({
+      entryId: `entry-${index}`,
+      role: "user",
+      content: `Native message ${index}`,
+    }));
+    const latest = overlapping ? messages.slice(4, 7) : messages.slice(6);
+    await mockHost(page);
+    let settled = false;
+    let settle!: () => void;
+    const settlement = new Promise<void>((resolve) => { settle = resolve; });
+    await page.route(`**/api/v1/sessions/${sessionId}/events**`, async (route) => {
+      if (settled) return route.fallback();
+      await settlement;
+      settled = true;
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 60000\nid: 5\nevent: agent_settled\ndata: {"type":"agent_settled","outcome":"completed"}\n\n',
+      });
+    });
+    await page.route(snapshotRoute, (route) =>
+      route.fulfill({
+        json: {
+          sessionId,
+          status: "ready",
+          messages: settled ? latest : messages.slice(2, 6),
+          firstId: settled ? latest[0].entryId : messages[2].entryId,
+          hasMore: true,
+          events: [],
+          lastSeq: settled ? 5 : 4,
+        },
+      }),
+    );
+    const cursors: string[] = [];
+    await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
+      const body = route.request().postDataJSON();
+      if (body.type !== "get_messages") return route.fallback();
+      cursors.push(body.beforeId);
+      const before = messages.findIndex((message) => message.entryId === body.beforeId);
+      return route.fulfill({
+        json: response({
+          messages: messages.slice(0, before),
+          firstId: messages[0].entryId,
+          hasMore: false,
+        }, "get_messages"),
+      });
+    });
+    try {
+      await page.goto("/");
+      const load = page.getByRole("button", { name: "Load earlier messages" });
+      const loaded = page.locator('[data-transcript-row^="entry-"]');
+      await load.evaluate((button: HTMLButtonElement) => button.click());
+      await expect(loaded).toHaveCount(6);
+      await expect(load).toHaveCount(0);
+
+      settle();
+      await expect(page.getByText("Native message 6", { exact: true })).toBeVisible();
+      if (!overlapping) {
+        await expect(load).toBeAttached();
+        await load.evaluate((button: HTMLButtonElement) => button.click());
+      }
+      const expected = overlapping ? messages.slice(0, 7) : messages;
+      await expect.poll(
+        () => loaded.evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-transcript-row"))),
+      ).toEqual(expected.map((message) => message.entryId));
+      expect(cursors).toEqual(overlapping ? ["entry-2"] : ["entry-2", "entry-6"]);
+    } finally {
+      settle();
+    }
+  });
+}

@@ -3,7 +3,7 @@
 }
 .delegation-detail {
   display: grid;
-  gap: 12px;
+  gap: 5px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -18,6 +18,7 @@
 }
 .delegation-task {
   margin: 0;
+  color: var(--muted);
   white-space: pre-wrap;
   font-size: 12px;
   line-height: 1.6;
@@ -51,6 +52,27 @@
 .delegation-error {
   color: var(--danger);
 }
+.delegation-summary-meta,
+.delegation-progress {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.delegation-summary-role {
+  min-inline-size: 0;
+  max-inline-size: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.delegation-progress {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.delegation-progress progress {
+  inline-size: clamp(24px, 8vw, 72px);
+  block-size: 6px;
+  accent-color: var(--blue);
+}
 .delegation-report {
   font-size: 12px;
   line-height: 1.6;
@@ -58,11 +80,15 @@
 .delegation-report pre {
   max-width: 100%;
 }
-.delegation-execution > summary,
-.delegation-raw > summary {
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 11px;
+.delegation-detail .delegation-overview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+}
+.delegation-detail .delegation-overview > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 .delegation-execution dl {
   margin-top: 8px;

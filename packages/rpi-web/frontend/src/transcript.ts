@@ -10,6 +10,8 @@
 import type { MessageKey } from "./i18n";
 import type { SeqEvent } from "./api";
 import { isAskTool } from "./ask";
+import { isGoalTool } from "./goalTool";
+import { goalNoticeOf, goalWaitOf, type GoalNotice, type GoalWait } from "./goalWait";
 
 function snapshotMessageKey(message: unknown): string | null {
   if (!message || typeof message !== "object") return null;
@@ -50,9 +52,8 @@ export function eventsAfterSnapshot(
           typeof value === "object" &&
           (value as Record<string, unknown>).role === "toolResult",
       )
-      .map((value) =>
-        String((value as Record<string, unknown>).toolCallId ?? ""),
-      ),
+      .map((value) => (value as Record<string, unknown>).toolCallId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0),
   );
   const segments = new Map<string, number[]>();
   const redundant = new Set<number>();
@@ -63,6 +64,14 @@ export function eventsAfterSnapshot(
       return;
     const message = event.message as Record<string, unknown> | undefined;
     const role = String(message?.role ?? "");
+    if (role === "toolResult" && event.type === "message_end") {
+      if (
+        typeof message?.toolCallId === "string" &&
+        results.has(message.toolCallId)
+      )
+        redundant.add(index);
+      return;
+    }
     if (role !== "assistant" && role !== "user") return;
     const segment =
       event.type === "message_start" ? [] : (segments.get(role) ?? []);
@@ -232,26 +241,32 @@ function blocksToText(value: unknown): string {
     .join("\n");
 }
 
-/** Extract text blocks returned by the read tool without rendering its transport envelope. */
-export function readOutput(result: unknown): string | null {
-  if (typeof result === "string") {
-    try {
-      const parsed: unknown = JSON.parse(result);
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        Array.isArray((parsed as Record<string, unknown>).content) &&
-        ("details" in parsed || "usage" in parsed || "terminate" in parsed)
-      ) {
-        return readOutput(parsed);
-      }
-    } catch {
-      // A normal source file is not necessarily JSON.
-    }
-    return result;
+function toolResultRecord(result: unknown): Record<string, unknown> | null {
+  if (typeof result !== "string") {
+    return result && typeof result === "object"
+      ? (result as Record<string, unknown>)
+      : null;
   }
-  if (!result || typeof result !== "object") return null;
-  const record = result as Record<string, unknown>;
+  if (!result.trimStart().startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(result) as Record<string, unknown> | null;
+    if (
+      parsed &&
+      Array.isArray(parsed.content) &&
+      ("details" in parsed || "usage" in parsed || "terminate" in parsed)
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Plain tool text can contain JSON-like output.
+  }
+  return null;
+}
+
+/** Extract text blocks without rendering the native tool result envelope. */
+export function readOutput(result: unknown): string | null {
+  const record = toolResultRecord(result);
+  if (!record) return typeof result === "string" ? result : null;
   if (Array.isArray(record.content)) {
     const text = blocksToText(record.content);
     return text || null;
@@ -261,42 +276,98 @@ export function readOutput(result: unknown): string | null {
   }
   return null;
 }
-/** Shell results are text or `{stdout, stderr}` objects, not JSON payloads. */
-export function shellOutput(result: unknown): string {
-  if (result === undefined || result === null) return "";
-  let text = "";
-  if (typeof result === "string") {
-    text = result;
-  } else if (typeof result === "object") {
-    const record = result as Record<string, unknown>;
-    const streams = [record.stdout, record.stderr].filter(
-      (value): value is string => typeof value === "string" && !!value.trim(),
-    );
-    if (streams.length > 0) {
-      text = streams.join("\n");
-    } else if (Array.isArray(record.content)) {
-      text = blocksToText(record.content);
-    } else {
-      for (const key of ["output", "text", "result"]) {
-        const value = record[key];
-        if (typeof value === "string" && value.trim()) {
-          text = value;
-          break;
-        }
-      }
-      if (!text.trim()) {
-        try {
-          text = JSON.stringify(result, null, 2);
-        } catch {
-          text = String(result);
-        }
-      }
+export function toolResultSummaryKind(name: string) {
+  const tool = name.trim().toLowerCase().replace(/^functions\./, "");
+  if (["ls", "list", "list_files", "list_directory"].includes(tool)) return "directory";
+  if (["rg", "grep", "glob", "find", "search", "search_files", "file_search", "websearch", "web_search"].includes(tool)) return "search";
+  if (["fetch", "webfetch", "web_fetch", "http_get", "open_url"].includes(tool)) return "page";
+}
+
+export function toolResultMetadata(
+  name: string,
+  kind: NonNullable<ReturnType<typeof toolResultSummaryKind>>,
+  result: unknown,
+): { key: "toolEntryCount" | "toolMatchCount"; count: number } | { key: "toolHttpStatus"; code: number } | undefined {
+  const record = toolResultRecord(result);
+  const details = toolResultRecord(record?.details);
+  const number = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = details?.[key] ?? record?.[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
     }
-  } else {
-    text = String(result);
+  };
+  if (kind === "page") {
+    const code = number("statusCode", "status_code", "httpStatus", "http_status", "status");
+    return code !== undefined && code >= 100 && code <= 599
+      ? { key: "toolHttpStatus", code }
+      : undefined;
   }
-  const cleaned = stripAnsi(text).replace(/\n+$/, "");
-  return cleaned.trim().length > 0 ? cleaned : "";
+
+  const key = kind === "directory" ? "toolEntryCount" : "toolMatchCount";
+  const total = kind === "directory"
+    ? number("totalEntries", "total_entries")
+    : number("totalMatches", "total_matches");
+  if (total !== undefined) return { key, count: total };
+  if (
+    details?.truncation || details?.entry_limit_reached || details?.entryLimitReached ||
+    details?.match_limit_reached || details?.matchLimitReached
+  ) return;
+  const count = kind === "directory"
+    ? number("entryCount", "entry_count")
+    : number("matchCount", "match_count");
+  if (count !== undefined) return { key, count };
+
+  // Native ls prints one item per line. Grep uses ':' for matches and '-' for
+  // context. Other tools may print prose or arbitrary command output.
+  const tool = name.trim().toLowerCase().replace(/^functions\./, "");
+  const text = readOutput(result)?.trim();
+  if (!text) return;
+  if (tool === "ls") {
+    if (text === "(empty directory)") return { key, count: 0 };
+    if (/\n\s*\n/.test(text)) return;
+    return { key, count: text.split(/\r?\n/).length };
+  }
+  if (tool !== "rg" && tool !== "grep") return;
+  if (text === "No matches found") return { key, count: 0 };
+  const lines = text.split(/\r?\n/);
+  const match = /^.+?:[1-9]\d*:/;
+  const context = /^(?:.+?-[1-9]\d*-|--$)/;
+  if (lines.every((line) => match.test(line) || context.test(line))) {
+    const count = lines.filter((line) => match.test(line)).length;
+    if (count > 0) return { key, count };
+  }
+}
+
+export function shellResult(result: unknown) {
+  const record = toolResultRecord(result);
+  const details = toolResultRecord(record?.details);
+  const exitCode = [
+    record?.exitCode,
+    record?.exit_code,
+    record?.code,
+    details?.exit_code,
+  ].find(
+    (code): code is number =>
+      typeof code === "number" && Number.isInteger(code),
+  );
+  const stderr = typeof record?.stderr === "string" && !!record.stderr.trim();
+  const streams = [record?.stdout, record?.stderr].filter(
+    (value): value is string => typeof value === "string" && !!value.trim(),
+  );
+  let text = streams.length
+    ? streams.join("\n")
+    : readOutput(record ?? result) ?? "";
+  if (!text.trim() && result != null && !Array.isArray(record?.content)) {
+    try {
+      text = typeof result === "object"
+        ? JSON.stringify(result, null, 2)
+        : String(result);
+    } catch {
+      text = String(result);
+    }
+  }
+  const output = stripAnsi(text).replace(/\n+$/, "");
+  return { output: output.trim() ? output : "", exitCode, stderr };
 }
 
 export interface PlanInfo {
@@ -351,6 +422,26 @@ export function planInfo(args: unknown, result: unknown): PlanInfo | null {
   }
   if (!plan.trim()) return null;
   if (outline.length === 0) outline = outlineFromMarkdown(plan);
+
+  // A plain leading list already appears in the outline. Rich Markdown and
+  // lists only partly represented by the outline keep their full source body.
+  const lines = plan.replace(/^(?:[ \t]*\r?\n)+/, "").split(/\r?\n/);
+  const leadingItems = lines.slice(0, outline.length);
+  const rest = lines.slice(outline.length);
+  const body = rest.join("\n").replace(/^(?:[ \t]*\r?\n)+/, "");
+  if (
+    outline.length > 0 &&
+    leadingItems.length === outline.length &&
+    leadingItems.every((line, index) => {
+      const item = line.match(/^([-*+]|\d+\.) +([^*_~\[\]<>\x60\\]+)$/);
+      return item?.[2].trim() === outline[index] &&
+        (item[1].length === 1 || item[1] === String(index + 1) + ".");
+    }) &&
+    (rest.length === 0 || rest.every((line) => !line.trim()) ||
+      (rest[0].trim() === "" && !/^\s*(?:[-*+]|\d+\.)\s/.test(body)))
+  ) {
+    plan = body;
+  }
   return { plan, outline, active };
 }
 
@@ -367,6 +458,12 @@ export interface TodoInfo {
 }
 
 /** Native list results may hide completed items; their header counts the whole list. */
+export const isTodoTool = (name: string) =>
+  name
+    .trim()
+    .toLowerCase()
+    .replace(/^functions\./, "") === "todo";
+
 export function todoInfo(result: unknown): TodoInfo | null {
   let text = "";
   if (typeof result === "string") text = result;
@@ -412,49 +509,98 @@ export function todoInfo(result: unknown): TodoInfo | null {
   return items.length ? { items, done: visibleDone, total: items.length } : null;
 }
 
+type EditLine = {
+  kind: "remove" | "add" | "context";
+  text: string;
+};
+
 export interface EditInfo {
   path: string;
-  edits: { oldText: string; newText: string }[];
+  edits: EditLine[][];
 }
 
-function stringField(value: unknown): string {
-  return typeof value === "string" ? value : "";
+function editLines(text: unknown, kind: EditLine["kind"]): EditLine[] {
+  return typeof text === "string" && text
+    ? text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n")
+        .map((line) => ({ kind, text: line }))
+    : [];
 }
 
-/** Extract `edit`/`write` tool arguments into a diff-shaped view. */
-export function editInfo(name: string, args: unknown): EditInfo | null {
-  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  const record = args as Record<string, unknown>;
-  const path = stringField(record.path ?? record.filePath);
+function editsFromPatch(patch: string): EditInfo["edits"] {
+  const edits: EditInfo["edits"] = [];
+  let hunk: EditLine[] | undefined;
+  for (const line of patch.replace(/\r\n/g, "\n").split("\n")) {
+    if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line)) {
+      hunk = [];
+      edits.push(hunk);
+    } else if (hunk && line[0] === "-") {
+      hunk.push({ kind: "remove", text: line.slice(1) });
+    } else if (hunk && line[0] === "+") {
+      hunk.push({ kind: "add", text: line.slice(1) });
+    } else if (hunk && line[0] === " ") {
+      hunk.push({ kind: "context", text: line.slice(1) });
+    } else if (hunk && line === "\\ No newline at end of file") {
+      hunk.push({ kind: "context", text: line });
+    }
+  }
+  return edits.filter((hunk) => hunk.some((line) => line.kind !== "context"));
+}
+
+/** Prefer the actual native patch, with an argument preview while it is unavailable. */
+export function editInfo(
+  name: string,
+  args: unknown,
+  result?: unknown,
+): EditInfo | null {
+  if (name !== "write" && name !== "edit") return null;
+  const input =
+    args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : undefined;
+  const target = input?.path ?? input?.filePath;
+  const path = typeof target === "string" ? target : "";
+  const details = toolResultRecord(toolResultRecord(result)?.details);
+  if (typeof details?.patch === "string") {
+    const edits = editsFromPatch(details.patch);
+    if (edits.length > 0) {
+      const patchPath = details.patch.match(/^\+\+\+ ([^\t\r\n]+)/m)?.[1];
+      return {
+        path: path || (patchPath === "/dev/null" ? "" : patchPath ?? ""),
+        edits,
+      };
+    }
+  }
+  if (!input) return null;
 
   if (name === "write") {
-    const content = stringField(record.content);
-    if (!content) return null;
-    return { path, edits: [{ oldText: "", newText: content }] };
+    const added = editLines(input.content, "add");
+    return added.length ? { path, edits: [added] } : null;
   }
 
-  if (name !== "edit") return null;
-  const edits: { oldText: string; newText: string }[] = [];
-  if (Array.isArray(record.edits)) {
-    for (const edit of record.edits) {
+  const edits: EditInfo["edits"] = [];
+  if (Array.isArray(input.edits)) {
+    for (const edit of input.edits) {
       if (!edit || typeof edit !== "object") continue;
       const item = edit as Record<string, unknown>;
-      edits.push({
-        oldText: stringField(item.oldText),
-        newText: stringField(item.newText),
-      });
+      edits.push([...editLines(item.oldText, "remove"), ...editLines(item.newText, "add")]);
     }
-  } else if (
-    typeof record.oldText === "string" ||
-    typeof record.newText === "string"
-  ) {
-    edits.push({
-      oldText: stringField(record.oldText),
-      newText: stringField(record.newText),
-    });
+  } else if (typeof input.oldText === "string" || typeof input.newText === "string") {
+    edits.push([...editLines(input.oldText, "remove"), ...editLines(input.newText, "add")]);
   }
-  if (!path && edits.length === 0) return null;
-  return { path, edits };
+  return path || edits.length ? { path, edits } : null;
+}
+
+/** Format JSON tool text only when re-encoding preserves its original tokens. */
+export function formattedToolJson(text: string): string | undefined {
+  if (text.length > 128 * 1024 || !/^\s*[{[]/.test(text)) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    const tokens = text.replace(/("(?:[^"\\]|\\.)*")|\s+/g, "$1");
+    if (JSON.stringify(value) === tokens) return JSON.stringify(value, null, 2);
+  } catch {
+    // Tool output can start with a brace without being valid JSON.
+  }
+  return undefined;
 }
 
 /** Heuristic for tool results that are prose worth rendering as Markdown. */
@@ -488,6 +634,8 @@ type RowContent =
       kind: "note";
       id: string;
       text: string;
+      goalWait?: GoalWait;
+      goalNotice?: GoalNotice;
       translation?: {
         key: MessageKey;
         values?: Record<string, string | number>;
@@ -570,27 +718,67 @@ export function rowsFromAssistant(
       });
     }
   }
+  // The native outcome can follow partial text, thinking or tool calls.
+  if (message.stopReason === "error" || message.stopReason === "aborted") {
+    rows.push({
+      kind: "note",
+      id: `${prefix}:outcome`,
+      text: typeof message.errorMessage === "string" ? message.errorMessage : "",
+      translation: {
+        key:
+          message.stopReason === "aborted"
+            ? "assistantResponseAborted"
+            : "assistantResponseFailed",
+      },
+    });
+  }
   return rows;
 }
 
-/** Most tools need only text; ask history also needs its native answer metadata. */
+/** Preserve native metadata for cards that need it. */
 export function resultOf(message: Record<string, unknown>): unknown {
+  const name = String(message.toolName ?? "");
+  const details = message.details;
   if (
-    isAskTool(String(message.toolName ?? "")) &&
-    message.details &&
-    typeof message.details === "object"
+    details && typeof details === "object" &&
+    (isAskTool(name) ||
+      isShellTool(name) ||
+      toolResultSummaryKind(name) ||
+      ((name === "write" || name === "edit") &&
+        typeof (details as Record<string, unknown>).patch === "string") ||
+      (isGoalTool(name) && (details as Record<string, unknown>).kind === "goal"))
   )
-    return { content: message.content, details: message.details };
+    return { content: message.content, details };
   const texts = textBlocks(message);
   if (texts.length > 0) return texts.join("\n");
+  // An empty or whitespace-only native text block has no visible output.
+  // Unrecognized structured blocks still reach the generic renderer.
+  if (
+    Array.isArray(message.content) &&
+    message.content.every(
+      (block) => block && typeof block === "object" && block.type === "text",
+    )
+  )
+    return "";
   return (message.content as unknown) ?? "";
 }
 
 /** Keep user text IDs compatible while projecting native image blocks too. */
-export function rowsFromUser(message: unknown, prefix: string): Row[] {
+export function rowsFromUser(
+  message: unknown,
+  prefix: string,
+  entryId?: string,
+): Row[] {
   const rows: Row[] = [];
   const text = textOf(message);
-  if (text) rows.push({ kind: "text", id: prefix, role: "user", text });
+  if (text)
+    rows.push({
+      kind: "text",
+      id: prefix,
+      role: "user",
+      text,
+      ...(entryId ? { entryId } : {}),
+    });
   imageBlocksOf(message).forEach((image, index) => {
     rows.push({ kind: "image", id: `${prefix}:image${index}`, role: "user", image });
   });
@@ -677,7 +865,11 @@ export function rowsFromMessages(raw: unknown[]): Row[] {
 
     // `custom` covers injected notices such as an automatic continue.
     const text = textOf(value);
-    if (text) rows.push({ kind: "note", id: key, text });
+    if (text) {
+      const goalWait = goalWaitOf(message, text);
+      const goalNotice = goalWait ? undefined : goalNoticeOf(message, text);
+      rows.push({ kind: "note", id: key, text, goalWait, goalNotice });
+    }
     } finally {
       // Multiple projected blocks share one native entry. The footer goes
       // after its last row, never after every text/tool/image block.

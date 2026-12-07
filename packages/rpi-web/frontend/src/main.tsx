@@ -11,6 +11,7 @@ import "./markdown.css";
 import "./conversation-timeline.css";
 import "./history-window.css";
 import "./execution-trace.css";
+import "./transcript-activity.css";
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <App />

@@ -3,7 +3,7 @@
 }
 .ask-detail {
   display: grid;
-  gap: 12px;
+  gap: 6px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -15,17 +15,24 @@
   font-size: 11px;
 }
 .ask-detail .ask-prompt {
-  display: flex;
-  gap: 7px;
-  align-items: baseline;
-  margin: 0 0 8px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text);
+  font-weight: 450;
+  color: var(--muted);
   white-space: pre-wrap;
 }
-.ask-prompt svg {
-  flex: none;
+.ask-option-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  flex: 1;
+  min-width: 0;
+  column-gap: 7px;
+}
+.ask-option-copy small {
+  grid-column: 1 / -1;
+}
+.ask-selected {
+  justify-self: end;
+  color: var(--green);
+  font-size: 11px;
 }
 .ask-context,
 .ask-result p,
@@ -41,7 +48,7 @@
 .ask-options,
 .ask-values {
   list-style: none;
-  margin: 8px 0;
+  margin: 4px 0;
   padding: 0;
 }
 .ask-options li {
@@ -49,15 +56,17 @@
   gap: 8px;
   padding: 6px 8px;
   font-size: 12px;
-  border-left: 2px solid var(--line);
+  border-radius: 4px;
 }
 .ask-options li.selected {
-  border-color: var(--green);
   background: var(--soft);
 }
 .ask-choice-mark {
   width: 14px;
   flex: none;
+  color: var(--muted);
+}
+.ask-options li.selected .ask-choice-mark {
   color: var(--green);
 }
 .ask-options small {
@@ -87,10 +96,6 @@
 .ask-raw {
   min-width: 0;
   color: var(--muted);
-}
-.ask-raw > summary {
-  cursor: pointer;
-  font-size: 11px;
 }
 .ask-raw pre {
   max-width: 100%;

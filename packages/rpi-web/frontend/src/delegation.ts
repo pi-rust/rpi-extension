@@ -65,6 +65,7 @@ export interface DelegationInfo {
   structured: boolean;
   unknownResult: boolean;
   turnLimited: boolean;
+  progressPercent?: number;
   turns?: number;
   maxTurns?: number;
   timeoutSeconds?: number;
@@ -82,6 +83,12 @@ export function delegationInfo(
   const output = decoded.object;
   const structured = output?.kind === "rpi-delegation";
   const native = structured ? output : null;
+  const details = record(record(parse(result))?.details);
+  const progressPercent = structured
+    ? integer(native?.progressPercent, 0, 100)
+    : details?.kind === "rpi-delegation-progress"
+      ? integer(details.progressPercent, 0, 99)
+      : undefined;
   const task = text(native?.task) || text(input?.task);
   if (!task) return null;
   return {
@@ -100,9 +107,10 @@ export function delegationInfo(
         output && !structured && !text(output.error) && !text(output.message),
       ),
     turnLimited: native?.turnLimited === true,
+    progressPercent,
     turns: integer(native?.turns, 0),
     maxTurns:
-      integer(native?.maxTurns, 1, 32) ?? integer(input?.maxTurns, 1, 32),
+      integer(native?.maxTurns, 0, 32) ?? integer(input?.maxTurns, 0, 32),
     timeoutSeconds:
       integer(native?.timeoutSeconds, 10, 1800) ??
       integer(input?.timeoutSeconds, 10, 1800),
