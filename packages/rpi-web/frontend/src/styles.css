@@ -4745,7 +4745,14 @@ details[open] > summary:before {
 .composer-area-answering {
   position: relative;
 }
-.composer-area-answering > .composer,
+.composer-area-answering > .composer {
+  /* The card covers the composer visually, but the composer stays addressable
+     so the live run's Abort control remains reachable while a question waits. */
+  opacity: 0;
+}
+.composer-area-answering > .composer .composer-controls {
+  opacity: 1;
+}
 .composer-area-answering > .slash-menu,
 .composer-area-answering > .composer-queue-panel {
   visibility: hidden;

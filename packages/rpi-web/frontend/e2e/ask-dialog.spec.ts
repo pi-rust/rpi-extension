@@ -129,9 +129,11 @@ test("a question takes the composer slot on one page and takes a typed answer", 
   await expect(card).not.toHaveCSS("position", "fixed");
   // The composer stays mounted underneath but is hidden behind the card, so a
   // draft typed before the question is not lost.
+  // The composer stays mounted but fully transparent behind the answer card:
+  // live-run controls remain reachable while a question is pending.
   await expect(
     page.locator(".composer-area-answering > .composer"),
-  ).toBeHidden();
+  ).toHaveCSS("opacity", "0");
   // The card shares the composer's slot, so the column does not move.
   await expect(
     page.locator(".composer-area-answering > .dialog-card"),
