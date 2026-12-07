@@ -23,7 +23,8 @@ case "$(uname -s)" in
     library=easytier_ffi.dll
     windows_patch="$script_dir/easytier-windows-userspace.patch"
     # Neither FakeTCP nor the pnet fallback is needed for userspace TCP/UDP.
-    git -C "$source_dir" apply --unidiff-zero < "$windows_patch"
+    # Git for Windows may check out the patch with CRLF line endings.
+    tr -d '\r' < "$windows_patch" | git -C "$source_dir" apply --unidiff-zero
     ;;
   *) echo 'Unsupported EasyTier SDK build host' >&2; exit 1 ;;
 esac
