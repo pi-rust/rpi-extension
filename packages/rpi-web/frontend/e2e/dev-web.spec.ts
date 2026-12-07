@@ -8613,6 +8613,86 @@ test("initial snapshot preserves slash feedback entered while history is loading
   ).toBeVisible();
 });
 
+test("orchestration plans show native task progress separately from the tool call", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("rpi-web-language", "zh");
+    localStorage.setItem("rpi-theme", "dark");
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockHost(page);
+  const ids = ["app-a", "app-b", "app-c", "related", "backend", "tests", "mobile"];
+  const results = [
+    {
+      name: "plan",
+      action: "set",
+      text: ["0/7 done", ...ids.map((id) => "[ ] " + id + " pending")].join("\n"),
+    },
+    {
+      name: "functions.plan",
+      action: "show",
+      text: "1/5 done",
+      details: {
+        nodes: [
+          { id: "app-a", task: "检查原生页面", status: "done", deps: [] },
+          { id: "app-b", status: "running", deps: ["app-a"] },
+          { id: "backend", status: "failed", deps: [] },
+          { id: "tests", status: "skipped", deps: ["backend"] },
+          { id: "mobile", status: "pending", deps: ["app-b"] },
+        ],
+      },
+    },
+    { name: "plan", action: "show", text: "plan is empty", details: { nodes: [] } },
+  ];
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        status: "ready",
+        lastSeq: 9,
+        events: [],
+        messages: results.flatMap(({ name, action, text, details }, index) => {
+          const id = "native-plan-" + index;
+          return [
+            { role: "assistant", content: [{ type: "toolCall", id, name, arguments: { action } }] },
+            {
+              role: "toolResult", toolCallId: id, toolName: name,
+              content: [{ type: "text", text }], details, webTiming: { elapsedMs: 80, running: false },
+            },
+          ];
+        }),
+      },
+    }),
+  );
+  await page.goto("/");
+  const cards = page.locator(".plan-card");
+  await expect(cards).toHaveCount(3);
+  const first = cards.first();
+  const second = cards.nth(1);
+  const empty = cards.nth(2);
+  const summary = first.locator(":scope > summary");
+  await expect(summary.locator(".tool-target")).toHaveText("set");
+  await expect(summary.locator(".todo-summary-count")).toHaveText("0/7");
+  await expect(summary.locator(".tool-status")).toHaveAttribute("title", "计划操作已完成");
+  await expect(summary.locator(".tool-elapsed")).toHaveText("0.08s");
+  await expect(first.locator(".plan-graph")).toBeHidden();
+  await summary.press("Enter");
+  await expect(first.locator(".plan-graph code")).toHaveText(ids);
+  await expect(first.locator('[data-plan-status="pending"]')).toHaveCount(7);
+  await expect(first.locator(".plan-detail")).not.toContainText("[ ]");
+  await expect(second.locator(".plan-graph")).toBeHidden();
+
+  await second.locator(":scope > summary").press("Enter");
+  await expect(second.locator(".todo-summary-count")).toHaveText("1/5");
+  await expect(second.locator(".plan-node-status")).toHaveText([
+    "已完成", "执行中", "失败", "已跳过", "待执行",
+  ]);
+  await expect(second.locator(".plan-node-task")).toHaveText("检查原生页面");
+  await expect(second.locator(".plan-node-deps").first()).toHaveText("依赖 app-a");
+  expect(await second.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await empty.locator(":scope > summary").press("Enter");
+  await expect(empty.locator(".plan-detail")).toContainText("计划中暂无任务。");
+});
+
 test("plan tool renders a structured outline and markdown body", async ({
   page,
 }) => {
@@ -12703,8 +12783,9 @@ test.describe("Codex tool summary layout", () => {
         "−1",
       );
       await expect(
-        cards.nth(5).locator("summary .tool-summary-meta"),
-      ).not.toBeEmpty();
+        cards.nth(5).locator("summary .tool-status"),
+      ).toHaveAttribute("title", "Plan operation completed");
+      await expect(cards.nth(5).locator("summary .tool-summary-meta")).toHaveCount(0);
       await expect(
         cards.nth(6).locator("summary .tool-summary-meta"),
       ).toContainText("1/2");

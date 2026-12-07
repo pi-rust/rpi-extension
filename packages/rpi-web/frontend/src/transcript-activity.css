@@ -557,6 +557,59 @@
 .workspace .transcript-row .plan-outline-index {
   background: transparent;
 }
+.plan-graph {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.plan-graph > li {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: start;
+  padding-block: 3px;
+}
+.plan-node-mark {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  margin-block-start: 2px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--muted);
+}
+.plan-node-content {
+  overflow-wrap: anywhere;
+}
+.plan-node-task {
+  white-space: pre-wrap;
+}
+.plan-node-deps,
+.plan-node-status {
+  color: var(--muted);
+  font-size: 11px;
+}
+.plan-node-status {
+  white-space: nowrap;
+}
+.plan-graph > li[data-plan-status="done"] :is(.plan-node-mark, .plan-node-status) {
+  color: var(--green);
+}
+.plan-graph > li[data-plan-status="running"] :is(.plan-node-mark, .plan-node-status) {
+  color: var(--amber);
+}
+.plan-graph > li[data-plan-status="failed"] :is(.plan-node-mark, .plan-node-status) {
+  color: var(--danger);
+}
+.plan-graph > li:not([data-plan-status="pending"]) .plan-node-mark {
+  border-color: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  .plan-node-mark .spin {
+    animation: none;
+  }
+}
 .workspace .transcript-row .plan-detail > .prose {
   margin-block-start: 5px;
   font-size: 12px;

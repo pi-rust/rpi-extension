@@ -189,6 +189,7 @@ import {
   shellCommand,
   shellResult,
   resultOf,
+  isPlanTool,
   planInfo,
   isTodoTool,
   todoInfo,
@@ -8154,7 +8155,7 @@ function ToolRowView({
         }
       />
     );
-  const plan = row.name === "plan" ? planInfo(row.args, row.result) : null;
+  const plan = isPlanTool(row.name) ? planInfo(row.args, row.result) : null;
   if (plan)
     return (
       <PlanCard
@@ -8403,6 +8404,17 @@ function PlanCard({
 }) {
   const t = (key: MessageKey) => translate(language, key);
   const { target } = toolSummary(row.name, row.args, row.status, language);
+  const graph = plan.kind === "graph" ? plan : undefined;
+  const progress = graph && graph.nodes.length > 0
+    ? { done: graph.done, total: graph.nodes.length }
+    : undefined;
+  const nodeLabels = {
+    pending: "planNodePending",
+    running: "planNodeRunning",
+    done: "planNodeDone",
+    failed: "planNodeFailed",
+    skipped: "planNodeSkipped",
+  } as const;
   return (
     <ToolDisclosure
       expansion={expansion}
@@ -8413,14 +8425,50 @@ function PlanCard({
       targetIsProse
       status={row.status}
       language={language}
-      meta={row.status === "done" ? t(plan.active ? "planActive" : "planDone") : undefined}
+      doneLabel={t("planCallDone")}
+      meta={
+        progress && row.status !== "error" ? (
+          <>
+            <span className="todo-summary-count" aria-hidden="true">
+              {progress.done}<span>/</span>{progress.total}
+            </span>
+            <span className="sr-only">{translate(language, "todoDone", progress)}</span>
+          </>
+        ) : plan.kind === "outline" && plan.active && row.status === "done"
+          ? t("planActive") : undefined
+      }
       timing={
         row.timing && <ToolElapsed timing={row.timing} language={language} />
       }
     >
       <div className="tool-detail plan-detail">
         <ToolOutputPane title={t("toolPlanOutline")}>
-          {plan.outline.length > 0 && (
+          {plan.kind === "graph" ? (
+            plan.nodes.length === 0 ? <p className="muted">{t("planEmpty")}</p> : (
+              <ul className="plan-graph">
+                {plan.nodes.map(({ id, status, deps, task }, index) => (
+                  <li key={id + ":" + index} data-plan-status={status}>
+                    <span className="plan-node-mark" aria-hidden="true">
+                      {status === "done" && <Check size={12} />}
+                      {status === "running" && <Loader2 size={12} className="spin" />}
+                      {status === "failed" && <CircleAlert size={12} />}
+                      {status === "skipped" && <span>−</span>}
+                    </span>
+                    <div className="plan-node-content">
+                      <code>{id}</code>
+                      {task?.trim() && <div className="plan-node-task">{task}</div>}
+                      {deps.length > 0 && (
+                        <div className="plan-node-deps">
+                          {translate(language, "planDependsOn", { nodes: deps.join(", ") })}
+                        </div>
+                      )}
+                    </div>
+                    <span className="plan-node-status">{t(nodeLabels[status])}</span>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : plan.outline.length > 0 ? (
             <ol className="plan-outline">
               {plan.outline.map((step, index) => (
                 <li key={`${index}-${step.slice(0, 16)}`}>
@@ -8429,10 +8477,9 @@ function PlanCard({
                 </li>
               ))}
             </ol>
-          )}
-          {!plan.outline.length && <MarkdownBody text={plan.plan} language={language} />}
+          ) : <MarkdownBody text={plan.plan} language={language} />}
         </ToolOutputPane>
-        {plan.outline.length > 0 && plan.plan.trim() && (
+        {plan.kind === "outline" && plan.outline.length > 0 && plan.plan.trim() && (
           <MarkdownBody text={plan.plan} language={language} />
         )}
       </div>

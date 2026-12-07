@@ -370,10 +370,63 @@ export function shellResult(result: unknown) {
   return { output: output.trim() ? output : "", exitCode, stderr };
 }
 
-export interface PlanInfo {
-  plan: string;
-  outline: string[];
-  active: boolean;
+const planNodeMarks = {
+  " ": "pending",
+  "~": "running",
+  x: "done",
+  "!": "failed",
+  "-": "skipped",
+} as const;
+
+type PlanNodeStatus = (typeof planNodeMarks)[keyof typeof planNodeMarks];
+
+export interface PlanNode {
+  id: string;
+  status: PlanNodeStatus;
+  deps: string[];
+  task?: string;
+}
+
+export const isPlanTool = (name: string) =>
+  name.trim().toLowerCase().replace(/^functions\./, "") === "plan";
+
+export type PlanInfo =
+  | { kind: "outline"; plan: string; outline: string[]; active: boolean }
+  | { kind: "graph"; nodes: PlanNode[]; done: number };
+
+function planGraphFromDetails(details: unknown): PlanNode[] | undefined {
+  if (!details || typeof details !== "object" || !("nodes" in details) ||
+    !Array.isArray(details.nodes)) return;
+  const nodes: PlanNode[] = [];
+  for (const value of details.nodes) {
+    if (!value || typeof value !== "object") return;
+    const { id, status, deps = [], task } = value;
+    if (
+      typeof id !== "string" || !id.trim() ||
+      !Object.values(planNodeMarks).includes(status) ||
+      !Array.isArray(deps) || !deps.every((dep) => typeof dep === "string")
+    ) return;
+    nodes.push({ id, status, deps, task: typeof task === "string" ? task : undefined });
+  }
+  return nodes;
+}
+
+function planGraphFromText(text: string): PlanNode[] | undefined {
+  const [heading, ...lines] = text.trim().split(/\r?\n/);
+  if (heading === "plan is empty" && lines.length === 0) return [];
+  const counts = /^(\d+)\/(\d+) done$/.exec(heading);
+  if (!counts || Number(counts[2]) !== lines.length) return;
+  const nodes: PlanNode[] = [];
+  for (const line of lines) {
+    const match = /^\[([ ~x!\-])\] (.+?) (pending|running|done|failed|skipped)(?: deps=\[(.*)\])?$/.exec(line);
+    if (!match || planNodeMarks[match[1] as keyof typeof planNodeMarks] !== match[3]) return;
+    nodes.push({
+      id: match[2],
+      status: match[3] as PlanNodeStatus,
+      deps: match[4] ? match[4].split(",") : [],
+    });
+  }
+  if (Number(counts[1]) === nodes.filter((node) => node.status === "done").length) return nodes;
 }
 
 function outlineFromMarkdown(plan: string): string[] {
@@ -399,8 +452,12 @@ export function planInfo(args: unknown, result: unknown): PlanInfo | null {
     value && typeof value === "object"
       ? (value as Record<string, unknown>)
       : null;
-  const res = read(result);
+  const res = toolResultRecord(result);
   const details = res?.details;
+  const nodes = planGraphFromDetails(details) ?? planGraphFromText(readOutput(result) ?? "");
+  if (nodes) {
+    return { kind: "graph", nodes, done: nodes.filter((node) => node.status === "done").length };
+  }
   if (details && typeof details === "object") {
     const record = details as Record<string, unknown>;
     if (record.kind === "plan") {
@@ -442,7 +499,7 @@ export function planInfo(args: unknown, result: unknown): PlanInfo | null {
   ) {
     plan = body;
   }
-  return { plan, outline, active };
+  return { kind: "outline", plan, outline, active };
 }
 
 export interface TodoItem {
@@ -743,6 +800,7 @@ export function resultOf(message: Record<string, unknown>): unknown {
     details && typeof details === "object" &&
     (isAskTool(name) ||
       isShellTool(name) ||
+      isPlanTool(name) ||
       toolResultSummaryKind(name) ||
       ((name === "write" || name === "edit") &&
         typeof (details as Record<string, unknown>).patch === "string") ||
