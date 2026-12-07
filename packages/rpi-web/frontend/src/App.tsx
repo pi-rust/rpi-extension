@@ -121,9 +121,7 @@ import {
   roleOf,
   type AbortResult,
   type StopRunResult,
-  type AuthProviderStatus,
   type Capabilities,
-  type HistoryResponse,
   type ModelDescriptor,
   type Project,
   type QueueItem,
@@ -1205,10 +1203,6 @@ export default function App() {
   const displayStats = usingMessageStats
     ? { ...runtime?.stats, ...messageStats!.stats! }
     : runtime?.stats;
-  const [, setAuthProviders] = useState<AuthProviderStatus[]>([]);
-  const [, setAuthProvider] = useState("");
-  const [, setApiKeyDraft] = useState("");
-  const [, setHistory] = useState<HistoryResponse | null>(null);
   const [queueItems, setQueueItems] = useState<QueueItem[]>([]);
   const [queueOpen, setQueueOpen] = useState(true);
   const [queueRunning, setQueueRunning] = useState(false);
@@ -3051,9 +3045,6 @@ export default function App() {
     setRuntime(null);
     patchCompacting(false);
     setModels([]);
-    setAuthProviders([]);
-    setAuthProvider("");
-    setApiKeyDraft("");
     credentialRevision.current++;
     setPasswordDraft("");
     setProjectDialog(false);
@@ -3548,11 +3539,7 @@ export default function App() {
     setRows(sessionId ? (rowsBySession.current.get(sessionId) ?? []) : []);
     setRuntime(null);
     setRuntimeSessionId(sessionId);
-    setHistory(null);
     setQueueItems([]);
-    setAuthProviders([]);
-    setAuthProvider("");
-    setApiKeyDraft("");
     setQueueDraft("");
     setQueueEditId(null);
     setPromptEdit(null);
@@ -3755,7 +3742,6 @@ export default function App() {
             previous,
           ),
         );
-        setPersistedHistory(snapshot.history ?? null);
         setLeafId(snapshot.leafId ?? "");
         setInterrupted(Boolean(snapshot.pendingResume));
         setFailedRun(
@@ -4006,8 +3992,7 @@ export default function App() {
             const restored = rowsFromMessages(snapshot.messages);
             return restoreRowsWithNotes(restored, previous);
           });
-          setPersistedHistory(snapshot.history ?? null);
-          setLeafId(snapshot.leafId ?? "");
+            setLeafId(snapshot.leafId ?? "");
           setInterrupted(Boolean(snapshot.pendingResume));
           setFailedRun(
             ["failed", "error", "interrupted", "aborted", "stopped"].includes(
@@ -4280,19 +4265,6 @@ export default function App() {
             )
               setNativeRunStart({ binding: runClockBinding, timestamp });
           }
-          setHistory(value);
-        });
-      }
-      if (actions.has("provider_auth") && supported.has("get_auth_status")) {
-        jobs.push(async () => {
-          const value = await api.authStatus(id, controller.signal);
-          if (!current()) return;
-          setAuthProviders(value.providers ?? []);
-          setAuthProvider((previous) =>
-            value.providers?.some((provider) => provider.provider === previous)
-              ? previous
-              : value.providers?.[0]?.provider || "",
-          );
         });
       }
       try {
@@ -4365,10 +4337,6 @@ export default function App() {
 
   async function refreshSessionDiagnostics() {
     if (sessionId) await refreshDiagnostics(sessionId);
-  }
-
-  function setPersistedHistory(value: HistoryResponse | null) {
-    setHistory(value);
   }
 
   useEffect(() => {
