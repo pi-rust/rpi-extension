@@ -8823,20 +8823,19 @@ function ToolMessageGroupView({
   return (
     <details className="tool-message-group" data-transcript-item="">
       <summary data-tool-group-anchor="">
+        <Layers size={14} aria-hidden="true" />
+        <span className="tool-group-description" title={fullLabel}>
+          <span className="tool-group-label">{label}</span>
+          {remaining > 0 && <span className="tool-group-more">+{remaining}</span>}
+        </span>
         <span className="tool-group-icon">
-          {running ? (
+          {running && (
             <span
               className="status-dot tool-group-running"
               role="img"
               aria-label={translate(language, "toolRunning")}
             />
-          ) : (
-            <Layers size={14} aria-hidden="true" />
           )}
-        </span>
-        <span className="tool-group-description" title={fullLabel}>
-          <span className="tool-group-label">{label}</span>
-          {remaining > 0 && <span className="tool-group-more">+{remaining}</span>}
         </span>
         {pending && (
           <span role="img" aria-label={translate(language, "toolPending")}>

@@ -3715,10 +3715,10 @@ details[open] > summary:before {
 }
 .thinking-row[open] {
   background: var(--soft);
-  padding: 6px 12px 10px;
 }
 .thinking-row > .prose {
-  padding: 4px 0 0 8px;
+  margin: 0 12px 10px;
+  padding: 4px 0 4px 8px;
   border-left: 2px solid var(--line);
   font-size: 12.5px;
   line-height: 1.75;

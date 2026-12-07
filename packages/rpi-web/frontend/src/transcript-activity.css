@@ -107,7 +107,7 @@
 }
 .workspace
   .transcript-row
-  :is(.tool-card, .goal-wait-notice, .thinking-row)[open]
+  :is(.tool-card, .goal-wait-notice)[open]
   > :is(.tool-detail, .goal-wait-details, .prose) {
   animation: transcript-detail-reveal 140ms ease-out both;
 }
@@ -281,7 +281,7 @@
   }
   .workspace
     .transcript-row
-    :is(.tool-card, .goal-wait-notice, .thinking-row)[open]
+    :is(.tool-card, .goal-wait-notice)[open]
     > :is(.tool-detail, .goal-wait-details, .prose),
   .workspace .transcript-row .tool-state.spin {
     animation: none;
