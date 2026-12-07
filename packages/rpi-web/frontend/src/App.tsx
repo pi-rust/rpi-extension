@@ -28,7 +28,6 @@ import {
   Files,
   Gauge,
   GitBranch,
-  History,
   ListOrdered,
   ListTodo,
   Loader2,
@@ -41,12 +40,14 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   SquarePen,
   Sun,
+  Timer,
   Volume2,
   VolumeX,
   X,
@@ -122,10 +123,7 @@ import {
   roleOf,
   type AbortResult,
   type StopRunResult,
-  type AuthProviderStatus,
   type Capabilities,
-  type ContextUsage,
-  type HistoryResponse,
   type ModelDescriptor,
   type Project,
   type QueueItem,
@@ -146,7 +144,6 @@ import { Splitter, useStoredNumber, Workbench } from "./Workbench";
 import { displayedVersion } from "./version";
 import { MenuSelect } from "./MenuSelect";
 import { LoginScreen } from "./LoginScreen";
-import { ProjectContext } from "./ProjectContext";
 import { ZoomableImage } from "./ZoomableImage";
 import { ProjectImageContext, projectImageSource } from "./projectImages";
 import { useTranscriptViewport } from "./useTranscriptViewport";
@@ -278,6 +275,20 @@ function isAutoplayBlocked(cause: unknown) {
   );
 }
 
+/**
+ * Touch keyboards have no Shift, so Enter must keep inserting newlines there.
+ * A coarse pointer is the reliable signal, but some Android browsers report a
+ * fine pointer (desktop or stylus modes) while still running on a phone.
+ */
+function isMobileViewport() {
+  return (
+    window.matchMedia("(pointer: coarse)").matches ||
+    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|HuaweiBrowser/i.test(
+      navigator.userAgent,
+    )
+  );
+}
+
 function saveDrafts(drafts: Map<string, string>) {
   try {
     if (drafts.size === 0) {
@@ -358,6 +369,8 @@ type UiDialogOption = {
 type UiDialog = {
   requestId: string;
   toolCallId?: string;
+  /** Plugin deadline in seconds, counted from the moment the card opens. */
+  timeout?: number;
   ui: {
     purpose?: "question" | "permission" | string;
     question?: string;
@@ -371,6 +384,7 @@ type UiDialog = {
     allowComment?: boolean;
     suggest?: string;
     freeform?: boolean;
+    timeout?: number;
   };
 };
 
@@ -651,10 +665,6 @@ function totalTokenCount(stats: RuntimeState["stats"]) {
     : null;
 }
 
-function costTotal(stats: RuntimeState["stats"]) {
-  return statNumber(stats, ["costTotal", "cost"]);
-}
-
 function cacheHitRatio(stats: RuntimeState["stats"]): number | null {
   if (!stats) return null;
   if (
@@ -809,14 +819,6 @@ export default function App() {
   const [sessionId, setSessionId] = useState("");
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [immersive, setImmersive] = useState(false);
-  const isMobileViewport = () =>
-    window.matchMedia("(pointer: coarse)").matches ||
-    // A coarse pointer is the reliable signal, but some Android browsers report
-    // a fine pointer (desktop or stylus modes) while still running on a phone.
-    // Their soft keyboard must insert newlines instead of sending.
-    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|HuaweiBrowser/i.test(
-      navigator.userAgent,
-    );
   // Mobile keeps the whole page visible (including the composer) and only
   // asks the browser to hide its own chrome. Desktop keeps the CSS immersive
   // reading mode; the two paths are deliberately independent.
@@ -1211,21 +1213,13 @@ export default function App() {
   const displayStats = usingMessageStats
     ? { ...runtime?.stats, ...messageStats!.stats! }
     : runtime?.stats;
-  const [authProviders, setAuthProviders] = useState<AuthProviderStatus[]>([]);
-  const [authProvider, setAuthProvider] = useState("");
-  const [apiKeyDraft, setApiKeyDraft] = useState("");
-  const [authMessage, setAuthMessage] = useState<{
-    key: MessageKey;
-    values: Record<string, string>;
-  } | null>(null);
-  const [historyData, setHistory] = useState<HistoryResponse | null>(null);
   const [queueItems, setQueueItems] = useState<QueueItem[]>([]);
   const [queueOpen, setQueueOpen] = useState(true);
   const [queueRunning, setQueueRunning] = useState(false);
   const queueAbort = useRef<AbortController | null>(null);
   const [sendNowPending, setSendNowPending] = useState<QueuedSend | null>(null);
   const sendNowPendingRef = useRef<QueuedSend | null>(null);
-  const [sendNowSent, setSendNowSent] = useState<string | null>(null);
+  const [, setSendNowSent] = useState<string | null>(null);
   const sendNowSentTimer = useRef<number | null>(null);
   const pendingSend =
     sendNowPending?.sessionId === sessionId ? sendNowPending : null;
@@ -1240,8 +1234,8 @@ export default function App() {
   if (pendingSend)
     visibleQueueItems.splice(pendingSend.index, 0, pendingSend.item);
   const pendingQueueItems = visibleQueueItems.filter(isEditableQueueItem);
-  const [showQueueHistory, setShowQueueHistory] = useState(false);
-  const [queueDraft, setQueueDraft] = useState("");
+  const [showQueueHistory] = useState(false);
+  const [, setQueueDraft] = useState("");
   const queueInputRef = useRef<HTMLInputElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const composerComposing = useRef(false);
@@ -1341,7 +1335,9 @@ export default function App() {
   // The details sheet embeds the execution trace; its own Close only hides the
   // trace section (the sheet itself stays). Reset whenever the sheet reopens or
   // the session/navigation binding changes.
-  const [traceHidden, setTraceHidden] = useState(false);
+  // Reset on navigation; its only reader (the embedded trace toggle in the
+  // details sheet) is gone, the writers keep the flag at its default.
+  const [, setTraceHidden] = useState(false);
   // Deep link: open the provider manager from the details sheet (hosts without
   // set_model hide the composer model menu, so this is their only entry).
   const [providersRequested, setProvidersRequested] = useState(false);
@@ -1409,7 +1405,10 @@ export default function App() {
     setWorkbenchOpen(snapshot.workbenchOpen);
   }
   immersiveActionsRef.current = { exit: exitImmersive };
-  const [seen, setSeen] = useState(0);
+  // Event counter, still advanced by the SSE handler and snapshot replays. It
+  // was shown as "events observed" in the details sheet and has no reader now;
+  // the writes stay so the count keeps its meaning.
+  const [, setSeen] = useState(0);
   const [settleTick, setSettleTick] = useState(0);
   // Compaction settlements carry a legacy `stats` snapshot describing the
   // pre-compaction context. Mark them so the post-settlement get_state can
@@ -1726,8 +1725,8 @@ export default function App() {
   // Runtime failures are notifications, not modal state: the user must be able
   // to acknowledge a preference that cannot be applied to a freshly-created
   // session and keep chatting with the native default.
-  const dismissRuntimeFailure = (
-    clear: React.Dispatch<React.SetStateAction<Record<string, string>>>,
+  const dismissRuntimeFailure = <T,>(
+    clear: React.Dispatch<React.SetStateAction<Record<string, T>>>,
     session: string,
   ) => {
     clear((previous) => {
@@ -1886,6 +1885,52 @@ export default function App() {
   const [sessionRuntimeFailures, setSessionRuntimeFailures] = useState<
     Record<string, SessionRuntimeChoice>
   >({});
+  const dismissedSessionRuntimeFailures = useRef(new Map<string, string>());
+  const runtimeFailureKey = (session: string) =>
+    `rpi-web-dismissed-runtime-failure:${session}`;
+  const runtimeFailureValue = (failure: SessionRuntimeChoice) =>
+    JSON.stringify([failure.provider, failure.modelId, failure.thinkingLevel]);
+  function dismissSessionRuntimeFailure(
+    session: string,
+    failure: SessionRuntimeChoice,
+  ) {
+    const value = runtimeFailureValue(failure);
+    dismissedSessionRuntimeFailures.current.set(session, value);
+    try {
+      localStorage.setItem(runtimeFailureKey(session), value);
+    } catch {
+      // The dismissal still applies in this tab when storage is unavailable.
+    }
+    dismissRuntimeFailure(setSessionRuntimeFailures, session);
+  }
+  function isSessionRuntimeFailureDismissed(
+    session: string,
+    failure: SessionRuntimeChoice,
+  ) {
+    const remembered = dismissedSessionRuntimeFailures.current.get(session);
+    const value = runtimeFailureValue(failure);
+    if (remembered !== undefined) return remembered === value;
+    const key = runtimeFailureKey(session);
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved !== null) return saved === value;
+    } catch {
+      // Check the previous tab-scoped record if browser storage is blocked.
+    }
+    try {
+      if (sessionStorage.getItem(key) !== value) return false;
+    } catch {
+      return false;
+    }
+    // Preserve dismissals made in the preview before they became browser-wide.
+    dismissedSessionRuntimeFailures.current.set(session, value);
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // The tab-scoped record still applies if the migration cannot be saved.
+    }
+    return true;
+  }
   const rememberSessionRuntime = (
     session: string,
     choice: SessionRuntimeChoice,
@@ -1959,7 +2004,10 @@ export default function App() {
           failures.thinkingLevel = remembered.thinkingLevel;
         }
       }
-      if (Object.keys(failures).length)
+      if (
+        Object.keys(failures).length &&
+        !isSessionRuntimeFailureDismissed(session, failures)
+      )
         setSessionRuntimeFailures((previous) => ({
           ...previous,
           [session]: failures,
@@ -3056,11 +3104,7 @@ export default function App() {
     setRuntime(null);
     patchCompacting(false);
     setModels([]);
-    setAuthProviders([]);
-    setAuthProvider("");
-    setApiKeyDraft("");
     credentialRevision.current++;
-    setAuthMessage(null);
     setPasswordDraft("");
     setProjectDialog(false);
     setRenameTarget(null);
@@ -3277,10 +3321,10 @@ export default function App() {
       if (
         !authChecked ||
         (authRequired && !authenticated) ||
-        // A docked question still owns the keyboard: global shortcuts could
+        // A pending question still owns the keyboard: global shortcuts could
         // create a session and strand a pending permission request. Pointer
         // navigation, scrolling and settings stay available.
-        document.querySelector("dialog[open], .dialog-dock")
+        document.querySelector("dialog[open], .dialog-card")
       )
         return;
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
@@ -3554,12 +3598,7 @@ export default function App() {
     setRows(sessionId ? (rowsBySession.current.get(sessionId) ?? []) : []);
     setRuntime(null);
     setRuntimeSessionId(sessionId);
-    setHistory(null);
     setQueueItems([]);
-    setAuthProviders([]);
-    setAuthProvider("");
-    setApiKeyDraft("");
-    setAuthMessage(null);
     setQueueDraft("");
     setQueueEditId(null);
     setPromptEdit(null);
@@ -3762,7 +3801,6 @@ export default function App() {
             previous,
           ),
         );
-        setPersistedHistory(snapshot.history ?? null);
         setLeafId(snapshot.leafId ?? "");
         setInterrupted(Boolean(snapshot.pendingResume));
         setFailedRun(
@@ -4013,8 +4051,7 @@ export default function App() {
             const restored = rowsFromMessages(snapshot.messages);
             return restoreRowsWithNotes(restored, previous);
           });
-          setPersistedHistory(snapshot.history ?? null);
-          setLeafId(snapshot.leafId ?? "");
+            setLeafId(snapshot.leafId ?? "");
           setInterrupted(Boolean(snapshot.pendingResume));
           setFailedRun(
             ["failed", "error", "interrupted", "aborted", "stopped"].includes(
@@ -4287,19 +4324,6 @@ export default function App() {
             )
               setNativeRunStart({ binding: runClockBinding, timestamp });
           }
-          setHistory(value);
-        });
-      }
-      if (actions.has("provider_auth") && supported.has("get_auth_status")) {
-        jobs.push(async () => {
-          const value = await api.authStatus(id, controller.signal);
-          if (!current()) return;
-          setAuthProviders(value.providers ?? []);
-          setAuthProvider((previous) =>
-            value.providers?.some((provider) => provider.provider === previous)
-              ? previous
-              : value.providers?.[0]?.provider || "",
-          );
         });
       }
       try {
@@ -4370,64 +4394,8 @@ export default function App() {
     sessionHydrated,
   ]);
 
-  function persistedSettlementRows(value: HistoryResponse | null): Row[] {
-    if (!value) return [];
-    const record = [...value.records]
-      .reverse()
-      .find((entry) => entry.type === "operation_finished");
-    if (!record) return [];
-
-    const outcome = String(record.outcome ?? "settled");
-    return [
-      {
-        kind: "note" as const,
-        id: "restored-settlement",
-        text: `Run ${outcome} · restored from session history`,
-        translation: {
-          key: "restoredRun" as const,
-          values: { outcome },
-        },
-      },
-    ];
-  }
-
-  function historyRecordLabel(record: Record<string, unknown>): string {
-    const type = String(record.type ?? "record");
-    return valueLabel(language, type).replaceAll("_", " ");
-  }
-
-  function redactHistoryValue(value: unknown, key = ""): unknown {
-    if (
-      /api.?key|access.?token|refresh.?token|secret|password|credential/i.test(
-        key,
-      )
-    ) {
-      return "[redacted]";
-    }
-    if (Array.isArray(value)) {
-      return value.map((item) => redactHistoryValue(item));
-    }
-    if (value && typeof value === "object") {
-      return Object.fromEntries(
-        Object.entries(value).map(([entryKey, entryValue]) => [
-          entryKey,
-          redactHistoryValue(entryValue, entryKey),
-        ]),
-      );
-    }
-    return value;
-  }
-
-  function historyRecordDetails(record: Record<string, unknown>): string {
-    return JSON.stringify(redactHistoryValue(record), null, 2);
-  }
-
   async function refreshSessionDiagnostics() {
     if (sessionId) await refreshDiagnostics(sessionId);
-  }
-
-  function setPersistedHistory(value: HistoryResponse | null) {
-    setHistory(value);
   }
 
   useEffect(() => {
@@ -5221,19 +5189,6 @@ export default function App() {
     }
   }, [loadEarlier, loadingEarlier, rows, connectionFailed]);
 
-  async function refreshOAuth(provider: string) {
-    const navigation = navigationRevision.current;
-    try {
-      await api.refreshAuth(provider);
-      if (navigation !== navigationRevision.current) return;
-      setAuthMessage({ key: "oauthRefreshed", values: { provider } });
-      await refreshSessionDiagnostics();
-    } catch (cause) {
-      if (navigation !== navigationRevision.current) return;
-      setError(errorText(cause));
-    }
-  }
-
   async function startOAuth(provider: string) {
     if (!sessionId || !supported.has("oauth")) return;
     const navigation = navigationRevision.current;
@@ -5261,54 +5216,14 @@ export default function App() {
         });
       }
       if (navigation !== navigationRevision.current) return;
-      setAuthMessage({
-        key: result.status === "authenticated" ? "oauthSaved" : "oauthStatus",
-        values: { provider, status: result.status },
-      });
-      await refreshSessionDiagnostics();
-    } catch (cause) {
-      if (navigation !== navigationRevision.current) return;
-      setError(errorText(cause));
-    }
-  }
-
-  async function saveApiKey() {
-    if (!sessionId || !authProvider || !apiKeyDraft.trim()) return;
-    const navigation = navigationRevision.current;
-    const credential = credentialRevision.current;
-    try {
-      const result = await api.setApiKey(
-        sessionId,
-        authProvider,
-        apiKeyDraft.trim(),
+      // Reported through the same banner as the failure path: the details
+      // sheet that used to render this message no longer exists.
+      setError(
+        t(result.status === "authenticated" ? "oauthSaved" : "oauthStatus", {
+          provider,
+          status: result.status,
+        }),
       );
-      if (
-        navigation !== navigationRevision.current ||
-        credential !== credentialRevision.current
-      )
-        return;
-      setApiKeyDraft("");
-      setAuthMessage({
-        key: "keySaved",
-        values: { provider: result.provider },
-      });
-      await refreshSessionDiagnostics();
-    } catch (cause) {
-      if (
-        navigation !== navigationRevision.current ||
-        credential !== credentialRevision.current
-      )
-        return;
-      setError(errorText(cause));
-    }
-  }
-
-  async function clearQueue() {
-    if (!canWriteSession() || !supported.has("clear_queue")) return;
-    const navigation = navigationRevision.current;
-    try {
-      await api.clearQueue(sessionId);
-      if (navigation !== navigationRevision.current) return;
       await refreshSessionDiagnostics();
     } catch (cause) {
       if (navigation !== navigationRevision.current) return;
@@ -5477,46 +5392,6 @@ export default function App() {
     } finally {
       queueRunSubmission.current.delete(targetSession);
       if (targetSession === activeSessionRef.current) setQueueRunning(false);
-    }
-  }
-
-  async function queuePrompt() {
-    if (
-      !canWriteSession() ||
-      !queueDraft.trim() ||
-      !supported.has("queue_message")
-    )
-      return;
-    if (queueSubmission.current.has(sessionId)) return;
-    const message = queueDraft.trim();
-    const draftRevision = queueDraftRevision.current;
-    const editingId = queueEditId;
-    queueSubmission.current.add(sessionId);
-    const navigation = navigationRevision.current;
-    try {
-      if (editingId) {
-        await api.cancelQueued(sessionId, editingId);
-        if (!canWriteSession()) return;
-      }
-      const queued = await api.queueMessage(sessionId, message, "followUp");
-      if (navigation !== navigationRevision.current) return;
-      setQueueItems((previous) => [
-        ...previous.filter((item) => item.entryId !== editingId),
-        {
-          entryId: queued.entryId,
-          queue: queued.queue || "followUp",
-          text: message,
-          status: "queued",
-        },
-      ]);
-      if (queueDraftRevision.current === draftRevision) setQueueDraft("");
-      setQueueEditId(null);
-      await refreshSessionDiagnostics();
-    } catch (cause) {
-      if (navigation !== navigationRevision.current) return;
-      setError(errorText(cause));
-    } finally {
-      queueSubmission.current.delete(sessionId);
     }
   }
 
@@ -6300,244 +6175,6 @@ export default function App() {
     );
   }
 
-  // Diagnostics used to live in a separate inspector panel. They are part
-  // of the single runtime panel now: one right-hand slot owns runtime
-  // settings, stats, queue, history, provider auth and resources.
-  const inspectorDetails =
-    panel === "details" ? (
-      <>
-        {project && <ResourcePanel project={project} language={language} />}
-        {actions.has("provider_auth") && supported.has("get_auth_status") && (
-          <section className="diagnostic-section">
-            <h3 className="panel-heading">
-              <span>
-                <ShieldCheck size={14} /> {t("providerAuth")}
-              </span>
-            </h3>
-            <div className="auth-provider-list">
-              {authProviders.map((provider) => (
-                <div className="auth-provider-row" key={provider.provider}>
-                  <button
-                    type="button"
-                    className={`auth-provider ${authProvider === provider.provider ? "selected" : ""}`}
-                    onClick={() => {
-                      credentialRevision.current++;
-                      setAuthProvider(provider.provider);
-                      setApiKeyDraft("");
-                      setAuthMessage(null);
-                    }}
-                  >
-                    <strong>{provider.provider}</strong>
-                    <span>
-                      {provider.ready
-                        ? valueLabel(language, provider.source)
-                        : t("notConfigured")}
-                      {provider.oauth && provider.source !== "oauth"
-                        ? " · OAuth"
-                        : ""}
-                    </span>
-                  </button>
-                  {provider.oauth && (
-                    <button
-                      className="icon-button"
-                      title={t("refresh")}
-                      aria-label={`${t("refresh")} ${provider.provider} OAuth`}
-                      onClick={() => void refreshOAuth(provider.provider)}
-                    >
-                      <RefreshCw size={14} />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-            {supported.has("oauth") &&
-              authProvider &&
-              authProviders.find((item) => item.provider === authProvider)
-                ?.oauthAvailable && (
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={() => void startOAuth(authProvider)}
-                >
-                  {t("oauthSignIn")}
-                </button>
-              )}
-            {supported.has("set_api_key") && authProvider && (
-              <div className="auth-compose">
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={apiKeyDraft}
-                  onChange={(event) => {
-                    credentialRevision.current++;
-                    setApiKeyDraft(event.target.value);
-                  }}
-                  placeholder={t("apiKeyFor", {
-                    provider: authProvider,
-                  })}
-                  aria-label={t("apiKeyFor", {
-                    provider: authProvider,
-                  })}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void saveApiKey();
-                  }}
-                />
-                <button
-                  type="button"
-                  disabled={!apiKeyDraft.trim()}
-                  onClick={() => void saveApiKey()}
-                >
-                  {t("saveKey")}
-                </button>
-              </div>
-            )}
-            {authMessage && (
-              <p className="muted">
-                {t(authMessage.key, {
-                  ...authMessage.values,
-                  ...(authMessage.values.status
-                    ? {
-                        status: valueLabel(language, authMessage.values.status),
-                      }
-                    : {}),
-                })}
-              </p>
-            )}
-          </section>
-        )}
-        {actions.has("queue") && supported.has("get_queue") && (
-          <section className="diagnostic-section">
-            <h3 className="panel-heading">
-              <span>
-                <ListTodo size={14} /> {t("queue")}
-              </span>
-              <span className="panel-heading-actions">
-                {sendNowSent === sessionId && (
-                  <Check
-                    size={14}
-                    className="queue-send-now-sent-check"
-                    aria-label={t("sentNow")}
-                  />
-                )}
-                <strong>{visibleQueueItems.length}</strong>
-                {actions.has("queue_status") && (
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => setShowQueueHistory((value) => !value)}
-                  >
-                    {t(showQueueHistory ? "queuePending" : "history")}
-                  </button>
-                )}
-                {supported.has("clear_queue") &&
-                  visibleQueueItems.some(isEditableQueueItem) && (
-                    <button
-                      type="button"
-                      className="text-button"
-                      disabled={!liveReady || Boolean(pendingSend)}
-                      onClick={() => void clearQueue()}
-                    >
-                      {t("clear")}
-                    </button>
-                  )}
-              </span>
-            </h3>
-            {visibleQueueItems.map((item) => (
-              <div className="queue-item" key={item.entryId}>
-                <div>
-                  <strong>
-                    {valueLabel(language, item.queue)} ·{" "}
-                    {valueLabel(language, item.status ?? "queued")}
-                  </strong>
-                  <span>{item.text || t("nonTextMessage")}</span>
-                  {item.runId && (
-                    <small>
-                      {t("runLabel")} {item.runId.slice(0, 10)}
-                    </small>
-                  )}
-                </div>
-                {isEditableQueueItem(item) && renderQueueActions(item)}
-              </div>
-            ))}
-            {supported.has("queue_message") && !queueEditId && (
-              <div className="queue-compose">
-                <input
-                  ref={queueInputRef}
-                  value={queueDraft}
-                  disabled={!liveReady}
-                  onChange={(event) => {
-                    queueDraftRevision.current++;
-                    setQueueDraft(event.target.value);
-                  }}
-                  placeholder={t("queuePlaceholder")}
-                  aria-label={t("queuePlaceholder")}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void queuePrompt();
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => void queuePrompt()}
-                  disabled={!liveReady || !queueDraft.trim()}
-                >
-                  {t("queue")}
-                </button>
-              </div>
-            )}
-          </section>
-        )}
-        {actions.has("history") && historyData && (
-          <section className="diagnostic-section">
-            <h3 className="panel-heading">
-              <span>
-                <History size={14} /> {t("history")}
-              </span>
-              <span className="panel-heading-actions">
-                <strong>{historyData.total}</strong>
-              </span>
-            </h3>
-            {persistedSettlementRows(historyData).length > 0 && (
-              <p className="muted">{t("settlementsRestored")}</p>
-            )}
-            {historyData.openOperations &&
-              historyData.openOperations.length > 0 && (
-                <div className="history-open-operations">
-                  <div className="history-subheading">
-                    <Loader2 size={12} /> {t("activeOperations")}
-                  </div>
-                  {historyData.openOperations.map((operation, index) => (
-                    <details
-                      className="history-item operation-open"
-                      key={String(operation.id ?? operation.runId ?? index)}
-                      open
-                    >
-                      <summary>
-                        <strong>
-                          {historyRecordLabel({
-                            ...operation,
-                            type: operation.type ?? "operation",
-                          })}
-                        </strong>
-                        <span>{t("toolRunning")}</span>
-                      </summary>
-                      <pre>{historyRecordDetails(operation)}</pre>
-                    </details>
-                  ))}
-                </div>
-              )}
-          </section>
-        )}
-        <h3 className="panel-heading">{t("capabilities")}</h3>
-        <div className="tool-stack capability-list">
-          {capabilities?.supportedCommands.map((command) => (
-            <span className="badge" key={command}>
-              {command}
-            </span>
-          ))}
-        </div>
-      </>
-    ) : null;
-
   return (
     <div
       className={`workspace${immersive ? " workspace--immersive" : ""}${
@@ -7296,6 +6933,17 @@ export default function App() {
           <div className="toolbar-actions">
             <button
               type="button"
+              className={`icon-button ${messageSearchOpen ? "selected" : ""}`}
+              disabled={!sessionId}
+              aria-label={t("messageSearch")}
+              title={t("messageSearch")}
+              aria-pressed={messageSearchOpen}
+              onClick={() => setMessageSearchOpen((open) => !open)}
+            >
+              <Search size={17} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
               className={`icon-button ${
                 (isMobileViewport() ? browserFullscreen : immersive)
                   ? "selected"
@@ -7521,6 +7169,19 @@ export default function App() {
               }}
             >
               {language === "zh" ? "运行时设置" : "Runtime settings"}
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={t("dismiss")}
+              onClick={() =>
+                dismissSessionRuntimeFailure(
+                  sessionId,
+                  sessionRuntimeFailures[sessionId],
+                )
+              }
+            >
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
@@ -7927,14 +7588,29 @@ export default function App() {
                     </ToolProgramProvider>
                   </ProjectImageContext.Provider>
 
-                  {!historical.active && busy && rows.length > 0 && (
-                    <div className="working-indicator">
-                      <Loader2 size={14} className="spin" />{" "}
-                      {dialog
-                        ? t("waitingForAnswer")
-                        : t(activeCompacting ? "compacting" : "waiting")}
-                    </div>
-                  )}
+                  {rows.length > 0 &&
+                    (editingPrompt ? (
+                      <button
+                        type="button"
+                        className="working-indicator working-indicator-action"
+                        onClick={cancelPromptEdit}
+                        title={t("cancelEditPrompt")}
+                      >
+                        <SquarePen size={14} aria-hidden="true" />{" "}
+                        {t("editingPrompt")}
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    ) : (
+                      !historical.active &&
+                      busy && (
+                        <div className="working-indicator">
+                          <Loader2 size={14} className="spin" />{" "}
+                          {dialog
+                            ? t("waitingForAnswer")
+                            : t(activeCompacting ? "compacting" : "waiting")}
+                        </div>
+                      )
+                    ))}
                 </div>
               </div>
               {timelineOpen && (!loadingSession || rows.length > 0) && (
@@ -8001,20 +7677,28 @@ export default function App() {
               </button>
             )}
 
-            {dialog && (
-              <DialogDock
-                key={dialog.requestId}
-                dialog={dialog}
-                answer={dialogAnswer}
-                busy={dialogBusy}
-                language={language}
-                onAnswer={setDialogAnswer}
-                onSubmit={(value) => void answerDialog(value)}
-                onCancel={() => void answerDialog(null, true)}
-              />
-            )}
-
-            <form className="composer-area" onSubmit={submit}>
+            <form
+              className={`composer-area${dialog ? " composer-area-answering" : ""}`}
+              onSubmit={submit}
+            >
+              {/* The pending question covers the composer's own box instead of
+                  stacking above it: the column keeps its height, the answer box
+                  appears where the user already types, and nothing has to be
+                  paged or scrolled to reach it. The composer stays mounted (its
+                  draft, attachments and pending state survive) and is simply
+                  painted over until the question is answered. */}
+              {dialog && (
+                <DialogDock
+                  key={dialog.requestId}
+                  dialog={dialog}
+                  answer={dialogAnswer}
+                  busy={dialogBusy}
+                  language={language}
+                  onAnswer={setDialogAnswer}
+                  onSubmit={(value) => void answerDialog(value)}
+                  onCancel={() => void answerDialog(null, true)}
+                />
+              )}
               {slashMatches.length > 0 && (
                 <div className="slash-menu">
                   {slashMatches.map((command) => (
@@ -8074,22 +7758,11 @@ export default function App() {
                 onDragLeave={onComposerDragLeave}
                 onDrop={onComposerDrop}
               >
-                <ProjectContext
-                  project={project}
-                  tick={settleTick}
-                  language={language}
-                  loadGit={actions.has("git_diff")}
-                  onOpen={() => {
-                    setSidebar(true);
-                    requestAnimationFrame(() =>
-                      document
-                        .querySelector<HTMLElement>(
-                          ".selected-project .project-name",
-                        )
-                        ?.focus(),
-                    );
-                  }}
-                />
+                {/* Keep the historical context mount as an empty placeholder:
+                    its CSS reserves one composer row, and removing the element
+                    changes the transcript scroll extent while a run streams.
+                    The path/branch strip itself is gone for good. */}
+                <div className="composer-workspace" aria-hidden="true" />
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -8287,16 +7960,6 @@ export default function App() {
                         {t("editQueued")} <X size={11} />
                       </button>
                     )}
-                    {editingPrompt && (
-                      <button
-                        type="button"
-                        className="composer-queue-editing composer-prompt-editing"
-                        onClick={cancelPromptEdit}
-                        title={t("cancelEditPrompt")}
-                      >
-                        {t("editingPrompt")} <X size={11} />
-                      </button>
-                    )}
                   </div>
                   <div className="composer-controls">
                     <button
@@ -8453,6 +8116,7 @@ export default function App() {
               supported={supported}
               canAuth={actions.has("provider_auth")}
               runtime={runtime}
+              onOAuth={(provider) => void startOAuth(provider)}
               onModelSelected={onModelSelected}
               onThinkingSelected={(level) =>
                 recordThinkingSelected(
@@ -8502,35 +8166,18 @@ export default function App() {
             <SessionDetailsPanel
               key={`${sessionId}:${navigationRevision.current}`}
               language={language}
-              sessionId={sessionId}
-              runtime={runtime}
-              project={project ?? null}
-              supported={supported}
-              capabilities={capabilities}
-              seen={seen}
-              leafId={leafId}
-              rows={rows}
-              historyData={historyData}
-              displayStats={displayStats}
-              context={displayContext}
-              details={inspectorDetails}
-              trace={
-                traceHidden ? null : (
-                  <ExecutionTrace
-                    key={traceBinding}
-                    view={executionTrace}
-                    language={language}
-                    variant="embedded"
-                    onClose={() => setTraceHidden(true)}
-                  />
-                )
-              }
-              onManageProviders={() => {
-                setProvidersRequested(true);
-                setPanel("settings");
-              }}
               onClose={() => setPanel(false)}
-            />
+            >
+              {panel === "details" && project && sessionId ? (
+                <ResourcePanel
+                  key={`${sessionId}:${navigationRevision.current}`}
+                  project={project}
+                  sessionId={sessionId}
+                  language={language}
+                  supported={supported}
+                />
+              ) : null}
+            </SessionDetailsPanel>
           )}
 
           {panel === "trace" && sessionId && (
@@ -8548,11 +8195,12 @@ export default function App() {
 }
 
 /**
- * A live native question is docked above the composer instead of covering the
- * window, so the transcript, the sidebar and other sessions stay usable while
- * the user looks up the context an answer depends on. The panel keeps its own
- * bounded scroll area: a long option list scrolls inside the panel and can
- * never push the actions below the viewport.
+ * A live native question replaces the composer instead of stacking above it or
+ * covering the window: the card is painted in the composer's own slot, so the
+ * transcript never reflows and the answer box appears where the user already
+ * types. The card never pages and never scrolls as a whole. It has exactly
+ * three shapes — single choice, multiple choice and free text — and every
+ * question card carries one free-text answer beside its short option list.
  */
 function DialogDock({
   dialog,
@@ -8574,160 +8222,244 @@ function DialogDock({
   const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
   const ui = dialog.ui;
   const options = ui.options ?? [];
-  const structured =
-    ui.purpose !== "permission" &&
-    (ui.kind === "selector" || ui.kind === "input");
-  const multiple = structured && !!ui.allowMultiple;
-  const comment = structured && !!ui.allowComment;
-  const skip =
-    ui.purpose !== "permission" &&
-    ui.kind !== "selector" &&
-    ui.kind !== "input";
+  const permission = ui.purpose === "permission";
+  const choice = options.length > 0;
+  const multiple = !permission && choice && !!ui.allowMultiple;
+  const comment = !permission && choice && !!ui.allowComment;
+  // Every question card keeps one free-text answer beside its options, so the
+  // answer the caller did not anticipate always exists. That is the point of
+  // reducing the card set to three shapes: single choice + fill-in, multiple
+  // choice + fill-in, and fill-in alone. A legacy `allowFreeform: false` is
+  // ignored — the tool caps the list instead of closing the card. A permission
+  // approval is not a question and never takes text.
+  const showText = !permission;
+  // A permission approval is one click, not a form: the choice is the whole
+  // answer. Every question confirms with Submit, so a question card always has
+  // the same two actions whether it offers a list, free text, or both.
+  const clickSubmits = permission && choice;
   const [selected, setSelected] = useState<number[]>([]);
-  const [manualAnswer, setManualAnswer] = useState(false);
   // Every plugin reads a choice by its option title (`dialogs::answer` and the
   // TUI/ACP bridges reject anything else), so `permission`/`value` stay display
   // metadata here and never travel back as the answer.
   const chosen = (index: number) =>
     options[index].title ?? options[index].value ?? String(index);
-  const freeform =
-    Boolean(ui.allowFreeform ?? ui.freeform) || options.length === 0;
-  const manual = manualAnswer && !freeform;
-  const canSubmit =
-    selected.length > 0 || ((freeform || manual) && !!answer.trim());
-  const submit = () => {
-    if (!canSubmit || busy) return;
-    // `structured` only decides which extra controls appear; every dialog sends
-    // the same object the native host validates.
-    onSubmit({
-      values: selected.length
-        ? selected.map((index) => String(chosen(index)))
-        : [answer],
-      ...(answer.trim() && (ui.kind === "input" || comment)
-        ? { text: answer }
-        : {}),
-    });
+  const text = showText ? answer.trim() : "";
+  const picked = selected.map((index) => String(chosen(index)));
+  const canSubmit = permission
+    ? selected.length === 1
+    : choice
+      ? selected.length > 0 || !!text
+      : !!text;
+  /**
+   * One native answer object for every shape. The host validates it against the
+   * dialog's own options, so a typed answer travels as a value (a selector may
+   * only carry `text` when the dialog allows a comment) and a comment travels
+   * as `text` beside the picked titles.
+   */
+  const submit = (only?: number) => {
+    if (busy) return;
+    if (only !== undefined) {
+      onSubmit({ values: [String(chosen(only))] });
+      return;
+    }
+    if (!choice) {
+      if (text) onSubmit({ values: [answer], text: answer });
+      return;
+    }
+    if (comment) {
+      if (!picked.length && !text) return;
+      onSubmit({
+        values: picked.length ? picked : [answer],
+        ...(text ? { text: answer } : {}),
+      });
+      return;
+    }
+    if (!text) {
+      if (picked.length) onSubmit({ values: picked });
+      return;
+    }
+    onSubmit({ values: picked.length ? [...picked, answer] : [answer] });
   };
+  const timer = useDialogCountdown(dialog);
   return (
-    <section
-      className="dialog-dock"
-      aria-label={ui.purpose === "permission" ? t("permission") : t("question")}
+    <div
+      className="dialog-card"
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby="native-dialog-title"
     >
-      <form
-        className="dialog-card"
-        role="dialog"
-        aria-modal="false"
-        aria-labelledby="native-dialog-title"
-        onSubmit={(event) => {
-          event.preventDefault();
-          submit();
-        }}
-      >
-        <div className="dialog-heading">
-          <strong>
-            {ui.purpose === "permission" ? t("permission") : t("question")}
-          </strong>
+      <div className="dialog-heading">
+        <strong>
+          {permission ? t("permission") : t("question")}
+          {ui.header && (
+            <span className="dialog-header-label">{ui.header}</span>
+          )}
+        </strong>
+        <div className="dialog-heading-actions">
+          {timer && (
+            <span
+              className={`dialog-countdown${timer.remaining <= 10 ? " dialog-countdown-urgent" : ""}`}
+              // Announced only once it starts running out, so a screen reader is
+              // not read the same number every second.
+              role={timer.remaining <= 10 ? "timer" : undefined}
+              aria-live={timer.remaining <= 10 ? "polite" : "off"}
+              title={t("dialogTimeoutHint")}
+            >
+              <Timer size={13} aria-hidden="true" />
+              {t("dialogTimeoutLeft")}
+              {formatCountdown(timer.remaining)}
+            </span>
+          )}
           <button
             type="button"
             className="icon-button"
             onClick={onCancel}
-            aria-label={t("cancel")}
+            aria-label={t("closeDialog")}
           >
-            <X size={16} />
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
-        <div className="dialog-body">
-          {ui.header && <p className="dialog-header-label">{ui.header}</p>}
-          <h2 id="native-dialog-title">
-            {ui.question ?? ui.message ?? t("question")}
-          </h2>
-          {/* `message` carries the detail a plugin cannot put in the question:
-              the permission gate's exact command, or a confirmation summary. */}
-          {ui.message && ui.question && ui.message !== ui.question && (
-            <pre className="dialog-context">{ui.message}</pre>
-          )}
-          {ui.context && <pre className="dialog-context">{ui.context}</pre>}
-          {options.length > 0 && (
-            <div className="dialog-options">
-              {options.map((option, index) => (
+      </div>
+      <div className="dialog-body">
+        <h2 id="native-dialog-title">
+          {ui.question ?? ui.message ?? t("question")}
+        </h2>
+        {/* `message` carries the detail a plugin cannot put in the question: the
+            permission gate's exact command, or a confirmation summary. */}
+        {ui.message && ui.question && ui.message !== ui.question && (
+          <pre className="dialog-context">{ui.message}</pre>
+        )}
+        {ui.context && <pre className="dialog-context">{ui.context}</pre>}
+        {choice && (
+          <div
+            className="dialog-options"
+            role={multiple ? "group" : "radiogroup"}
+            aria-label={t("askChoices")}
+          >
+            {options.map((option, index) => {
+              const pressed = selected.includes(index);
+              return (
                 <button
                   type="button"
                   key={`${option.title ?? "option"}-${index}`}
                   disabled={busy}
-                  aria-pressed={
-                    multiple || comment ? selected.includes(index) : undefined
-                  }
+                  aria-pressed={pressed}
                   onClick={() => {
-                    if (multiple)
-                      setSelected((previous) =>
-                        previous.includes(index)
-                          ? previous.filter((item) => item !== index)
-                          : [...previous, index],
-                      );
-                    else if (comment) setSelected([index]);
-                    else onSubmit({ values: [String(chosen(index))] });
+                    if (clickSubmits) {
+                      setSelected([index]);
+                      submit(index);
+                      return;
+                    }
+                    setSelected((previous) =>
+                      previous.includes(index)
+                        ? previous.filter((item) => item !== index)
+                        : multiple
+                          ? [...previous, index]
+                          : [index],
+                    );
+                    // One answer, not two: picking a choice replaces a typed
+                    // alternative. A comment stays, because it qualifies the
+                    // choice instead of replacing it.
+                    if (!multiple && !comment && answer) onAnswer("");
                   }}
                 >
+                  <span className="dialog-option-mark" aria-hidden="true">
+                    {pressed && <Check size={12} />}
+                  </span>
                   <span>
                     {option.title ?? String(option.value)}
                     {option.description && <small>{option.description}</small>}
                   </span>
                 </button>
-              ))}
-            </div>
-          )}
-          {(freeform || comment || manual) && (
-            <>
-              <label htmlFor="dialog-answer">{t("answer")}</label>
-              <textarea
-                id="dialog-answer"
-                value={answer}
-                onChange={(event) => onAnswer(event.target.value)}
-                autoFocus={!manual}
-                rows={3}
-                placeholder={ui.suggest}
-              />
-            </>
-          )}
-        </div>
-        {(freeform || multiple || comment || manual || skip) && (
-          <div className="dialog-footer">
-            {(freeform || multiple || comment || manual) && (
-              <div className="dialog-actions">
-                <button type="button" onClick={onCancel} disabled={busy}>
-                  {t("cancel")}
-                </button>
-                <button
-                  type="submit"
-                  className="primary"
-                  disabled={busy || !canSubmit}
-                >
-                  {t("submit")}
-                </button>
-              </div>
-            )}
-            {skip && (
-              <div className="dialog-actions dialog-extra-actions">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelected([]);
-                    setManualAnswer(true);
-                  }}
-                  disabled={busy}
-                >
-                  {t("manualAnswer")}
-                </button>
-                <button type="button" onClick={onCancel} disabled={busy}>
-                  {t("skipAnswer")}
-                </button>
-              </div>
-            )}
+              );
+            })}
           </div>
         )}
-      </form>
-    </section>
+        {showText && (
+          <div className="dialog-answer-row">
+            <label htmlFor="dialog-answer">
+              {choice ? t("answerOrCustom") : t("answer")}
+            </label>
+            <textarea
+              id="dialog-answer"
+              value={answer}
+              onChange={(event) => {
+                onAnswer(event.target.value);
+                // A picked option and a typed answer are one answer, not two:
+                // typing replaces a single selection instead of contradicting
+                // it. Multiple choice keeps both and sends them together.
+                if (!multiple && !comment && event.target.value.trim())
+                  setSelected([]);
+              }}
+              autoFocus={!choice}
+              rows={1}
+              placeholder={ui.suggest ?? t("answerPlaceholder")}
+              // Enter sends and Shift+Enter breaks the line, matching the
+              // composer. Touch keyboards keep the newline: they have no Shift,
+              // so Enter is the only way to write a second line there.
+              onKeyDown={(event) => {
+                if (
+                  event.key !== "Enter" ||
+                  event.shiftKey ||
+                  isMobileViewport() ||
+                  event.nativeEvent.isComposing ||
+                  event.nativeEvent.keyCode === 229
+                )
+                  return;
+                event.preventDefault();
+                submit();
+              }}
+              aria-keyshortcuts="Shift+Enter"
+            />
+          </div>
+        )}
+      </div>
+      {!clickSubmits && (
+        <div className="dialog-actions">
+          <button type="button" onClick={onCancel} disabled={busy}>
+            {t("cancel")}
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={busy || !canSubmit}
+            onClick={() => submit()}
+          >
+            {t("submit")}
+          </button>
+        </div>
+      )}
+    </div>
   );
+}
+
+/**
+ * Seconds left on the plugin's own deadline, or `null` when the request has
+ * none. Counting starts when this browser sees the request, which is also when
+ * the plugin starts its clock. The number is a reading aid, never the
+ * authority: the plugin closes the request when its own deadline expires, so a
+ * reload that restarts this display cannot extend a question's life.
+ */
+function useDialogCountdown(dialog: UiDialog) {
+  const seconds = dialog.ui.timeout ?? dialog.timeout ?? 0;
+  const started = useRef(Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!seconds) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [seconds]);
+  if (!seconds) return null;
+  const remaining = Math.max(
+    0,
+    seconds - Math.floor((now - started.current) / 1000),
+  );
+  return { remaining, total: seconds };
+}
+
+function formatCountdown(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
 function groupModels(models: ModelDescriptor[]): [string, ModelDescriptor[]][] {
@@ -9439,9 +9171,7 @@ function MessageRow({
             className="message-copy message-copy-markdown message-action-icon message-edit"
             // Editing rewinds the branch to this prompt's parent and re-sends
             // it, so it needs a native entry and a known branch point.
-            disabled={
-              !row.entryId || row.parentId === undefined || editPending
-            }
+            disabled={!row.entryId || row.parentId === undefined || editPending}
             onClick={() => onEdit(row)}
             aria-label={t("editPrompt")}
             title={
@@ -9465,20 +9195,19 @@ function MessageRow({
             <GitBranch size={14} />
           </button>
         )}
-        {((row.role === "assistant" ||
-          (row.role === "user" && row.entryId)) &&
-          onRewind) && (
-          <button
-            type="button"
-            className="message-copy message-copy-markdown message-action-icon"
-            disabled={!row.entryId || rewindPending}
-            onClick={() => row.entryId && onRewind(row.entryId)}
-            aria-label={t("rewindHere")}
-            title={t("rewindHere")}
-          >
-            <RotateCcw size={14} />
-          </button>
-        )}
+        {(row.role === "assistant" || (row.role === "user" && row.entryId)) &&
+          onRewind && (
+            <button
+              type="button"
+              className="message-copy message-copy-markdown message-action-icon"
+              disabled={!row.entryId || rewindPending}
+              onClick={() => row.entryId && onRewind(row.entryId)}
+              aria-label={t("rewindHere")}
+              title={t("rewindHere")}
+            >
+              <RotateCcw size={14} />
+            </button>
+          )}
         {row.role === "assistant" && (
           <button
             type="button"
@@ -9920,6 +9649,7 @@ function RuntimePanel({
   onDefaultThinkingPreference,
   onRestoreNativeDefaults,
   initialProviders,
+  onOAuth,
   onClose,
 }: {
   language: Language;
@@ -9938,6 +9668,7 @@ function RuntimePanel({
   onDefaultThinkingPreference: (level: string | null) => void;
   onRestoreNativeDefaults: () => void;
   initialProviders?: boolean;
+  onOAuth?: (provider: string) => void;
   onClose: () => void;
 }) {
   const zh = language === "zh";
@@ -10056,6 +9787,7 @@ function RuntimePanel({
           runtime={runtime}
           onModelSelected={onModelSelected}
           onChange={onChange}
+          onOAuth={onOAuth}
           onBack={() => setProvidersOpen(false)}
         />
       </aside>
@@ -10269,54 +10001,26 @@ function RuntimePanel({
 }
 
 /**
- * Read-only companion to RuntimePanel: everything that is observed rather
- * than adjusted. Usage, the resolved model, what the first turn injected,
- * where tools/extensions/MCP come from, diagnostics, resources and the
- * execution trace live here; nothing in this panel mutates host state.
+ * The session details sheet: a read-only answer to "what is this session
+ * running with?" — installed resources per scope and the instruction files
+ * composed into its system prompt. It owns only the heading and the close
+ * button; the body is passed in as children.
+ *
+ * Usage, model, queue, history, provider auth and diagnostics are not shown
+ * here. Their state and loaders still live in `App` (the composer queue
+ * strip and the runtime panel are their home); only this sheet stopped
+ * rendering them.
  */
 function SessionDetailsPanel({
   language,
-  sessionId,
-  runtime,
-  context: contextProp,
-  project,
-  supported,
-  capabilities,
-  seen,
-  leafId,
-  rows,
-  historyData,
-  displayStats,
-  details,
-  trace,
   onClose,
-  onManageProviders,
+  children,
 }: {
   language: Language;
-  sessionId: string;
-  runtime: RuntimeState | null;
-  context?: ContextUsage | null;
-  project: Project | null;
-  supported: Set<string>;
-  capabilities: Capabilities | null;
-  seen: number;
-  leafId: string;
-  rows: Row[];
-  historyData: HistoryResponse | null;
-  displayStats: RuntimeState["stats"];
-  details: ReactNode;
-  trace: ReactNode;
   onClose: () => void;
-  onManageProviders: () => void;
+  children: ReactNode;
 }) {
-  const zh = language === "zh";
-  const t = (key: MessageKey, values?: Record<string, string | number>) =>
-    translate(language, key, values);
-  const context = contextProp ?? runtime?.context ?? null;
-  const modelId = runtime?.modelId ?? null;
-  const provider = runtime?.provider ?? null;
-  const level = normalizeLevel(runtime?.thinkingLevel);
-  const toolCalls = rows.filter((row) => row.kind === "tool").length;
+  const t = (key: MessageKey) => translate(language, key);
   return (
     <aside className="inspector">
       <div className="panel-heading">
@@ -10330,279 +10034,7 @@ function SessionDetailsPanel({
           <X size={15} />
         </button>
       </div>
-
-      <h3 className="panel-heading">{zh ? "用量" : "Usage"}</h3>
-      {context ? (
-        <>
-          <div
-            className="context-bar"
-            title={`${context.tokens} / ${context.window}`}
-          >
-            <span
-              className={
-                context.compactionEnabled && context.tokens > context.threshold
-                  ? "context-fill full"
-                  : "context-fill"
-              }
-              style={{
-                width: `${Math.min(100, Math.max(0, context.percent))}%`,
-              }}
-            />
-          </div>
-          <p className="muted">
-            {formatTokens(context.tokens)} / {formatTokens(context.window)} ·{" "}
-            {context.percent}%{context.estimated ? t("estimated") : ""}
-          </p>
-          <p className="muted">
-            {context.compactionEnabled
-              ? t("contextCompacts", {
-                  threshold: formatTokens(context.threshold),
-                  keep: formatTokens(context.keepRecentTokens),
-                })
-              : t("compactionDisabled")}
-          </p>
-        </>
-      ) : (
-        <p className="muted">
-          {zh ? "暂无用量数据" : "No usage reported yet."}
-        </p>
-      )}
-
-      <h3 className="panel-heading">
-        {zh ? "模型与思考" : "Model & thinking"}
-      </h3>
-      <div className="stat-row">
-        <span>{zh ? "模型" : "Model"}</span>
-        <strong>{modelId ?? "—"}</strong>
-      </div>
-      <div className="stat-row">
-        <span>{zh ? "供应商" : "Provider"}</span>
-        <strong>{provider ?? "—"}</strong>
-      </div>
-      <div className="stat-row">
-        <span>{zh ? "思考深度" : "Thinking level"}</span>
-        <strong>{level ? valueLabel(language, level) : "—"}</strong>
-      </div>
-
-      <button
-        type="button"
-        className="provider-manager-entry"
-        onClick={onManageProviders}
-      >
-        <ShieldCheck size={14} aria-hidden="true" />{" "}
-        {zh ? "管理供应商" : "Manage providers"}
-      </button>
-
-      {trace}
-
-      <details className="diagnostic-fold">
-        <summary className="panel-heading">{t("initialTurnInjection")}</summary>
-        <div className="diagnostic-fold-body">
-          <p className="muted">{t("initialTurnInjectionHint")}</p>
-          <div className="stat-row">
-            <span>{t("builtinPrompt")}</span>
-            <strong>{t("injectionBuiltIn")}</strong>
-          </div>
-          {project && (
-            <div className="stat-row">
-              <span>{t("contextFiles")}</span>
-              <strong>{t("injectionActive")}</strong>
-            </div>
-          )}
-        </div>
-      </details>
-
-      <details className="diagnostic-fold">
-        <summary className="panel-heading">{t("toolsAndExtensions")}</summary>
-        <div className="diagnostic-fold-body">
-          <div className="stat-row">
-            <span>{t("activeTools")}</span>
-            <strong>{runtime?.activeTools?.length ?? 0}</strong>
-          </div>
-          {project && (
-            <div className="stat-row">
-              <span>{t("skillsItem")}</span>
-              <strong>
-                <ResourceCatalogCount projectId={project.id} kind="skill" />
-              </strong>
-            </div>
-          )}
-          {project && (
-            <div className="stat-row">
-              <span>{t("extensionsItem")}</span>
-              <strong>
-                <ResourceCatalogCount projectId={project.id} kind="extension" />
-              </strong>
-            </div>
-          )}
-          <div className="stat-row">
-            <span>{t("mcpItem")}</span>
-            <strong>{supported.has("get_available_tools") ? "—" : "—"}</strong>
-          </div>
-        </div>
-      </details>
-
-      <details className="diagnostic-fold">
-        <summary className="panel-heading">
-          {zh ? "会话诊断" : "Diagnostics"}
-        </summary>
-        <div className="diagnostic-fold-body">
-          <div className="stat-row">
-            <span>{t("protocol")}</span>
-            <strong>{capabilities?.protocol ?? "—"}</strong>
-          </div>
-          <div className="stat-row">
-            <span>{t("settlement")}</span>
-            <strong>agent_settled</strong>
-          </div>
-          <div className="stat-row">
-            <span>{t("session")}</span>
-            <strong>{sessionId.slice(0, 8) || "—"}</strong>
-          </div>
-          <div className="stat-row">
-            <span>{t("leaf")}</span>
-            <strong>{leafId ? leafId.slice(0, 8) : "—"}</strong>
-          </div>
-          <div className="stat-row">
-            <span>{t("eventsObserved")}</span>
-            <strong>{seen}</strong>
-          </div>
-          <div className="stat-row">
-            <span>{t("toolCalls")}</span>
-            <strong>{toolCalls}</strong>
-          </div>
-          <div className="stat-row">
-            <span>{t("operations")}</span>
-            <strong>{historyData?.total ?? 0}</strong>
-          </div>
-          {displayStats && (
-            <>
-              <div className="stat-row">
-                <span>{t("tokens")}</span>
-                <strong>
-                  {totalTokenCount(displayStats) == null
-                    ? "—"
-                    : formatTokens(totalTokenCount(displayStats)!)}
-                </strong>
-              </div>
-              <div className="stat-row">
-                <span>{t("inputTokens")}</span>
-                <strong>
-                  {inputTokenCount(displayStats) == null
-                    ? "—"
-                    : formatTokens(inputTokenCount(displayStats)!)}
-                </strong>
-              </div>
-              <div className="stat-row">
-                <span>{t("outputTokens")}</span>
-                <strong>
-                  {outputTokenCount(displayStats) == null
-                    ? "—"
-                    : formatTokens(outputTokenCount(displayStats)!)}
-                </strong>
-              </div>
-              <div className="stat-row">
-                <span>{t("cachedTokens")}</span>
-                <strong>
-                  {cachedTokenCount(displayStats) == null
-                    ? "—"
-                    : formatTokens(cachedTokenCount(displayStats)!)}
-                </strong>
-              </div>
-              <div className="stat-row">
-                <span>{t("cost")}</span>
-                <strong>
-                  {costTotal(displayStats) == null
-                    ? "—"
-                    : `$${costTotal(displayStats)!.toFixed(4)}`}
-                </strong>
-              </div>
-              <div className="stat-row">
-                <span>{t("cacheHit")}</span>
-                <strong>
-                  {cacheHitRatio(displayStats) == null
-                    ? "—"
-                    : `${Math.round(cacheHitRatio(displayStats)! * 100)}%`}
-                </strong>
-              </div>
-              <div className="stats-breakdown">
-                <div className="muted">
-                  {displayStats.provider ?? t("unknownProvider")} ·{" "}
-                  {displayStats.modelId ?? t("unknownModel")}
-                </div>
-                {Object.entries(displayStats.operationCounts ?? {}).map(
-                  ([name, value]) => {
-                    const maximum = Math.max(
-                      1,
-                      ...Object.values(displayStats.operationCounts ?? {}),
-                    );
-                    return (
-                      <div className="stats-bar-row" key={name}>
-                        <span>{valueLabel(language, name)}</span>
-                        <span className="stats-bar-track">
-                          <span
-                            className="stats-bar-fill"
-                            style={{ width: `${(value / maximum) * 100}%` }}
-                          />
-                        </span>
-                        <strong>{value}</strong>
-                      </div>
-                    );
-                  },
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      </details>
-
-      {details}
+      {children}
     </aside>
   );
-}
-
-/**
- * One read-only count for the details panel: how many resources of `kind`
- * the native host reports for the session's project (global + project
- * scopes combined). Errors render as "—" rather than a failed panel.
- */
-function ResourceCatalogCount({
-  projectId,
-  kind,
-}: {
-  projectId: string;
-  kind: "skill" | "extension";
-}) {
-  const [count, setCount] = useState<number | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
-    setCount(null);
-    void (async () => {
-      try {
-        const scopes = await Promise.all([
-          api.resources(projectId, "global", controller.signal),
-          api.resources(projectId, "project", controller.signal),
-        ]);
-        if (cancelled) return;
-        const total = scopes.reduce(
-          (sum, catalog) =>
-            sum +
-            (catalog.data?.resources ?? []).filter(
-              (entry) => !entry.kind || entry.kind === kind,
-            ).length,
-          0,
-        );
-        setCount(total);
-      } catch {
-        if (!cancelled) setCount(-1);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [projectId, kind]);
-  if (count === null || count < 0) return <span>—</span>;
-  return <>{count}</>;
 }
