@@ -8166,6 +8166,10 @@ export default function App() {
             <SessionDetailsPanel
               key={`${sessionId}:${navigationRevision.current}`}
               language={language}
+              onManageProviders={() => {
+                setProvidersRequested(true);
+                setPanel("settings");
+              }}
               onClose={() => setPanel(false)}
             >
               {panel === "details" && project && sessionId ? (
@@ -10013,10 +10017,12 @@ function RuntimePanel({
  */
 function SessionDetailsPanel({
   language,
+  onManageProviders,
   onClose,
   children,
 }: {
   language: Language;
+  onManageProviders: () => void;
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -10034,6 +10040,9 @@ function SessionDetailsPanel({
           <X size={15} />
         </button>
       </div>
+      <button type="button" className="provider-manager-entry" onClick={onManageProviders}>
+        <ShieldCheck size={14} aria-hidden="true" /> {language === "zh" ? "管理供应商" : "Manage providers"}
+      </button>
       {children}
     </aside>
   );
