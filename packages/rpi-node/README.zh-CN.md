@@ -26,3 +26,9 @@ rpi --node=discovery
 Rust 嵌入方可以用 `NodeHost` 管理节点，并把实例交给协议适配器。只使用库可禁用默认 feature。只需要 LAN mDNS 时直接用 `rpi-node-discovery`。
 
 [节点契约](../rpi-node-core/README.zh-CN.md) · [mDNS](../rpi-node-discovery/README.zh-CN.md)
+
+## EasyTier 转发
+
+通过 `--features easy-tier` 构建后，`rpi --node=service` 通过 EasyTier 官方 FFI 动态库 在扩展进程内运行用户态转发。用 `RPI_NODE_BUILTIN_EASYTIER` 指定构建时随包嵌入的库，也可以用 `RPI_NODE_EASYTIER_LIBRARY` 指定本机库的绝对路径。构建或启动扩展时，可以用 `RPI_NODE_EASYTIER_RELAY` 指定组网中继，例如 `tcp://relay.example:11010`。受管服务在扩展提供的私有目录中提交节点配对配置。共享关闭或宿主退出时，扩展释放 EasyTier 实例。
+
+发行构建从固定上游提交单独编译 EasyTier FFI，需要 `protoc`。EasyTier 根据 LGPL-3.0 分发。启用该能力的扩展对应源码和构建入口见[上游 EasyTier v2.6.4](https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626)。

@@ -2922,6 +2922,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "libc",
+ "libloading",
  "rpi-node-core",
  "rpi-node-discovery",
  "rpi-plugin-sdk",

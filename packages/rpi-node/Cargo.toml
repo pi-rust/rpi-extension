@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["plugin"]
+easy-tier = ["plugin", "dep:libloading"]
 plugin = ["dep:futures-util", "dep:rpi-plugin-sdk", "dep:rpi-stdio", "tokio/macros", "tokio/net", "tokio/process"]
 
 [package.metadata.rpi.prebuilt]
@@ -30,6 +31,7 @@ supported-targets = [
 
 [dependencies]
 futures-core = "0.3"
+libloading = { version = "0.8.9", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 rpi-node-core = { path = "../rpi-node-core", version = "0.1.2" }
 rpi-node-discovery = { path = "../rpi-node-discovery", version = "0.1.2" }
@@ -48,5 +50,6 @@ libc = "0.2"
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
-[lints]
-workspace = true
+# The EasyTier ABI wrapper is the only module that permits unsafe code.
+[lints.rust]
+unsafe_code = "deny"
