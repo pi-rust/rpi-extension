@@ -30,10 +30,7 @@ impl Supervisor {
         if relay.len() > 512 || relay.chars().any(char::is_control) {
             return Err("Invalid EasyTier relay address".into());
         }
-        let directory = tempfile::Builder::new()
-            .prefix("rpi-node-easytier-")
-            .tempdir()
-            .map_err(|error| error.to_string())?;
+        let directory = control_directory().map_err(|error| error.to_string())?;
         std::fs::write(directory.path().join("relay"), &relay)
             .map_err(|error| error.to_string())?;
         let sdk = sdk::Library::open(&library_path(directory.path())?)?;
@@ -79,6 +76,17 @@ impl Supervisor {
             }
         }
     }
+}
+
+fn control_directory() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rpi-node-easytier-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
 }
 
 #[derive(PartialEq)]
@@ -192,7 +200,16 @@ fn materialize_bundled_library(directory: &Path) -> io::Result<PathBuf> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
-    fs::write(&path, BUNDLED)?;
+    use std::io::Write as _;
+
+    let mut output = fs::OpenOptions::new();
+    output.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        output.mode(0o600);
+    }
+    output.open(&path)?.write_all(BUNDLED)?;
     Ok(path)
 }
 
@@ -240,6 +257,24 @@ fn materialize_bundled_library(_: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn control_directory_and_extracted_sdk_are_private_at_creation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = control_directory().unwrap();
+        let sdk = materialize_bundled_library(directory.path()).unwrap();
+        for path in [directory.path(), &sdk] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(
+            materialize_bundled_library(directory.path())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
 
     #[test]
     fn work_profile_produces_a_userspace_instance_with_a_single_allowed_port() {
