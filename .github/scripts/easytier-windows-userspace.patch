@@ -1,0 +1,46 @@
+--- a/easytier-contrib/easytier-ffi/Cargo.toml
++++ b/easytier-contrib/easytier-ffi/Cargo.toml
+@@ -7,7 +7,6 @@
+ crate-type = ["cdylib"]
+
+ [dependencies]
+-easytier = { path = "../../easytier" }
+
+ once_cell = "1.18.0"
+ dashmap = "6.0"
+@@ -15,3 +14,13 @@
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1"
+ uuid = "1.17.0"
++
++[target.'cfg(not(windows))'.dependencies]
++easytier = { path = "../../easytier" }
++
++[target.'cfg(windows)'.dependencies]
++# WorkrPi uses TCP/UDP in userspace. FakeTCP links the packet capture driver.
++easytier = { path = "../../easytier", default-features = false, features = [
++    "wireguard", "websocket", "smoltcp", "tun", "socks5", "kcp", "quic",
++    "magic-dns", "zstd",
++] }
+--- a/easytier/src/common/network.rs
++++ b/easytier/src/common/network.rs
+@@ -300,17 +300,9 @@
+             Err(e) => {
+                 tracing::warn!(
+                     ?e,
+-                    "failed to enumerate interfaces via network-interface, falling back to pnet"
++                    "failed to enumerate interfaces via network-interface"
+                 );
+-                match std::panic::catch_unwind(pnet::datalink::interfaces) {
+-                    Ok(ifaces) => ifaces,
+-                    Err(_) => {
+-                        tracing::error!(
+-                            "failed to enumerate interfaces via both network-interface and pnet"
+-                        );
+-                        Vec::new()
+-                    }
+-                }
++                Vec::new()
+             }
+         }
+     }

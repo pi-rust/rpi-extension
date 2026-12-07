@@ -137,7 +137,8 @@ Set `RPI_NODE_BUILTIN_EASYTIER` at build time to embed the SDK, or set
 WorkrPi submits its pairing profile in the private control directory. Disabling
 sharing or exiting the host stops the instance. The SDK stays loaded until process
 exit so its background tasks can finish safely. On Windows the bundled DLL is
-cached alongside the node identity, outside the temporary control directory.
+cached alongside the node identity, outside the temporary control directory. The
+Windows SDK uses TCP and UDP without requiring a packet capture driver.
 
 Release builds compile the pinned SDK with `protoc`. Archives that include the
 SDK ship `LICENSE-EasyTier` with the LGPL-3.0 and GPL-3.0 texts and a link to the
