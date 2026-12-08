@@ -19,13 +19,16 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowDownToLine,
   ArrowUp,
+  ArrowUpFromLine,
   Bot,
   Check,
   ChevronDown,
   Code2,
   Copy,
   Database,
+  DatabaseZap,
   Download,
   Files,
   Gauge,
@@ -53,6 +56,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import { useInstallApp } from "./installApp";
 import {
@@ -586,6 +590,14 @@ function formatTokens(value: number) {
     return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
   return String(Math.round(value));
 }
+
+const FOOTER_METRIC_ICONS: Partial<Record<FooterMetric, LucideIcon>> = {
+  input: ArrowDownToLine,
+  output: ArrowUpFromLine,
+  cached: DatabaseZap,
+  cache: Database,
+  context: Gauge,
+};
 
 function formatFooterTokens(value: number | null) {
   return value == null ? "—" : formatTokens(value);
@@ -7996,12 +8008,7 @@ export default function App() {
                       const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
                       const value = footerValues[metric];
                       const name = `${t(label)}: ${value}`;
-                      const Icon =
-                        metric === "cache"
-                          ? Database
-                          : metric === "context"
-                            ? Gauge
-                            : null;
+                      const Icon = FOOTER_METRIC_ICONS[metric];
                       return (
                         <span
                           className="composer-metric"

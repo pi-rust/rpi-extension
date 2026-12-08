@@ -3,24 +3,24 @@ import type { MessageKey } from "./i18n";
 type FooterMetricLabels = { label: MessageKey; shortLabel?: MessageKey };
 
 export const FOOTER_METRICS = [
-  "cache",
-  "context",
   "input",
   "output",
-  "total",
   "cached",
+  "cache",
+  "context",
+  "total",
   "tools",
   "runs",
 ] as const;
 export type FooterMetric = (typeof FOOTER_METRICS)[number];
 
 export const FOOTER_METRIC_LABELS: Record<FooterMetric, FooterMetricLabels> = {
+  input: { label: "inputTokens" },
+  output: { label: "outputTokens" },
+  cached: { label: "cachedTokens" },
   cache: { label: "cacheHit" },
   context: { label: "context" },
-  input: { label: "inputTokens", shortLabel: "footerInput" },
-  output: { label: "outputTokens", shortLabel: "footerOutput" },
   total: { label: "totalTokens", shortLabel: "footerTotal" },
-  cached: { label: "cachedTokens", shortLabel: "footerCached" },
   tools: { label: "footerLoadedToolCalls", shortLabel: "toolCalls" },
   runs: { label: "footerRunCount", shortLabel: "footerRuns" },
 };

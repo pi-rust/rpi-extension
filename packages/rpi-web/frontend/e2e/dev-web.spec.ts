@@ -20346,6 +20346,18 @@ test("optional footer readouts use existing session data and fit on mobile", asy
       strip.getByLabel(`${label}: ${value}`, { exact: true }),
     ).toBeVisible();
   }
+  const readoutsWithIcons = [
+    ["Input tokens", "12k", "arrow-down-to-line"],
+    ["Output tokens", "500", "arrow-up-from-line"],
+    ["Cached tokens", "2.5k", "database-zap"],
+  ];
+  const metrics = strip.locator(".composer-metric");
+  for (const [index, [label, value, icon]] of readoutsWithIcons.entries()) {
+    const metric = metrics.nth(index);
+    await expect(metric).toHaveAttribute("aria-label", `${label}: ${value}`);
+    await expect(metric).toHaveText(value);
+    await expect(metric.locator(`svg.lucide-${icon}`)).toBeVisible();
+  }
   await expect(strip.getByRole("button", { name: "details" })).toBeVisible();
   expect(
     await strip.evaluate((node) => node.scrollWidth <= node.clientWidth),

@@ -8,12 +8,9 @@ import {
 // readouts are shown. Native values stay untouched.
 
 test("only known readouts survive, in canonical order and without duplicates", () => {
-  expect(normalizeFooterMetrics(["tools", "output", "cache", "tools", "runs"])).toEqual([
-    "cache",
-    "output",
-    "tools",
-    "runs",
-  ]);
+  expect(
+    normalizeFooterMetrics(["cached", "cache", "output", "input", "cached"]),
+  ).toEqual(["input", "output", "cached", "cache"]);
   // An unknown or legacy value cannot add a readout the footer cannot render.
   expect(normalizeFooterMetrics(["cache", "tokens"])).toEqual(["cache"]);
   // Hiding every readout is a real choice, not a reset to the default.
