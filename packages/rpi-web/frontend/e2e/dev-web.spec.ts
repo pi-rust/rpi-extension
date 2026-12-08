@@ -12226,9 +12226,6 @@ test.describe("run timing regressions", () => {
     totalBytes: 100,
     ...extra,
   });
-  // The footer asks for `{all:true}` (the whole session) independently of the
-  // per-row `entryIds` lookup. Assertions about row lookups must ignore the
-  // session-total request instead of assuming every request carries entryIds.
   type TimingQuery = { entryIds?: string[]; all?: boolean; cursor?: string };
   const gate = () => {
     let release!: () => void;
@@ -20264,6 +20261,99 @@ test("settings hide a footer readout without touching the values or the details 
   await expect(
     page.locator(".slim-metrics .composer-metric").filter({ hasText: /^20%$/ }),
   ).toHaveCount(0);
+});
+
+test("optional footer readouts use existing session data and fit on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await mockHost(page, { contextUsage: { tokens: 129_000, window: 227_000 } });
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        lastSeq: 4,
+        events: [],
+        messages: [
+          {
+            role: "assistant",
+            entryId: "footer-call-entry",
+            content: [
+              {
+                type: "toolCall",
+                id: "footer-call",
+                name: "read",
+                arguments: { path: "README.md" },
+              },
+            ],
+          },
+          {
+            role: "toolResult",
+            toolCallId: "footer-call",
+            content: [{ type: "text", text: "File read" }],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
+    const body = route.request().postDataJSON();
+    if (body.type !== "get_stats") return route.fallback();
+    return route.fulfill({
+      json: response(
+        {
+          inputTokens: 12_000,
+          outputTokens: 500,
+          totalTokens: 12_500,
+          cachedTokens: 2_500,
+          operationCounts: { run: 3 },
+        },
+        body.type,
+      ),
+    });
+  });
+  const statsReady = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/commands") &&
+      response.request().postDataJSON()?.type === "get_stats",
+  );
+  await page.goto("/");
+  await statsReady;
+  const strip = page.locator(".composer-metrics.slim-metrics");
+  await expect(strip.locator(".composer-metric")).toHaveCount(2);
+  await expect(strip.getByLabel("Context: 129k / 227k")).toBeVisible();
+
+  await page.keyboard.press("Control+,");
+  const settings = page.getByRole("dialog");
+  await settings.locator(".footer-metric-summary").click();
+  const readouts = [
+    ["Input tokens", "12k"],
+    ["Output tokens", "500"],
+    ["Total tokens", "13k"],
+    ["Cached tokens", "2.5k"],
+    ["Tool calls (loaded messages)", "1"],
+    ["Agent runs", "3"],
+  ];
+  for (const [label] of readouts) {
+    const option = settings.getByRole("checkbox", { name: label, exact: true });
+    await expect(option).not.toBeChecked();
+    await option.check();
+  }
+  await page.keyboard.press("Escape");
+  await expect(settings).toHaveCount(0);
+  for (const [label, value] of readouts) {
+    await expect(
+      strip.getByLabel(`${label}: ${value}`, { exact: true }),
+    ).toBeVisible();
+  }
+  await expect(strip.getByRole("button", { name: "details" })).toBeVisible();
+  expect(
+    await strip.evaluate((node) => node.scrollWidth <= node.clientWidth),
+  ).toBe(true);
+
+  await page.reload();
+  await expect(strip.getByLabel("Agent runs: 3", { exact: true })).toBeVisible();
+  await expect(strip.locator(".composer-metric")).toHaveCount(8);
 });
 
 test("settings describe the default service with smart names off", async ({

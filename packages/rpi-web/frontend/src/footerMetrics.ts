@@ -1,12 +1,34 @@
-// Which readouts the composer footer shows.
-//
-// The browser remembers which of the two readouts to display beside Details.
-export const FOOTER_METRICS = ["cache", "context"] as const;
+import type { MessageKey } from "./i18n";
+
+type FooterMetricLabels = { label: MessageKey; shortLabel?: MessageKey };
+
+export const FOOTER_METRICS = [
+  "cache",
+  "context",
+  "input",
+  "output",
+  "total",
+  "cached",
+  "tools",
+  "runs",
+] as const;
 export type FooterMetric = (typeof FOOTER_METRICS)[number];
+
+export const FOOTER_METRIC_LABELS: Record<FooterMetric, FooterMetricLabels> = {
+  cache: { label: "cacheHit" },
+  context: { label: "context" },
+  input: { label: "inputTokens", shortLabel: "footerInput" },
+  output: { label: "outputTokens", shortLabel: "footerOutput" },
+  total: { label: "totalTokens", shortLabel: "footerTotal" },
+  cached: { label: "cachedTokens", shortLabel: "footerCached" },
+  tools: { label: "footerLoadedToolCalls", shortLabel: "toolCalls" },
+  runs: { label: "footerRunCount", shortLabel: "footerRuns" },
+};
+
 export type FooterMetricPreference = FooterMetric[];
 
 const STORAGE_KEY = "rpi-web-footer-metrics";
-const DEFAULT_PREFERENCE: FooterMetricPreference = [...FOOTER_METRICS];
+const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context"];
 export const FOOTER_METRICS_STORAGE_KEY = STORAGE_KEY;
 
 let fallback: FooterMetricPreference | null = null;

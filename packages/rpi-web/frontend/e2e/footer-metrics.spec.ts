@@ -1,6 +1,5 @@
 import { expect, test } from "@playwright/test";
 import {
-  FOOTER_METRICS,
   FOOTER_METRICS_STORAGE_KEY,
   normalizeFooterMetrics,
 } from "../src/footerMetrics";
@@ -9,17 +8,19 @@ import {
 // readouts are shown. Native values stay untouched.
 
 test("only known readouts survive, in canonical order and without duplicates", () => {
-  expect(normalizeFooterMetrics(["context", "cache", "context"])).toEqual([
+  expect(normalizeFooterMetrics(["tools", "output", "cache", "tools", "runs"])).toEqual([
     "cache",
-    "context",
+    "output",
+    "tools",
+    "runs",
   ]);
   // An unknown or legacy value cannot add a readout the footer cannot render.
   expect(normalizeFooterMetrics(["cache", "tokens"])).toEqual(["cache"]);
   // Hiding every readout is a real choice, not a reset to the default.
   expect(normalizeFooterMetrics([])).toEqual([]);
   // A malformed record falls back to the full default row.
-  expect(normalizeFooterMetrics("cache")).toEqual([...FOOTER_METRICS]);
-  expect(normalizeFooterMetrics(null)).toEqual([...FOOTER_METRICS]);
+  expect(normalizeFooterMetrics("cache")).toEqual(["cache", "context"]);
+  expect(normalizeFooterMetrics(null)).toEqual(["cache", "context"]);
 });
 
 test("a stored record cannot add an unknown readout or lose the canonical order", () => {
