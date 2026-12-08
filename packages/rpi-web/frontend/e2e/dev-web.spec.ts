@@ -8975,6 +8975,7 @@ for (const target of ["chat", "project"]) {
     await page.goto("/");
     const composer = page.locator(".composer textarea");
     await composer.fill("Recover this draft");
+    await expect(page.getByRole("button", { name: "Send message", exact: true })).toBeEnabled();
     await composer.press("Enter");
     await expect.poll(() => pending).toBe(true);
     if (target === "chat")
