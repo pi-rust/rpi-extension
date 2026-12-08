@@ -43,6 +43,7 @@ members = [
     "packages/rpi-node",
     "packages/rpi-httpcore",
     "packages/rpi-http",
+    "packages/rpi-tui",
     "tools/rpi-package-install",
 ]
 # The simulated host has its own audited C ABI boundary in tests.
