@@ -990,11 +990,11 @@ test("a failed list or queue read retries without another push", async ({
     failed.release();
     return failed.finished.promise;
   });
+  // Let the browser clock advance while each mocked HTTP response settles.
+  // The retry delay starts when the client handles the response.
+  await page.clock.resume();
   socketFrame(socket, { type: "queue_changed" });
-  await expect.poll(async () => {
-    await page.clock.runFor(250);
-    return host.count(A, "get_queue");
-  }).toBe(6);
+  await expect.poll(() => host.count(A, "get_queue"), { timeout: 10_000 }).toBe(6);
   await Promise.all(failedReads);
   await page.clock.runFor(20_000);
   expect(host.count(A, "get_queue")).toBe(6);
