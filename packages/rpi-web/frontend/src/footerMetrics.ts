@@ -1,10 +1,7 @@
 // Which readouts the composer footer shows.
 //
-// The footer is a fixed row of cache hit, context and session work. A narrow
-// window or a phone cannot fit all three beside the details jump, and some
-// users simply never look at one of them, so the visible set is a browser-local
-// preference. Native state stays the source of truth for the values themselves.
-export const FOOTER_METRICS = ["cache", "context", "work"] as const;
+// The browser remembers which of the two readouts to display beside Details.
+export const FOOTER_METRICS = ["cache", "context"] as const;
 export type FooterMetric = (typeof FOOTER_METRICS)[number];
 export type FooterMetricPreference = FooterMetric[];
 

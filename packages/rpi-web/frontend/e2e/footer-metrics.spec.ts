@@ -9,8 +9,10 @@ import {
 // readouts are shown. Native values stay untouched.
 
 test("only known readouts survive, in canonical order and without duplicates", () => {
-  expect(normalizeFooterMetrics(["work", "cache"])).toEqual(["cache", "work"]);
-  expect(normalizeFooterMetrics(["work", "work"])).toEqual(["work"]);
+  expect(normalizeFooterMetrics(["context", "cache", "context"])).toEqual([
+    "cache",
+    "context",
+  ]);
   // An unknown or legacy value cannot add a readout the footer cannot render.
   expect(normalizeFooterMetrics(["cache", "tokens"])).toEqual(["cache"]);
   // Hiding every readout is a real choice, not a reset to the default.
@@ -26,8 +28,8 @@ test("a stored record cannot add an unknown readout or lose the canonical order"
   expect(normalizeFooterMetrics(["work", "context", "cache"])).toEqual([
     "cache",
     "context",
-    "work",
   ]);
+  expect(normalizeFooterMetrics(["work"])).toEqual([]);
   expect(normalizeFooterMetrics(["context", "cost"])).toEqual(["context"]);
   // Non-string members are ignored rather than coerced.
   expect(normalizeFooterMetrics([1, null, "cache"])).toEqual(["cache"]);

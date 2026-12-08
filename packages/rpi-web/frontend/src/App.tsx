@@ -157,14 +157,9 @@ import {
   SESSION_PUSH_EVENTS,
 } from "./sessionPush";
 import { restoreRowsWithNotes } from "./localNotes";
-import {
-  useRunTimings,
-  useSessionRunTimings,
-  timingByRow,
-} from "./useRunTimings";
+import { useRunTimings, timingByRow } from "./useRunTimings";
 import { groupTodoUpdates, isTodoTool } from "./todoGroups";
 import { RunElapsed } from "./RunElapsed";
-import { SessionWork } from "./SessionWork";
 import { ExecutionTrace } from "./ExecutionTracePanel";
 import {
   ToolProgramChildren,
@@ -1483,37 +1478,6 @@ export default function App() {
   const displayedTimings = historical.active
     ? historicalRunTimings
     : runTimings;
-  // The footer totals every finished native run in the session. Per-row
-  // timing queries are limited to the visible transcript window, which can
-  // exclude all but the newest round in history views.
-  const sessionTimings = useSessionRunTimings(
-    sessionId,
-    `${connectionRevision}:${navigationRevision.current}`,
-    !loadingSession && Boolean(capabilities),
-    settleTick,
-  );
-  // A missing or unsupported timing lookup is unknown, not zero work: the
-  // footer shows "—" exactly like cache hit and context, and only an actually
-  // recorded run can produce "0s".
-  const sessionWorkMs = useMemo(
-    () =>
-      sessionTimings.length
-        ? sessionTimings.reduce(
-            (total, timing) =>
-              total +
-              (Number.isFinite(timing.elapsedMs) ? timing.elapsedMs : 0),
-            0,
-          )
-        : null,
-    [sessionTimings],
-  );
-  // Fast transcript refreshes omit native history. Keep the start tied to the
-  // selected session and run boundary independently of the diagnostics page.
-  const runClockBinding = `${traceBinding}:${settleTick}`;
-  const [nativeRunStart, setNativeRunStart] = useState<{
-    binding: string;
-    timestamp: number;
-  }>();
   const runFooters = useMemo(
     () => timingByRow(displayedRows, displayedTimings),
     [displayedRows, displayedTimings],
@@ -4324,25 +4288,6 @@ export default function App() {
             );
         });
       }
-      if (supported.has("get_history")) {
-        jobs.push(async () => {
-          const value = await api.history(id, {}, controller.signal);
-          if (!current()) return;
-          if (runActive) {
-            const timestamp = value.openOperations?.find((record) => {
-              const intent = record.intent as
-                { kind?: unknown } | null | undefined;
-              return record.lane === "main" && intent?.kind === "run";
-            })?.timestamp;
-            if (
-              typeof timestamp === "number" &&
-              Number.isSafeInteger(timestamp) &&
-              timestamp > 0
-            )
-              setNativeRunStart({ binding: runClockBinding, timestamp });
-          }
-        });
-      }
       if (actions.has("provider_auth") && supported.has("get_auth_status")) {
         jobs.push(async () => {
           await api.authStatus(id, controller.signal);
@@ -4369,14 +4314,7 @@ export default function App() {
           diagnosticsAbort.current = null;
       }
     },
-    [
-      supported,
-      actions,
-      clearAccess,
-      runActive,
-      runClockBinding,
-      refreshQueue,
-    ],
+    [supported, actions, clearAccess, refreshQueue],
   );
 
   // Older servers only expose the current queue as a read. Modern streams
@@ -6737,13 +6675,7 @@ export default function App() {
                   <div className="settings-row" key={metric}>
                     <div className="settings-row-label">
                       <label htmlFor={`settings-footer-${metric}`}>
-                        {t(
-                          metric === "cache"
-                            ? "cacheHit"
-                            : metric === "context"
-                              ? "context"
-                              : "sessionWork",
-                        )}
+                        {t(metric === "cache" ? "cacheHit" : "context")}
                       </label>
                     </div>
                     <span className="settings-switch">
@@ -8028,11 +7960,7 @@ export default function App() {
                   className="composer-metrics slim-metrics"
                   aria-label={footerMetrics
                     .map((metric) =>
-                      metric === "cache"
-                        ? t("cacheHit")
-                        : metric === "context"
-                          ? t("context")
-                          : t("sessionWork"),
+                      t(metric === "cache" ? "cacheHit" : "context"),
                     )
                     .join(", ")}
                 >
@@ -8063,21 +7991,6 @@ export default function App() {
                           : "—"}
                       </strong>
                     </span>
-                  )}
-                  {footerMetrics.includes("work") && (
-                    <SessionWork
-                      key={runClockBinding}
-                      completedMs={sessionWorkMs}
-                      running={
-                        runActive && !loadingSession && !connectionFailed
-                      }
-                      startedAt={
-                        nativeRunStart?.binding === runClockBinding
-                          ? nativeRunStart.timestamp
-                          : undefined
-                      }
-                      language={language}
-                    />
                   )}
                   <button
                     type="button"

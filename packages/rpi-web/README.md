@@ -558,8 +558,8 @@ Sessions are grouped by project. New sessions use the selected project as the to
 
 ### Composer footer and runtime details
 
-Expand **Settings → Footer readouts / 底部指标显示** to toggle **Cache hit**,
-**Context** and **Session work**. The browser remembers the selection and keeps
+Expand **Settings → Footer readouts / 底部指标显示** to toggle **Cache hit**
+and **Context**. The browser remembers the selection and keeps
 the **details / 明细** button available even when every readout is hidden.
 
 Context shows estimated tokens used and the model window. Web refreshes the
