@@ -663,6 +663,112 @@ for (const fails of [false, true]) {
   });
 }
 
+const historyMessages = (prefix: string, start: number, end: number) =>
+  Array.from({ length: end - start }, (_, index) => ({
+    role: "user",
+    entryId: `${prefix}-${start + index}`,
+    content: `${prefix} message ${start + index}`,
+  }));
+
+for (const overlapping of [true, false]) {
+  test(`a fresh tab reconciles a saved preview ${overlapping ? "with shared history" : "after a branch change"}`, async ({
+    page,
+    host,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    host.offline.add(A);
+    const saved = historyMessages("Saved", 0, 24);
+    const recent = overlapping
+      ? [...saved.slice(12), ...historyMessages("Saved", 24, 25)]
+      : historyMessages("Other branch", 0, 14);
+    host
+      .hold(A, "preview", 1, {
+        json: { sessionId: A, hasMore: false, messages: saved },
+      })
+      .release();
+    const opening = host.hold(A, "open");
+    const live = host.hold(A, "snapshot", 1, {
+      json: snapshot(A, {
+        messages: recent,
+        firstId: recent[0].entryId,
+        hasMore: true,
+      }),
+    });
+    await start(page, host);
+    await expect(rows(page)).toHaveCount(24);
+    await expect(composer(page)).toHaveJSProperty("readOnly", true);
+    opening.release();
+    await live.arrived.promise;
+    await expect(rows(page)).toHaveCount(24);
+    live.release();
+    await expect(composer(page)).toBeEditable();
+    const expected = overlapping ? [...saved, recent.at(-1)!] : recent;
+    await expect(rows(page)).toHaveText(
+      expected.map((message) => message.content),
+    );
+    expect(host.count(A, "snapshot")).toBe(1);
+    expect(host.count(A, "get_messages")).toBe(0);
+    await expect(
+      page.getByRole("button", { name: "Load earlier messages" }),
+    ).toHaveCount(overlapping ? 0 : 1);
+  });
+}
+
+test("revisiting a cached session keeps its loaded earlier page without fetching it twice", async ({
+  page,
+  host,
+}) => {
+  const first = historyMessages("Current", 12, 26);
+  const older = historyMessages("Current", 4, 12);
+  const next = [...first.slice(1), ...historyMessages("Current", 26, 27)];
+  host.snapshots[A] = snapshot(A, {
+    messages: first,
+    firstId: first[0].entryId,
+    hasMore: true,
+  });
+  const cursors: string[] = [];
+  await page.route(`**/api/v1/sessions/${A}/commands`, (route) => {
+    const request = route.request().postDataJSON();
+    if (request.type !== "get_messages") return route.fallback();
+    cursors.push(request.beforeId);
+    return route.fulfill({
+      json: {
+        type: "response",
+        command: "get_messages",
+        success: true,
+        data: { messages: older, firstId: older[0].entryId, hasMore: true },
+      },
+    });
+  });
+  await start(page, host);
+  const load = page.getByRole("button", { name: "Load earlier messages" });
+  await expect(load).toBeEnabled();
+  await load.evaluate((button: HTMLButtonElement) => button.click());
+  await expect(rows(page)).toHaveCount(22);
+  await select(page, B);
+  await expect(rows(page)).toHaveText(`History ${B}`);
+  const reopened = host.hold(A, "snapshot", 2, {
+    json: snapshot(A, {
+      messages: next,
+      firstId: next[0].entryId,
+      hasMore: true,
+    }),
+  });
+  await select(page, A);
+  await reopened.arrived.promise;
+  await expect(rows(page)).toHaveCount(22);
+  reopened.release();
+  await expect(rows(page)).toHaveText(
+    [...older, ...first, next.at(-1)!].map((message) => message.content),
+  );
+  expect(cursors).toEqual([first[0].entryId]);
+  await expect(load).toBeEnabled();
+  await load.evaluate((button: HTMLButtonElement) => button.click());
+  await expect
+    .poll(() => cursors)
+    .toEqual([first[0].entryId, older[0].entryId]);
+});
+
 test("late previews cannot paint after navigation or a live snapshot", async ({ page, host }) => {
   host.offline.add(A);
   host.offline.add(B);
