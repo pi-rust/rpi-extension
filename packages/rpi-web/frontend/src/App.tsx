@@ -157,6 +157,11 @@ import { ProjectImageContext, projectImageSource } from "./projectImages";
 import { useTranscriptViewport } from "./useTranscriptViewport";
 import { openSessionEventStream } from "./sessionEventStream";
 import {
+  createBufferedAssistantView,
+  withBufferedAssistantEvents,
+  type BufferedAssistantView,
+} from "./bufferedAssistant";
+import {
   coalesceRefresh,
   isPushInvalidation,
   isRetryablePushRead,
@@ -1202,6 +1207,9 @@ export default function App() {
   const followingRef = useRef(true);
   const [following, setFollowing] = useState(true);
   const [liveRows, setRows] = useState<Row[]>([]);
+  const [bufferedAssistant, setBufferedAssistant] = useState<
+    (BufferedAssistantView & { binding: string }) | null
+  >(null);
   const [previewRows, setPreviewRows] = useState<{
     sessionId: string;
     navigation: number;
@@ -1460,6 +1468,13 @@ export default function App() {
   const continueEarlier = useRef<number | null>(null);
   const traceBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
   const historical = useHistoricalMessages(sessionId, traceBinding);
+  const visibleBufferedAssistant =
+    !historical.active && bufferedAssistant?.binding === traceBinding
+      ? bufferedAssistant
+      : null;
+  const hasTranscriptRows = Boolean(
+    rows.length || visibleBufferedAssistant?.rows.length,
+  );
   const displayedRows = historical.active ? historical.rows : rows;
   const showToolCallCount = footerMetrics.includes("tools");
   const loadedToolCallCount = useMemo(() => {
@@ -3692,6 +3707,7 @@ export default function App() {
     let bufferedEvents: MessageEvent<string>[] = [];
     const stopStreamReads = () => {
       bufferedEvents = [];
+      setBufferedAssistant(null);
       requests.abort();
     };
     const resyncStream = () => {
@@ -3767,6 +3783,7 @@ export default function App() {
 
     const replaySnapshot = (
       snapshot: Awaited<ReturnType<typeof snapshotOf>>,
+      pending: MessageEvent<string>[] = [],
     ) => {
       // History can see a committed entry before its final event reaches SSE.
       // Use native entry IDs across replay and the subsequent live stream.
@@ -3778,7 +3795,7 @@ export default function App() {
       snapshotMessageIds.current = committed;
       for (const entry of eventsAfterSnapshot(
         snapshot.messages,
-        snapshot.events,
+        withBufferedAssistantEvents(snapshot.events, pending, snapshot.lastSeq),
       ))
         applyEvent(entry.event, entry.seq);
       lastSeq.current = snapshot.lastSeq;
@@ -3787,9 +3804,11 @@ export default function App() {
     // Direct prompts are persisted by the native harness without user message
     // events. Refresh at run boundaries so every open page sees that input.
     let connectedEpoch: string | undefined;
+    let projectBufferedAssistant = createBufferedAssistantView();
     const refreshTranscript = async () => {
       if (refreshingTranscript || !isCurrent()) return;
       refreshingTranscript = true;
+      projectBufferedAssistant = createBufferedAssistantView();
       const dialogSeqBeforeRead = dialogEventSeq.current;
       try {
         const snapshot = await snapshotOf(sessionId, {
@@ -3836,7 +3855,7 @@ export default function App() {
         setRecoveryNoticeDismissed(false);
         setFirstId(earlierPage.current?.firstId ?? snapshot.firstId ?? "");
         setHasMore(earlierPage.current?.hasMore ?? Boolean(snapshot.hasMore));
-        replaySnapshot(snapshot);
+        replaySnapshot(snapshot, bufferedEvents);
       } catch (cause) {
         if (!isCurrent()) return;
         if (cause instanceof ApiError && cause.status === 401) {
@@ -3851,6 +3870,7 @@ export default function App() {
         const pending = bufferedEvents;
         bufferedEvents = [];
         if (isCurrent()) {
+          setBufferedAssistant(null);
           let anotherBoundary = false;
           for (const raw of pending) {
             if (Number(raw.lastEventId) <= lastSeq.current) continue;
@@ -3942,7 +3962,12 @@ export default function App() {
             }
           }
           bufferedEvents.push(event);
-          if (bufferedEvents.length > 512) resyncStream();
+          if (bufferedEvents.length > 512) {
+            resyncStream();
+            return;
+          }
+          const view = projectBufferedAssistant(event);
+          if (view) setBufferedAssistant({ ...view, binding: traceBinding });
           return;
         }
         handleEvent(event);
@@ -4947,7 +4972,9 @@ export default function App() {
         ...previous,
         { kind: "text", id: key, role: "user", text: submissionMessage },
       ]);
-    if (optimisticRun) addOptimistic();
+    // The host can still queue this prompt if another run wins admission.
+    if (optimisticRun || (useStreamingPrompt && !wasBusy && !pendingEdit))
+      addOptimistic();
     if (!shouldQueue) {
       setStatus("running");
       setRunActive(true);
@@ -4979,6 +5006,7 @@ export default function App() {
           navigation === navigationRevision.current &&
           receipt.disposition === "queued"
         ) {
+          setRows((previous) => previous.filter((row) => row.id !== key));
           // A follow-up can be consumed before its HTTP receipt arrives.
           // Read the live queue to avoid resurrecting an already consumed item.
           void refreshDiagnostics(targetSession);
@@ -7302,7 +7330,7 @@ export default function App() {
 
         <main className="main-content chat-layout">
           <div
-            className={`conversation-column ${!historical.active && rows.length === 0 && !loadingSession && !creatingSession ? "empty-conversation" : ""}`}
+            className={`conversation-column ${!historical.active && !hasTranscriptRows && !loadingSession && !creatingSession ? "empty-conversation" : ""}`}
           >
             <div className="transcript-frame">
               <div
@@ -7310,7 +7338,7 @@ export default function App() {
                 ref={transcriptRef}
                 data-history-window={historical.active ? "true" : undefined}
                 data-live-tail={
-                  !historical.active && rows.length > 0 ? "true" : undefined
+                  !historical.active && hasTranscriptRows ? "true" : undefined
                 }
                 aria-busy={historical.active && historical.loading}
                 onClickCapture={(event) => {
@@ -7465,7 +7493,7 @@ export default function App() {
                   )}
 
                   {!historical.active &&
-                    rows.length === 0 &&
+                    !hasTranscriptRows &&
                     !loadingSession &&
                     !creatingSession && (
                       <div className="welcome">
@@ -7596,9 +7624,20 @@ export default function App() {
                         );
                       })}
                     </ToolProgramProvider>
+                    {visibleBufferedAssistant?.rows.map((row) => (
+                      <div className="transcript-row" key={row.id}>
+                        <RowView
+                          row={row}
+                          language={language}
+                          thinkingStreaming={row.id.startsWith(
+                            `${visibleBufferedAssistant.streamingPrefix ?? ""}:`,
+                          )}
+                        />
+                      </div>
+                    ))}
                   </ProjectImageContext.Provider>
 
-                  {rows.length > 0 &&
+                  {hasTranscriptRows &&
                     (editingPrompt ? (
                       <button
                         type="button"

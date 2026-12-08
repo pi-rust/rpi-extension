@@ -2749,6 +2749,186 @@ test("split widths persist and separators support the keyboard", async ({
   ).toHaveAttribute("aria-valuenow", "460");
 });
 
+for (const includedInSnapshot of [false, true]) {
+  test(`a slow run snapshot leaves the reply visible ${includedInSnapshot ? "when the snapshot has committed it" : "when the snapshot cursor has passed it"}`, async ({
+    page,
+  }) => {
+    await mockHost(page);
+    const user = {
+      role: "user",
+      entryId: "send-user",
+      content: "Check fast reply",
+    };
+    const reply = {
+      role: "assistant",
+      timestamp: 1234,
+      content: [{ type: "text", text: "Reply streamed before snapshot" }],
+    };
+    const event = (type: string, message = reply) => ({
+      type,
+      messageId: "send-reply",
+      message,
+    });
+    let acceptPrompt!: () => void;
+    let releaseSnapshot!: () => void;
+    const promptReceived = new Promise<void>((resolve) => {
+      acceptPrompt = resolve;
+    });
+    const pendingSnapshot = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    let snapshots = 0;
+    let streams = 0;
+    await page.route(snapshotRoute, async (route) => {
+      const refresh = ++snapshots > 1;
+      if (refresh) await pendingSnapshot;
+      await route.fulfill({
+        json: {
+          sessionId,
+          status: refresh ? "running" : "ready",
+          lastSeq: refresh ? (includedInSnapshot ? 8 : 7) : 4,
+          events: [],
+          promptStreamingBehavior: "v1",
+          messages: refresh
+            ? [
+                user,
+                ...(includedInSnapshot
+                  ? [{ ...reply, entryId: "send-reply" }]
+                  : []),
+              ]
+            : [],
+        },
+      });
+    });
+    await page.route(
+      `**/api/v1/sessions/${sessionId}/commands`,
+      async (route) => {
+        const body = route.request().postDataJSON();
+        if (body.type !== "prompt") return route.fallback();
+        expect(body.streamingBehavior).toBe("followUp");
+        await route.fulfill({
+          json: response({ accepted: true, disposition: "started" }, "prompt"),
+        });
+        acceptPrompt();
+      },
+    );
+    await page.route(
+      `**/api/v1/sessions/${sessionId}/events?*`,
+      async (route) => {
+        await promptReceived;
+        const first = ++streams === 1;
+        if (!first) await pendingSnapshot;
+        const frames = [
+          { type: "agent_start" },
+          event("message_start", { ...reply, content: [] }),
+          event("message_update"),
+          ...(includedInSnapshot ? [event("message_end")] : []),
+        ];
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body:
+            `retry: ${first ? 20 : 60000}\n` +
+            frames
+              .map(
+                (value, index) =>
+                  `id: ${5 + index}\nevent: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`,
+              )
+              .join("") +
+            (!first && !includedInSnapshot
+              ? `id: 8\nevent: message_update\ndata: ${JSON.stringify(
+                  event("message_update", {
+                    ...reply,
+                    content: [
+                      { type: "text", text: "Reply continues after reconnect" },
+                    ],
+                  }),
+                )}\n\n`
+              : ""),
+        });
+      },
+    );
+    try {
+      await page.goto("/");
+      await page.locator(".composer textarea").fill(user.content);
+      const send = page.getByRole("button", {
+        name: "Send message",
+        exact: true,
+      });
+      await expect(send).toBeEnabled();
+      await send.click();
+      const bubble = page.getByText(user.content, { exact: true });
+      const answer = page.getByText(reply.content[0].text, { exact: true });
+      await expect(bubble).toBeVisible();
+      await expect.poll(() => snapshots).toBe(2);
+      // The authoritative snapshot is still pending while both rows are visible.
+      await expect(answer).toBeVisible();
+      await expect(
+        page.locator('.transcript-row[data-transcript-row^="local-"]'),
+      ).toContainText(user.content);
+      releaseSnapshot();
+      await expect(
+        page.locator('.transcript-row[data-transcript-row^="local-"]'),
+      ).toHaveCount(0);
+      await expect(bubble).toHaveCount(1);
+      if (includedInSnapshot) {
+        await expect(answer).toHaveCount(1);
+      } else {
+        await expect(
+          page.getByText("Reply continues after reconnect", { exact: true }),
+        ).toHaveCount(1);
+        await expect(answer).toHaveCount(0);
+      }
+    } finally {
+      releaseSnapshot();
+    }
+  });
+}
+
+test("an idle send that the host queues removes its temporary message", async ({
+  page,
+}) => {
+  await mockHost(page);
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        messages: [],
+        events: [],
+        lastSeq: 4,
+        status: "ready",
+        promptStreamingBehavior: "v1",
+      },
+    }),
+  );
+  let release!: () => void;
+  const receipt = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(`**/api/v1/sessions/${sessionId}/commands`, async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.type !== "prompt") return route.fallback();
+    await receipt;
+    return route.fulfill({
+      json: response({ accepted: true, disposition: "queued" }, "prompt"),
+    });
+  });
+  try {
+    await page.goto("/");
+    const draft = page.locator(".composer textarea");
+    await draft.fill("Queue while another tab starts a run");
+    const send = page.getByRole("button", { name: "Send message", exact: true });
+    await expect(send).toBeEnabled();
+    await send.click();
+    const temporary = page.locator('[data-transcript-row^="local-"]');
+    await expect(temporary).toContainText("Queue while another tab starts a run");
+    release();
+    await expect(temporary).toHaveCount(0);
+    await expect(draft).toHaveValue("");
+  } finally {
+    release();
+  }
+});
+
 test("rejected prompts restore the draft and remove the optimistic message", async ({
   page,
 }) => {
