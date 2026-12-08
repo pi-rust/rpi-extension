@@ -50,7 +50,10 @@ export function createBufferedAssistantView() {
       prefix,
       rows.filter((row) => row.kind === "text" || row.kind === "thinking"),
     );
-    return { rows: [...messages.values()].flat(), streamingPrefix: activePrefix };
+    return {
+      rows: [...messages.values()].flat(),
+      streamingPrefix: activePrefix,
+    };
   };
 }
 
