@@ -120,10 +120,16 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         ..Default::default()
     };
     runtime()?.block_on(app::run(options, async {
+        let host_shutdown = shutdown.wait_for(|stopping| *stopping);
+        #[cfg(unix)]
         tokio::select! {
-            _ = shutdown.wait_for(|stopping| *stopping) => {},
+            _ = host_shutdown => {},
             _ = crate::terminal_signal() => {},
         }
+        // The host owns the Windows console handler. A handler installed by
+        // this DLL would retain a function pointer after SDK teardown.
+        #[cfg(not(unix))]
+        let _ = host_shutdown.await;
     }))
 }
 
@@ -134,7 +140,7 @@ fn retain_signal_handler_image() -> Result<(), String> {
         let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
         // SAFETY: dladdr initializes info on success. Its loader-owned path is
         // valid while this registration is live. Keep one reference because
-        // crossterm's SIGWINCH handler can still run after plugin teardown.
+        // crossterm and Tokio install signal handlers that can outlive teardown.
         #[allow(unsafe_code)]
         unsafe {
             if libc::dladdr(start as *const c_void, info.as_mut_ptr()) == 0 {

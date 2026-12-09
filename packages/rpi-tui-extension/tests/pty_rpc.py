@@ -137,7 +137,17 @@ class Terminal:
         self.send(b"/quit\r")
         self.finish(0)
         assert PASTE_OFF in self.output, "bracketed paste was not restored"
-        assert termios.tcgetattr(self.slave) == self.original, "terminal mode was not restored"
+        self.assert_restored()
+
+    def assert_restored(self):
+        restored = termios.tcgetattr(self.slave)
+        original = self.original[:]
+        if sys.platform == "darwin":
+            # Darwin marks pending input for reprocessing when ICANON is restored.
+            # PENDIN is kernel state and is cleared by the next terminal read.
+            original[3] &= ~termios.PENDIN
+            restored[3] &= ~termios.PENDIN
+        assert restored == original, ("terminal mode was not restored", original, restored)
 
     def finish(self, expected):
         deadline = time.monotonic() + 40
@@ -159,6 +169,12 @@ def configure(root, port, version):
                                                         "retry": {"enabled": False},
                                                         "defaultProvider": "fixture",
                                                         "defaultModel": "parity-model"}))
+    # The fixture uses only its isolated agent resources. Decline workspace
+    # resources so native startup does not scan the machine's ancestor folders.
+    project = str((root / "project").resolve())
+    (root / "agent/trust.json").write_text(json.dumps({project: {
+        "path": project, "decision": "nottrusted",
+    }}))
     return {
         "HOME": str(root / "home"), "PATH": os.environ.get("PATH", os.defpath),
         "RPI_CODING_AGENT_DIR": str(root / "agent"), "TERM": "xterm-256color",
@@ -193,7 +209,7 @@ def verify_signal_cleanup(host, tui, root, env):
         pid = int(pid_file.read_text())
         terminal.process.send_signal(signal.SIGTERM)
         terminal.finish(0)
-        assert termios.tcgetattr(terminal.slave) == terminal.original
+        terminal.assert_restored()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
