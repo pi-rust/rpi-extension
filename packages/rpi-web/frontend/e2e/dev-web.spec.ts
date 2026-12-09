@@ -16856,7 +16856,7 @@ test.describe("todo progress regression", () => {
           "title",
           language === "zh" ? "执行中" : "running",
         );
-        await expect(status.locator("svg.spin")).toHaveCount(1);
+        await expect(live.locator("summary .tool-row-state svg.spin")).toHaveCount(1);
         await expect(live.locator("summary .tool-summary-meta")).toHaveText(
           summaryText(language, 6, 7),
         );
@@ -16872,7 +16872,7 @@ test.describe("todo progress regression", () => {
         await expect(status.locator(".sr-only")).toHaveText(
           operationDone(language),
         );
-        await expect(status.locator("svg.spin")).toHaveCount(0);
+        await expect(live.locator("summary .tool-row-state svg.spin")).toHaveCount(0);
         await expect(
           live.locator("li.in-progress .todo-check svg.spin"),
         ).toHaveCount(1);
@@ -18948,6 +18948,7 @@ test.describe("delegation tool card", () => {
       await expect(raw.locator("pre")).toBeHidden();
       await execution.locator("summary").click();
       await expect(execution.locator("dd")).toHaveText([
+        args.task,
         "8",
         "300s",
         "child-1",
