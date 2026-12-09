@@ -542,5 +542,18 @@
     "install": "rpi install rpi-http --github pi-rust/rpi-extension",
     "repository": "https://github.com/pi-rust/rpi-extension",
     "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-http-v0.2.14/rpi-extension.json"
+  },
+  {
+    "name": "rpi-tui-plugin",
+    "nameZh": "rpi-tui-plugin",
+    "nameEn": "rpi-tui-plugin",
+    "descriptionZh": "rpi 的 TUI 交互界面后端插件，1:1 还原原生 TUI 体验。",
+    "descriptionEn": "Plugin TUI backend for rpi - 1:1 reproduction of the native interactive TUI.",
+    "description": "Plugin TUI backend for rpi - 1:1 reproduction of the native interactive TUI.",
+    "version": "0.1.19",
+    "type": "extension",
+    "tool": "tui_backend",
+    "install": "rpi install rpi-tui-plugin --github pi-rust/rpi-extension",
+    "repository": "https://github.com/pi-rust/rpi-extension"
   }
 ]
