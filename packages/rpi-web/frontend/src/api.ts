@@ -1350,12 +1350,18 @@ export const api = {
       {},
       signal,
     ),
-  oauth: (id: string, provider: string, action: string, input = {}) =>
+  oauth: (
+    id: string,
+    provider: string,
+    action: string,
+    input = {},
+    signal?: AbortSignal,
+  ) =>
     commandData<{
       provider: string;
       status: string;
       display?: Record<string, unknown>;
-    }>(id, "oauth", { provider, action, input }),
+    }>(id, "oauth", { provider, action, input }, signal),
   setApiKey: (
     id: string,
     provider: string,

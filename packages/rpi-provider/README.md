@@ -142,9 +142,13 @@ rpi auth login --provider openai-codex
 rpi auth refresh --provider openai-codex
 ```
 
-Codex has its own PKCE flow using `http://localhost:1455/auth/callback` and a
-public OAuth client. Paste the callback URL or code within ten minutes. Refresh
-rotates the refresh token. Logout removes the local credential. The provider
+Codex uses a public OAuth client. In rpi Web on localhost, open the ChatGPT
+authorization page and rpi receives the browser callback on port 1455. For a
+remote Web page, enter the displayed device code on ChatGPT and rpi checks for
+approval automatically. You can switch to manual entry from the sign-in dialog.
+
+For terminal sign-in or manual entry, paste the callback URL or code within ten
+minutes. Refresh rotates the refresh token. Logout removes the local credential. The provider
 extracts `chatgpt_account_id` from the access token for `ChatGPT-Account-Id` and
 rejects access tokens missing the claim.
 

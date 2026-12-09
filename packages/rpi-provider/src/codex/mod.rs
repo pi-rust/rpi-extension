@@ -6,8 +6,10 @@
 //! WebSocket transport, zstd request compression and grammar tools are not ported;
 //! the SSE path speaks the same wire protocol.
 mod auth;
+mod browser_login;
 mod catalog;
 mod convert;
+mod device_login;
 mod driver;
 mod events;
 mod json;
@@ -40,6 +42,8 @@ pub const ENDPOINT: &str = "https://chatgpt.com/backend-api";
 #[derive(Default)]
 struct State {
     logins: Mutex<PendingLogins>,
+    browser_login: Mutex<Option<browser_login::BrowserLogin>>,
+    device_login: Mutex<Option<device_login::DeviceLogin>>,
     sessions: transport::Sessions,
 }
 
@@ -197,8 +201,16 @@ fn oauth_action(state: Arc<State>, text: &str) -> Result<Value, String> {
         serde_json::from_str(text).map_err(|_| "invalid OAuth request".to_owned())?;
     let input = &request["input"];
     match request["action"].as_str() {
-        Some("begin") => begin(&state),
-        Some("exchange") => exchange(state, input["value"].as_str().unwrap_or_default()),
+        Some("begin") => match input["mode"].as_str() {
+            Some("browser") => begin(&state, true),
+            Some("device") => device_login::begin(&state),
+            _ => begin(&state, false),
+        },
+        Some("exchange") => match input["mode"].as_str() {
+            Some("browser") => browser_login::poll(state, input),
+            Some("device") => device_login::poll(state, input),
+            _ => exchange(state, input["value"].as_str().unwrap_or_default()),
+        },
         Some("refresh") => refresh(&input["credential"]),
         // OpenAI has no revoke endpoint. Success lets the host remove local credentials.
         Some("revoke") => Ok(json!({"version": 1, "kind": "success", "payload": {}})),
@@ -206,8 +218,26 @@ fn oauth_action(state: Arc<State>, text: &str) -> Result<Value, String> {
     }
 }
 
-fn begin(owner: &State) -> Result<Value, String> {
+fn begin(owner: &State, automatic: bool) -> Result<Value, String> {
     let auth::Authorization { url, state, login } = auth::authorize()?;
+    if automatic {
+        let mut active = owner.browser_login.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(browser_login::BrowserLogin::expired)
+        {
+            active.take();
+        }
+        if active.is_none() {
+            if let Ok(attempt) = browser_login::BrowserLogin::start(state, url, login) {
+                let display = attempt.display();
+                *active = Some(attempt);
+                return Ok(display);
+            }
+        }
+        // Start a fresh manual attempt when the callback port is unavailable.
+        return begin(owner, false);
+    }
     owner
         .logins
         .lock()
@@ -256,6 +286,30 @@ fn refresh(credential: &Value) -> Result<Value, String> {
             refreshed["expires"].as_f64().unwrap_or(0.0) / 1000.0,
         ))
     })
+}
+
+fn login_credential(result: &Value) -> Value {
+    credential_envelope(
+        result["access"].as_str().unwrap_or_default(),
+        result["refresh"].as_str().unwrap_or_default(),
+        result["expires"].as_f64().unwrap_or_default() / 1000.0,
+    )
+}
+
+fn automatic_interaction(url: &str, user_code: Option<&str>) -> Value {
+    let mut display = json!({
+        "title": "Connect OpenAI (ChatGPT Plus/Pro)",
+        "url": url,
+        "verification_uri": url,
+    });
+    if let Some(code) = user_code {
+        display["user_code"] = json!(code);
+    }
+    json!({"version": 1, "kind": "interaction", "payload": {"display": display}})
+}
+
+fn cancelled() -> Value {
+    json!({"version": 1, "kind": "success", "payload": {}})
 }
 
 /// Host credential envelope. `expires_at` is whole seconds; Pi's `expires` is milliseconds.

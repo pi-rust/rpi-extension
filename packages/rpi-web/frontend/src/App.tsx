@@ -75,6 +75,11 @@ import { ConversationTimeline } from "./ConversationTimeline";
 import { MessageSearch } from "./MessageSearchPanel";
 import { ProviderManager } from "./ProviderManager";
 import {
+  ChatGptOAuthDialog,
+  chatGptOAuth,
+  type ChatGptOAuth,
+} from "./ChatGptOAuthDialog";
+import {
   readModelPreference,
   writeModelPreference,
   type ModelPreference,
@@ -2209,6 +2214,11 @@ export default function App() {
   const [dialogAnswer, setDialogAnswer] = useState("");
   const [dialogBusy, setDialogBusy] = useState(false);
   const [textRequest, setTextRequest] = useState<TextRequest | null>(null);
+  const [automaticOAuth, setAutomaticOAuth] = useState<{
+    sessionId: string;
+    login: ChatGptOAuth;
+  } | null>(null);
+  const oauthRevision = useRef(0);
   const textRequestResolver = useRef<((value: string | null) => void) | null>(
     null,
   );
@@ -5343,14 +5353,55 @@ export default function App() {
     timelineOpen,
   ]);
 
-  async function startOAuth(provider: string) {
+  async function reportOAuth(provider: string, status: string) {
+    setError(
+      t(status === "authenticated" ? "oauthSaved" : "oauthStatus", {
+        provider,
+        status,
+      }),
+    );
+    await refreshSessionDiagnostics();
+  }
+
+  async function startOAuth(provider: string, manual = false) {
     if (!sessionId || !supported.has("oauth")) return;
     const navigation = navigationRevision.current;
+    const revision = ++oauthRevision.current;
+    const isCurrent = () =>
+      navigation === navigationRevision.current &&
+      revision === oauthRevision.current;
+    const isCodex = provider === "openai-codex";
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(
+      window.location.hostname,
+    );
+    const mode = manual ? "manual" : local ? "browser" : "device";
+    setAutomaticOAuth(null);
     try {
-      let result = await api.oauth(sessionId, provider, "begin");
-      if (navigation !== navigationRevision.current) return;
+      let result = await api.oauth(
+        sessionId,
+        provider,
+        "begin",
+        isCodex ? { mode } : {},
+      );
       if (result.status === "interaction") {
         const display = result.display ?? {};
+        const login = isCodex ? chatGptOAuth(display) : undefined;
+        if (!isCurrent()) {
+          if (login) {
+            void api
+              .oauth(sessionId, provider, "exchange", {
+                mode: login.mode,
+                value: login.value,
+                cancel: true,
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+        if (login) {
+          setAutomaticOAuth({ sessionId, login });
+          return;
+        }
         const url = typeof display.url === "string" ? display.url : "";
         if (url) window.open(url, "rpi-oauth", "noopener,noreferrer");
         const instructions =
@@ -5364,24 +5415,19 @@ export default function App() {
           title: t("oauthSignIn"),
           message: `${instructions}${url ? `\n\n${url}` : ""}`,
         });
-        if (!value?.trim()) return;
+        if (!value?.trim() || !isCurrent()) return;
         result = await api.oauth(sessionId, provider, "exchange", {
           value: value.trim(),
         });
       }
-      if (navigation !== navigationRevision.current) return;
-      // Reported through the same banner as the failure path: the details
-      // sheet that used to render this message no longer exists.
-      setError(
-        t(result.status === "authenticated" ? "oauthSaved" : "oauthStatus", {
-          provider,
-          status: result.status,
-        }),
-      );
-      await refreshSessionDiagnostics();
+      if (isCurrent()) await reportOAuth(provider, result.status);
     } catch (cause) {
-      if (navigation !== navigationRevision.current) return;
-      setError(errorText(cause));
+      if (!isCurrent()) return;
+      if (isCodex && mode === "device") {
+        await startOAuth(provider, true);
+      } else {
+        setError(errorText(cause));
+      }
     }
   }
 
@@ -6418,6 +6464,19 @@ export default function App() {
           </div>,
           document.body,
         )}
+      {automaticOAuth && automaticOAuth.sessionId === sessionId && (
+        <ChatGptOAuthDialog
+          login={automaticOAuth.login}
+          sessionId={automaticOAuth.sessionId}
+          language={language}
+          onClose={() => setAutomaticOAuth(null)}
+          onManual={() => void startOAuth("openai-codex", true)}
+          onAuthenticated={() => {
+            setAutomaticOAuth(null);
+            void reportOAuth("openai-codex", "authenticated");
+          }}
+        />
+      )}
       {textRequest?.kind === "prompt" && (
         <PromptDialog
           language={language}

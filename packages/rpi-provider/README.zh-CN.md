@@ -149,7 +149,10 @@ Cloud Code 项目，发往 Google 的只有 token。流式请求直接使用绑�
 Pi 的 WebSocket 传输与 zstd 压缩未移植，SSE 路径
 使用相同线上协议。
 
-登录同样使用 PKCE 授权 URL，粘贴回调地址或 code 完成交换；OAuth 客户端为 Pi 使用的公开
+从 localhost 打开 rpi Web 时，浏览器授权后由 rpi 在本机端口 1455 接收回调。远程访问 rpi Web 时，
+在 ChatGPT 授权页输入设备码后，rpi 会自动检查授权结果。两种方式都可以切换到手动回填。
+
+终端登录或手动回填使用 PKCE 授权 URL，粘贴回调地址或授权码完成交换；OAuth 客户端为 Pi 使用的公开
 Codex CLI 客户端（`app_EMoamEEZ73f0CkXaXp7hrann`，`https://auth.openai.com`），无客户端密钥，
 无需构建期配置。刷新令牌在每次刷新时轮换；OpenAI 不提供吊销端点，`logout` 成功移除本地凭据，
 不发送远端吊销请求，也不撤销其他设备上的授权。`ChatGPT-Account-Id` 不单独存储：交换与刷新时校验 access token 的 JWT 声明

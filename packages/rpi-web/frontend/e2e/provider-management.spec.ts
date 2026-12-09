@@ -94,6 +94,7 @@ class ProviderHost {
     for (const command of ["update_provider_config", "delete_provider_config"])
       if (!this.commands.includes(command)) this.commands.push(command);
   }
+  oauth?: (body: Json) => unknown;
   commands = [
     "get_state",
     "get_messages",
@@ -262,6 +263,10 @@ class ProviderHost {
         "get_provider_models",
         "test_provider_config",
       ];
+      if (type === "oauth" && this.oauth) {
+        this.calls.push({ session, type, body });
+        return route.fulfill({ json: envelope(type, this.oauth(body)) });
+      }
       if (endpoint === "commands" && !reads.includes(type)) {
         const key = `${session}:${type}`;
         const permitted = this.permits.get(key) ?? 0;
@@ -1408,3 +1413,42 @@ for (const language of ["en", "zh"] as const) {
     expect(host.writes).toEqual([]);
   });
 }
+
+test("ChatGPT browser OAuth completes through polling without pasting a callback", async ({
+  host,
+  page,
+}) => {
+  host.commands.push("oauth");
+  host.actions.push("oauth");
+  host.providers.push({
+    ...auth("openai-codex"),
+    ready: false,
+    oauthAvailable: true,
+  });
+  const url = "https://auth.openai.com/oauth/authorize?state=mock-state";
+  host.oauth = (body) => {
+    expect(body.provider).toBe("openai-codex");
+    if (body.action === "begin") {
+      expect(body.input).toEqual({ mode: "browser" });
+      return { status: "interaction", display: { url, verification_uri: url } };
+    }
+    expect(body.action).toBe("exchange");
+    expect(body.input).toEqual({ mode: "browser", value: "mock-state" });
+    return { status: "authenticated" };
+  };
+  await start(page);
+  await openManager(page);
+  await card(page, "openai-codex")
+    .getByRole("button", { name: "Sign in with OAuth" })
+    .click();
+  const signIn = page.getByRole("dialog", { name: "Sign in with OAuth" });
+  await expect(
+    signIn.getByRole("link", { name: "Open ChatGPT authorization" }),
+  ).toHaveAttribute("href", url);
+  await expect(signIn.getByRole("status")).toHaveText(
+    "Waiting for ChatGPT authorization…",
+  );
+  await page.clock.runFor(1000);
+  await expect(signIn).toBeHidden();
+  expect(host.count("oauth")).toBe(2);
+});
