@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.1.118](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.117...rpi-web-v0.1.118) - 2026-12-09
+
+### Added
+
+- *(web)* configure composer footer usage and call metrics ([#409](https://github.com/pi-rust/rpi-extension/pull/409))
+- *(provider)* add Copilot and streamline subscription sign-in ([#419](https://github.com/pi-rust/rpi-extension/pull/419))
+
+### Fixed
+
+- *(web)* keep short live transcripts near the composer ([#410](https://github.com/pi-rust/rpi-extension/pull/410))
+- *(web)* fit the Ask card to the composer slot ([#411](https://github.com/pi-rust/rpi-extension/pull/411))
+- *(web)* fill short conversations with earlier messages ([#414](https://github.com/pi-rust/rpi-extension/pull/414))
+- *(web)* keep upload progress by the attachment control ([#415](https://github.com/pi-rust/rpi-extension/pull/415))
+- *(web)* remove execution trace from session details sheet ([#413](https://github.com/pi-rust/rpi-extension/pull/413))
+- *(web)* keep send feedback visible during transcript refresh ([#416](https://github.com/pi-rust/rpi-extension/pull/416))
+
 ## [0.1.117](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.116...rpi-web-v0.1.117) - 2026-12-08
 
 ### Added
