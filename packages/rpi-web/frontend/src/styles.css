@@ -375,7 +375,10 @@ code {
   margin: 5px;
 }
 .workspace {
-  height: 100dvh;
+  /* Phones size the shell from the visible area while a soft keyboard is open
+     (`--app-height`), so the composer ends at the keyboard's top edge instead
+     of running underneath it. Everything else keeps the viewport height. */
+  height: var(--app-height, 100dvh);
   min-height: 360px;
   display: flex;
   overflow: hidden;
@@ -646,7 +649,9 @@ code {
   display: none;
 }
 .workspace--immersive .main-content {
-  height: 100dvh;
+  /* Same visible-area height as the shell, so phone immersive mode cannot
+     overflow a shrunken viewport either. */
+  height: var(--app-height, 100dvh);
 }
 .workspace--immersive .chat-layout > :not(.conversation-column) {
   display: none;
@@ -775,10 +780,16 @@ code {
   display: flex;
   flex-direction: column;
 }
+/* A live conversation reads from the top: an opening message sits under the
+   toolbar rather than being pushed down onto the composer. The list still
+   fills the pane when the content is shorter, so the out-of-flow working
+   indicator stays at the transcript's bottom edge instead of being stranded
+   under the last row. */
 .workspace .transcript[data-live-tail] > .message-list {
-  flex: none;
+  flex: 1 0 auto;
   width: 100%;
-  margin-block-start: auto;
+  margin-block: 0;
+  margin-inline: auto;
 }
 .virtual-transcript {
   overflow-anchor: none;

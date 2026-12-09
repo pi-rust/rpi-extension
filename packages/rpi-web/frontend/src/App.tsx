@@ -1206,6 +1206,28 @@ export default function App() {
         "--slash-keyboard-max-height",
         `${Math.max(96, Math.min(340, available, visualBound))}px`,
       );
+      // Phones: size the shell from the visible area so the composer's bottom
+      // edge lands on the soft keyboard instead of behind it. `100dvh` follows
+      // the layout viewport, which Chromium keeps at the full screen while the
+      // keyboard only shrinks the visual viewport; that mismatch produced a
+      // tall blank band under the composer.
+      // Only an unscaled, top-anchored, shortened visual viewport means "the
+      // keyboard took the bottom of the screen". A pinch zoom changes `scale`,
+      // a panned viewport reports `offsetTop`, and browsers that already resize
+      // the layout viewport report the same height for both, so each of those
+      // keeps the CSS viewport height.
+      const viewport = window.visualViewport;
+      if (viewport) {
+        const visible = Math.round(viewport.height);
+        const keyboardTookBottom =
+          viewport.scale === 1 &&
+          viewport.offsetTop < 1 &&
+          visible > 0 &&
+          visible < Math.round(window.innerHeight);
+        if (keyboardTookBottom)
+          root.style.setProperty("--app-height", `${visible}px`);
+        else root.style.removeProperty("--app-height");
+      }
     };
     const schedule = () => requestAnimationFrame(measure);
     measure();

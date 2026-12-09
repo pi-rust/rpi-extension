@@ -1768,6 +1768,23 @@
   .workspace .empty-conversation .transcript {
     padding-top: 60px;
   }
+  /* The empty conversation is one column that ends at the composer: the
+     welcome copy keeps its size when there is room, and the composer sits on
+     the pane's bottom edge. Without the stretch the composer stopped after the
+     copy, which left a large empty band under it once a soft keyboard shrank
+     the visible area. The frame may still shrink, so a narrow visible area
+     scrolls the copy instead of pushing the composer off-screen. */
+  .workspace .empty-conversation .transcript-frame {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+  .workspace .empty-conversation .composer-area {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    min-height: 0;
+  }
   /* A tall composer (attachments, a multiline draft) can reach past the gap
      reserved for the empty-state copy, so the project name and welcome text
      used to show through the translucent composer. Keep the copy where it is,
