@@ -1,6 +1,7 @@
 //! Session and workspace operations shared by protocol adapters.
 pub mod delegations;
 pub use crate::run_timing::RunTimingsQuery;
+mod message_page;
 mod message_queries;
 mod tool_program_access;
 mod tool_program_branch;
@@ -22,6 +23,8 @@ mod resources;
 pub use preview::session_preview;
 pub use related_files::{RelatedFilesPage, RelatedFilesQuery};
 mod retirement;
+mod saved_sessions;
+pub use saved_sessions::{list_saved_sessions, open_saved_session};
 #[cfg(test)]
 #[path = "service_retirement_tests.rs"]
 mod service_retirement_tests;
@@ -35,6 +38,7 @@ use crate::{
     workspace::{self, Project},
 };
 use futures_util::{stream, StreamExt};
+pub use message_page::{message_page, MessagePageQuery, SessionMessagePage};
 pub use message_queries::{
     message_summaries, message_window, MessageSummary, MessageSummaryPage, MessageSummaryQuery,
     MessageWindowPage, MessageWindowQuery,
@@ -253,6 +257,7 @@ struct TurnEndWatcher {
 pub struct Service {
     pub config: BackendConfig,
     local_host_socket: Option<PathBuf>,
+    native_startup: crate::host::NativeStartupOptions,
     client_tools: Option<crate::external_tools::ClientTools>,
     projects: Arc<RwLock<Projects>>,
     project_worktree_workers: Arc<tokio::sync::Semaphore>,
@@ -276,6 +281,7 @@ pub struct Service {
     resource_workers: Arc<tokio::sync::Semaphore>,
     preview_workers: Arc<tokio::sync::Semaphore>,
     preview_support: Arc<preview::PreviewSupport>,
+    saved_session_workers: Arc<tokio::sync::Semaphore>,
     retirement_workers: Arc<tokio::sync::Semaphore>,
     closing: Arc<std::sync::atomic::AtomicBool>,
     resource_storage_failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -308,6 +314,13 @@ impl Service {
         config: BackendConfig,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         Self::build(config, None, None)
+    }
+
+    pub fn with_native_startup(
+        config: BackendConfig,
+        startup: crate::host::NativeStartupOptions,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::build_with_startup(config, None, None, startup)
     }
 
     /// Use one prestarted local Host for all native sessions owned by this service.
@@ -364,6 +377,15 @@ impl Service {
         local_host_socket: Option<PathBuf>,
         client_tools: Option<crate::external_tools::ClientTools>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::build_with_startup(config, local_host_socket, client_tools, Default::default())
+    }
+
+    fn build_with_startup(
+        config: BackendConfig,
+        local_host_socket: Option<PathBuf>,
+        client_tools: Option<crate::external_tools::ClientTools>,
+        native_startup: crate::host::NativeStartupOptions,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let mut projects = vec![Project::new(&config.project)?];
         for path in &config.projects {
             let project = Project::new(path)?;
@@ -385,6 +407,7 @@ impl Service {
         let service = Arc::new(Self {
             config,
             local_host_socket,
+            native_startup,
             client_tools,
             projects: Arc::new(RwLock::new(projects)),
             project_worktree_workers: Arc::new(tokio::sync::Semaphore::new(
@@ -404,6 +427,7 @@ impl Service {
             resource_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             preview_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             preview_support: Arc::new(preview::PreviewSupport::default()),
+            saved_session_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             retirement_workers: Arc::new(tokio::sync::Semaphore::new(16)),
             closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resource_storage_failed: Arc::new(std::sync::Mutex::new(
@@ -438,6 +462,17 @@ impl Service {
                 let _ = socket;
                 return Err("local Host socket requires Unix-domain sockets".into());
             }
+        } else if self.native_startup != Default::default() {
+            if options.resources.is_some() {
+                return Err("explicit startup options conflict with exact native resources".into());
+            }
+            HostSession::spawn_options_with_startup(
+                options,
+                &self.native_startup,
+                fork_cut,
+                reopening,
+            )
+            .await?
         } else if reopening {
             HostSession::reopen_options(options).await?
         } else {
@@ -1549,13 +1584,21 @@ async fn fork_session_owned(
 
 /// Reopen a remembered session whose native host is not running.
 pub async fn open_session(state: &Service, id: String) -> (ReplyKind, Value) {
+    open_session_admitted(state, id, None).await
+}
+
+async fn open_session_admitted(
+    state: &Service,
+    id: String,
+    project_id: Option<String>,
+) -> (ReplyKind, Value) {
     // Transfer the admission guard to the owner so concurrent opens cannot
     // start two native writers for the same transcript.
     let lifecycle = Arc::clone(&state.session_lifecycle).lock_owned().await;
     let owner = state.clone();
     tokio::spawn(async move {
         let _lifecycle = lifecycle;
-        open_session_owned(&owner, id).await
+        open_session_owned(&owner, id, project_id).await
     })
     .await
     .unwrap_or_else(|_| {
@@ -1565,9 +1608,32 @@ pub async fn open_session(state: &Service, id: String) -> (ReplyKind, Value) {
         )
     })
 }
-async fn open_session_owned(state: &Service, id: String) -> (ReplyKind, Value) {
+async fn open_session_owned(
+    state: &Service,
+    id: String,
+    project_id: Option<String>,
+) -> (ReplyKind, Value) {
     if state.is_closing() {
         return session_start_unavailable();
+    }
+    let requested_project = if let Some(project_id) = project_id {
+        match saved_sessions::history_project(state, &project_id).await {
+            Ok(project) => Some(project),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    let known = state.registry.read().await.get(&id).cloned();
+    if let (Some(project), Some(entry)) = (&requested_project, &known) {
+        if entry
+            .project_id
+            .as_deref()
+            .unwrap_or(&state.default_project_id)
+            != project.id
+        {
+            return saved_sessions::not_found();
+        }
     }
     if let Err(error) = state.check_session_admission(&id).await {
         return error;
@@ -1643,19 +1709,67 @@ async fn open_session_owned(state: &Service, id: String) -> (ReplyKind, Value) {
             Err(error) => return resources::reply_error(error),
         }
     }
-    let known = state.registry.read().await.get(&id).cloned();
-    let Some(mut entry) = known else {
-        return (
-            ReplyKind::NotFound,
-            json!({"error": "unknown session", "code": "session_not_found"}),
-        );
+    let importing = known.is_none();
+    let (project, mut entry) = match (known, requested_project) {
+        (Some(entry), requested_project) => {
+            let project = match requested_project {
+                Some(project) => project,
+                None => match session_project(state, &id).await {
+                    Ok(project) => project,
+                    Err(error) => return (ReplyKind::InvalidInput, json!({"error":error})),
+                },
+            };
+            (project, entry)
+        }
+        (None, Some(project)) => {
+            let (path, created_at) = match saved_sessions::resolve(state, &project, &id).await {
+                Ok(saved) => saved,
+                Err(error) => return error,
+            };
+            saved_session = Some(path);
+            let entry = RegistryEntry {
+                session_id: id.clone(),
+                project_id: Some(project.id.clone()),
+                title: None,
+                title_source: None,
+                parent_session_id: None,
+                fork_entry_id: None,
+                relation: None,
+                created_at,
+                updated_at: created_at,
+                last_turn_ended_at: None,
+            };
+            (project, entry)
+        }
+        (None, None) => {
+            return (
+                ReplyKind::NotFound,
+                json!({"error": "unknown session", "code": "session_not_found"}),
+            );
+        }
     };
-    let project = match session_project(state, &id).await {
-        Ok(project) => project,
-        Err(error) => return (ReplyKind::InvalidInput, json!({"error":error})),
-    };
+    if state.is_closing() {
+        return session_start_unavailable();
+    }
     match spawn_host(state, &id, &project, true, saved_session).await {
         Ok((session, record)) => {
+            if importing {
+                let verified = session
+                    .command("get_state", json!({}), Duration::from_secs(10))
+                    .await
+                    .is_ok_and(|native| native["sessionId"].as_str() == Some(id.as_str()));
+                if !verified {
+                    session.shutdown().await;
+                    return (
+                        ReplyKind::HostUnavailable,
+                        json!({"error":"native host did not confirm the saved session identity", "code":"host_start_failed"}),
+                    );
+                }
+                if let Err(error) = saved_sessions::history_project(state, &project.id).await {
+                    session.shutdown().await;
+                    return error;
+                }
+            }
             let snapshot = session.snapshot().await;
             // Configuration publication preserves the latest stored metadata,
             // even if a rename completed while the native candidate started.

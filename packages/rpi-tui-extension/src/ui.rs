@@ -1,25 +1,37 @@
 //! Terminal presentation and input. Native session state lives in extcore.
 
+mod images;
+mod tools;
+
+use std::collections::HashMap;
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use rpi_tui::{
     AssistantBlock, AssistantMessageComponent, Container, Editor, Focusable, ProcessTerminal,
     ScrollView, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
+use images::{ImageBudget, StagedImages};
+use tools::{safe_excerpt, ToolRow};
+
 pub enum Input {
     Submit(String),
     Interrupt,
     Escape,
+    Older,
 }
 
 pub struct Screen {
+    fullscreen: bool,
     terminal: Arc<TuiAltScreen>,
     editor: Arc<Editor>,
     submissions: mpsc::Receiver<String>,
@@ -27,7 +39,43 @@ pub struct Screen {
     rows: Arc<Container>,
     status: Arc<Text>,
     dialog: Arc<Text>,
-    assistant: Option<Arc<AssistantMessageComponent>>,
+    editor_slot: Arc<Container>,
+    question: Mutex<Option<Question>>,
+    attachments: Mutex<StagedImages>,
+    attachment_status: Arc<Container>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    clipboard: Mutex<Option<arboard::Clipboard>>,
+    assistant: Option<usize>,
+    assistants: Vec<AssistantRow>,
+    tools: HashMap<String, ToolRow>,
+    tool_args: HashMap<String, String>,
+}
+
+struct Question {
+    id: String,
+    editor: Arc<Editor>,
+}
+
+struct AssistantRow {
+    component: Arc<AssistantMessageComponent>,
+    error: Option<(String, String)>,
+}
+
+impl AssistantRow {
+    fn toggle_thinking(&self) {
+        self.set_thinking(!self.component.expand_thinking().unwrap_or(true));
+    }
+
+    fn set_thinking(&self, expanded: bool) {
+        self.component.set_expand_thinking(Some(expanded));
+        self.render_error();
+    }
+
+    fn render_error(&self) {
+        if let Some((error, reason)) = &self.error {
+            self.component.update_error(error, reason);
+        }
+    }
 }
 
 impl Screen {
@@ -39,6 +87,9 @@ impl Screen {
         let status = Arc::new(Text::new("rpi-tui", 1, 0));
         let dialog = Arc::new(Text::new("", 1, 0));
         let editor = Arc::new(Editor::simple());
+        let editor_slot = Arc::new(Container::new());
+        editor_slot.add_child(editor.clone());
+        let attachment_status = Arc::new(Container::new());
         let scroll = Arc::new(ScrollView::primary(rows.clone()));
         let root = Arc::new(VStack::from_children(vec![
             StackChild::Entry(
@@ -50,7 +101,8 @@ impl Screen {
             ),
             StackChild::Entry(StackEntry::new(status.clone())),
             StackChild::Entry(StackEntry::new(dialog.clone())),
-            StackChild::Entry(StackEntry::new(editor.clone()).shrink(0).min_size(3)),
+            StackChild::Entry(StackEntry::new(attachment_status.clone())),
+            StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
         ]));
         let terminal = Arc::new(TuiAltScreen::new(
             Box::new(ProcessTerminal::new()),
@@ -66,6 +118,7 @@ impl Screen {
             let _ = submit.send(text.to_owned());
         }));
         let mut screen = Self {
+            fullscreen,
             terminal,
             editor,
             submissions,
@@ -73,7 +126,16 @@ impl Screen {
             rows,
             status,
             dialog,
+            editor_slot,
+            question: Mutex::new(None),
+            attachments: Mutex::default(),
+            attachment_status,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            clipboard: Mutex::default(),
             assistant: None,
+            assistants: Vec::new(),
+            tools: HashMap::new(),
+            tool_args: HashMap::new(),
         };
         screen.terminal.start_render_scheduler();
         screen.terminal.start_readerless();
@@ -86,8 +148,35 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    pub fn dialog(&self, text: &str) {
-        self.dialog.set_text(safe_text(text));
+    pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
+        if self.dialog.get_text() != safe_text(text) {
+            self.dialog.set_text(safe_text(text));
+            self.terminal.request_render(false);
+        }
+        let mut question = self.question.lock().expect("question editor");
+        if question.as_ref().map(|q| q.id.as_str()) == request_id {
+            return;
+        }
+        if let Some(previous) = question.take() {
+            previous.editor.set_focused(false);
+        }
+        let editor = if let Some(id) = request_id {
+            self.editor.set_focused(false);
+            let editor = Arc::new(Editor::simple());
+            if let Some(initial) = initial {
+                editor.set_text(&safe_text(initial));
+            }
+            *question = Some(Question {
+                id: id.to_owned(),
+                editor: editor.clone(),
+            });
+            editor
+        } else {
+            self.editor.clone()
+        };
+        self.editor_slot.replace_children(vec![editor.clone()]);
+        self.terminal.set_focus(Some(editor.clone()));
+        editor.set_focused(true);
         self.terminal.request_render(false);
     }
 
@@ -97,9 +186,56 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub fn show_sessions(&self, sessions: &[Value], offset: usize, total: usize) {
+        self.rows.clear();
+        for (index, session) in sessions.iter().enumerate() {
+            self.notice(&format!(
+                "{}. {} ({})",
+                offset + index + 1,
+                session["title"].as_str().unwrap_or("Untitled session"),
+                session["sessionId"].as_str().unwrap_or_default()
+            ));
+        }
+        self.status(&format!(
+            "Resume a session · {}–{} of {total} · number to open, n/p to page, Esc to exit",
+            offset + 1,
+            offset + sessions.len()
+        ));
+        self.terminal.request_render(true);
+    }
+
+    pub fn append_older_to_scrollback(&mut self, messages: &[Value]) -> bool {
+        if self.fullscreen {
+            return false;
+        }
+        // The terminal controls regular-mode scrollback. Previously printed
+        // lines cannot be prepended, so print the fetched page at the cursor.
+        let active_assistant = self.assistant.take();
+        self.notice("Earlier messages");
+        for message in messages {
+            self.message(message, true);
+        }
+        self.assistant = active_assistant;
+        self.terminal.request_render(false);
+        true
+    }
+
+    pub fn scroll_to_oldest(&self) {
+        self.terminal.scroll_to_top();
+        self.terminal.request_render(true);
+    }
+
+    pub fn scroll_up(&self) {
+        self.terminal.scroll_by(-12);
+        self.terminal.request_render(false);
+    }
+
     pub fn snapshot(&mut self, messages: &[Value]) {
         self.rows.clear();
         self.assistant = None;
+        self.assistants.clear();
+        self.tools.clear();
+        self.tool_args.clear();
         for message in messages {
             self.message(message, true);
         }
@@ -109,13 +245,21 @@ impl Screen {
     pub fn message(&mut self, message: &Value, finished: bool) {
         match message["role"].as_str() {
             Some("assistant") => {
-                let assistant = self.assistant.get_or_insert_with(|| {
-                    let row = Arc::new(AssistantMessageComponent::default());
-                    self.rows.add_child(row.clone());
-                    row
+                let index = *self.assistant.get_or_insert_with(|| {
+                    let component = Arc::new(AssistantMessageComponent::default());
+                    component.set_show_images(true);
+                    self.rows.add_child(component.clone());
+                    self.assistants.push(AssistantRow {
+                        component,
+                        error: None,
+                    });
+                    self.assistants.len() - 1
                 });
-                assistant.set_streaming(!finished);
-                let blocks: Vec<_> = message["content"]
+                let row = &mut self.assistants[index];
+                row.component.set_message_id(&format!("assistant-{index}"));
+                row.component.set_streaming(!finished);
+                let mut images = ImageBudget::default();
+                let blocks = message["content"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -124,30 +268,225 @@ impl Screen {
                         "thinking" => Some(AssistantBlock::Thinking(safe_text(
                             block["thinking"].as_str()?,
                         ))),
+                        "image" => images.decode(block).map(AssistantBlock::Image),
+                        "toolCall" => {
+                            if let Some(id) = block["id"].as_str() {
+                                let args = safe_excerpt(&block["arguments"].to_string(), 4096);
+                                self.tool_args.insert(id.to_owned(), args.clone());
+                                if let Some(tool) = self.tools.get(id) {
+                                    tool.set_args(&args);
+                                }
+                            }
+                            None
+                        }
                         _ => None,
                     })
-                    .collect();
-                assistant.update_blocks(&blocks);
-                if let Some(error) = message["errorMessage"].as_str() {
-                    assistant.update_error(
-                        &safe_text(error),
-                        message["stopReason"].as_str().unwrap_or("error"),
-                    );
-                }
+                    .collect::<Vec<_>>();
+                row.component.update_blocks(&blocks);
+                row.error = message["errorMessage"].as_str().map(|error| {
+                    (
+                        safe_text(error),
+                        message["stopReason"].as_str().unwrap_or("error").into(),
+                    )
+                });
+                row.render_error();
                 if finished {
                     self.assistant = None;
                 }
             }
             Some("user") if finished => {
-                self.notice(&format!("You: {}", text_content(&message["content"])))
+                self.notice(&format!("You: {}", text_content(&message["content"])));
+                let mut images = ImageBudget::default();
+                for block in message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b["type"] == "image")
+                {
+                    self.rows.add_child(images.component(block));
+                }
             }
             Some("toolResult") if finished => {
-                let tool = message["toolName"].as_str().unwrap_or("Tool");
-                self.notice(&format!("{tool}: {}", text_content(&message["content"])));
+                if let Some(id) = message["toolCallId"].as_str() {
+                    let row = self.tools.entry(id.into()).or_insert_with(|| {
+                        ToolRow::new(
+                            &self.rows,
+                            message["toolName"].as_str().unwrap_or("Tool"),
+                            self.tool_args.get(id).map(String::as_str).unwrap_or(""),
+                        )
+                    });
+                    if !row.finished {
+                        row.result(&message["content"], true, message["isError"] == true);
+                    }
+                } else {
+                    self.notice(&format!(
+                        "{}: {}",
+                        message["toolName"].as_str().unwrap_or("Tool"),
+                        text_content(&message["content"])
+                    ));
+                }
             }
             _ => return,
         }
         self.terminal.request_render(false);
+    }
+
+    pub fn tool_event(&mut self, event: &Value) {
+        let Some(id) = event["toolCallId"].as_str() else {
+            return;
+        };
+        let row = self.tools.entry(id.into()).or_insert_with(|| {
+            ToolRow::new(
+                &self.rows,
+                event["toolName"].as_str().unwrap_or("Tool"),
+                self.tool_args.get(id).map(String::as_str).unwrap_or(""),
+            )
+        });
+        let finished = event["type"] == "tool_execution_end";
+        if !row.finished && event["type"] != "tool_execution_start" {
+            let output = if finished {
+                &event["result"]
+            } else {
+                &event["partialResult"]
+            };
+            row.result(
+                output.get("content").unwrap_or(output),
+                finished,
+                event["isError"] == true,
+            );
+        }
+        self.terminal.request_render(false);
+    }
+
+    pub fn prompt(&self, text: &str) -> Result<Value, String> {
+        self.attachments
+            .lock()
+            .expect("image attachments")
+            .prompt(text)
+    }
+
+    pub fn clear_attachments(&self) {
+        *self.attachments.lock().expect("image attachments") = StagedImages::default();
+        self.attachment_status.clear();
+        self.terminal.request_render(false);
+    }
+
+    pub fn has_attachments(&self) -> bool {
+        self.attachments.lock().expect("image attachments").len() > 0
+    }
+
+    fn copy_selection(&self) -> bool {
+        let Some(text) = self.terminal.selection_text() else {
+            return false;
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if std::env::var_os("SSH_CONNECTION").is_none()
+            && self
+                .clipboard(|clipboard| clipboard.set_text(text.clone()).is_ok())
+                .unwrap_or(false)
+        {
+            self.terminal.clear_selection();
+            self.terminal.request_render(false);
+            return true;
+        }
+        if text.len() <= 75_000 {
+            use std::io::Write;
+            let _ = write!(
+                io::stdout().lock(),
+                "\x1b]52;c;{}\x07",
+                STANDARD.encode(text)
+            );
+            let _ = io::stdout().flush();
+        }
+        self.terminal.clear_selection();
+        self.terminal.request_render(false);
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn clipboard<T>(&self, read: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+        let mut clipboard = self.clipboard.lock().ok()?;
+        if clipboard.is_none() {
+            *clipboard = arboard::Clipboard::new().ok();
+        }
+        clipboard.as_mut().map(read)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn paste_clipboard(&self, editor: &Editor, allow_images: bool) -> bool {
+        if allow_images {
+            if let Some(bitmap) = self
+                .clipboard(|clipboard| clipboard.get_image().ok())
+                .flatten()
+            {
+                let mut attachments = self.attachments.lock().expect("image attachments");
+                match attachments.stage_bitmap(bitmap) {
+                    Ok(()) => self.show_attachment_count(attachments.len()),
+                    Err(error) => self.notice(&error),
+                }
+                return true;
+            }
+        }
+        if let Some(text) = self
+            .clipboard(|clipboard| clipboard.get_text().ok())
+            .flatten()
+        {
+            if allow_images {
+                self.paste(&text);
+            } else {
+                editor.handle_paste(&safe_text(&text));
+            }
+            return true;
+        }
+        false
+    }
+
+    fn show_attachment_count(&self, count: usize) {
+        self.attachment_status
+            .replace_children(vec![Arc::new(Text::new(
+                format!("Images attached: {count}"),
+                1,
+                0,
+            ))]);
+        self.terminal.request_render(false);
+    }
+
+    fn paste(&self, text: &str) {
+        let mut attachments = self.attachments.lock().expect("image attachments");
+        match attachments.stage(text) {
+            Some(Ok(())) => self.show_attachment_count(attachments.len()),
+            Some(Err(error)) => self.notice(&error),
+            None => self.editor.handle_paste(&safe_text(text)),
+        }
+    }
+
+    fn mouse(&self, mouse: MouseEvent) {
+        if self
+            .terminal
+            .handle_scroll_to_end_indicator_mouse_event(&mouse)
+        {
+            return;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let id = self.terminal.thinking_region_hit(&mouse);
+            if let Some(row) = id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("assistant-"))
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| self.assistants.get(i))
+            {
+                row.toggle_thinking();
+                self.terminal.request_render(false);
+                return;
+            }
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.terminal.scroll_by(-3),
+            MouseEventKind::ScrollDown => self.terminal.scroll_by(3),
+            _ => {
+                self.terminal.handle_selection_mouse_event(&mouse);
+            }
+        }
     }
 
     pub fn poll(&self) -> Result<Option<Input>, String> {
@@ -162,21 +501,52 @@ impl Screen {
         };
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let question = self.question.lock().expect("question editor");
+                if key.code == KeyCode::PageUp && question.is_none() {
+                    return Ok(Some(Input::Older));
+                }
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && self.copy_selection()
+                {
+                    return Ok(None);
+                }
                 if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
                     return Ok(Some(Input::Interrupt));
                 }
                 if key.code == KeyCode::Esc {
                     return Ok(Some(Input::Escape));
                 }
-                self.editor.handle_key(key);
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
+                    let editor = question
+                        .as_ref()
+                        .map_or(self.editor.as_ref(), |question| question.editor.as_ref());
+                    if self.paste_clipboard(editor, question.is_none()) {
+                        self.terminal.request_render(false);
+                        return Ok(None);
+                    }
+                }
+                if let Some(question) = question.as_ref() {
+                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                        return Ok(Some(Input::Submit(question.editor.get_expanded_text())));
+                    }
+                    question.editor.handle_key(key);
+                } else {
+                    self.editor.handle_key(key);
+                }
             }
-            Event::Paste(text) => self.editor.handle_paste(&safe_text(&text)),
+            Event::Paste(text) => {
+                let question = self.question.lock().expect("question editor");
+                if let Some(question) = question.as_ref() {
+                    question.editor.handle_paste(&safe_text(&text));
+                } else {
+                    self.paste(&text);
+                }
+            }
+
             Event::Resize(..) => self.terminal.note_resize(),
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.terminal.scroll_by(-3),
-                MouseEventKind::ScrollDown => self.terminal.scroll_by(3),
-                _ => {}
-            },
+            Event::Mouse(mouse) => self.mouse(mouse),
             _ => return Ok(None),
         }
         self.terminal.request_render(false);

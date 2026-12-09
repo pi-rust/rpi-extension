@@ -5,8 +5,136 @@
 //! session can be reopened with `--session-id`.
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::{path::PathBuf, sync::Arc};
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::watch;
+
+/// Exclusive writer ownership for services that opt in for the entire lifetime
+/// of their registry, including background persistence. All writers to the same
+/// index must use this guard. The native transcript has its own writer lease.
+#[derive(Debug)]
+pub struct RegistryOwner {
+    path: PathBuf,
+    lock: File,
+}
+
+impl RegistryOwner {
+    /// Acquire without waiting. Use the returned path to open the registry so
+    /// aliases share ownership and atomic writes target the resolved index.
+    pub fn acquire(path: &Path) -> Result<Self, String> {
+        const LOCK_DIRECTORY: &str = ".rpi-registry-locks";
+        let path = resolve_registry_path(path).map_err(|error| {
+            format!(
+                "cannot resolve session registry {}: {error}",
+                path.display()
+            )
+        })?;
+        let parent = path.parent().expect("resolved registry has a parent");
+        if parent.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(LOCK_DIRECTORY))
+        }) {
+            return Err(format!(
+                "session registry cannot be inside {LOCK_DIRECTORY}"
+            ));
+        }
+        let directory = parent.join(LOCK_DIRECTORY);
+        fs::create_dir_all(&directory)
+            .and_then(|()| fs::symlink_metadata(&directory))
+            .and_then(|metadata| {
+                if metadata.is_dir() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("lock directory must be a directory"))
+                }
+            })
+            .map_err(|error| {
+                format!(
+                    "cannot open registry lock directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+        let name = path.file_name().expect("resolved registry has a filename");
+        let lock_path = directory.join(name);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "session registry lock {} must be a regular file",
+                    lock_path.display()
+                ))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect session registry lock {}: {error}",
+                    lock_path.display()
+                ))
+            }
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| {
+                format!(
+                    "cannot open session registry lock {}: {error}",
+                    lock_path.display()
+                )
+            })?;
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
+            if error.kind() == ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            {
+                format!("session registry {} is already in use. Close the other instance or choose a different registry path.", path.display())
+            } else {
+                format!("cannot lock session registry {}: {error}", path.display())
+            }
+        })?;
+        // Keep the sidecar in place so every owner locks the same inode.
+        Ok(Self { path, lock })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RegistryOwner {
+    fn drop(&mut self) {
+        // A concurrent Unix fork can briefly retain a copy of the descriptor.
+        let _ = fs2::FileExt::unlock(&self.lock);
+    }
+}
+
+fn resolve_registry_path(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "registry path needs a filename")
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let path = parent.canonicalize()?.join(name);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
+        result => result?,
+    };
+    let path = path.canonicalize()?;
+    if !fs::metadata(&path)?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "registry path must refer to a regular file",
+        ));
+    }
+    Ok(path)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionPreferences {

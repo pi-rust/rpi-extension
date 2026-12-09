@@ -14,14 +14,23 @@ cargo build --locked -p rpi-tui-extension
 
 Run from the project directory with a model configured in rpi. `--rpi` defaults
 to `rpi` on `PATH`. Use `--resume` to choose a saved session in the current
-project or `--session-id ID` to open one directly. `--registry` overrides the
-separate TUI registry at `~/.rpi-tui/sessions.json`. `--session-dir` overrides
-the native transcript directory. Use `--tui-mode regular` for terminal
-scrollback, or `fullscreen` for the default scrollable viewport.
+project. Enter `n` or `p` to page. `--session-id ID` opens a native transcript
+in the current project, including one created outside the TUI index. `--session-dir`
+overrides the native transcript directory. `--registry` overrides the TUI index at
+`~/.rpi-tui/sessions.json`. The default index has one writer. Another local window
+can run with a private temporary index, and its transcripts remain discoverable
+in native storage. Explicitly configured index paths require one writer each.
+Use `--tui-mode regular` for terminal scrollback or `fullscreen` for the default
+scrollable viewport.
 
 On Unix, `--host-socket /absolute/path/to/rpc.sock --session-dir /absolute/path`
 uses a running local Host through the existing private socket transport. On
-macOS, `--host-area NAME` uses the detached native Host area RPC bridge.
+macOS, `--host-area NAME` uses the detached native Host area RPC bridge. Grant
+`ask_user` in the named Host tool profile to use its question mailbox.
+For TCP clients, `rpi-tui --connect HOST:PORT` starts and owns one session on
+`rpi-server`. Supply `RPI_SERVER_TOKEN` or `--token` for authentication. Startup
+settings for remote sessions come from the server. The client requests session
+cleanup on exit. If the connection is lost, the server can retain the session.
 
 To start the same frontend as an extension, load its library with the standard
 plugin loader:
@@ -35,12 +44,19 @@ Use `.so` on Linux or `.dll` on Windows. The plugin uses the existing SDK CLI
 flag and stdio lifecycle. It runs the same frontend as the standalone command
 and starts RPC with the executable that loaded it. The plugin takes optional
 `--tui=resume` or `--tui=help` values and uses `--tui-screen=regular` to
-select regular mode. It needs a terminal on stdin and stdout.
+select regular mode. It needs a terminal on stdin and stdout. The launcher
+forwards native model, provider, session directory and resource discovery flags
+including `--local-only` and `--project-only` to its RPC child.
 
 Enter submits. `/models` lists models, `/model [provider/]id` switches models,
 `/thinking LEVEL` sets the reasoning level, and `/quit` exits. Ctrl+C cancels
-an active run or exits an idle session. User questions render inline with
-numbered choices and free-text input where the question permits it.
+an active run or exits an idle session. Use Page Up or `/older` for earlier
+messages. `/commands` lists host extension commands. Commands that return a
+selector or editor can continue through the TUI. User questions use a separate
+editor, preserving the current chat draft. Paste a PNG or JPEG path to stage an
+image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/detach-images` to remove staged images. Fullscreen selection
+can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
+support depend on the native model and transport capabilities.
 
 The stock `rpi --connect`, `--host`, and macOS `--native-host` entry points
 remain available for their native clients. The standalone frontend targets
@@ -49,11 +65,12 @@ and the original native session-tree UI remain available from the built-in TUI.
 
 ## Verify with a pseudo-terminal
 
-The fixture runs against an unchanged native host and a loopback-only model.
+The fixture runs against a native host and a loopback-only model.
 It covers Unicode paste, resize, a real `ask_user` dialog, streaming before
-settlement, saved-session resume, the standard plugin entrypoint and terminal
-restoration on exit and SIGTERM. The Linux run also checks that a frontend can
-open and close an RPC session on a shared Host without stopping the daemon.
+settlement, saved-session discovery, command continuations, draft preservation,
+concurrent windows, plugin startup options and terminal restoration. The Linux
+run checks that closing an RPC session leaves a shared Host running. Pass
+`--server-extension` with a built `rpi-server` library for the TCP fixture.
 
 ```sh
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user

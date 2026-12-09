@@ -1,15 +1,21 @@
 //! A terminal frontend over the existing native RPC session service.
 
 mod app;
+mod launch;
 mod plugin;
+mod registry_owner;
+mod remote;
+mod session;
 mod ui;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use launch::LaunchOptions;
+
 const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir PATH]\n\
-    \x20              [--resume | --session-id ID | --host-area NAME]\n\
-    \x20              [--host-socket PATH] [--tui-mode regular|fullscreen]\n\
+    \x20              [--resume | --session-id ID | --host-area NAME | --connect ADDRESS]\n\
+    \x20              [--host-socket PATH] [--token TOKEN] [--tui-mode regular|fullscreen]\n\
     Run in the project directory. Use /help inside the terminal.";
 
 #[derive(Default)]
@@ -19,12 +25,16 @@ enum Open {
     Picker,
     Saved(String),
     Area(String),
+    Remote(String),
 }
 
 struct Options {
     native: PathBuf,
     registry: PathBuf,
-    session_dir: Option<PathBuf>,
+    custom_registry: bool,
+    launcher_session: Option<String>,
+    launch: LaunchOptions,
+    token: Option<String>,
     host_socket: Option<PathBuf>,
     open: Open,
     fullscreen: bool,
@@ -42,7 +52,10 @@ impl Default for Options {
         Self {
             native: PathBuf::from("rpi"),
             registry,
-            session_dir: None,
+            custom_registry: false,
+            launcher_session: None,
+            launch: LaunchOptions::default(),
+            token: None,
             host_socket: None,
             open: Open::New,
             fullscreen: true,
@@ -54,6 +67,9 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     let mut options = Options::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if options.launch.parse_option(&arg, &mut args)? {
+            continue;
+        }
         let mut value = || {
             args.next()
                 .ok_or_else(|| format!("{} requires a value", arg.to_string_lossy()))
@@ -64,8 +80,12 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
                 return Ok(());
             }
             Some("--rpi") => options.native = value()?.into(),
-            Some("--registry") => options.registry = value()?.into(),
-            Some("--session-dir") => options.session_dir = Some(value()?.into()),
+            Some("--registry") => {
+                options.registry = value()?.into();
+                options.custom_registry = true;
+            }
+            Some("--connect") => options.set_open(Open::Remote(option_text(value()?)?))?,
+            Some("--token") => options.token = Some(option_text(value()?)?),
             Some("--resume") => options.set_open(Open::Picker)?,
             Some("--session-id") => options.set_open(Open::Saved(option_text(value()?)?))?,
             Some("--host-area") if cfg!(target_os = "macos") => {
@@ -88,13 +108,25 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     if options.host_socket.is_some() && matches!(options.open, Open::Area(_)) {
         return Err("choose one of --host-area and --host-socket".into());
     }
-    runtime()?.block_on(app::run(options, terminal_signal()))
+    if matches!(options.open, Open::Remote(_)) {
+        if options.host_socket.is_some()
+            || options.launch.session_dir.is_some()
+            || options.launch.native != Default::default()
+        {
+            return Err("remote startup options must be configured on rpi-server".into());
+        }
+        return runtime()?.block_on(app::run(options, terminal_signal()));
+    }
+    if options.token.is_some() {
+        return Err("--token requires --connect".into());
+    }
+    registry_owner::run(options, terminal_signal())
 }
 
 impl Options {
     fn set_open(&mut self, open: Open) -> Result<(), String> {
         if !matches!(self.open, Open::New) {
-            return Err("choose one of --resume, --session-id and --host-area".into());
+            return Err("choose one of --resume, --session-id, --host-area and --connect".into());
         }
         self.open = open;
         Ok(())

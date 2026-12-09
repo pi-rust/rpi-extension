@@ -12,6 +12,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -53,6 +54,9 @@ class Model(BaseHTTPRequestHandler):
             deltas = [{"content": prefix}, {"content": TAIL}]
             reason = "stop"
         else:
+            self.server.prompt_started.set()
+            if not self.server.ask_now.wait(20):
+                return
             arguments = {"question": QUESTION, "options": ["First fixture", "Second fixture"]}
             deltas = [{"tool_calls": [{"index": 0, "id": "parity-tool", "type": "function",
                         "function": {"name": "ask_user", "arguments": json.dumps(arguments)}}]}]
@@ -163,7 +167,8 @@ def configure(root, port, version):
     (root / "agent/models.json").write_text(json.dumps({"providers": {"fixture": {
         "api": "openai-completions", "baseUrl": f"http://127.0.0.1:{port}/v1",
         "apiKey": "local-fixture", "models": [{"id": "parity-model", "contextWindow": 32768,
-                                               "maxTokens": 256}],
+                                               "maxTokens": 256}, {"id": "alternate-model", "contextWindow": 32768,
+                                                                   "maxTokens": 256}],
     }}}))
     (root / "agent/settings.json").write_text(json.dumps({"lastRpiChangelogVersion": version,
                                                         "retry": {"enabled": False},
@@ -187,7 +192,12 @@ def verify_transcript(terminal, server):
     terminal.wait_for(b"fixture/parity-model", timeout=90)
     terminal.resize(33, 100)
     terminal.send(b"\x1b[200~" + PROMPT.encode() + b"\x1b[201~\r")
-    terminal.wait_for(QUESTION.encode(), timeout=60)
+    assert server.prompt_started.wait(18), "fixture did not receive the prompt"
+    terminal.send(b"draft-must-survive")
+    terminal.wait_for(b"draft-must-survive", timeout=15)
+    server.ask_now.set()
+    terminal.wait_for(b"Enter a number or a written answer", timeout=60)
+    answer_at = len(terminal.output)
     terminal.send(b"1\r")
     terminal.wait_for(b"fixture streams this paragraph", timeout=60)
     assert TAIL.encode() not in terminal.output, "fixture tail displayed before release"
@@ -196,6 +206,8 @@ def verify_transcript(terminal, server):
     terminal.wait_for(b"ready", offset=terminal.output.find(TAIL.encode()), timeout=30)
     assert server.prompts == [PROMPT, PROMPT], server.prompts
     assert any("First fixture" in answer for answer in server.answers), server.answers
+    terminal.wait_for(b"draft-must-survive", offset=answer_at, timeout=15)
+    terminal.send(b"\x15")  # clear the restored draft before /quit
 
 
 def verify_signal_cleanup(host, tui, root, env):
@@ -240,12 +252,89 @@ def verify_linux_host_area(host, tui, root, env):
                 daemon.wait(timeout=10)
 
 
+def verify_long_history(tui, root, env):
+    launcher = root / "history-rpc-fixture"
+    launcher.write_text(f"#!{sys.executable}\n" + """
+import json
+import sys
+
+rows = [{"role": "user", "entryId": str(i), "content": (
+    "oldest paged message" if i == 0 else f"native message {i}")}
+    for i in range(81)]
+print(json.dumps({"type": "ready", "protocol": "rpi",
+                  "supportedCommands": ["get_messages", "get_state", "stop"]}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    cmd = request["type"]
+    if cmd == "get_messages":
+        before = request.get("beforeId")
+        end = int(before) if before is not None else len(rows)
+        start = max(0, end - request["limit"])
+        page = rows[start:end]
+        data = {"messages": page, "total": len(rows), "leafId": "80", "hasMore": start > 0,
+                "firstId": page[0]["entryId"], "lastId": page[-1]["entryId"], "beforeId": before}
+    elif cmd == "get_state":
+        data = {"provider": "fixture", "model": "history-model"}
+    else:
+        break
+    print(json.dumps({"type": "response", "id": request["id"], "command": cmd,
+                      "success": True, "data": data}), flush=True)
+""")
+    launcher.chmod(0o700)
+    with Terminal([tui, "--rpi", launcher, "--registry", root / "history-index.json",
+                   "--tui-mode", "regular"], root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/history-model", timeout=45)
+        assert b"oldest paged message" not in terminal.output
+        terminal.send(b"/older\r")
+        terminal.wait_for(b"oldest paged message", timeout=25)
+        terminal.quit()
+
+
+def verify_remote_server(host, tui, extension, root, env):
+    token = "local-tui-fixture-token"
+    log = root / "rpc-server.log"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    address = f"127.0.0.1:{port}"
+    with log.open("wb") as output, subprocess.Popen(
+        [host, "--extension", extension, "--server", f"--port={port}", f"--token={token}"],
+        stdin=subprocess.PIPE, stdout=output, stderr=output, cwd=root / "project", env=env,
+    ) as daemon:
+        try:
+            deadline = time.monotonic() + 40
+            while "tcp server started:" not in log.read_text(errors="replace"):
+                if daemon.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError(log.read_text(errors="replace")[-2000:])
+                time.sleep(.05)
+            with Terminal([tui, "--connect", address], root / "project",
+                          dict(env, RPI_SERVER_TOKEN=token)) as terminal:
+                terminal.wait_for(b"fixture/parity-model", timeout=60)
+                terminal.send(b"/models\r")
+                terminal.wait_for(b"fixture/alternate-model", timeout=25)
+                terminal.quit()
+            with socket.create_connection(("127.0.0.1", port), timeout=4) as rpc, rpc.makefile("rb") as responses:
+                for request in [
+                    {"id": 1, "method": "authenticate", "params": {"token": token}},
+                    {"id": 2, "method": "list_sessions", "params": {}},
+                ]:
+                    rpc.sendall(json.dumps(dict(request, jsonrpc="2.0")).encode() + b"\n")
+                    reply = json.loads(responses.readline())
+                    assert reply["id"] == request["id"] and "error" not in reply, reply
+                assert reply["result"] == [] or reply["result"].get("sessions") == [], reply
+        finally:
+            if daemon.poll() is None:
+                daemon.terminate()
+                daemon.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True, type=Path)
     parser.add_argument("--tui", required=True, type=Path)
     parser.add_argument("--extension", required=True, type=Path)
     parser.add_argument("--ask-user", required=True, type=Path)
+    parser.add_argument("--server-extension", type=Path)
     args = parser.parse_args()
     host, tui, extension, ask_user = (value.resolve() for value in
                                      (args.host, args.tui, args.extension, args.ask_user))
@@ -255,6 +344,8 @@ def main():
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
             server.daemon_threads = True
             server.finish_response = threading.Event()
+            server.ask_now = threading.Event()
+            server.prompt_started = threading.Event()
             server.prompts = []
             server.answers = []
             worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -271,6 +362,10 @@ def main():
                 (project / ".rpi" / "extensions").mkdir(parents=True)
                 with Terminal([tui, "--rpi", host], project, env) as terminal:
                     verify_transcript(terminal, server)
+                    terminal.send(b'/ask_user {"question":"Command fixture","options":["First choice","Second choice"]}\r')
+                    terminal.wait_for(b"Enter a choice number or Esc to cancel", timeout=30)
+                    terminal.send(b"2\r")
+                    terminal.wait_for(b"Selected: Second choice", timeout=30)
                     terminal.quit()
                     assert ALT_ENTER in terminal.output and ALT_EXIT in terminal.output
                 print("PASS standalone RPC input, resize, live answer, streaming and cleanup", flush=True)
@@ -293,6 +388,38 @@ def main():
                     assert ALT_ENTER not in terminal.output
                 print("PASS stock host plugin flags and shared saved-session index", flush=True)
 
+                registry = root / "home/.rpi-tui/sessions.json"
+                session_id = json.loads(registry.read_text())["sessions"][0]["sessionId"]
+                with Terminal([tui, "--rpi", host, "--registry", root / "independent.json",
+                               "--session-id", session_id], project, env) as terminal:
+                    terminal.wait_for(TAIL.encode(), timeout=60)
+                    terminal.quit()
+                print("PASS restores a native transcript outside the current index", flush=True)
+
+                with Terminal([tui, "--rpi", host], project, env) as first:
+                    first.wait_for(b"fixture/parity-model", timeout=60)
+                    with Terminal([tui, "--rpi", host], project, env) as second:
+                        second.wait_for(b"fixture/parity-model", timeout=60)
+                        second.quit()
+                    first.quit()
+                print("PASS concurrent windows use independent index writers", flush=True)
+
+                with Terminal([host, "--local-only", "--extension", extension, "--tui",
+                               "--model", "alternate-model", "--session-dir", root / "sessions"], project, env) as terminal:
+                    terminal.wait_for(b"fixture/alternate-model", timeout=60)
+                    ids = [entry["sessionId"] for entry in json.loads(registry.read_text())["sessions"]]
+                    assert any(path.name.endswith(f"_{id}.jsonl") for id in ids
+                               for path in (root / "sessions").rglob("*.jsonl"))
+                    terminal.quit()
+                print("PASS forwards model and transcript directory through plugin startup", flush=True)
+
+                verify_long_history(tui, root, env)
+                print("PASS long transcript pages backwards through native cursors", flush=True)
+
+                if args.server_extension:
+                    verify_remote_server(host, tui, args.server_extension.resolve(), root, env)
+                    print("PASS authenticated stock TCP RPC startup, commands and remote cleanup", flush=True)
+
                 verify_signal_cleanup(host, tui, root, env)
                 print("PASS SIGTERM restores the terminal and reaps the RPC child", flush=True)
 
@@ -301,6 +428,7 @@ def main():
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
             finally:
                 server.finish_response.set()
+                server.ask_now.set()
                 server.shutdown()
                 worker.join()
 

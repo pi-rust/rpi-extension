@@ -1,14 +1,17 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rpi_extcore::host::HostSession;
-use rpi_extcore::protocol::ApiCommand;
 use rpi_extcore::reply::ReplyKind;
 use rpi_extcore::service::{self, BackendConfig, Service};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 
+use crate::remote::{RemoteEvent, RemoteSession};
+use crate::session::Session;
 use crate::ui::{Input, Screen};
 use crate::{Open, Options};
 
@@ -16,29 +19,74 @@ const TICK: Duration = Duration::from_millis(16);
 
 pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
     let mut screen = Screen::open(options.fullscreen)?;
+    tokio::pin!(stop);
+    if let Open::Remote(address) = &options.open {
+        let token = options
+            .token
+            .or_else(|| std::env::var("RPI_SERVER_TOKEN").ok())
+            .filter(|token| !token.trim().is_empty());
+        let (remote, mut events) = tokio::select! {
+            result = RemoteSession::connect(address, token.as_deref()) => result?,
+            _ = &mut stop => return Ok(()),
+        };
+        let mut remote = Arc::new(remote);
+        let session = Session::Remote(remote.clone());
+        let mut projection = rpi_extcore::message::LiveMessageProjection::default();
+        let mut commands = JoinSet::new();
+        let result = tokio::select! {
+            result = run_session(&session, &mut screen, &mut commands, async || {
+                match events.recv().await? {
+                    RemoteEvent::Native(mut value) => {
+                        projection.project(&mut value);
+                        Ok(Update::Event(value))
+                    }
+                    RemoteEvent::Lagged(skipped) => Ok(Update::Refresh(Some(skipped))),
+                }
+            }) => result,
+            _ = &mut stop => Ok(()),
+        };
+        commands.shutdown().await;
+        drop(session);
+        drop(screen);
+        let cleanup = Arc::get_mut(&mut remote)
+            .ok_or("remote RPC commands are still owned")?
+            .stop()
+            .await;
+        return result.and(cleanup);
+    }
     let config = BackendConfig {
         project: std::env::current_dir().map_err(|error| error.to_string())?,
         rpi_bin: options.native,
         registry: options.registry,
-        session_dir: options.session_dir,
+        session_dir: options.launch.session_dir,
         ..BackendConfig::default()
     };
+    if (options.host_socket.is_some() || matches!(options.open, Open::Area(_)))
+        && options.launch.native != Default::default()
+    {
+        return Err("configure native startup options on the shared Host".into());
+    }
     let service = match options.host_socket {
         Some(socket) => Service::with_local_host_socket(config, socket).await,
-        None => Service::new(config),
+        None => Service::with_native_startup(config, options.launch.native),
     }
     .map_err(|error| error.to_string())?;
     let result = tokio::select! {
-        result = run_session(&service, &mut screen, options.open) => result,
-        _ = stop => Ok(()),
+        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref()) => result,
+        _ = &mut stop => Ok(()),
     };
     drop(screen);
     service.shutdown().await;
     result
 }
 
-async fn run_session(service: &Service, screen: &mut Screen, open: Open) -> Result<(), String> {
-    let Some(id) = open_session(service, screen, open).await? else {
+async fn run_local(
+    service: Arc<Service>,
+    screen: &mut Screen,
+    open: Open,
+    launcher: Option<&str>,
+) -> Result<(), String> {
+    let Some(id) = open_session(&service, screen, open, launcher).await? else {
         return Ok(());
     };
     let host = service
@@ -51,46 +99,80 @@ async fn run_session(service: &Service, screen: &mut Screen, open: Open) -> Resu
         .ok_or("native RPC event stream is unavailable")?;
     let mut events = subscription.receiver;
     let mut closed = subscription.closing;
+    let session = Session::Local { service, host, id };
+    run_session(&session, screen, &mut JoinSet::new(), async || {
+        tokio::select! {
+            _ = closed.wait_for(|closed| *closed) => Err("native RPC session closed".into()),
+            update = events.recv() => match update {
+                Ok(event) => Ok(Update::Sequenced(event.seq, event.value)),
+                Err(broadcast::error::RecvError::Lagged(_)) => Ok(Update::Refresh(None)),
+                Err(broadcast::error::RecvError::Closed) => Err("native RPC event stream closed".into()),
+            }
+        }
+    }).await
+}
+
+enum Update {
+    Event(Value),
+    Sequenced(u64, Value),
+    Refresh(Option<u64>),
+}
+
+async fn run_session(
+    session: &Session,
+    screen: &mut Screen,
+    commands: &mut JoinSet<(String, Result<Value, String>)>,
+    mut next: impl AsyncFnMut() -> Result<Update, String>,
+) -> Result<(), String> {
     let mut state = ViewState::default();
-    state.refresh_snapshot(service, &host, &id, screen).await?;
-    state.update_model(&host).await?;
+    state.refresh_snapshot(session, screen).await?;
+    state.update_model(session).await?;
     state.render_status(screen);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    let outcome = loop {
         tokio::select! {
-            _ = closed.wait_for(|closed| *closed) => return Err("native RPC session closed".into()),
             _ = tick.tick() => {
                 if let Some(input) = screen.poll()? {
-                    match state.handle_input(service, &host, &id, screen, input).await {
-                        Ok(true) => return Ok(()),
+                    match state.handle_input(session, screen, input, commands).await {
+                        Ok(true) => break Ok(()),
                         Ok(false) => {},
                         Err(error) => screen.notice(&error),
                     }
                 }
             }
-            event = events.recv() => match event {
-                Ok(event) if event.seq <= state.seq => {},
-                Ok(event) if event.seq == state.seq + 1 => {
-                    state.seq = event.seq;
-                    state.on_event(screen, &event.value);
-                    if event.value["type"] == "agent_settled" {
-                        state.refresh_snapshot(service, &host, &id, screen).await?;
-                    }
+            output = commands.join_next(), if !commands.is_empty() => {
+                match output {
+                    Some(Ok((name, Ok(result)))) => state.command_result(screen, name, result),
+                    Some(Ok((_, Err(error)))) => screen.notice(&error),
+                    Some(Err(error)) => screen.notice(&error.to_string()),
+                    None => {},
                 }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                    state.refresh_snapshot(service, &host, &id, screen).await?;
+            }
+            update = next() => match update? {
+                Update::Event(value) => state.on_event(screen, &value),
+                Update::Sequenced(seq, _) if seq <= state.seq => {},
+                Update::Sequenced(seq, value) if seq == state.seq + 1 => {
+                    state.seq = seq;
+                    state.on_event(screen, &value);
                 }
-                Err(broadcast::error::RecvError::Closed) => return Err("native RPC event stream closed".into()),
+                Update::Sequenced(..) | Update::Refresh(None) => state.refresh_snapshot(session, screen).await?,
+                Update::Refresh(Some(skipped)) => {
+                    state.refresh_snapshot(session, screen).await?;
+                    screen.notice(&format!("Remote event stream skipped {skipped} updates. Refreshed committed history."));
+                }
             }
         }
-    }
+    };
+    commands.shutdown().await;
+    outcome
 }
 
 async fn open_session(
     service: &Service,
     screen: &Screen,
     open: Open,
+    launcher: Option<&str>,
 ) -> Result<Option<String>, String> {
     match open {
         Open::New => {
@@ -98,32 +180,30 @@ async fn open_session(
             let (kind, reply) = service::create_session(service, Default::default()).await;
             Ok(Some(required_id(&checked(kind, reply)?)?))
         }
-        Open::Saved(id) => reopen(service, &id).await.map(Some),
-        Open::Picker => {
-            if let Some(id) = picker(service, screen).await? {
-                reopen(service, &id).await.map(Some)
-            } else {
-                Ok(None)
-            }
-        }
+        Open::Saved(id) => reopen(service, id).await.map(Some),
+        Open::Picker => match picker(service, screen, launcher).await? {
+            Some(id) => reopen(service, id).await.map(Some),
+            None => Ok(None),
+        },
         Open::Area(area) => {
             screen.status("Attaching to native Host area…");
             service.attach_host_area(&area).await?;
-            for session in default_project_sessions(service).await {
-                let id = required_id(&session)?;
+            for entry in default_project_sessions(service).await {
+                let id = required_id(&entry)?;
                 if service.live_session(&id).await.is_some() {
                     return Ok(Some(id));
                 }
             }
             Err("native Host area did not yield a session".into())
         }
+        Open::Remote(_) => unreachable!("remote connection has no local service"),
     }
 }
 
-async fn reopen(service: &Service, id: &str) -> Result<String, String> {
-    let (kind, reply) = service::open_session(service, id.to_owned()).await;
+async fn reopen(service: &Service, id: String) -> Result<String, String> {
+    let (kind, reply) = service::open_saved_session(service, id.clone(), None).await;
     checked(kind, reply)?;
-    Ok(id.to_owned())
+    Ok(id)
 }
 
 async fn default_project_sessions(service: &Service) -> Vec<Value> {
@@ -143,33 +223,62 @@ async fn default_project_sessions(service: &Service) -> Vec<Value> {
     .unwrap_or_default()
 }
 
-async fn picker(service: &Service, screen: &Screen) -> Result<Option<String>, String> {
+async fn picker(
+    service: &Service,
+    screen: &Screen,
+    launcher: Option<&str>,
+) -> Result<Option<String>, String> {
     let mut sessions = default_project_sessions(service).await;
-    sessions.truncate(50);
+    match service::list_saved_sessions(service, None, 32_768).await {
+        Ok(saved) => sessions.extend(saved.into_iter().map(|entry| json!({"sessionId":entry.id,
+            "title":"Native session","updatedAt":entry.modified_at_ms.unwrap_or(entry.created_at_ms)}))),
+        Err((kind, error)) if sessions.is_empty() => { checked(kind, error)?; }
+        Err((_, error)) => screen.status(error["error"].as_str().unwrap_or("Native session listing unavailable")),
+    }
+    sessions.retain(|session| launcher.is_none_or(|id| session["sessionId"] != id));
     if sessions.is_empty() {
-        return Err("no saved RPC TUI sessions for this project".into());
+        return Err("no saved sessions for this project".into());
     }
-    screen.status("Resume a session · enter its number, or Esc to exit");
-    for (index, session) in sessions.iter().enumerate() {
-        screen.notice(&format!(
-            "{}. {} ({})",
-            index + 1,
-            session["title"].as_str().unwrap_or("Untitled session"),
-            required_id(session)?
-        ));
-    }
+    sessions.sort_by_key(|s| {
+        (
+            s["status"].is_null(),
+            std::cmp::Reverse(s["updatedAt"].as_i64().unwrap_or_default()),
+        )
+    });
+    const PAGE: usize = 12;
+    let mut offset = 0;
     let mut tick = tokio::time::interval(TICK);
     loop {
-        tick.tick().await;
-        match screen.poll()? {
-            Some(Input::Escape | Input::Interrupt) => return Ok(None),
-            Some(Input::Submit(text)) => {
-                if let Some(session) = index(text.trim()).and_then(|i| sessions.get(i)) {
-                    return Ok(Some(required_id(session)?));
+        let newest = (offset + PAGE).min(sessions.len());
+        screen.show_sessions(&sessions[offset..newest], offset, sessions.len());
+        loop {
+            tick.tick().await;
+            match screen.poll()? {
+                Some(Input::Escape | Input::Interrupt) => return Ok(None),
+                Some(Input::Older) if offset >= PAGE => {
+                    offset -= PAGE;
+                    break;
                 }
-                screen.status("Choose a listed session number, or Esc to exit");
+                Some(Input::Submit(text)) => match text.trim() {
+                    "n" if newest < sessions.len() => {
+                        offset = newest;
+                        break;
+                    }
+                    "p" if offset >= PAGE => {
+                        offset -= PAGE;
+                        break;
+                    }
+                    text => {
+                        if let Some(session) = index(text)
+                            .filter(|index| (offset..newest).contains(index))
+                            .and_then(|index| sessions.get(index))
+                        {
+                            return Ok(Some(required_id(session)?));
+                        }
+                    }
+                },
+                _ => {}
             }
-            None => {}
         }
     }
 }
@@ -181,26 +290,64 @@ struct ViewState {
     model: String,
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
+    messages: Vec<Value>,
+    before: Option<String>,
+    live_assistant: Option<Value>,
+    command_dialog: Option<CommandDialog>,
 }
 
 impl ViewState {
-    async fn update_model(&mut self, host: &HostSession) -> Result<(), String> {
-        let native = host.state_unlocked().await?;
-        self.model = match (native["provider"].as_str(), native["model"].as_str()) {
+    async fn update_model(&mut self, session: &Session) -> Result<(), String> {
+        let native = session.command(json!({"type":"get_state"})).await?;
+        self.model = match (
+            native["provider"].as_str(),
+            native["model"]
+                .as_str()
+                .or_else(|| native["modelId"].as_str()),
+        ) {
             (Some(provider), Some(model)) => format!("{provider}/{model}"),
             (_, Some(model)) => model.to_owned(),
             _ => "no model".into(),
         };
+        self.running |= native["activeOperation"].is_object();
         Ok(())
     }
 
     async fn refresh_snapshot(
         &mut self,
+        session: &Session,
+        screen: &mut Screen,
+    ) -> Result<(), String> {
+        let mut snapshot = match session {
+            Session::Local { service, host, id } => self.local_snapshot(service, host, id).await?,
+            Session::Remote(_) => {
+                session
+                    .command(json!({"type":"get_messages","limit":80}))
+                    .await?
+            }
+        };
+        self.before = page_cursor(&snapshot);
+        self.messages = snapshot
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        self.committed = self
+            .messages
+            .iter()
+            .filter_map(|m| m["entryId"].as_str().map(str::to_owned))
+            .collect();
+        self.repaint(screen);
+        self.render_status(screen);
+        Ok(())
+    }
+
+    async fn local_snapshot(
+        &mut self,
         service: &Service,
         host: &HostSession,
         id: &str,
-        screen: &mut Screen,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         let options = service::SnapshotOptions {
             include_history: Some(false),
             ..Default::default()
@@ -214,14 +361,6 @@ impl ViewState {
                 break checked(reply.kind, reply.value)?;
             }
         };
-        let messages = snapshot["messages"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        self.committed = messages
-            .iter()
-            .filter_map(|msg| msg["entryId"].as_str().map(str::to_owned))
-            .collect();
         self.seq = snapshot["lastSeq"]
             .as_u64()
             .ok_or("snapshot has no event boundary")?;
@@ -235,15 +374,13 @@ impl ViewState {
             .flatten()
             .cloned()
             .collect();
-        screen.snapshot(messages);
+        self.live_assistant = None;
         for event in snapshot["events"].as_array().into_iter().flatten() {
             self.update_lifecycle(&event["event"]);
         }
-        // The native message page already contains committed entries. Restore
-        // only the latest unfinished assistant from extcore's bounded replay.
         if self.running {
             let tail = host.history(None).await;
-            let active = tail
+            self.live_assistant = tail
                 .iter()
                 .rev()
                 .filter(|event| event.seq <= self.seq)
@@ -254,47 +391,90 @@ impl ViewState {
                         Some("agent_settled" | "message_end")
                     )
                 })
-                .find(|event| event["message"]["role"] == "assistant");
-            if let Some(event) = active {
-                self.show_message(screen, event, false);
-            }
+                .find(|event| event["message"]["role"] == "assistant")
+                .map(|event| event["message"].clone());
         }
-        self.render_status(screen);
-        Ok(())
+        Ok(snapshot)
+    }
+
+    fn repaint(&self, screen: &mut Screen) {
+        screen.snapshot(&self.messages);
+        if let Some(assistant) = &self.live_assistant {
+            screen.message(assistant, false);
+        }
     }
 
     fn render_status(&self, screen: &Screen) {
-        let state = if self.running {
+        let label = if self.running {
             "running · Ctrl+C cancels"
         } else {
             "ready · /help"
         };
-        screen.status(&format!("rpi-tui · {} · {state}", self.model));
-        screen.dialog(&self.dialogs.front().map(dialog_text).unwrap_or_default());
+        let history = if self.before.is_some() {
+            " · PgUp loads older messages"
+        } else {
+            ""
+        };
+        screen.status(&format!("rpi-tui · {} · {label}{history}", self.model));
+        if let Some(dialog) = self.dialogs.front() {
+            screen.dialog(dialog["requestId"].as_str(), &dialog_text(dialog), None);
+        } else if let Some(dialog) = &self.command_dialog {
+            screen.dialog(
+                Some("command-dialog"),
+                &dialog.text(),
+                dialog.value["initialText"].as_str(),
+            );
+        } else {
+            screen.dialog(None, "", None);
+        }
     }
 
-    fn show_message(&mut self, screen: &mut Screen, event: &Value, finished: bool) {
-        if let Some(id) = event["messageId"].as_str() {
-            if self.committed.contains(id) {
-                return;
-            }
-            if finished {
-                self.committed.insert(id.to_owned());
-            }
+    fn command_result(&mut self, screen: &Screen, name: String, result: Value) {
+        let kind = result["kind"].as_str();
+        if matches!(kind, Some("selector" | "editor" | "input")) {
+            self.command_dialog = Some(CommandDialog {
+                name,
+                value: result,
+            });
+            self.render_status(screen);
+        } else if let Some(text) = result.as_str().or_else(|| result["text"].as_str()) {
+            screen.notice(text);
+        } else if !result.is_null() {
+            screen.notice(&result.to_string());
         }
-        screen.message(&event["message"], finished);
     }
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
         match event["type"].as_str() {
-            Some("message_update") if event["message"]["role"] == "assistant" => {
-                self.show_message(screen, event, false)
+            Some("message_start" | "message_update") if event["message"]["role"] == "assistant" => {
+                let message = event["message"].clone();
+                screen.message(&message, false);
+                self.live_assistant = Some(message);
             }
-            Some("message_end") => self.show_message(screen, event, true),
-            Some("tool_execution_start") => screen.notice(&format!(
-                "Running tool {}…",
-                event["toolName"].as_str().unwrap_or("")
-            )),
+            Some("message_end") if event["message"].is_object() => {
+                let id = event["messageId"].as_str();
+                if id.is_some_and(|id| !self.committed.insert(id.to_owned())) {
+                    return;
+                }
+                if event["message"]["role"] == "assistant" {
+                    self.live_assistant = None;
+                }
+                let mut message = event["message"].clone();
+                if let Some(id) = id {
+                    message["entryId"] = json!(id);
+                }
+                screen.message(&message, true);
+                self.messages.push(message);
+            }
+            Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
+                screen.tool_event(event)
+            }
+            Some("agent_settled") => {
+                if let Some(error) = event["error"].as_str() {
+                    screen.notice(error);
+                }
+                self.update_lifecycle(event);
+            }
             _ => self.update_lifecycle(event),
         }
         self.render_status(screen);
@@ -303,7 +483,15 @@ impl ViewState {
     fn update_lifecycle(&mut self, event: &Value) {
         match event["type"].as_str() {
             Some("agent_start") => self.running = true,
-            Some("ui_dialog_request") => {
+            Some("model_changed") => {
+                if let Some(model) = event["modelId"].as_str() {
+                    self.model = event["provider"].as_str().map_or_else(
+                        || model.to_owned(),
+                        |provider| format!("{provider}/{model}"),
+                    );
+                }
+            }
+            Some("ui_dialog_request") if event["requestId"].is_string() => {
                 if !self
                     .dialogs
                     .iter()
@@ -323,30 +511,68 @@ impl ViewState {
         }
     }
 
+    async fn older(&mut self, session: &Session, screen: &mut Screen) -> Result<(), String> {
+        let Some(cursor) = self.before.clone() else {
+            screen.scroll_up();
+            return Ok(());
+        };
+        let (mut messages, next) = session.older(cursor.clone()).await?;
+        if next.as_ref() == Some(&cursor) {
+            return Err("native history cursor did not advance".into());
+        }
+        messages.retain(|message| {
+            message["entryId"]
+                .as_str()
+                .is_none_or(|id| self.committed.insert(id.to_owned()))
+        });
+        let appended = screen.append_older_to_scrollback(&messages);
+        messages.append(&mut self.messages);
+        self.messages = messages;
+        self.before = next;
+        if !appended {
+            self.repaint(screen);
+            screen.scroll_to_oldest();
+        }
+        self.render_status(screen);
+        Ok(())
+    }
+
     async fn handle_input(
         &mut self,
-        service: &Service,
-        host: &HostSession,
-        id: &str,
+        session: &Session,
         screen: &mut Screen,
         input: Input,
+        commands: &mut JoinSet<(String, Result<Value, String>)>,
     ) -> Result<bool, String> {
+        if matches!(input, Input::Older) {
+            self.older(session, screen).await?;
+            return Ok(false);
+        }
         if let Some(dialog) = self.dialogs.front() {
             let request = dialog_response(dialog, input)?;
-            command(service, id, request).await?;
+            session.command(request).await?;
             self.dialogs.pop_front();
+            self.render_status(screen);
+            return Ok(false);
+        }
+        if let Some(dialog) = &self.command_dialog {
+            let args = dialog.answer(input)?;
+            let name = dialog.name.clone();
+            self.command_dialog = None;
+            spawn_command(commands, session, &name, &args.to_string());
             self.render_status(screen);
             return Ok(false);
         }
         let text = match input {
             Input::Interrupt | Input::Escape => {
                 if self.running {
-                    host.abort_run().await?;
+                    session.abort().await?;
                     return Ok(false);
                 }
                 return Ok(matches!(input, Input::Interrupt));
             }
             Input::Submit(text) => text,
+            Input::Older => unreachable!(),
         };
         let trimmed = text.trim();
         let (word, args) = trimmed
@@ -354,31 +580,45 @@ impl ViewState {
             .unwrap_or((trimmed, ""));
         let args = args.trim();
         match word {
-            "" => {},
+            "" if !screen.has_attachments() => {},
             "/q" | "/quit" | "/exit" => return Ok(true),
-            "/abort" => host.abort_run().await?,
-            "/help" => screen.notice("Enter sends a message. /models lists models. /model [provider/]id changes model. /thinking LEVEL, /abort, /quit. Ctrl+C cancels a run or exits."),
+            "/abort" => session.abort().await?,
+            "/help" => screen.notice("Enter sends a message. /older loads history. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /thinking LEVEL, /abort, /quit."),
+            "/older" => self.older(session, screen).await?,
+            "/detach-images" => screen.clear_attachments(),
             "/models" | "/model" if args.is_empty() => {
-                let data = command(service, id, json!({"type":"get_available_models"})).await?;
-                let models = data["models"].as_array().into_iter().flatten().filter_map(|model| {
-                    Some(format!("{}/{}", model["provider"].as_str()?, model["id"].as_str()?))
-                }).collect::<Vec<_>>();
+                let data = session.command(json!({"type":"get_available_models"})).await?;
+                let models = data["models"].as_array().into_iter().flatten().filter_map(|model| Some(format!("{}/{}", model["provider"].as_str()?, model["id"].as_str()?))).collect::<Vec<_>>();
                 screen.notice(&models.join(" · "));
             }
             "/model" => {
-                let (provider, model) = args.split_once('/').map_or((None, args), |(p, m)| (Some(p), m));
-                command(service, id, json!({"type":"set_model","modelId":model,"provider":provider})).await?;
-                self.update_model(host).await?;
+                let data = session.command(json!({"type":"get_available_models"})).await?;
+                let exact = data["models"].as_array().into_iter().flatten().any(|model| model["id"] == args);
+                let (provider, model) = if exact { (None, args) } else { args.split_once('/').map_or((None, args), |(p, m)| (Some(p), m)) };
+                session.command(json!({"type":"set_model","modelId":model,"provider":provider})).await?;
+                self.update_model(session).await?;
                 self.render_status(screen);
             }
             "/thinking" => {
-                command(service, id, json!({"type":"set_thinking_level","level":args})).await?;
+                session.command(json!({"type":"set_thinking_level","level":args})).await?;
                 screen.notice(&format!("Thinking: {args}"));
             }
-            word if word.starts_with('/') => return Err(format!("Unknown command {word}. See /help.")),
+            "/commands" => {
+                let commands = session.command(json!({"type":"get_commands"})).await?;
+                for command in commands["commands"].as_array().into_iter().flatten() {
+                    if let Some(name) = command["name"].as_str() {
+                        screen.notice(&format!("/{}  {}", name.trim_start_matches('/'), command["description"].as_str().unwrap_or("")));
+                    }
+                }
+            }
+            word if word.starts_with('/') => {
+                if !commands.is_empty() { return Err("An extension command is already running".into()); }
+                spawn_command(commands, session, word, args);
+            }
             _ if self.running => return Err("A run is in progress. Ctrl+C cancels it.".into()),
             _ => {
-                command(service, id, json!({"type":"prompt","message":text})).await?;
+                session.command(screen.prompt(&text)?).await?;
+                screen.clear_attachments();
                 self.running = true;
                 self.render_status(screen);
             }
@@ -387,17 +627,74 @@ impl ViewState {
     }
 }
 
-async fn command(service: &Service, id: &str, request: Value) -> Result<Value, String> {
-    let request: ApiCommand = serde_json::from_value(request).map_err(|error| error.to_string())?;
-    let (kind, reply) = service::command(service, id.to_owned(), request).await;
-    let reply = checked(kind, reply)?;
-    if reply["success"] != true {
-        return Err(reply["error"]
+fn page_cursor(data: &Value) -> Option<String> {
+    (data["hasMore"] == true)
+        .then(|| data["firstId"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+fn spawn_command(
+    commands: &mut JoinSet<(String, Result<Value, String>)>,
+    session: &Session,
+    name: &str,
+    args: &str,
+) {
+    let request = json!({"type":"execute_command","command":name,"args":args});
+    let session = session.clone();
+    let name = name.to_owned();
+    commands.spawn(async move { (name, session.command(request).await) });
+}
+
+struct CommandDialog {
+    name: String,
+    value: Value,
+}
+
+impl CommandDialog {
+    fn text(&self) -> String {
+        let mut text = self.value["title"]
             .as_str()
-            .unwrap_or("native RPC command failed")
-            .into());
+            .unwrap_or(&self.name)
+            .to_owned();
+        for (index, item) in self.value["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let label = item["label"]
+                .as_str()
+                .or_else(|| item["value"].as_str())
+                .unwrap_or_default();
+            text.push_str(&format!("\n{}. {label}", index + 1));
+            if let Some(description) = item["description"].as_str() {
+                text.push_str(&format!(" · {description}"));
+            }
+        }
+        if self.value["kind"] == "selector" {
+            text.push_str("\nEnter a choice number or Esc to cancel");
+        } else {
+            text.push_str("\nEnter submits, Esc cancels");
+        }
+        text
     }
-    Ok(reply.get("data").cloned().unwrap_or_default())
+
+    fn answer(&self, input: Input) -> Result<Value, String> {
+        let Input::Submit(text) = input else {
+            return Ok(json!({"action":"cancel"}));
+        };
+        match self.value["kind"].as_str() {
+            Some("selector") => {
+                let choice = index(text.trim())
+                    .and_then(|index| self.value["items"].get(index))
+                    .and_then(|item| item.get("value"))
+                    .ok_or("Choose a listed option")?;
+                Ok(json!({"action":"select","value":choice}))
+            }
+            Some("editor") => Ok(json!({"action":"edit","text":text})),
+            _ => Ok(json!({"action":"input","value":text,"text":text})),
+        }
+    }
 }
 
 fn required_id(value: &Value) -> Result<String, String> {
@@ -430,13 +727,27 @@ fn dialog_text(dialog: &Value) -> String {
     let Some(options) = rpi_extcore::dialogs::titles(ui) else {
         return format!("{question} · Esc to cancel");
     };
+    let context = ui["context"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| format!("\n{text}"))
+        .unwrap_or_default();
     if options.is_empty() {
-        return format!("{question} · Enter submits, Esc cancels");
+        return format!("{question}{context} · Enter submits, Esc cancels");
     }
     let options = options
         .iter()
         .enumerate()
-        .map(|(index, title)| format!("{}. {title}", index + 1))
+        .map(|(index, title)| {
+            let mut text = format!("{}. {title}", index + 1);
+            if let Some(description) = ui["options"]
+                .get(index)
+                .and_then(|option| option["description"].as_str())
+            {
+                text.push_str(&format!(" · {description}"));
+            }
+            text
+        })
         .collect::<Vec<_>>();
     let instruction = if ui["allowMultiple"] == true {
         "comma-separated numbers"
@@ -448,8 +759,13 @@ fn dialog_text(dialog: &Value) -> String {
     } else {
         ""
     };
+    let comment = if ui["allowComment"] == true {
+        " · Append | followed by a comment"
+    } else {
+        ""
+    };
     format!(
-        "{question}\n{}\nEnter {instruction}{freeform}, or Esc to cancel",
+        "{question}{context}\n{}\nEnter {instruction}{freeform}, or Esc to cancel{comment}",
         options.join(" · ")
     )
 }
@@ -467,12 +783,24 @@ fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
         ));
     };
     let options = rpi_extcore::dialogs::titles(ui).ok_or("unsupported dialog options")?;
+    let (text, comment) = if !options.is_empty() && ui["allowComment"] == true {
+        text.split_once('|')
+            .map_or((text.as_str(), None), |(choice, comment)| {
+                (choice, Some(comment.trim()))
+            })
+    } else {
+        (text.as_str(), None)
+    };
     let selections = text
         .split(',')
         .map(|v| index(v.trim()).and_then(|index| options.get(index).copied()))
         .collect::<Option<Vec<_>>>();
     let values = selections.unwrap_or_else(|| vec![text.trim()]);
-    let answer = rpi_extcore::dialogs::answer(id, ui, &json!({"answer":{"values":values}}));
+    let mut input = json!({"answer":{"values":values}});
+    if let Some(comment) = comment {
+        input["answer"]["text"] = json!(comment);
+    }
+    let answer = rpi_extcore::dialogs::answer(id, ui, &input);
     if answer["cancelled"] == true {
         return Err("Enter a valid dialog answer or press Esc to cancel".into());
     }

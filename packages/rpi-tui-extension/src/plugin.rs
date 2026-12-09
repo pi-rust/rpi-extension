@@ -8,7 +8,7 @@ use rpi_plugin_sdk::{EventTag, PluginApi, RuntimeActionId, StablePluginEvent, St
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::{app, runtime, Open, Options, HELP};
+use crate::{launch::LaunchOptions, registry_owner, Open, Options, HELP};
 
 static OWNER: Mutex<Option<Arc<Owner>>> = Mutex::new(None);
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
@@ -107,6 +107,9 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         Some("resume") => Open::Picker,
         _ => return Err("use --tui, --tui=resume or --tui=help".into()),
     };
+    let mut launch = LaunchOptions::from_host_args(std::env::args_os().skip(1))?;
+    launch.native.permission_gate = enabled(&flag(api, "permission-gate"));
+    launch.native.bypass = enabled(&flag(api, "bypass"));
     #[cfg(unix)]
     retain_signal_handler_image()?;
     let options = Options {
@@ -117,9 +120,16 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
             .transpose()?
             .unwrap_or(true),
         open,
+        launch,
+        launcher_session: action(
+            api,
+            RuntimeActionId::GetSessionBranch,
+            json!({"customTypes":["rpi.tui.launcher-probe"],"limit":1}),
+        )
+        .and_then(|data| data["sessionId"].as_str().map(str::to_owned)),
         ..Default::default()
     };
-    runtime()?.block_on(app::run(options, async {
+    registry_owner::run(options, async {
         let host_shutdown = shutdown.wait_for(|stopping| *stopping);
         #[cfg(unix)]
         tokio::select! {
@@ -130,7 +140,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         // this DLL would retain a function pointer after SDK teardown.
         #[cfg(not(unix))]
         let _ = host_shutdown.await;
-    }))
+    })
 }
 
 #[cfg(unix)]

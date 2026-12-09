@@ -21,18 +21,24 @@ path = "src/main.rs"
 supported-targets = []
 
 [dependencies]
+base64 = "0.22"
 crossterm = { version = "=0.27.0", features = ["bracketed-paste", "events"] }
 rpi-extcore = { path = "../rpi-extcore" }
 rpi-plugin-sdk.workspace = true
 # Only the reusable terminal components are linked into this frontend.
 rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a9646c4fdfa65c9ed457f1ed9b635825" }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "signal"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "signal"] }
 
 [target.'cfg(unix)'.dependencies]
 # Use level-triggered input so a resize and a paste cannot lose tty readiness.
 crossterm = { version = "=0.27.0", features = ["use-dev-tty"] }
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+arboard = "=3.6.1"
+png = "0.18"
 
 [lints.rust]
 unsafe_code = "deny"

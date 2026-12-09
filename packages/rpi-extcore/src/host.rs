@@ -11,6 +11,7 @@ use replay::ReplayHistory;
 pub(crate) use resources::{ExitConfirmation, ResourceFence};
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::{OsStr, OsString},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -371,6 +372,97 @@ pub struct SessionOptions {
     pub bypass: bool,
     /// None preserves legacy discovery; Some is an exact native startup.
     pub resources: Option<crate::resources::ResourceStartup>,
+}
+
+/// Explicit native CLI settings for RPC children owned by the caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeStartupOptions {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub project_approved: Option<bool>,
+    pub permission_gate: bool,
+    pub bypass: bool,
+    pub local_only: bool,
+    pub project_only: bool,
+    pub offline: bool,
+    pub no_extensions: bool,
+    pub no_skills: bool,
+    pub no_prompt_templates: bool,
+    pub no_context_files: bool,
+    pub no_tools: bool,
+    pub no_builtin_tools: bool,
+    pub tools: Option<String>,
+    pub exclude_tools: Option<String>,
+    pub extensions: Vec<PathBuf>,
+    pub extension_dirs: Vec<PathBuf>,
+    pub skills: Vec<PathBuf>,
+    pub prompt_templates: Vec<PathBuf>,
+}
+
+impl NativeStartupOptions {
+    fn apply(&self, options: &mut SessionOptions) {
+        if self.model.is_some() || self.provider.is_some() {
+            // Native resolves missing halves of an explicit model choice.
+            options.model = self.model.clone();
+            options.provider = self.provider.clone();
+        }
+        if self.permission_gate || self.bypass {
+            options.permission_gate = self.permission_gate;
+            options.bypass = self.bypass;
+        }
+    }
+
+    fn append_to(&self, command: &mut tokio::process::Command) {
+        for (enabled, flag) in [
+            (self.project_approved == Some(true), "--approve"),
+            (self.project_approved == Some(false), "--no-approve"),
+            (self.local_only, "--local-only"),
+            (self.project_only, "--project-only"),
+            (self.offline, "--offline"),
+            (self.no_extensions, "--no-extensions"),
+            (self.no_skills, "--no-skills"),
+            (self.no_prompt_templates, "--no-prompt-templates"),
+            (self.no_context_files, "--no-context-files"),
+            (self.no_tools, "--no-tools"),
+            (self.no_builtin_tools, "--no-builtin-tools"),
+        ] {
+            if enabled {
+                command.arg(flag);
+            }
+        }
+        for (flag, value) in [
+            ("--tools", &self.tools),
+            ("--exclude-tools", &self.exclude_tools),
+        ] {
+            if let Some(value) = value {
+                native_value(command, flag, value);
+            }
+        }
+        for (flag, paths) in [
+            ("--extension", &self.extensions),
+            ("--extensions-dir", &self.extension_dirs),
+            ("--skill", &self.skills),
+            ("--prompt-template", &self.prompt_templates),
+        ] {
+            for path in paths {
+                native_value(command, flag, path);
+            }
+        }
+    }
+}
+
+fn native_value(command: &mut tokio::process::Command, flag: &str, value: impl AsRef<OsStr>) {
+    let value = value.as_ref();
+    // Native's parser treats flag-shaped argv entries as options. Keep such
+    // values attached to their own option, including on Windows.
+    if value.as_encoded_bytes().starts_with(b"-") && value != "-" {
+        let mut inline = OsString::from(flag);
+        inline.push("=");
+        inline.push(value);
+        command.arg(inline);
+    } else {
+        command.arg(flag).arg(value);
+    }
 }
 
 enum TransportStartError {
@@ -952,15 +1044,31 @@ impl HostSession {
         fork_cut: Option<&str>,
     ) -> Result<Arc<Self>, String> {
         let reopening = options.saved_session.is_some();
-        Self::spawn_transport(options, fork_cut, None, reopening)
+        Self::spawn_options_with_startup(
+            options,
+            &NativeStartupOptions::default(),
+            fork_cut,
+            reopening,
+        )
+        .await
+    }
+
+    /// Launch an owned RPC child with explicit native CLI settings.
+    pub async fn spawn_options_with_startup(
+        mut options: SessionOptions,
+        startup: &NativeStartupOptions,
+        fork_cut: Option<&str>,
+        reopening: bool,
+    ) -> Result<Arc<Self>, String> {
+        startup.apply(&mut options);
+        Self::spawn_transport(options, startup, fork_cut, None, reopening)
             .await
             .map_err(Into::into)
     }
 
     pub(crate) async fn reopen_options(options: SessionOptions) -> Result<Arc<Self>, String> {
-        Self::spawn_transport(options, None, None, true)
+        Self::spawn_options_with_startup(options, &NativeStartupOptions::default(), None, true)
             .await
-            .map_err(Into::into)
     }
 
     #[cfg(unix)]
@@ -996,11 +1104,18 @@ impl HostSession {
             bypass: false,
             resources: None,
         };
-        match Self::spawn_transport(options.clone(), None, Some((area, "--native-host")), false)
-            .await
+        let startup = NativeStartupOptions::default();
+        match Self::spawn_transport(
+            options.clone(),
+            &startup,
+            None,
+            Some((area, "--native-host")),
+            false,
+        )
+        .await
         {
             Err(TransportStartError::AreaFlagUnsupported(_)) => {
-                Self::spawn_transport(options, None, Some((area, "--host")), false)
+                Self::spawn_transport(options, &startup, None, Some((area, "--host")), false)
                     .await
                     .map_err(Into::into)
             }
@@ -1010,6 +1125,7 @@ impl HostSession {
 
     async fn spawn_transport(
         mut options: SessionOptions,
+        startup: &NativeStartupOptions,
         fork_cut: Option<&str>,
         area: Option<(&str, &str)>,
         reopening: bool,
@@ -1052,14 +1168,15 @@ impl HostSession {
             command.arg("--session-id").arg(&options.session_id);
         }
         if let Some(directory) = &options.session_dir {
-            command.arg("--session-dir").arg(directory);
+            native_value(&mut command, "--session-dir", directory);
         }
         if let Some(model) = &options.model {
-            command.arg("--model").arg(model);
+            native_value(&mut command, "--model", model);
         }
         if let Some(provider) = &options.provider {
-            command.arg("--provider").arg(provider);
+            native_value(&mut command, "--provider", provider);
         }
+        startup.append_to(&mut command);
         crate::process::configure_permission_gate(
             &mut command,
             options.bypass,
