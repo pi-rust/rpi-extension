@@ -16,6 +16,7 @@ use crossterm::event::{
 };
 use rpi_tui::{
     display_context::{self, DisplayContext},
+    program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme,
     theme_json::ThemeJson,
     AssistantBlock, AssistantMessageComponent, Component, Container, Editor, EditorOptions,
@@ -41,6 +42,7 @@ pub enum Input {
 pub(crate) enum Shortcut {
     Model { backwards: bool },
     Thinking,
+    CompleteCommand,
 }
 
 pub(crate) struct Draft {
@@ -69,6 +71,7 @@ pub struct Screen {
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
     auto_copy: AtomicBool,
+    terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
     editor: Arc<Editor>,
     submissions: mpsc::Receiver<String>,
@@ -176,6 +179,9 @@ impl Screen {
         let status = Arc::new(Text::new("rpi-tui", 1, 0));
         let dialog = Arc::new(Text::new("", 1, 0));
         let preferences = Preferences::load();
+        let terminal_progress = preferences
+            .as_ref()
+            .map_or(true, |value| value.terminal_progress);
         let editor_padding = preferences
             .as_ref()
             .map(|value| value.editor_padding.min(3))
@@ -227,6 +233,7 @@ impl Screen {
             show_images: AtomicBool::new(true),
             hide_thinking: AtomicBool::new(false),
             auto_copy: AtomicBool::new(true),
+            terminal_progress,
             terminal,
             editor,
             submissions,
@@ -247,7 +254,10 @@ impl Screen {
         };
         screen.terminal.start_render_scheduler();
         screen.terminal.start_readerless();
-        screen.input = Some(TerminalInput::start().map_err(|error| error.to_string())?);
+        screen.input = Some(
+            TerminalInput::start(screen.terminal.clone(), terminal_progress)
+                .map_err(|error| error.to_string())?,
+        );
         match preferences {
             Ok(preferences) => {
                 screen.set_hide_thinking(preferences.hide_thinking);
@@ -267,6 +277,16 @@ impl Screen {
     pub fn status(&self, text: &str) {
         self.status.set_text(safe_text(text));
         self.terminal.request_render(false);
+    }
+
+    pub(crate) fn program_status(&self, state: ProgramState) {
+        if self.terminal_progress {
+            self.terminal.set_program_status(&ProgramStatus {
+                state,
+                app: Some("rpi-tui"),
+                message: None,
+            });
+        }
     }
 
     pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
@@ -848,6 +868,12 @@ impl Screen {
                                 || modifiers.contains(KeyModifiers::SHIFT);
                             return Ok(Some(Input::Shortcut(Shortcut::Model { backwards })));
                         }
+                        (KeyCode::Tab, KeyModifiers::NONE) => {
+                            let draft = self.editor.get_text();
+                            if draft.starts_with('/') && !draft.chars().any(char::is_whitespace) {
+                                return Ok(Some(Input::Shortcut(Shortcut::CompleteCommand)));
+                            }
+                        }
                         (KeyCode::BackTab, _) | (KeyCode::Tab, KeyModifiers::SHIFT) => {
                             return Ok(Some(Input::Shortcut(Shortcut::Thinking)));
                         }
@@ -953,22 +979,46 @@ struct TerminalInput {
 }
 
 impl TerminalInput {
-    fn start() -> io::Result<Self> {
+    fn start(terminal: Arc<TuiAltScreen>, progress: bool) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (sender, events) = mpsc::sync_channel(64);
         let worker = std::thread::Builder::new()
             .name("rpi-tui-input".into())
             .spawn(move || {
+                let mut filter = ReplyFilter::default();
+                if progress {
+                    match std::env::var("RPI_PROGRAM_STATUS").as_deref() {
+                        Ok("1" | "true" | "on") => terminal.note_program_status_reply(),
+                        Ok("0" | "false" | "off") => {}
+                        _ => {
+                            filter = ReplyFilter::armed(std::time::Instant::now());
+                            terminal.probe_program_status();
+                        }
+                    }
+                }
                 while !stopping.load(Ordering::Acquire) {
+                    if let Some(event) = filter.pop_ready(std::time::Instant::now()) {
+                        if sender.send(Ok(event)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let event = match event::poll(Duration::from_millis(50)) {
                         Ok(true) => event::read(),
                         Ok(false) => continue,
                         Err(error) => Err(error),
                     };
-                    let failed = event.is_err();
-                    if sender.send(event).is_err() || failed {
-                        break;
+                    match event {
+                        Ok(event) => {
+                            if filter.feed(event, std::time::Instant::now()) {
+                                terminal.note_program_status_reply();
+                            }
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Err(error));
+                            return;
+                        }
                     }
                 }
             })?;

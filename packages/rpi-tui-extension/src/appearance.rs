@@ -96,6 +96,15 @@ pub(crate) fn resolve_theme(name: &str) -> Result<ThemeChoice, String> {
     Err("Unknown theme. Use /theme to list presets and installed themes".into())
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DoubleEscape {
+    #[default]
+    Tree,
+    Fork,
+    None,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Preferences {
@@ -103,7 +112,14 @@ pub(crate) struct Preferences {
     pub show_images: bool,
     pub hide_thinking: bool,
     pub copy_on_select: bool,
+    pub terminal_progress: bool,
+    pub quiet_startup: bool,
+    pub collapse_changelog: bool,
+    pub cache_miss_notices: bool,
+    pub last_host_version: Option<String>,
+    pub double_escape: DoubleEscape,
     pub editor_padding: usize,
+    pub autocomplete_items: usize,
     pub scoped_models: Vec<String>,
 }
 
@@ -114,7 +130,14 @@ impl Default for Preferences {
             show_images: true,
             hide_thinking: false,
             copy_on_select: true,
+            terminal_progress: true,
+            quiet_startup: true,
+            collapse_changelog: false,
+            cache_miss_notices: false,
+            last_host_version: None,
+            double_escape: DoubleEscape::Tree,
             editor_padding: 0,
+            autocomplete_items: 5,
             scoped_models: Vec::new(),
         }
     }

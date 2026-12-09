@@ -84,7 +84,10 @@ model cycle list. Ctrl+P and Ctrl+Shift+P cycle through that list, and Shift+Tab
 cycles the native model’s supported thinking levels. On editable local
 sessions, the Default model and Default thinking selectors save the host's
 native defaults. The same menu controls thinking visibility, copy on selection,
-and the chat editor's padding on the next launch.
+and the chat editor's padding on the next launch. It also controls terminal
+progress, double-Escape actions, startup details, upgrade notes, cache miss
+notices and the suggestion count for Tab completion of slash commands. The
+local HTTP idle timeout setting applies to future native sessions.
 
 `/version` displays the frontend and native host versions. `/changelog [all]`
 shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,11 +6,12 @@ use std::time::Duration;
 use rpi_extcore::host::HostSession;
 use rpi_extcore::reply::ReplyKind;
 use rpi_extcore::service::{self, BackendConfig, Service};
+use rpi_tui::program_status::{BlockedKind, ProgramState};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
-use crate::appearance::{self, Preferences, ThemeChoice};
+use crate::appearance::{self, DoubleEscape, Preferences, ThemeChoice};
 use crate::options_picker::{OptionRow, OptionsPicker, Pick, SettingsPage};
 use crate::provider_auth::Login;
 use crate::remote::{RemoteEvent, RemoteSession};
@@ -217,6 +218,7 @@ async fn run_session(
     state.update_model(session).await?;
     state.configure_extension_ui(session).await;
     state.render_status(screen);
+    state.show_startup(session, screen).await;
     if let Some(notice) = notice {
         screen.notice(&notice);
     }
@@ -399,6 +401,16 @@ async fn picker(
     }
 }
 
+fn bool_rows(current: bool, on: &str, off: &str, pick: impl Fn(bool) -> Pick) -> Vec<OptionRow> {
+    [(true, on), (false, off)]
+        .into_iter()
+        .map(|(value, label)| OptionRow {
+            label: option_label(label, value == current),
+            pick: pick(value),
+        })
+        .collect()
+}
+
 fn model_identity(model: &Value) -> Option<(&str, &str, String)> {
     let provider = model["provider"].as_str()?;
     let id = model["id"].as_str()?;
@@ -477,12 +489,15 @@ fn display_name(name: &Value) -> String {
 struct ViewState {
     seq: u64,
     can_switch: bool,
+    previous_escape: Option<tokio::time::Instant>,
     next_session: Option<SessionAction>,
     running: bool,
     pending_resume: bool,
     model: String,
     session_name: String,
     extension_status: String,
+    native_version: Option<String>,
+    cache_miss_notices: bool,
     share_editor: bool,
     last_editor: Option<(String, usize)>,
     auto_submit: Option<(tokio::time::Instant, String)>,
@@ -547,6 +562,48 @@ impl ViewState {
         })
     }
 
+    async fn show_startup(&mut self, session: &Session, screen: &Screen) {
+        let Ok(preferences) = Preferences::load() else {
+            return;
+        };
+        self.cache_miss_notices = preferences.cache_miss_notices;
+        if !preferences.quiet_startup {
+            screen.notice(&format!("Model · {}", self.model));
+            if let Ok(state) = session.command(json!({"type":"get_state"})).await {
+                let tools = state["activeTools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                if !tools.is_empty() {
+                    screen.notice(&format!("Tools · {}", tools.join(", ")));
+                }
+            }
+        }
+        if !self.can_switch || !matches!(session, Session::Local { .. }) {
+            return;
+        }
+        let Some(version) = &self.native_version else {
+            return;
+        };
+        if preferences.last_host_version.as_deref() == Some(version) {
+            return;
+        }
+        if preferences.last_host_version.is_some() {
+            if preferences.collapse_changelog {
+                screen.notice(&format!(
+                    "Updated to rpi {version}. Use /changelog to view release notes."
+                ));
+            } else if let Ok(notes) = changelog(session, false).await {
+                screen.markdown(&notes);
+            }
+        }
+        let _ = Preferences::update(|preferences| {
+            preferences.last_host_version = Some(version.clone())
+        });
+    }
+
     async fn update_model(&mut self, session: &Session) -> Result<(), String> {
         let native = session.command(json!({"type":"get_state"})).await?;
         self.model = match (
@@ -560,6 +617,7 @@ impl ViewState {
             _ => "no model".into(),
         };
         self.session_name = display_name(&native["sessionName"]);
+        self.native_version = native["rpiVersion"].as_str().map(str::to_owned);
         self.thinking = native["thinkingLevel"].as_str().map(str::to_owned);
         self.running |= native["activeOperation"].is_object();
         self.paged_reclaim = native["queue"]["draftRecovery"] == 1;
@@ -683,6 +741,20 @@ impl ViewState {
             status.push_str(&self.extension_status);
         }
         screen.status(&status);
+        let program_state = if let Some(dialog) = self.dialogs.front() {
+            ProgramState::Blocked(if dialog["ui"]["purpose"] == "permission" {
+                BlockedKind::Permission
+            } else {
+                BlockedKind::Question
+            })
+        } else if self.login.is_some() {
+            ProgramState::Blocked(BlockedKind::Auth)
+        } else if self.running {
+            ProgramState::Working
+        } else {
+            ProgramState::Idle
+        };
+        screen.program_status(program_state);
         if let Some(dialog) = self.dialogs.front() {
             screen.dialog(dialog["requestId"].as_str(), &dialog_text(dialog), None);
         } else if let Some(dialog) = &self.command_dialog {
@@ -772,6 +844,16 @@ impl ViewState {
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
         match event["type"].as_str() {
+            Some("cache_miss") if self.cache_miss_notices => {
+                if let Some(tokens) = event["missedTokens"].as_u64() {
+                    let cost = event["missedCost"]
+                        .as_f64()
+                        .filter(|cost| *cost > 0.0)
+                        .map(|cost| format!(" (~${cost:.4})"))
+                        .unwrap_or_default();
+                    screen.notice(&format!("Cache miss: {tokens} tokens re-billed{cost}"));
+                }
+            }
             Some("extension_status") => {
                 self.extension_status = event["text"].as_str().unwrap_or_default().to_owned();
             }
@@ -898,7 +980,11 @@ impl ViewState {
         commands: &mut JoinSet<(String, Result<Value, String>)>,
     ) -> Result<bool, String> {
         if let Input::Shortcut(shortcut) = input {
-            self.cycle_setting(session, screen, shortcut).await?;
+            if matches!(shortcut, Shortcut::CompleteCommand) {
+                self.complete_command(session, screen).await?;
+            } else {
+                self.cycle_setting(session, screen, shortcut).await?;
+            }
             return Ok(false);
         }
         if matches!(input, Input::Older) {
@@ -997,11 +1083,37 @@ impl ViewState {
             self.render_status(screen);
             return Ok(false);
         }
+        if !matches!(input, Input::Escape) {
+            self.previous_escape = None;
+        }
         let (text, follow_up) = match input {
             Input::Interrupt | Input::Escape => {
                 if self.running {
                     self.abort(session, screen).await?;
                     return Ok(false);
+                }
+                if matches!(input, Input::Escape)
+                    && !screen.has_prompt_draft()
+                    && commands.is_empty()
+                {
+                    let now = tokio::time::Instant::now();
+                    let previous = self.previous_escape.replace(now);
+                    if previous.is_some_and(|previous| {
+                        now.duration_since(previous) <= Duration::from_millis(500)
+                    }) {
+                        self.previous_escape = None;
+                        match Preferences::load()?.double_escape {
+                            DoubleEscape::Tree if session.supports("get_session_tree") => {
+                                self.tree = Some(Tree::open(session).await?);
+                                self.render_status(screen);
+                            }
+                            DoubleEscape::Fork if self.can_switch => {
+                                self.next_session = Some(SessionAction::Fork(None));
+                                return Ok(true);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 return Ok(matches!(input, Input::Interrupt));
             }
@@ -1258,9 +1370,18 @@ impl ViewState {
                     ("Thinking visibility", SettingsPage::ThinkingVisibility),
                     ("Copy on selection", SettingsPage::CopySelection),
                     ("Editor padding", SettingsPage::EditorPadding),
+                    ("Double Escape", SettingsPage::DoubleEscape),
+                    ("Terminal progress", SettingsPage::TerminalProgress),
+                    ("Quiet startup", SettingsPage::QuietStartup),
+                    ("Collapse changelog", SettingsPage::CollapseChangelog),
+                    ("Cache miss notices", SettingsPage::CacheMissNotices),
+                    ("Autocomplete items", SettingsPage::AutocompleteItems),
                 ];
                 if self.can_switch && matches!(session, Session::Local { .. }) && session.supports("set_model_defaults") {
                     pages.extend([( "Default model", SettingsPage::DefaultModel), ("Default thinking", SettingsPage::DefaultThinking)]);
+                }
+                if self.can_switch && matches!(session, Session::Local { .. }) && session.supports("set_http_idle_timeout") {
+                    pages.push(("HTTP idle timeout", SettingsPage::HttpIdleTimeout));
                 }
                 let rows = pages.into_iter().map(|(label, page)| OptionRow { label: label.into(), pick: Pick::Settings(page) }).collect();
                 self.options = Some(OptionsPicker::new("Settings", rows)?);
@@ -1600,6 +1721,111 @@ impl ViewState {
                         .collect(),
                 )
             }
+            SettingsPage::DoubleEscape => {
+                let current = Preferences::load()?.double_escape;
+                (
+                    "Double Escape",
+                    [
+                        ("Tree", DoubleEscape::Tree),
+                        ("Fork", DoubleEscape::Fork),
+                        ("None", DoubleEscape::None),
+                    ]
+                    .into_iter()
+                    .filter(|(_, choice)| *choice != DoubleEscape::Fork || self.can_switch)
+                    .map(|(name, choice)| OptionRow {
+                        label: option_label(name, current == choice),
+                        pick: Pick::DoubleEscape(choice),
+                    })
+                    .collect(),
+                )
+            }
+            SettingsPage::TerminalProgress => {
+                let current = Preferences::load()?.terminal_progress;
+                (
+                    "Terminal progress on next launch",
+                    [true, false]
+                        .into_iter()
+                        .map(|progress| OptionRow {
+                            label: option_label(
+                                if progress {
+                                    "Show progress"
+                                } else {
+                                    "Disable progress"
+                                },
+                                progress == current,
+                            ),
+                            pick: Pick::TerminalProgress(progress),
+                        })
+                        .collect(),
+                )
+            }
+            SettingsPage::QuietStartup => {
+                let current = Preferences::load()?.quiet_startup;
+                (
+                    "Quiet startup",
+                    bool_rows(
+                        current,
+                        "Quiet startup",
+                        "Show startup details",
+                        Pick::QuietStartup,
+                    ),
+                )
+            }
+            SettingsPage::CollapseChangelog => {
+                let current = Preferences::load()?.collapse_changelog;
+                (
+                    "Collapse changelog",
+                    bool_rows(
+                        current,
+                        "Show a short upgrade notice",
+                        "Show full release notes",
+                        Pick::CollapseChangelog,
+                    ),
+                )
+            }
+            SettingsPage::CacheMissNotices => (
+                "Cache miss notices",
+                bool_rows(
+                    self.cache_miss_notices,
+                    "Show cache misses",
+                    "Hide cache misses",
+                    Pick::CacheMissNotices,
+                ),
+            ),
+            SettingsPage::HttpIdleTimeout => {
+                let data = session
+                    .command(json!({"type":"get_http_idle_timeout"}))
+                    .await?;
+                let current = data["millis"].as_u64().unwrap_or(300_000);
+                (
+                    "HTTP idle timeout for new sessions",
+                    [
+                        ("30 seconds", 30_000),
+                        ("1 minute", 60_000),
+                        ("5 minutes", 300_000),
+                        ("Disabled", 0),
+                    ]
+                    .into_iter()
+                    .map(|(label, millis)| OptionRow {
+                        label: option_label(label, millis == current),
+                        pick: Pick::Set(json!({"type":"set_http_idle_timeout","millis":millis})),
+                    })
+                    .collect(),
+                )
+            }
+            SettingsPage::AutocompleteItems => {
+                let current = Preferences::load()?.autocomplete_items;
+                (
+                    "Autocomplete items",
+                    [3, 5, 7, 10, 15, 20]
+                        .into_iter()
+                        .map(|count| OptionRow {
+                            label: option_label(&count.to_string(), count == current),
+                            pick: Pick::AutocompleteItems(count),
+                        })
+                        .collect(),
+                )
+            }
             SettingsPage::EditorPadding => {
                 let current = Preferences::load()?.editor_padding;
                 (
@@ -1638,6 +1864,120 @@ impl ViewState {
         Ok(())
     }
 
+    async fn complete_command(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+        const COMMANDS: &[&str] = &[
+            "/abort",
+            "/changelog",
+            "/clear",
+            "/clone",
+            "/commands",
+            "/compact",
+            "/context",
+            "/copy",
+            "/dequeue",
+            "/detach-images",
+            "/draft-next",
+            "/export",
+            "/fork",
+            "/help",
+            "/history",
+            "/hotkeys",
+            "/images",
+            "/import",
+            "/login",
+            "/logout",
+            "/model",
+            "/models",
+            "/name",
+            "/new",
+            "/older",
+            "/prompts",
+            "/provider",
+            "/queue",
+            "/quit",
+            "/reload",
+            "/resume",
+            "/resume-pending",
+            "/scoped-models",
+            "/session",
+            "/settings",
+            "/share",
+            "/skills",
+            "/theme",
+            "/thinking",
+            "/tools",
+            "/tree",
+            "/trust",
+            "/usage",
+            "/version",
+        ];
+        let (draft, cursor) = screen.editor_draft();
+        if cursor != draft.len() {
+            return Ok(());
+        }
+        let mut names: BTreeSet<String> = COMMANDS
+            .iter()
+            .filter(|name| name.starts_with(&draft))
+            .map(|name| (*name).to_owned())
+            .collect();
+        if session.supports("get_commands") {
+            if let Ok(reply) = session.command(json!({"type":"get_commands"})).await {
+                names.extend(
+                    reply["commands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["name"].as_str())
+                        .map(|name| format!("/{}", name.trim_start_matches('/')))
+                        .filter(|name| name.starts_with(&draft)),
+                );
+            }
+        }
+        if session.supports("get_context_inventory") {
+            let (group, prefix, query) = if let Some(query) = draft.strip_prefix("/skill:") {
+                ("skills", "/skill:", query)
+            } else if let Some(query) = draft.strip_prefix("/template:") {
+                ("templates", "/template:", query)
+            } else {
+                ("templates", "/", draft.trim_start_matches('/'))
+            };
+            if let Ok(reply) = session
+                .command(
+                    json!({"type":"get_context_inventory","group":group,"query":query,"limit":20}),
+                )
+                .await
+            {
+                names.extend(
+                    reply["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["name"].as_str())
+                        .map(|name| format!("{prefix}{name}"))
+                        .filter(|name| name.starts_with(&draft)),
+                );
+            }
+        }
+        match names.len() {
+            0 => {}
+            1 => screen.prepare_prompt(&format!("{} ", names.first().unwrap())),
+            _ => {
+                let rows = names
+                    .into_iter()
+                    .map(|name| OptionRow {
+                        label: name.clone(),
+                        pick: Pick::Complete(name),
+                    })
+                    .collect();
+                let max_items = Preferences::load().unwrap_or_default().autocomplete_items;
+                self.options =
+                    Some(OptionsPicker::new("Complete command", rows)?.with_page_size(max_items));
+                self.render_status(screen);
+            }
+        }
+        Ok(())
+    }
+
     async fn cycle_setting(
         &mut self,
         session: &Session,
@@ -1648,6 +1988,7 @@ impl ViewState {
             return Err("Wait for the current run before cycling model settings".into());
         }
         let request = match shortcut {
+            Shortcut::CompleteCommand => unreachable!("autocomplete does not change models"),
             Shortcut::Model { backwards } => {
                 let scope = Preferences::load()?.scoped_models;
                 let data = session
@@ -1754,7 +2095,9 @@ impl ViewState {
                 let reply = session.command(request).await?;
                 self.options = None;
                 self.update_model(session).await?;
-                if reply["saved"] == true {
+                if reply["requiresRestart"] == true {
+                    screen.notice("Preference saved for the next native session");
+                } else if reply["saved"] == true {
                     screen.notice("Default saved");
                 } else if let Some(error) = reply["saveError"].as_str() {
                     screen.notice(&format!(
@@ -1790,6 +2133,36 @@ impl ViewState {
             Some(Pick::CopyOnSelect(copy)) => {
                 Preferences::update(|preferences| preferences.copy_on_select = copy)?;
                 screen.set_copy_on_select(copy);
+                self.options = None;
+            }
+            Some(Pick::DoubleEscape(choice)) => {
+                Preferences::update(|preferences| preferences.double_escape = choice)?;
+                self.options = None;
+            }
+            Some(Pick::TerminalProgress(progress)) => {
+                Preferences::update(|preferences| preferences.terminal_progress = progress)?;
+                screen.notice("Terminal progress saved for the next launch");
+                self.options = None;
+            }
+            Some(Pick::QuietStartup(quiet)) => {
+                Preferences::update(|preferences| preferences.quiet_startup = quiet)?;
+                self.options = None;
+            }
+            Some(Pick::CollapseChangelog(collapse)) => {
+                Preferences::update(|preferences| preferences.collapse_changelog = collapse)?;
+                self.options = None;
+            }
+            Some(Pick::CacheMissNotices(show)) => {
+                Preferences::update(|preferences| preferences.cache_miss_notices = show)?;
+                self.cache_miss_notices = show;
+                self.options = None;
+            }
+            Some(Pick::AutocompleteItems(count)) => {
+                Preferences::update(|preferences| preferences.autocomplete_items = count)?;
+                self.options = None;
+            }
+            Some(Pick::Complete(command)) => {
+                screen.prepare_prompt(&format!("{command} "));
                 self.options = None;
             }
             Some(Pick::EditorPadding(padding)) => {

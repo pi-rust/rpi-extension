@@ -128,8 +128,12 @@ class Model(BaseHTTPRequestHandler):
             self.send_frame({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
             if reason == "stop" and index == 0 and not self.server.finish_response.wait(20):
                 return
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        if content.startswith("tree fixture cache "):
+            usage = {"prompt_tokens": 4096, "completion_tokens": 5, "total_tokens": 4101,
+                     "prompt_tokens_details": {"cached_tokens": 4096 if content.endswith("warm") else 0}}
         self.send_frame({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
-                         "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+                         "usage": usage})
         self.wfile.write(b"data: [DONE]\n\n")
 
     def send_frame(self, frame):
@@ -686,6 +690,20 @@ def verify_control_options(host, tui, root, env, server):
         set_default(b"Default model", b"alternate-model", "defaultModel", "alternate-model")
         set_default(b"Default thinking", b"off", "defaultThinkingLevel", "off")
         set_default(b"Default model", b"parity-model", "defaultModel", "parity-model")
+        set_default(b"HTTP idle timeout", b"30 seconds", "httpIdleTimeout", 30_000)
+        start = len(terminal.output)
+        terminal.send(b"/settings\r")
+        terminal.wait_for(b"Current model", offset=start)
+        terminal.send(b"Cache miss notices\r1\r")
+        terminal.wait_for(b"Show cache misses", offset=start)
+        terminal.send(b"1\r")
+        for label in ("warm", "miss"):
+            content = f"tree fixture cache {label}".encode()
+            offset = submit_running_prompt(terminal, server, content + b"\r")
+            answer = b"Native branch response " + content
+            terminal.wait_for(answer, offset=offset, timeout=30)
+            terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(answer, offset), timeout=30)
+        terminal.wait_for(b"Cache miss: 4096 tokens re-billed", offset=start, timeout=30)
         terminal.quit()
 
 
@@ -738,7 +756,10 @@ def verify_loaded_resources(host, tui, root, env, server):
         skill.write_text(metadata + "Private skill marker LIVE-EDIT\n")
         submit(b"first instructions\r")
         submit(b"/skill:context-check second instructions\r")
-        submit(b'/greet-fixture "two words" last\r')
+        complete_at = len(terminal.output)
+        terminal.send(b"/greet-fix\t")
+        terminal.wait_for(b"ture", offset=complete_at, timeout=25)
+        submit(b'"two words" last\r')
         terminal.send(b"/prompts\r")
         terminal.wait_for(b"Greeting template fixture")
         terminal.send(b"1\r")
@@ -824,7 +845,9 @@ def verify_tree_reload(host, tui, root, env, server):
         assert any(message["role"] == "system" and marker in str(message["content"])
                    for message in server.tree_requests[-1])
 
-        terminal.send(b"/tree\r")
+        terminal.send(b"\x1b")
+        time.sleep(.12)
+        terminal.send(b"\x1b")
         terminal.wait_for(b"Session tree", timeout=30)
         older_at = len(terminal.output)
         terminal.send(b"n\r")
@@ -848,9 +871,11 @@ def verify_signal_cleanup(host, tui, root, env):
     with Terminal([tui, "--rpi", wrapper], root / "project", env) as terminal:
         terminal.wait_for(b"fixture/parity-model", timeout=60)
         pid = int(pid_file.read_text())
+        terminal.wait_for(b"\x1b]7501;state=idle", visible=False, timeout=20)
         terminal.process.send_signal(signal.SIGTERM)
         terminal.finish(0)
         terminal.assert_restored()
+        assert b"\x1b]7501;state=clear" in terminal.output
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
