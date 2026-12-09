@@ -24,7 +24,7 @@ pub use preview::session_preview;
 pub use related_files::{RelatedFilesPage, RelatedFilesQuery};
 mod retirement;
 mod saved_sessions;
-pub use saved_sessions::{list_saved_sessions, open_saved_session};
+pub use saved_sessions::{import_saved_session, list_saved_sessions, open_saved_session};
 #[cfg(test)]
 #[path = "service_retirement_tests.rs"]
 mod service_retirement_tests;

@@ -30,7 +30,7 @@ rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["io-util", "macros", "net", "signal"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "signal"] }
 
 [target.'cfg(unix)'.dependencies]
 # Use level-triggered input so a resize and a paste cannot lose tty readiness.

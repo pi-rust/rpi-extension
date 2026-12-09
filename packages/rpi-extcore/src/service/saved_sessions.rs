@@ -6,7 +6,7 @@ use crate::{
     session_catalog::SessionSummary,
 };
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::OwnedSemaphorePermit;
 
 /// Find saved native transcripts for the selected project that the service has
@@ -41,6 +41,58 @@ pub async fn list_saved_sessions(
     });
     sessions.truncate(limit);
     Ok(sessions)
+}
+
+/// Ask the local native executable to validate and publish a user-selected
+/// file. It returns the ID for `open_saved_session` to admit and restore.
+/// The caller must have local filesystem authority over the specified path.
+pub async fn import_saved_session(state: &Service, path: &Path) -> ServiceResult<String> {
+    let project = history_project(state, &state.default_project_id).await?;
+    let permit = reader_permit(state)?;
+    let mut command = tokio::process::Command::new(&state.config.rpi_bin);
+    command
+        .current_dir(&project.root)
+        .arg("session")
+        .arg("import")
+        .arg(path)
+        .stdin(std::process::Stdio::null());
+    if let Some(dir) = &state.config.session_dir {
+        command.arg("--session-dir").arg(dir);
+    }
+    // Once spawned, let the native repository finish publishing or roll back,
+    // even if its caller leaves the screen before the child returns.
+    let output = tokio::spawn(async move {
+        let _permit = permit;
+        command.output().await
+    })
+    .await
+    .map_err(|_| {
+        failure(
+            ReplyKind::Unavailable,
+            "native session import worker stopped",
+        )
+    })?
+    .map_err(|error| failure(ReplyKind::HostUnavailable, &error.to_string()))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(failure(ReplyKind::InvalidInput, error.trim()));
+    }
+    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        failure(
+            ReplyKind::Unavailable,
+            "invalid native session import response",
+        )
+    })?;
+    let id = response["sessionId"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
+        .ok_or_else(|| {
+            failure(
+                ReplyKind::Unavailable,
+                "native session import omitted its session ID",
+            )
+        })?;
+    Ok(id.to_owned())
 }
 
 /// Open a remembered or native saved session in the selected project. For a

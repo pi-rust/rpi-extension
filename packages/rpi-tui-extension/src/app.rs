@@ -14,6 +14,7 @@ use crate::options_picker::{OptionRow, OptionsPicker, Pick};
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
+use crate::session_export::Export;
 use crate::tree::Tree;
 use crate::ui::{Draft, Input, Screen};
 use crate::{Open, Options};
@@ -142,6 +143,7 @@ enum SessionAction {
     New,
     Resume(Option<String>),
     Fork(Option<String>),
+    Import(String),
 }
 
 async fn open_next(
@@ -162,6 +164,18 @@ async fn open_next(
                 Some(id) => reopen(service, id).await.map(Some),
                 None => Ok(None),
             }
+        }
+        SessionAction::Import(path) => {
+            screen.status("Importing native session…");
+            let id = service::import_saved_session(service, std::path::Path::new(&path))
+                .await
+                .map_err(|(_, error)| {
+                    error["error"]
+                        .as_str()
+                        .unwrap_or("Native session import failed")
+                        .to_owned()
+                })?;
+            reopen(service, id).await.map(Some)
         }
         SessionAction::Fork(entry_id) => {
             screen.status("Forking native session…");
@@ -373,6 +387,40 @@ async fn picker(
     }
 }
 
+async fn changelog(session: &Session, all: bool) -> Result<String, String> {
+    let mut markdown = String::new();
+    loop {
+        let offset = markdown.len();
+        let reply = session
+            .command(json!({"type":"get_changelog","all":all,"offset":offset}))
+            .await?;
+        let page = reply["markdown"]
+            .as_str()
+            .filter(|page| page.len() <= 16 * 1024)
+            .ok_or("Invalid native changelog page")?;
+        markdown.push_str(page);
+        if reply["nextOffset"].is_null() {
+            break;
+        }
+        if page.is_empty() || reply["nextOffset"] != markdown.len() {
+            return Err("Invalid native changelog cursor".into());
+        }
+    }
+    if markdown.is_empty() {
+        markdown = "No changelog entries found.".into();
+    }
+    Ok(markdown)
+}
+
+fn display_name(name: &Value) -> String {
+    name.as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect()
+}
+
 #[derive(Default)]
 struct ViewState {
     seq: u64,
@@ -381,6 +429,7 @@ struct ViewState {
     running: bool,
     pending_resume: bool,
     model: String,
+    session_name: String,
     thinking: Option<String>,
     options: Option<OptionsPicker>,
     resources: Option<ResourceBrowser>,
@@ -409,6 +458,7 @@ impl ViewState {
             (_, Some(model)) => model.to_owned(),
             _ => "no model".into(),
         };
+        self.session_name = display_name(&native["sessionName"]);
         self.thinking = native["thinkingLevel"].as_str().map(str::to_owned);
         self.running |= native["activeOperation"].is_object();
         self.paged_reclaim = native["queue"]["draftRecovery"] == 1;
@@ -522,7 +572,12 @@ impl ViewState {
         } else {
             ""
         };
-        screen.status(&format!("rpi-tui · {} · {label}{history}", self.model));
+        let mut status = format!("rpi-tui · {} · {label}{history}", self.model);
+        if !self.session_name.is_empty() {
+            status.push_str(" · ");
+            status.push_str(&self.session_name);
+        }
+        screen.status(&status);
         if let Some(dialog) = self.dialogs.front() {
             screen.dialog(dialog["requestId"].as_str(), &dialog_text(dialog), None);
         } else if let Some(dialog) = &self.command_dialog {
@@ -575,6 +630,10 @@ impl ViewState {
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
         match event["type"].as_str() {
+            Some("session_name_changed") => {
+                self.session_name = display_name(&event["sessionName"]);
+                self.render_status(screen);
+            }
             Some("message_start" | "message_update") if event["message"]["role"] == "assistant" => {
                 let message = event["message"].clone();
                 screen.message(&message, false);
@@ -833,7 +892,7 @@ impl ViewState {
                     screen.notice("No recovered drafts");
                 }
             }
-            "/new" | "/clear" | "/session" | "/resume" | "/clone" | "/fork" => {
+            "/new" | "/clear" | "/session" | "/resume" | "/clone" | "/fork" | "/import" => {
                 if !self.can_switch {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
                 }
@@ -845,21 +904,51 @@ impl ViewState {
                     "/new" | "/clear" => SessionAction::New,
                     "/session" | "/resume" => SessionAction::Resume(arg),
                     "/clone" => SessionAction::Fork(None),
+                    "/import" => SessionAction::Import(arg.ok_or("Use /import <session.jsonl>")?),
                     _ => SessionAction::Fork(arg),
                 });
                 return Ok(true);
             }
             "/name" => {
-                let Session::Local { service, id, .. } = session else {
-                    return Err("Session names are stored by the local session service".into());
-                };
-                let reply = service::rename_session(service, id.clone(), service::RenameRequest {
-                    title: args.to_owned(),
-                }).await;
-                checked(reply.kind, reply.value)?;
+                if args.is_empty() {
+                    return Err("Use /name <display name>".into());
+                }
+                let native = session.supports("set_session_name");
+                if native {
+                    let reply = session.command(json!({"type":"set_session_name","name":args})).await?;
+                    self.session_name = display_name(&reply["sessionName"]);
+                }
+                if let Session::Local { service, id, .. } = session {
+                    let reply = service::rename_session(service, id.clone(), service::RenameRequest {
+                        title: args.to_owned(),
+                    }).await;
+                    if let Err(error) = checked(reply.kind, reply.value) {
+                        if !native {
+                            return Err(error);
+                        }
+                        screen.notice(&format!("Could not update the session picker: {error}"));
+                    }
+                }
                 screen.notice(&format!("Session named {args}"));
+                self.render_status(screen);
             }
-            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /usage shows token use. /context, /skills and /prompts browse loaded resources. /compact, /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /hotkeys shows shortcuts. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /export writes the transcript, /share copies it, /import opens a native session file. /usage shows token use. /context, /skills and /prompts browse loaded resources. /compact, /thinking LEVEL, /abort, /quit."),
+            "/version" | "/v" => {
+                let native = session.command(json!({"type":"get_state"})).await?;
+                let version = native["rpiVersion"].as_str().unwrap_or("unavailable");
+                screen.notice(&format!("rpi-tui {} · native rpi {version}", env!("CARGO_PKG_VERSION")));
+            }
+            "/changelog" => {
+                if !matches!(args, "" | "all") {
+                    return Err("Use /changelog [all]".into());
+                }
+                let markdown = changelog(session, args == "all").await?;
+                screen.markdown(&markdown);
+            }
+            "/hotkeys" => {
+                let (follow_up, dequeue) = if cfg!(windows) { ("Ctrl+Q", "Alt+Q") } else { ("Alt+Enter", "Alt+Up") };
+                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+C copies a selection, cancels a run, or exits · Esc closes a dialog or cancels a run"));
+            }
             "/older" => self.older(session, screen).await?,
             "/history" => match args {
                 "" | "older" => self.older(session, screen).await?,
@@ -873,6 +962,30 @@ impl ViewState {
             "/copy" => {
                 screen.copy_last_reply(&self.messages)?;
                 screen.notice("Copied the last assistant reply");
+            }
+            "/export" => {
+                let format = match args.to_ascii_lowercase().as_str() {
+                    "" | "md" | "markdown" => "md",
+                    "html" => "html",
+                    "jsonl" => "jsonl",
+                    _ => return Err("Use /export [md|html|jsonl]".into()),
+                };
+                let export = Export::download(session, format, true).await?;
+                let path = export.save()?;
+                screen.notice(&format!("Exported session to {}", path.display()));
+            }
+            "/share" => {
+                if !matches!(args, "" | "clipboard" | "gist") {
+                    return Err("Use /share [clipboard|gist]".into());
+                }
+                let export = Export::download(session, "md", false).await?;
+                if args == "gist" {
+                    let url = export.gist().await?;
+                    screen.notice(&format!("Shared session: {url}"));
+                } else {
+                    screen.copy_text(&export.markdown()?)?;
+                    screen.notice("Session transcript copied to the clipboard");
+                }
             }
             "/usage" => screen.notice(&usage_text(session).await?),
             "/context" => {
@@ -909,8 +1022,6 @@ impl ViewState {
                 spawn_request(commands, session, "/reload", json!({"type":"reload_resources"}));
             }
             "/detach-images" => screen.clear_attachments(),
-            "/version" => screen.notice(concat!("rpi-tui ", env!("CARGO_PKG_VERSION"))),
-            "/hotkeys" => screen.notice("Enter submits or steers · Alt+Enter follows up · Page Up loads earlier history\nCtrl+C cancels or copies a selection · Esc closes a chooser or cancels a run"),
             "/provider" if args.is_empty() => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
                 let providers = data["models"].as_array().into_iter().flatten()

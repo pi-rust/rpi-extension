@@ -15,8 +15,8 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rpi_tui::{
-    AssistantBlock, AssistantMessageComponent, Container, Editor, Focusable, ProcessTerminal,
-    ScrollView, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
+    AssistantBlock, AssistantMessageComponent, Container, Editor, Focusable, Markdown,
+    ProcessTerminal, ScrollView, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
@@ -251,6 +251,12 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn markdown(&self, text: &str) {
+        self.rows
+            .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.terminal.request_render(false);
+    }
+
     pub fn show_sessions(&self, sessions: &[Value], offset: usize, total: usize) {
         self.rows.clear();
         for (index, session) in sessions.iter().enumerate() {
@@ -475,7 +481,7 @@ impl Screen {
         true
     }
 
-    fn copy_text(&self, text: &str) -> Result<(), String> {
+    pub(crate) fn copy_text(&self, text: &str) -> Result<(), String> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if std::env::var_os("SSH_CONNECTION").is_none()
             && self

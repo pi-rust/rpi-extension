@@ -527,6 +527,56 @@ def verify_session_switch(host, tui, root, env, server):
         assert any(row.get("parentSessionId") == original and row.get("relation") == "clone" for row in rows)
         assert any(row["sessionId"] == original and row["title"] == "Original fixture session" for row in rows)
         terminal.quit()
+    fixture_bin = root / "fixture-bin"
+    fixture_bin.mkdir()
+    gh = fixture_bin / "gh"
+    gh.write_text('#!/bin/sh\ncat > "$GIST_FIXTURE"\nprintf "https://gist.example.test/fixture\\n"\n')
+    gh.chmod(0o700)
+    gist = root / "gist.md"
+    project = root / "project"
+    export_env = dict(env, PATH=f"{fixture_bin}{os.pathsep}{env['PATH']}",
+                      GIST_FIXTURE=str(gist), SSH_CONNECTION="terminal-clipboard-fixture")
+    with Terminal([tui, "--rpi", wrapper, "--registry", root / "independent-name-index.json",
+                   "--session-id", original], project, export_env) as terminal:
+        terminal.wait_for("ready · /help · Original fixture session".encode(), timeout=60)
+        terminal.wait_for(original_reply, timeout=30)
+        for format in ("md", "html", "jsonl", "md"):
+            offset = len(terminal.output)
+            terminal.send(f"/export {format}\r".encode())
+            terminal.wait_for(b"Exported session to", offset=offset, timeout=30)
+        for extension in ("md", "html", "jsonl"):
+            artifact = project / f"rpi-Original fixture session.{extension}"
+            assert original_reply in artifact.read_bytes(), artifact
+        markdown = (project / "rpi-Original fixture session.md").read_bytes()
+        assert (project / "rpi-Original fixture session-2.md").read_bytes() == markdown
+        offset = len(terminal.output)
+        terminal.send(b"/share\r")
+        terminal.wait_for(b"Session transcript copied to the clipboard", offset=offset, timeout=30)
+        assert b"\x1b]52;c;" + base64.b64encode(markdown) + b"\x07" in terminal.output[offset:]
+        assert not gist.exists()
+        terminal.send(b"/share gist\r")
+        terminal.wait_for(b"https://gist.example.test/fixture", timeout=30)
+        assert gist.read_bytes() == markdown
+        terminal.quit()
+
+    source = next((project / ".rpi/sessions").rglob(f"*_{original}.jsonl"))
+    original_bytes = source.read_bytes()
+    target = root / "other import workspace"
+    target.mkdir()
+    destination = root / "imported-sessions"
+    with Terminal([tui, "--rpi", host, "--registry", root / "import-index.json",
+                   "--session-dir", destination], target, env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        command = f"/import {source}\r".encode()
+        terminal.send(command)
+        terminal.wait_for(original_reply, timeout=50)
+        terminal.wait_for("ready · /help · Original fixture session".encode(), timeout=30)
+        imported = next(destination.rglob(f"*_{original}.jsonl"))
+        assert Path(json.loads(imported.read_bytes().splitlines()[0])["cwd"]).resolve() == target.resolve()
+        assert source.read_bytes() == original_bytes
+        terminal.send(command)
+        terminal.wait_for(b"already exists", timeout=30)
+        terminal.quit()
 
 
 def verify_control_options(host, tui, root, env, server):
@@ -584,6 +634,12 @@ def verify_loaded_resources(host, tui, root, env, server):
     command = [tui, "--rpi", host, "--registry", root / "resources-index.json"]
     with Terminal(command, root / "project", env) as terminal:
         terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"/version\r")
+        terminal.wait_for(b"native rpi ", timeout=30)
+        terminal.send(b"/hotkeys\r")
+        terminal.wait_for(b"Alt+Enter queues a follow-up", timeout=30)
+        terminal.send(b"/changelog\r")
+        terminal.wait_for(b"keep the parsed prefix", timeout=30)
 
         def submit(data):
             offset = submit_running_prompt(terminal, server, data)
@@ -728,6 +784,11 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
             terminal.wait_for(b"fixture/parity-model", timeout=60)
             terminal.send(b"/model alternate-model\r")
             terminal.wait_for("alternate-model · ready".encode(), timeout=30)
+            terminal.send(b"/name Named Host fixture session\r")
+            terminal.wait_for(b"Session named Named Host fixture session", timeout=30)
+            terminal.send(b"/export html\r")
+            terminal.wait_for(b"Exported session to", timeout=30)
+            assert (root / "project/rpi-Named Host fixture session.html").is_file()
             terminal.send(b"named Host question fixture\r")
             terminal.wait_for(b"Enter a number or a written answer", timeout=60)
             terminal.send(b"1\r")
@@ -816,6 +877,11 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
             with Terminal([tui, "--connect", address], root / "project",
                           dict(env, RPI_SERVER_TOKEN=token)) as terminal:
                 terminal.wait_for(b"fixture/parity-model", timeout=60)
+                terminal.send(b"/name TCP fixture session\r")
+                terminal.wait_for(b"Session named TCP fixture session", timeout=30)
+                terminal.send(b"/export md\r")
+                terminal.wait_for(b"Exported session to", timeout=30)
+                assert (root / "project/rpi-TCP fixture session.md").read_text().startswith("# Session")
                 terminal.send(b"/models\r")
                 terminal.wait_for(b"fixture/alternate-model", timeout=25)
                 terminal.quit()
@@ -954,7 +1020,7 @@ def main():
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
                 if args.session_switch:
                     verify_session_switch(host, tui, root, env, server)
-                    print("PASS in-app native session switch, name and clone", flush=True)
+                    print("PASS native session switching, naming, cloning, import, export and sharing", flush=True)
                 if args.queue:
                     verify_queue(host, tui, root, env, server)
                     print("PASS live steering and follow-up queue delivery", flush=True)

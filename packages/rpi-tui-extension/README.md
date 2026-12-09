@@ -79,6 +79,16 @@ image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/d
 can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
 support depend on the native model and transport capabilities.
 
+`/version` displays the frontend and native host versions. `/changelog [all]`
+shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
+
+`/name NAME` saves a display name in the native transcript. `/export [md|html|jsonl]`
+writes the native export into the frontend's working directory. `/share` copies
+Markdown to the clipboard. `/share gist` invokes the local `gh` CLI to publish
+the transcript as a gist. `/import PATH` validates and copies a native session
+file into the current project's session directory, then opens it. It is
+available on local connections that can switch sessions.
+
 With a host that advertises tree RPC, `/tree` opens the current session tree.
 Use `n` and `p` to page through entries across branches. Enter a row number to
 move to that entry, or press Esc to close the chooser. Continuing from an older

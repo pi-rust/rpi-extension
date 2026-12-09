@@ -8,6 +8,7 @@ mod registry_owner;
 mod remote;
 mod resource_browser;
 mod session;
+mod session_export;
 mod tree;
 mod ui;
 
