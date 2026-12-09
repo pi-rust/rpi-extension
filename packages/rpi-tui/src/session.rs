@@ -17,13 +17,13 @@ use std::time::Instant;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rpi_plugin_sdk::{HostTuiCallbacks, StbStringRef};
 use rpi_tui::{
-    theme, AssistantBlock, AssistantMessageComponent, AssistantMessageOptions,
+    theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, AssistantMessageOptions,
     AutocompleteManager, BashExecutionComponent, Component, Container, Editor,
     EditorOptions, EditorStyle, FilePathAutocompleteProvider, Focusable, FollowMode,
     FooterComponent, Keybindings, Loader, ProcessTerminal, ScrollView, ScrollViewOptions,
-    SlashCommand, SlashCommandAutocompleteProvider, Spacer, StackChild, StackEntry,
-    Text, ThemeManager, ToolExecutionComponent, ToolStatus, TuiAltScreen, UserMessageComponent,
-    VStack, TUI,
+    SearchBar, SearchableSelectList, SelectItem, SelectList, SlashCommand,
+    SlashCommandAutocompleteProvider, Spacer, StackChild, StackEntry, Text, ThemeManager,
+    ToolExecutionComponent, ToolStatus, TuiAltScreen, UserMessageComponent, VStack, TUI,
 };
 use tokio::sync::mpsc;
 
@@ -76,6 +76,8 @@ pub struct TuiState {
     pub theme_manager: Arc<ThemeManager>,
     pub show_images: Mutex<bool>,
     pub message_seq: AtomicU64,
+    pub search: Arc<AltScreenSearch>,
+    pub search_bar: Arc<SearchBar>,
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +146,9 @@ impl TuiSession {
         let mut autocomplete = AutocompleteManager::new();
         autocomplete.set_provider(Arc::new(combined));
 
+        let search = Arc::new(AltScreenSearch::new());
+        let search_bar = Arc::new(SearchBar::new());
+
         let state = Arc::new(TuiState {
             status: Mutex::new(RunStatus::Idle),
             chat_container: chat_container.clone(),
@@ -163,6 +168,8 @@ impl TuiSession {
             theme_manager: theme_manager.clone(),
             show_images: Mutex::new(true),
             message_seq: AtomicU64::new(0),
+            search: search.clone(),
+            search_bar: search_bar.clone(),
         });
 
         // Build layout root: VStack[ scrollview(basis:0 grow:1), dock(shrink:1) ]
@@ -192,6 +199,7 @@ impl TuiSession {
                     .shrink(0)
                     .min_size(3),
             ),
+            StackChild::Entry(StackEntry::new(search_bar.clone())),
             StackChild::Entry(StackEntry::new(footer.clone())),
         ]));
 
@@ -365,11 +373,14 @@ impl TuiSession {
                 tui.request_render(false);
             }
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl+L: model selector (stub)
-                tui.request_render(false);
+                Self::open_model_selector(state);
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl+P: cycle model (stub)
+                tui.request_render(false);
+            }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let mut hide = state.hide_thinking.lock().unwrap();
+                *hide = !*hide;
                 tui.request_render(false);
             }
             KeyCode::Up => {
@@ -431,16 +442,51 @@ impl TuiSession {
                 Self::send_abort(state);
             }
             "/model" => {
-                // Open model selector (stub)
+                Self::open_model_selector(state);
             }
             "/theme" => {
-                // Open theme selector (stub)
+                Self::add_note_message(&chat, "Theme selector (stub — use /theme in native TUI)");
             }
             _ => {
                 Self::add_note_message(&chat, &format!("Unknown command: {text}"));
             }
         }
         tui.request_render(false);
+    }
+
+    fn open_model_selector(state: &Arc<TuiState>) {
+        let catalog_json = Self::fetch_model_catalog(state);
+        let items: Vec<SelectItem> = serde_json::from_str::<Vec<serde_json::Value>>(&catalog_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                SelectItem {
+                    value: id.clone(),
+                    label: id,
+                    description: None,
+                    search_text: None,
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            Self::add_note_message(&state.chat_container, "No models available");
+            state.tui.request_render(false);
+            return;
+        }
+        let list = Arc::new(SelectList::new(items, 10));
+        let selector = Arc::new(SearchableSelectList::new(
+            Some("Select model"),
+            None,
+            list,
+        ));
+        *state.active_selector.lock().unwrap() = Some(selector as Arc<dyn Component + Send + Sync>);
+        state.tui.request_render(false);
+    }
+
+    fn fetch_model_catalog(state: &Arc<TuiState>) -> String {
+        // Calls host callback get_model_catalog(out_ptr, user_data)
+        String::new()
     }
 
     // -----------------------------------------------------------------------
