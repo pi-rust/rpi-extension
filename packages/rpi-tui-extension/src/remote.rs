@@ -12,8 +12,10 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 
-// Native lines can be up to 1 MiB. The server wraps each one in a notification.
-const MAX_FRAME: usize = 1024 * 1024 + 4096;
+// The TCP server accepts command lines up to 1 MiB. Its outbound envelope
+// can contain a native frame of up to 4 MiB plus JSON-RPC metadata.
+const MAX_REQUEST_FRAME: usize = 1024 * 1024;
+const MAX_EVENT_FRAME: usize = 4 * 1024 * 1024 + 4096;
 const EVENT_CAPACITY: usize = 64;
 const COMMAND_CAPACITY: usize = 16;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -435,7 +437,7 @@ impl Connection {
             }
             let newline = available.iter().position(|&byte| byte == b'\n');
             let count = newline.map_or(available.len(), |index| index + 1);
-            if count > MAX_FRAME - self.partial.len() {
+            if count > MAX_EVENT_FRAME - self.partial.len() {
                 return Err("remote RPC frame exceeds the size limit".into());
             }
             self.partial.extend_from_slice(&available[..count]);
@@ -515,7 +517,7 @@ struct BoundedFrame(Vec<u8>);
 
 impl io::Write for BoundedFrame {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_FRAME - 1 - self.0.len() {
+        if data.len() > MAX_REQUEST_FRAME - 1 - self.0.len() {
             return Err(io::Error::other("frame exceeds limit"));
         }
         self.0.extend_from_slice(data);

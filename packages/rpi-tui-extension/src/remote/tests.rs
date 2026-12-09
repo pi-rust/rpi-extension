@@ -236,7 +236,7 @@ async fn enforces_frame_limit_in_both_directions() {
         peer.subscribe().await;
         receive.await.unwrap();
         peer.writer
-            .write_all(&vec![b' '; MAX_FRAME + 1])
+            .write_all(&vec![b' '; MAX_EVENT_FRAME + 1])
             .await
             .unwrap();
         let stop = peer.request("stop_session").await;
@@ -244,7 +244,7 @@ async fn enforces_frame_limit_in_both_directions() {
     });
     let (mut session, mut events) = RemoteSession::connect(&address, None).await.unwrap();
     let oversized = session
-        .command(json!({"type":"prompt", "message":"a".repeat(MAX_FRAME)}))
+        .command(json!({"type":"prompt", "message":"a".repeat(MAX_REQUEST_FRAME)}))
         .await;
     assert!(matches!(oversized, Err(error) if error.contains("size limit")));
     send.send(()).unwrap();
