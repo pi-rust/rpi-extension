@@ -152,6 +152,7 @@ async fn auth_logout(State(state): State<Attachment>, headers: HeaderMap) -> Res
 enum ReadRoute {
     Json,
     Capabilities,
+    Observer,
     Events,
 }
 
@@ -175,7 +176,8 @@ fn read_route(uri: &Uri) -> Option<ReadRoute> {
     }
     let route = match segments.next() {
         Some("events") => ReadRoute::Events,
-        None | Some("snapshot" | "message-summaries" | "message-window") => ReadRoute::Json,
+        Some("snapshot" | "message-summaries" | "message-window") => ReadRoute::Observer,
+        None => ReadRoute::Json,
         _ => return None,
     };
     segments.next().is_none().then_some(route)
@@ -196,12 +198,24 @@ async fn read(State(state): State<Attachment>, request: Request) -> Response {
             .into_response();
     }
     let events = route == ReadRoute::Events;
-    let path = request.uri().path_and_query().expect("allowed API path");
+    let uri = request.uri();
+    let path = uri.path();
     let address = state.upstream.address;
+    let mut target = match route {
+        ReadRoute::Observer => {
+            let (session_path, resource) = path.rsplit_once('/').expect("session observer path");
+            format!("http://{address}{session_path}/observer/{resource}")
+        }
+        _ => format!("http://{address}{path}"),
+    };
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
     let mut upstream = state
         .upstream
         .client
-        .get(format!("http://{address}{path}"))
+        .get(target)
         .header(header::HOST, address.to_string())
         .header(CONTROL, state.upstream.token.clone())
         .header(
@@ -572,13 +586,25 @@ mod tests {
         );
         assert_eq!(caps["parityComplete"], false);
         assert_eq!(observed.recv().await.unwrap(), "/api/v1/capabilities");
-        for path in [
-            "/api/v1/projects",
-            "/api/v1/sessions?projectId=p",
-            "/api/v1/sessions/id",
-            "/api/v1/sessions/id/snapshot?limit=40",
-            "/api/v1/sessions/id/message-summaries?role=user",
-            "/api/v1/sessions/id/message-window?beforeId=a%2Fb",
+        for (path, forwarded) in [
+            ("/api/v1/projects", "/api/v1/projects"),
+            (
+                "/api/v1/sessions?projectId=p",
+                "/api/v1/sessions?projectId=p",
+            ),
+            ("/api/v1/sessions/id", "/api/v1/sessions/id"),
+            (
+                "/api/v1/sessions/id/snapshot?limit=40",
+                "/api/v1/sessions/id/observer/snapshot?limit=40",
+            ),
+            (
+                "/api/v1/sessions/id/message-summaries?role=user",
+                "/api/v1/sessions/id/observer/message-summaries?role=user",
+            ),
+            (
+                "/api/v1/sessions/id/message-window?beforeId=a%2Fb",
+                "/api/v1/sessions/id/observer/message-window?beforeId=a%2Fb",
+            ),
         ] {
             let response = send(Method::GET, path)
                 .header(header::COOKIE, &cookie)
@@ -596,7 +622,7 @@ mod tests {
             assert!(!response.headers().contains_key(header::SET_COOKIE));
             assert!(!response.headers().contains_key("x-upstream-private"));
             assert_eq!(response.json::<Value>().await.unwrap(), json!({"ok":true}));
-            assert_eq!(observed.recv().await.unwrap(), path);
+            assert_eq!(observed.recv().await.unwrap(), forwarded);
         }
         let redirect = send(Method::GET, "/api/v1/sessions/redirect")
             .header(header::COOKIE, &cookie)
