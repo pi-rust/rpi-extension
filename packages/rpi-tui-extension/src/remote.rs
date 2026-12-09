@@ -12,8 +12,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 
-// The TCP server accepts command lines up to 1 MiB. Its outbound envelope
-// can contain a native frame of up to 4 MiB plus JSON-RPC metadata.
+// Bound outgoing requests independently from inbound JSON-RPC envelopes.
+// Leave room for a full native RPC frame and its subscription metadata.
 const MAX_REQUEST_FRAME: usize = 1024 * 1024;
 const MAX_EVENT_FRAME: usize = 4 * 1024 * 1024 + 4096;
 const EVENT_CAPACITY: usize = 64;
