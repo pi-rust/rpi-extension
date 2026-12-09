@@ -8,8 +8,9 @@ dialogs, transcript, and renderer.
 native meanings. The extension builds the host baseline's `ProcessTerminal`
 from `pi-rust` commit `27e29002`.
 
-Build the extension from this workspace and the companion `rpi` binary from the
-`feat/native-tui-extension` host worktree. The companion host adds the
+Build the extension from this workspace. In the `feat/native-tui-extension`
+host worktree, run `cargo build --locked -p rpi-cli --bin rpi` to build the
+companion binary. The companion host adds the
 `rpi_plugin_process_terminal_v1` ABI. An installed host must support this ABI
 before it can select the driver. A loaded extension vetoes the interactive
 startup when an older host exposes `--tui` as an unknown flag.
@@ -25,9 +26,12 @@ The extension is source-only while the companion host ABI is under development.
 The driver uses a real terminal on stdin and stdout. Pass `--tui=PATH` to
 select it before startup and explicitly scope frontend library loading. This
 form also works with `--resume`, `--host`, `--native-host` on macOS, and
-`--connect`. The picker and the resumed session use the same handle.
-Local interactive sessions can also select the single driver among agent
-extensions by passing bare `--tui`. `/reload` refreshes session resources while
+`--connect`. The picker and the resumed session use the same handle. In these
+frontend entry points, bare `--tui` checks the explicit `--extension` files,
+then the active global `rpi-tui-extension` package. Scope flags that disable
+global discovery also disable the installed-driver lookup. Ordinary local
+interactive sessions select the single driver among loaded agent extensions
+with bare `--tui`. `/reload` refreshes session resources while
 the active terminal instance stays attached. On Unix, the library image has a
 process-lifetime reference for crossterm's `SIGWINCH` handler. A closed
 terminal handle releases raw mode and the terminal instance.
@@ -40,6 +44,12 @@ extension for dialogs and separate temporary session stores. It checks
 `--resume`, a loopback `--connect` peer, and a Unix-socket `--host` peer.
 On macOS it also checks the `--native-host` session protocol using a local
 fixture. Pass `--legacy-host /path/to/rpi-1.0.0` to exercise the startup veto.
+The separate Unix ABI test checks mouse, focus, key release, Unicode paste,
+resize, and safe `SIGWINCH` delivery after closing the driver's loader handle.
+Both suites passed on macOS arm64 and Linux arm64. On Windows x64, the
+extension, plugin SDK and companion loader passed cross-compilation checks.
+Windows console behavior still requires a native ConPTY run. Use `.so` library
+paths in the commands below on Linux.
 
 ```bash
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user
@@ -47,4 +57,5 @@ python3 packages/rpi-tui-extension/tests/pty_parity.py \
   --host /path/to/companion/rpi \
   --extension target/debug/librpi_tui_extension.dylib \
   --ask-user target/debug/librpi_ask_user.dylib
+python3 packages/rpi-tui-extension/tests/unix_driver_abi.py target/debug/librpi_tui_extension.dylib
 ```

@@ -246,24 +246,48 @@ def host_peer(listener):
             raise AssertionError("Host client did not forward its input")
 
 
-def verify_attachment_entries(host, extension, directory, port, version):
-    frontend = f"--tui={extension}"
+def install_frontend_fixture(agent, extension):
+    extensions = agent / "extensions"
+    extensions.mkdir()
+    active = f"{extension.stem}-v0.1.0-{'a' * 32}{extension.suffix}"
+    retired = f"{extension.stem}-v0.0.9-{'b' * 32}{extension.suffix}"
+    shutil.copyfile(extension, extensions / active)
+    shutil.copyfile(extension, extensions / retired)
+    unrelated = f"libunrelated{extension.suffix}"
+    (extensions / unrelated).write_bytes(b"must never be opened by frontend discovery")
+    (agent / "native-packages.json").write_text(json.dumps([
+        {"name": "rpi-tui-extension", "version": "0.1.0", "artifacts": [active]},
+        {"name": "unrelated", "version": "0.1.0", "artifacts": [unrelated]},
+    ]))
+
+
+def verify_attachment_entries(host, extension, ask_user, directory, port, version):
     root = directory / "remote"
     env = configure(root, port, version)
+    install_frontend_fixture(root / "agent", extension)
+    with (root / "agent/.resource-lease").open("wb") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with Terminal([host, "--connect", "127.0.0.1:9", "--tui"], root / "project", env) as terminal:
+            terminal.wait_for(b"resource scope is in use", timeout=90)
+            terminal.finish(2)
+    with Terminal([host, "--connect", "127.0.0.1:9", "--local-only", "--tui"],
+                  root / "project", env) as terminal:
+        terminal.wait_for(b"--tui found no frontend driver", timeout=90)
+        terminal.finish(2)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(90)
         peer = pool.submit(remote_peer, listener)
         addr = f"127.0.0.1:{listener.getsockname()[1]}"
-        with Terminal([host, "--connect", addr, frontend], root / "project", env) as terminal:
+        with Terminal([host, "--connect", addr, "--tui"], root / "project", env) as terminal:
             terminal.wait_for(PASTE_ON, visible=False, timeout=90)
             terminal.wait_for(addr.encode())
             terminal.send(b"Remote fixture\r")
             terminal.wait_for(b"Remote fixture")
             terminal.quit()
         peer.result(timeout=10)
-    print("PASS --connect uses the frontend driver for rendering, prompt input and cleanup", flush=True)
+    print("PASS --connect selects only the active installed driver and respects scope and leases", flush=True)
 
     root = directory / "shared"
     env = configure(root, port, version)
@@ -274,7 +298,8 @@ def verify_attachment_entries(host, extension, directory, port, version):
         listener.listen(1)
         listener.settimeout(90)
         peer = pool.submit(host_peer, listener)
-        with Terminal([host, "--host", frontend], root / "project", env) as terminal:
+        launch = [host, "--host", "--extension", ask_user, "--tui", "--extension", extension]
+        with Terminal(launch, root / "project", env) as terminal:
             terminal.wait_for(b"Shared Host fixture", timeout=90)
             terminal.send(b"\x1b[200~" + "Host 输入".encode() + b"\x1b[201~")
             terminal.finish(0)
@@ -327,6 +352,7 @@ def native_area_peer(listener, host_id, agent_id):
 
 def verify_native_area(host, extension, root, port, version):
     env = configure(root, port, version)
+    install_frontend_fixture(root / "agent", extension)
     directory = root / "agent/hosts/parity"
     directory.parent.mkdir(mode=0o700)
     directory.mkdir(mode=0o700)
@@ -347,7 +373,7 @@ def verify_native_area(host, extension, root, port, version):
         listener.listen(2)
         listener.settimeout(90)
         peer = pool.submit(native_area_peer, listener, host_id, agent_id)
-        with Terminal([host, "--native-host=parity", f"--tui={extension}"], root / "project", env) as terminal:
+        with Terminal([host, "--native-host=parity", "--tui"], root / "project", env) as terminal:
             terminal.wait_for(PASTE_ON, visible=False, timeout=90)
             terminal.send(b"Area fixture\r")
             terminal.finish(0)
@@ -392,7 +418,7 @@ def main():
             assert len(server.answers) == 4, server.answers
             assert all("Second fixture" in str(answer) for answer in server.answers), server.answers
 
-            with Terminal([*base, "--resume", f"--tui={extension}"], root / "project", env) as terminal:
+            with Terminal([*base, "--resume", "--tui", "--extension", extension], root / "project", env) as terminal:
                 terminal.wait_for(b"Tab: all projects", timeout=90)
                 terminal.send(b"\r")
                 terminal.wait_for(REPLY.encode(), timeout=90)
@@ -405,14 +431,14 @@ def main():
                 ([], b"--tui requires a loaded process-terminal extension"),
                 (["--extension", extension, "--extension", duplicate],
                  b"--tui found multiple process-terminal extensions"),
-                (["--resume"], b"does not export a process-terminal v1 driver"),
+                (["--resume"], b"--tui found no frontend driver"),
             ):
                 with Terminal([*base, "--tui", *flags], root / "project", env) as terminal:
                     terminal.wait_for(error)
                     terminal.finish(2)
                     assert PASTE_ON not in terminal.output
             with Terminal([host, "--local-only", "--tui", "--resume"], root / "project", env) as terminal:
-                terminal.wait_for(b"--tui entry requires an explicit frontend library")
+                terminal.wait_for(b"--tui found no frontend driver")
                 terminal.finish(2)
                 assert PASTE_ON not in terminal.output
             result = subprocess.run([*base, "--tui", "--extension", extension], cwd=root / "project",
@@ -420,7 +446,7 @@ def main():
             assert result.returncode == 2 and b"local interactive terminal" in result.stderr, result
             print("PASS explicit activation rejects missing or duplicate drivers and redirected streams", flush=True)
             directory = Path(tmp).resolve()
-            verify_attachment_entries(host, extension, directory, server.server_port, version)
+            verify_attachment_entries(host, extension, ask_user, directory, server.server_port, version)
             if sys.platform == "darwin":
                 verify_native_area(host, extension, directory / "area", server.server_port, version)
 
