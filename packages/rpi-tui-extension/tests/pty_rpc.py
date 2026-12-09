@@ -47,7 +47,15 @@ class Model(BaseHTTPRequestHandler):
             content = "".join(part.get("text", "") for part in content)
         self.server.prompts.append(content)
 
-        if content.startswith("tree fixture "):
+        if content.startswith("queue fixture "):
+            self.server.queue_prompts.append(content)
+            if content == "queue fixture initial":
+                self.server.queue_started.set()
+                if not self.server.queue_release.wait(40):
+                    return
+            deltas = [{"content": f"Native answer for {content}"}]
+            reason = "stop"
+        elif content.startswith("tree fixture "):
             self.server.tree_requests.append(messages)
             deltas = [{"content": f"Native branch response {content}"}]
             reason = "stop"
@@ -215,6 +223,73 @@ def verify_transcript(terminal, server):
     assert any("First fixture" in answer for answer in server.answers), server.answers
     terminal.wait_for(b"draft-must-survive", offset=answer_at, timeout=15)
     terminal.send(b"\x15")  # clear the restored draft before /quit
+
+
+def verify_queue(host, tui, root, env, server):
+    server.finish_response.set()
+    with Terminal([tui, "--rpi", host, "--registry", root / "queue-index.json"],
+                  root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"\x1b[200~queue fixture initial\x1b[201~\r")
+        deadline = time.monotonic() + 20
+        while not server.queue_started.is_set() and time.monotonic() < deadline:
+            terminal.receive(.1)
+        assert server.queue_started.is_set(), "native model never received the first prompt"
+        terminal.send(b"\x1b[200~queue fixture steering\x1b[201~\r")
+        terminal.wait_for(b"Queued steering message", timeout=20)
+        terminal.send(b"\x1b[200~queue fixture follow-up\x1b[201~\x1b\r")
+        terminal.wait_for(b"Queued follow-up message", timeout=20)
+        server.queue_release.set()
+        final = b"Native answer for queue fixture follow-up"
+        terminal.wait_for(final, timeout=45)
+        assert server.queue_prompts == ["queue fixture initial", "queue fixture steering", "queue fixture follow-up"], server.queue_prompts
+        terminal.quit()
+
+
+def verify_rejected_draft(tui, root, env):
+    prompts = root / "rejected-draft-prompts"
+    launcher = root / "rejected-draft-rpc"
+    launcher.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+import sys
+print(json.dumps({"type":"ready", "protocol":"rpi",
+                  "supportedCommands":["get_state","get_messages","prompt","stop"]}), flush=True)
+count = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    kind = request["type"]
+    reply = {"type":"response", "command":kind, "id":request["id"], "success":True}
+    if kind == "get_state":
+        reply["data"] = {"provider":"fixture","model":"draft-test"}
+    elif kind == "get_messages":
+        reply["data"] = {"messages":[],"hasMore":False,"total":0}
+    elif kind == "prompt":
+        count += 1
+        with open(os.environ["TUI_DRAFT_PROMPTS"], "a") as log:
+            log.write(request["message"] + "\\n")
+        if count == 1:
+            reply.update(success=False, error="fixture refused the prompt")
+        else:
+            reply["data"] = {"accepted":True}
+    else:
+        break
+    print(json.dumps(reply), flush=True)
+""")
+    launcher.chmod(0o700)
+    command = [tui, "--rpi", launcher, "--registry", root / "draft-index.json"]
+    with Terminal(command, root / "project", dict(env, TUI_DRAFT_PROMPTS=str(prompts))) as terminal:
+        terminal.wait_for(b"fixture/draft-test", timeout=30)
+        terminal.send(b"\x1b[200~preserved prompt fixture\x1b[201~\r")
+        terminal.wait_for(b"fixture refused the prompt", timeout=30)
+        terminal.send(b"\r")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            terminal.receive(.1)
+            if prompts.read_text().splitlines() == ["preserved prompt fixture"] * 2:
+                break
+        assert prompts.read_text().splitlines() == ["preserved prompt fixture"] * 2
+        terminal.quit()
 
 
 def verify_tree_reload(host, tui, root, env, server):
@@ -436,6 +511,7 @@ def main():
     parser.add_argument("--extension", required=True, type=Path)
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
+    parser.add_argument("--queue", action="store_true", help="exercise live steering and follow-ups")
     parser.add_argument("--tree-reload", action="store_true", help="exercise native tree and live reload RPC")
     parser.add_argument("--macos-host-area", action="store_true", help="exercise the detached macOS Host")
     args = parser.parse_args()
@@ -456,6 +532,9 @@ def main():
             server.prompts = []
             server.answers = []
             server.tree_requests = []
+            server.queue_prompts = []
+            server.queue_started = threading.Event()
+            server.queue_release = threading.Event()
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -534,6 +613,11 @@ def main():
                 if sys.platform.startswith("linux"):
                     verify_linux_host_area(host, tui, root, env)
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
+                if args.queue:
+                    verify_queue(host, tui, root, env, server)
+                    print("PASS live steering and follow-up queue delivery", flush=True)
+                    verify_rejected_draft(tui, root, env)
+                    print("PASS rejected prompt preserves the complete draft for retry", flush=True)
                 if args.tree_reload:
                     verify_tree_reload(host, tui, root, env, server)
                     print("PASS native session tree branches and live system resource reload", flush=True)
@@ -541,6 +625,7 @@ def main():
                     verify_macos_host_area(host, tui, root, env, server, tree=args.tree_reload)
                     print("PASS macOS named Host profile, model switch, question, detach and cleanup", flush=True)
             finally:
+                server.queue_release.set()
                 server.finish_response.set()
                 server.ask_now.set()
                 server.shutdown()

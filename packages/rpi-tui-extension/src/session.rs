@@ -67,6 +67,32 @@ impl Session {
         }
     }
 
+    pub async fn submit_prompt(
+        &self,
+        mut request: Value,
+        delivery: Option<&str>,
+    ) -> Result<Value, String> {
+        if let Some(delivery) = delivery {
+            if let Self::Local { host, .. } = self {
+                if host.ready()["semantics"]["promptStreamingBehavior"] != "v1" {
+                    let text = request["message"]
+                        .as_str()
+                        .ok_or("This RPC host cannot queue images during a run")?;
+                    let mut reply = self
+                        .command(json!({"type":"queue_message",
+                        "message":text,"deliverAs":delivery}))
+                        .await?;
+                    if reply["accepted"] == true {
+                        reply["disposition"] = json!("queued");
+                    }
+                    return Ok(reply);
+                }
+            }
+            request["streamingBehavior"] = json!(delivery);
+        }
+        self.command(request).await
+    }
+
     pub async fn older(&self, before: String) -> Result<(Vec<Value>, Option<String>), String> {
         if let Self::Local { service, id, .. } = self {
             let result = service::message_page(

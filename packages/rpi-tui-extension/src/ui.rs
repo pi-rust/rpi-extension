@@ -24,7 +24,7 @@ use images::{ImageBudget, StagedImages};
 use tools::{safe_excerpt, ToolRow};
 
 pub enum Input {
-    Submit(String),
+    Submit { text: String, follow_up: bool },
     Interrupt,
     Escape,
     Older,
@@ -177,6 +177,20 @@ impl Screen {
         self.editor_slot.replace_children(vec![editor.clone()]);
         self.terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
+        self.terminal.request_render(false);
+    }
+
+    pub fn restore_prompt_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let current = self.editor.get_expanded_text();
+        let restored = if current.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text}\n{current}")
+        };
+        self.editor.set_text(&restored);
         self.terminal.request_render(false);
     }
 
@@ -536,9 +550,24 @@ impl Screen {
                 }
                 if let Some(question) = question.as_ref() {
                     if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                        return Ok(Some(Input::Submit(question.editor.get_expanded_text())));
+                        return Ok(Some(Input::Submit {
+                            text: question.editor.get_expanded_text(),
+                            follow_up: false,
+                        }));
                     }
                     question.editor.handle_key(key);
+                } else if (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::ALT)
+                    || (cfg!(windows)
+                        && key.code == KeyCode::Char('q')
+                        && key.modifiers == KeyModifiers::CONTROL)
+                {
+                    let text = self.editor.get_expanded_text();
+                    self.editor.clear();
+                    self.terminal.request_render(false);
+                    return Ok(Some(Input::Submit {
+                        text,
+                        follow_up: true,
+                    }));
                 } else {
                     self.editor.handle_key(key);
                 }
@@ -557,7 +586,10 @@ impl Screen {
             _ => return Ok(None),
         }
         self.terminal.request_render(false);
-        Ok(self.submissions.try_recv().ok().map(Input::Submit))
+        Ok(self.submissions.try_recv().ok().map(|text| Input::Submit {
+            text,
+            follow_up: false,
+        }))
     }
 }
 

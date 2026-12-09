@@ -270,7 +270,7 @@ async fn picker(
                     offset -= PAGE;
                     break;
                 }
-                Some(Input::Submit(text)) => match text.trim() {
+                Some(Input::Submit { text, .. }) => match text.trim() {
                     "n" if newest < sessions.len() => {
                         offset = newest;
                         break;
@@ -596,7 +596,7 @@ impl ViewState {
         if let Some(tree) = &mut self.tree {
             match input {
                 Input::Escape | Input::Interrupt => self.tree = None,
-                Input::Submit(text) => match text.trim() {
+                Input::Submit { text, .. } => match text.trim() {
                     "n" => {
                         tree.older(session).await?;
                         screen.clear_dialog_input();
@@ -629,7 +629,7 @@ impl ViewState {
             self.render_status(screen);
             return Ok(false);
         }
-        let text = match input {
+        let (text, follow_up) = match input {
             Input::Interrupt | Input::Escape => {
                 if self.running {
                     session.abort().await?;
@@ -637,7 +637,7 @@ impl ViewState {
                 }
                 return Ok(matches!(input, Input::Interrupt));
             }
-            Input::Submit(text) => text,
+            Input::Submit { text, follow_up } => (text, follow_up),
             Input::Older => unreachable!(),
         };
         let trimmed = text.trim();
@@ -649,7 +649,7 @@ impl ViewState {
             "" if !screen.has_attachments() => {},
             "/q" | "/quit" | "/exit" => return Ok(true),
             "/abort" => session.abort().await?,
-            "/help" => screen.notice("Enter sends a message. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /thinking LEVEL, /abort, /quit."),
             "/older" => self.older(session, screen).await?,
             "/tree" => {
                 if self.running {
@@ -695,15 +695,40 @@ impl ViewState {
                 if !commands.is_empty() { return Err("An extension command is already running".into()); }
                 spawn_command(commands, session, word, args);
             }
-            _ if self.running => return Err("A run is in progress. Ctrl+C cancels it.".into()),
             _ => {
-                session.command(screen.prompt(&text)?).await?;
-                screen.clear_attachments();
-                self.running = true;
-                self.render_status(screen);
+                if let Err(error) = self.submit_prompt(session, screen, &text, follow_up).await {
+                    screen.restore_prompt_text(&text);
+                    return Err(error);
+                }
             }
         }
         Ok(false)
+    }
+    async fn submit_prompt(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        text: &str,
+        follow_up: bool,
+    ) -> Result<(), String> {
+        let delivery = self
+            .running
+            .then_some(if follow_up { "followUp" } else { "steer" });
+        let result = session
+            .submit_prompt(screen.prompt(text)?, delivery)
+            .await?;
+        screen.clear_attachments();
+        if result["disposition"] == "queued" {
+            screen.notice(if follow_up {
+                "Queued follow-up message"
+            } else {
+                "Queued steering message"
+            });
+        } else {
+            self.running = true;
+            self.render_status(screen);
+        }
+        Ok(())
     }
 }
 
@@ -773,7 +798,7 @@ impl CommandDialog {
     }
 
     fn answer(&self, input: Input) -> Result<Value, String> {
-        let Input::Submit(text) = input else {
+        let Input::Submit { text, .. } = input else {
             return Ok(json!({"action":"cancel"}));
         };
         match self.value["kind"].as_str() {
@@ -868,7 +893,7 @@ fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
         .as_str()
         .ok_or("dialog has no request ID")?;
     let ui = &dialog["ui"];
-    let Input::Submit(text) = input else {
+    let Input::Submit { text, .. } = input else {
         return Ok(rpi_extcore::dialogs::answer(
             id,
             ui,

@@ -48,7 +48,9 @@ select regular mode. It needs a terminal on stdin and stdout. The launcher
 forwards native model, provider, session directory and resource discovery flags
 including `--local-only` and `--project-only` to its RPC child.
 
-Enter submits. `/models` lists models, `/model [provider/]id` switches models,
+Enter submits. During a run, Enter queues steering and Alt+Enter queues a
+follow-up on hosts that support it. A rejected prompt keeps the draft available.
+`/models` lists models, `/model [provider/]id` switches models,
 `/thinking LEVEL` sets the reasoning level, and `/quit` exits. Ctrl+C cancels
 an active run or exits an idle session. Use Page Up or `/older` for earlier
 messages. `/commands` lists host extension commands. Commands that return a
@@ -76,7 +78,8 @@ run checks that closing an RPC session leaves a shared Host running. Pass
 On macOS, pass `--macos-host-area` with a host built with the area RPC changes
 to exercise a detached Host, model switching, and an explicitly granted question.
 Pass `--tree-reload` with a host that supports session tree and resource reload RPC
-to verify branch navigation and an edited system prompt in the same session.
+to verify branch navigation and an edited system prompt in the same session. Pass
+`--queue` to verify steering, follow-ups, and preservation of a rejected draft.
 
 ```sh
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user
