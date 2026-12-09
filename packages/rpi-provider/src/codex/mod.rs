@@ -180,7 +180,11 @@ rpi_plugin_sdk::string_handler! {
             return 2;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            oauth_action(streaming::REGISTRATIONS.state(user_data)?, request)
+            oauth_action(
+                streaming::REGISTRATIONS.state(user_data)?,
+                request,
+                !user_data.is_null(),
+            )
         }));
         let (status, body) = match result {
             Ok(Ok(value)) => (0, value),
@@ -196,13 +200,14 @@ fn error_envelope(message: &str) -> Value {
     json!({"version": 1, "kind": "error", "payload": {"message": message}})
 }
 
-fn oauth_action(state: Arc<State>, text: &str) -> Result<Value, String> {
+fn oauth_action(state: Arc<State>, text: &str, owns_lifecycle: bool) -> Result<Value, String> {
     let request: Value =
         serde_json::from_str(text).map_err(|_| "invalid OAuth request".to_owned())?;
     let input = &request["input"];
     match request["action"].as_str() {
         Some("begin") => match input["mode"].as_str() {
-            Some("browser") => begin(&state, true),
+            // Legacy hosts cannot join a callback worker when they unload the plugin.
+            Some("browser") if owns_lifecycle => begin(&state, true),
             Some("device") => device_login::begin(&state),
             _ => begin(&state, false),
         },
