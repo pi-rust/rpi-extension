@@ -5349,6 +5349,7 @@ export default function App() {
         // Capture at response time: the reader may have moved while the request ran.
         rememberTranscriptPosition();
         earlierPage.current = {
+          messages: [...page.messages, ...(earlierPage.current?.messages ?? [])],
           rows: prependRows(older, earlierPage.current?.rows ?? []),
           firstId: nextId,
           hasMore: more,

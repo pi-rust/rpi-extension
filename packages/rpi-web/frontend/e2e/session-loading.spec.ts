@@ -6,6 +6,8 @@ import {
   type Route,
   type WebSocketRoute,
 } from "@playwright/test";
+import { prependRows, rowsFromMessages } from "../src/transcript";
+import { retainEarlierTranscript } from "../src/transcriptWindow";
 
 // All API traffic, including command POSTs, terminates here. No prompt, model,
 // queue mutation, filesystem write, or real host is involved in these tests.
@@ -798,6 +800,44 @@ test("a run-boundary snapshot keeps the first loaded row when its window advance
   await expect(rows(page).last()).toHaveText("Recent message 40");
   expect(host.count(A, "get_messages")).toBe(0);
   await expect(rows(page).first()).toHaveText("Recent message 0");
+});
+
+test("a snapshot starting at a tool result retains calls from earlier native entries", () => {
+  const prefix = [
+    { role: "user", entryId: "question", content: "Read the files" },
+    {
+      role: "assistant",
+      entryId: "calls",
+      content: [
+        { type: "toolCall", id: "a", name: "read", arguments: { path: "a" } },
+        { type: "toolCall", id: "b", name: "read", arguments: { path: "b" } },
+      ],
+    },
+  ];
+  const results = ["a", "b"].map((id) => ({
+    role: "toolResult",
+    entryId: `result-${id}`,
+    toolCallId: id,
+    toolName: "read",
+    content: [{ type: "text", text: id }],
+  }));
+  const earlier = {
+    firstId: "question",
+    hasMore: false,
+    messages: [...prefix, ...results],
+    rows: prependRows(rowsFromMessages(prefix), rowsFromMessages(results)),
+  };
+  const retained = retainEarlierTranscript(
+    { firstId: "later", messages: historyMessages("Later", 0, 1) },
+    earlier,
+    { firstId: "result-a", messages: results, hasMore: true },
+  );
+  expect(retained?.firstId).toBe("question");
+  const tools = prependRows(
+    retained?.rows ?? [],
+    rowsFromMessages(results),
+  ).filter((row) => row.kind === "tool");
+  expect(tools.map((row) => row.args)).toEqual([{ path: "a" }, { path: "b" }]);
 });
 
 test("late previews cannot paint after navigation or a live snapshot", async ({ page, host }) => {

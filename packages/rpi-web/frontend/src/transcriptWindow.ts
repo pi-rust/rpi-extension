@@ -7,6 +7,7 @@ export type TranscriptWindow = {
 };
 
 export type EarlierTranscriptPage = {
+  messages: unknown[];
   rows: Row[];
   firstId: string;
   hasMore: boolean;
@@ -39,18 +40,20 @@ export function retainEarlierTranscript(
   if (previous && overlap > 0) {
     const cursor = earlier ? earlier.firstId : previous.firstId;
     if (!cursor) return null;
+    const prefix = previous.messages.slice(0, overlap);
     return {
-      rows: prependRows(
-        earlier?.rows ?? [],
-        rowsFromMessages(previous.messages.slice(0, overlap)),
-      ),
+      messages: [...(earlier?.messages ?? []), ...prefix],
+      rows: prependRows(earlier?.rows ?? [], rowsFromMessages(prefix)),
       firstId: cursor,
       hasMore: earlier?.hasMore ?? Boolean(previous.hasMore),
     };
   }
 
+  // Tool results can fold into cards positioned at their earlier call. Trim
+  // by the native message order so a result cannot cut away its own call.
   const earlierOverlap =
-    earlier?.rows.findIndex((row) => row.entryId === firstId) ?? -1;
+    earlier?.messages.findIndex((message) => entryId(message) === firstId) ?? -1;
   if (!earlier || earlierOverlap <= 0) return null;
-  return { ...earlier, rows: earlier.rows.slice(0, earlierOverlap) };
+  const messages = earlier.messages.slice(0, earlierOverlap);
+  return { ...earlier, messages, rows: rowsFromMessages(messages) };
 }
