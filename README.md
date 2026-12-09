@@ -88,6 +88,7 @@ contributors must open an issue before submitting a pull request.
 | [rpi-mess](packages/rpi-mess/README.md) | Coordinate agents through persistent rooms, messages, and queued tasks |
 | [rpi-acp](packages/rpi-acp/README.md) | Connect ACP clients, including Zed and Open WebUI Computer |
 | [rpi-http](packages/rpi-http/README.md) | Expose the shared HTTP/SSE service with `rpi --http` |
+| [rpi-tui-extension](packages/rpi-tui-extension/README.md) | Supply the native interactive TUI's terminal driver with `rpi --tui` using the companion host and a source build |
 | [rpi-web](packages/rpi-web/README.md) | Run the browser workspace with `rpi --webserver` |
 | [rpi-ui-adapter](packages/rpi-ui-adapter/README.md) | Connect Open WebUI directly through `--webui=openwebui` |
 | [rpi-node-core](packages/rpi-node-core/README.md) | Protocol-neutral node identity, discovery and capability contracts |

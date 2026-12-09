@@ -1,0 +1,28 @@
+[package]
+name = "rpi-tui-extension"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Process-terminal extension for the native rpi interactive UI"
+readme = "README.md"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.rpi.prebuilt]
+supported-targets = []
+
+[dependencies]
+crossterm = { version = "=0.27.0", features = ["bracketed-paste", "events", "serde"] }
+rpi-plugin-sdk.workspace = true
+# Keep the process terminal implementation identical to the host baseline.
+rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a9646c4fdfa65c9ed457f1ed9b635825" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
