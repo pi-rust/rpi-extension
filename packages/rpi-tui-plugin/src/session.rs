@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,7 +23,7 @@ use rpi_tui::{
     FooterComponent, Keybindings, Loader, ProcessTerminal, ScrollView, ScrollViewOptions,
     SearchBar, SearchableSelectList, SelectItem, SelectList, SlashCommand,
     SlashCommandAutocompleteProvider, Spacer, StackChild, StackEntry, Text, ThemeManager,
-    ToolExecutionComponent, ToolStatus, TuiAltScreen, UserMessageComponent, VStack, TUI,
+    ToolExecutionComponent, TuiAltScreen, UserMessageComponent, VStack, TUI,
 };
 use tokio::sync::mpsc;
 
@@ -78,6 +78,7 @@ pub struct TuiState {
     pub message_seq: AtomicU64,
     pub search: Arc<AltScreenSearch>,
     pub search_bar: Arc<SearchBar>,
+    pub callbacks: &'static HostTuiCallbacks,
 }
 
 // ---------------------------------------------------------------------------
@@ -143,7 +144,7 @@ impl TuiSession {
         combined.add_provider(Arc::new(FilePathAutocompleteProvider::with_root(
             std::env::current_dir().unwrap_or_default(),
         )));
-        let mut autocomplete = AutocompleteManager::new();
+        let autocomplete = AutocompleteManager::new();
         autocomplete.set_provider(Arc::new(combined));
 
         let search = Arc::new(AltScreenSearch::new());
@@ -170,6 +171,7 @@ impl TuiSession {
             message_seq: AtomicU64::new(0),
             search: search.clone(),
             search_bar: search_bar.clone(),
+            callbacks: unsafe { &*(callbacks as *const HostTuiCallbacks) },
         });
 
         // Build layout root: VStack[ scrollview(basis:0 grow:1), dock(shrink:1) ]
@@ -384,7 +386,7 @@ impl TuiSession {
                 tui.request_render(false);
             }
             KeyCode::Up => {
-                let mut history = state.history.lock().unwrap();
+                let history = state.history.lock().unwrap();
                 let mut index = state.history_index.lock().unwrap();
                 if !history.is_empty() {
                     if *index < 0 {
@@ -455,7 +457,7 @@ impl TuiSession {
     }
 
     fn open_model_selector(state: &Arc<TuiState>) {
-        let catalog_json = Self::fetch_model_catalog(state);
+        let catalog_json = Self::fetch_model_catalog(state.callbacks);
         let items: Vec<SelectItem> = serde_json::from_str::<Vec<serde_json::Value>>(&catalog_json)
             .unwrap_or_default()
             .into_iter()
@@ -484,9 +486,20 @@ impl TuiSession {
         state.tui.request_render(false);
     }
 
-    fn fetch_model_catalog(state: &Arc<TuiState>) -> String {
+    fn fetch_model_catalog(callbacks: &HostTuiCallbacks) -> String {
         // Calls host callback get_model_catalog(out_ptr, user_data)
-        String::new()
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let out_ptr: *mut rpi_plugin_sdk::StbString = &mut out;
+        let rc = match callbacks.get_model_catalog {
+            Some(f) => f(out_ptr, std::ptr::null_mut()),
+            None => return String::new(),
+        };
+        if rc != 0 || out.is_empty() {
+            return String::new();
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(callbacks.free_string)) };
+        text
     }
 
     // -----------------------------------------------------------------------
@@ -501,7 +514,7 @@ impl TuiSession {
     fn send_prompt(callbacks: &HostTuiCallbacks, text: &str) {
         if let Some(send) = callbacks.send_prompt {
             let text_ref = StbStringRef::from_str(text);
-            unsafe { send(text_ref, std::ptr::null_mut()) };
+            send(text_ref, std::ptr::null_mut());
         }
     }
 

@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 
-use rpi_plugin_sdk::{HostTuiCallbacks, TuiDestroyFn, TuiStartFn};
+use rpi_plugin_sdk::HostTuiCallbacks;
 
 pub mod session;
 
@@ -34,7 +34,7 @@ pub extern "C" fn tui_start(
             return 1;
         }
         let callbacks = unsafe { &*callbacks };
-        let mut session = match session::TuiSession::new(callbacks) {
+        let session = match session::TuiSession::new(callbacks) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("TUI session init failed: {e}");
