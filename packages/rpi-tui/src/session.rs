@@ -8,11 +8,9 @@
 //! - the render tick (spinner animation, repaint)
 //! - the host callback bridge (send prompt, abort, get state)
 
-#![allow(unsafe_code)]
-
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -21,11 +19,11 @@ use rpi_plugin_sdk::{HostTuiCallbacks, StbStringRef};
 use rpi_tui::{
     theme, AssistantBlock, AssistantMessageComponent, AssistantMessageOptions,
     AutocompleteManager, BashExecutionComponent, Component, Container, Editor,
-    EditorOptions, EditorStyle, FilePathAutocompleteProvider, FollowMode,
-    FooterComponent, Keybindings, Loader, ProcessTerminal, ScrollView,
-    ScrollViewOptions, SlashCommand, SlashCommandAutocompleteProvider, Spacer,
-    StackChild, StackEntry, Text, ThemeManager, ToolExecutionComponent,
-    TuiAltScreen, UserMessageComponent, VStack, TUI,
+    EditorOptions, EditorStyle, FilePathAutocompleteProvider, Focusable, FollowMode,
+    FooterComponent, Keybindings, Loader, ProcessTerminal, ScrollView, ScrollViewOptions,
+    SlashCommand, SlashCommandAutocompleteProvider, Spacer, StackChild, StackEntry,
+    Text, ThemeManager, ToolExecutionComponent, ToolStatus, TuiAltScreen, UserMessageComponent,
+    VStack, TUI,
 };
 use tokio::sync::mpsc;
 
@@ -100,15 +98,19 @@ impl TuiSession {
 
         let (tx, rx) = mpsc::unbounded_channel::<TuiMessage>();
 
+        // Terminal + TUI
         let terminal = Box::new(ProcessTerminal::new());
         let tui = Arc::new(TuiAltScreen::new(terminal, true, None));
 
+        // Theme
         let theme_manager = Arc::new(ThemeManager::new());
         theme_manager.set(theme());
 
+        // Containers
         let chat_container = Arc::new(Container::new());
         let autocomplete_container = Arc::new(Container::new());
 
+        // Editor
         let keybindings = Arc::new(Keybindings::new());
         let editor = Arc::new(Editor::new(
             EditorOptions::default(),
@@ -116,14 +118,17 @@ impl TuiSession {
             keybindings.clone(),
         ));
 
+        // Footer
         let footer = Arc::new(FooterComponent::new());
         footer.set_hints(
             "Enter: Send | Shift+Enter: New line | Ctrl+C: Clear/Exit | Esc: Abort | Ctrl+L: Model | Ctrl+P: Cycle | /help",
         );
 
+        // Status + loader
         let _status_container = Arc::new(Container::new());
         let _loader = Arc::new(Loader::with_text("Working…"));
 
+        // Autocomplete
         let slash_commands = vec![
             SlashCommand { name: "/help".into(), description: "Show help".into() },
             SlashCommand { name: "/model".into(), description: "Switch model".into() },
@@ -136,7 +141,7 @@ impl TuiSession {
         combined.add_provider(Arc::new(FilePathAutocompleteProvider::with_root(
             std::env::current_dir().unwrap_or_default(),
         )));
-        let autocomplete = AutocompleteManager::new();
+        let mut autocomplete = AutocompleteManager::new();
         autocomplete.set_provider(Arc::new(combined));
 
         let state = Arc::new(TuiState {
@@ -159,6 +164,9 @@ impl TuiSession {
             show_images: Mutex::new(true),
             message_seq: AtomicU64::new(0),
         });
+
+        // Build layout root: VStack[ scrollview(basis:0 grow:1), dock(shrink:1) ]
+        // dock = VStack[ status, autocomplete, editor_container(shrink:0 min:3), footer ]
 
         let document_container = Arc::new(Container::new());
         document_container.add_child(chat_container.clone());
@@ -220,6 +228,7 @@ impl TuiSession {
 
     /// Run the TUI session. Blocks until the user quits. Returns exit code.
     pub fn run(&self) -> i32 {
+        // Submit handler
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
         let tui = Arc::clone(&self.state.tui);
@@ -242,9 +251,11 @@ impl TuiSession {
             Self::push_history(&state, text);
         }));
 
+        // Start render scheduler + readerless
         self.state.tui.start_render_scheduler();
         self.state.tui.start_readerless();
 
+        // Key dispatch loop (spawn_blocking)
         let running = Arc::clone(&self.running);
         let tx_key = self.tx.clone();
         let tui_key = Arc::clone(&self.state.tui);
@@ -271,7 +282,9 @@ impl TuiSession {
             }
         });
 
+        // Main message loop
         while *self.running.lock().unwrap() {
+            // Drain available messages (non-blocking)
             let mut exit_requested = false;
             while let Ok(msg) = self.rx.lock().unwrap().try_recv() {
                 match msg {
@@ -293,14 +306,21 @@ impl TuiSession {
             if exit_requested {
                 break;
             }
+            // Idle sleep
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
+        // Signal key loop to stop
         *self.running.lock().unwrap() = false;
+        // Detach the key handle (it checks `running` and exits)
         drop(key_handle);
 
         0
     }
+
+    // -----------------------------------------------------------------------
+    // Key handling
+    // -----------------------------------------------------------------------
 
     fn handle_key(
         key: &KeyEvent,
@@ -310,7 +330,9 @@ impl TuiSession {
         editor: &Arc<Editor>,
         last_sigint_time: &mut Option<Instant>,
     ) {
+        // Check if a selector is active
         if state.active_selector.lock().unwrap().is_some() {
+            // Selector key handling would go here
             tui.request_render(false);
             return;
         }
@@ -320,6 +342,7 @@ impl TuiSession {
                 let now = Instant::now();
                 match last_sigint_time {
                     Some(last) if now.duration_since(*last) < std::time::Duration::from_millis(500) => {
+                        // Double Ctrl+C — exit
                         let _ = tx.send(TuiMessage::Exit);
                     }
                     _ => {
@@ -342,9 +365,11 @@ impl TuiSession {
                 tui.request_render(false);
             }
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Ctrl+L: model selector (stub)
                 tui.request_render(false);
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Ctrl+P: cycle model (stub)
                 tui.request_render(false);
             }
             KeyCode::Up => {
@@ -388,6 +413,10 @@ impl TuiSession {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Slash command dispatch
+    // -----------------------------------------------------------------------
+
     fn dispatch_slash(text: &str, state: &Arc<TuiState>, tx: &mpsc::UnboundedSender<TuiMessage>) {
         let chat = state.chat_container.clone();
         let tui = Arc::clone(&state.tui);
@@ -401,6 +430,12 @@ impl TuiSession {
             "/abort" => {
                 Self::send_abort(state);
             }
+            "/model" => {
+                // Open model selector (stub)
+            }
+            "/theme" => {
+                // Open theme selector (stub)
+            }
             _ => {
                 Self::add_note_message(&chat, &format!("Unknown command: {text}"));
             }
@@ -408,7 +443,12 @@ impl TuiSession {
         tui.request_render(false);
     }
 
+    // -----------------------------------------------------------------------
+    // Host callbacks
+    // -----------------------------------------------------------------------
+
     fn send_abort(state: &Arc<TuiState>) {
+        // Stub: in a full implementation this calls callbacks.abort()
         *state.status.lock().unwrap() = RunStatus::Idle;
     }
 
@@ -418,6 +458,10 @@ impl TuiSession {
             unsafe { send(text_ref, std::ptr::null_mut()) };
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Transcript rendering
+    // -----------------------------------------------------------------------
 
     fn add_user_message(state: &Arc<TuiState>, text: &str) {
         let component = Arc::new(UserMessageComponent::new(text.to_string()));
@@ -442,6 +486,10 @@ impl TuiSession {
         history.push(text.to_string());
         *state.history_index.lock().unwrap() = -1;
     }
+
+    // -----------------------------------------------------------------------
+    // Agent event handling
+    // -----------------------------------------------------------------------
 
     fn handle_agent_event(
         event: &AgentEventEnvelope,
