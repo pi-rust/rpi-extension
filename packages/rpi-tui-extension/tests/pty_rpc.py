@@ -292,6 +292,55 @@ for line in sys.stdin:
         terminal.quit()
 
 
+def verify_session_switch(host, tui, root, env, server):
+    server.finish_response.set()
+    registry = root / "switch-index.json"
+    native_log = root / "switch-pids"
+    wrapper = root / "switch-native"
+    wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >> "$TUI_SWITCH_PIDS"\nexec "$TEST_RPI" "$@"\n')
+    wrapper.chmod(0o700)
+    env = dict(env, TUI_SWITCH_PIDS=str(native_log), TEST_RPI=str(host))
+    with Terminal([tui, "--rpi", wrapper, "--registry", registry], root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        original_pid = int(native_log.read_text().splitlines()[0])
+        original = json.loads(registry.read_text())["sessions"][0]["sessionId"]
+        terminal.send(b"/name Original fixture session\r")
+        terminal.wait_for(b"Session named Original fixture session", timeout=30)
+        terminal.send(b"\x1b[200~tree fixture switch origin\x1b[201~\r")
+        original_reply = b"Native branch response tree fixture switch origin"
+        terminal.wait_for(original_reply, timeout=45)
+        terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(original_reply), timeout=30)
+
+        def wait_sessions(count):
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                terminal.receive(.1)
+                rows = json.loads(registry.read_text())["sessions"]
+                if len(rows) == count:
+                    return rows
+            raise AssertionError(f"expected {count} saved sessions, got {rows!r}")
+
+        terminal.send(b"/new\r")
+        wait_sessions(2)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            try:
+                os.kill(original_pid, 0)
+            except ProcessLookupError:
+                break
+            terminal.receive(.1)
+        else:
+            raise AssertionError("the previous native child survived an idle session switch")
+        offset = len(terminal.output)
+        terminal.send(f"/resume {original}\r".encode())
+        terminal.wait_for(original_reply, offset=offset, timeout=45)
+        terminal.send(b"/clone\r")
+        rows = wait_sessions(3)
+        assert any(row.get("parentSessionId") == original and row.get("relation") == "clone" for row in rows)
+        assert any(row["sessionId"] == original and row["title"] == "Original fixture session" for row in rows)
+        terminal.quit()
+
+
 def verify_tree_reload(host, tui, root, env, server):
     server.finish_response.set()
     marker = "Live RPC reload fixture system prompt"
@@ -511,6 +560,7 @@ def main():
     parser.add_argument("--extension", required=True, type=Path)
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
+    parser.add_argument("--session-switch", action="store_true", help="exercise saved session switching and cloning")
     parser.add_argument("--queue", action="store_true", help="exercise live steering and follow-ups")
     parser.add_argument("--tree-reload", action="store_true", help="exercise native tree and live reload RPC")
     parser.add_argument("--macos-host-area", action="store_true", help="exercise the detached macOS Host")
@@ -613,6 +663,9 @@ def main():
                 if sys.platform.startswith("linux"):
                     verify_linux_host_area(host, tui, root, env)
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
+                if args.session_switch:
+                    verify_session_switch(host, tui, root, env, server)
+                    print("PASS in-app native session switch, name and clone", flush=True)
                 if args.queue:
                     verify_queue(host, tui, root, env, server)
                     print("PASS live steering and follow-up queue delivery", flush=True)

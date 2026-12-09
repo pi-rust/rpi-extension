@@ -2081,6 +2081,12 @@ pub async fn get_session(state: &Service, id: String) -> (ReplyKind, Value) {
     )
 }
 
+/// Close an idle owned native host, keeping its session and registry metadata.
+/// A later open may acquire a fresh native writer after the child exits.
+pub async fn close_idle_session(state: &Service, id: String) -> ServiceReply {
+    retirement::close_idle(state, id).await.into_reply()
+}
+
 pub async fn delete_session(state: &Service, id: String) -> ServiceReply {
     retirement::delete(state, id).await
 }

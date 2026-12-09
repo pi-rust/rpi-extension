@@ -23,6 +23,12 @@ in native storage. Explicitly configured index paths require one writer each.
 Use `--tui-mode regular` for terminal scrollback or `fullscreen` for the default
 scrollable viewport.
 
+In a locally owned session, `/session` opens the saved-session picker and
+`/resume ID` opens a known session directly. `/new` starts a session and keeps
+the previous transcript. `/clone` duplicates the current branch and `/fork ID`
+starts a new session at the specified entry. `/name TITLE` names the current
+session in the local index.
+
 On Unix, `--host-socket /absolute/path/to/rpc.sock --session-dir /absolute/path`
 uses a running local Host through the existing private socket transport. On
 macOS, `--host-area NAME` uses the detached native Host area RPC bridge. Grant
@@ -80,6 +86,7 @@ to exercise a detached Host, model switching, and an explicitly granted question
 Pass `--tree-reload` with a host that supports session tree and resource reload RPC
 to verify branch navigation and an edited system prompt in the same session. Pass
 `--queue` to verify steering, follow-ups, and preservation of a rejected draft.
+Pass `--session-switch` to verify session switching, name, clone and idle child reaping.
 
 ```sh
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user

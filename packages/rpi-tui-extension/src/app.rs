@@ -35,7 +35,7 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
         let mut projection = rpi_extcore::message::LiveMessageProjection::default();
         let mut commands = JoinSet::new();
         let result = tokio::select! {
-            result = run_session(&session, &mut screen, &mut commands, async || {
+            result = run_session(&session, &mut screen, &mut commands, false, None, async || {
                 match events.recv().await? {
                     RemoteEvent::Native(mut value) => {
                         projection.project(&mut value);
@@ -43,7 +43,7 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
                     }
                     RemoteEvent::Lagged(skipped) => Ok(Update::Refresh(Some(skipped))),
                 }
-            }) => result,
+            }) => result.map(|_| ()),
             _ = &mut stop => Ok(()),
         };
         commands.shutdown().await;
@@ -87,30 +87,94 @@ async fn run_local(
     open: Open,
     launcher: Option<&str>,
 ) -> Result<(), String> {
-    let Some(id) = open_session(&service, screen, open, launcher).await? else {
+    let can_switch = !matches!(open, Open::Area(_));
+    let Some(mut id) = open_session(&service, screen, open, launcher).await? else {
         return Ok(());
     };
-    let host = service
-        .live_session(&id)
-        .await
-        .ok_or("native RPC session is unavailable")?;
-    let subscription = service
-        .subscribe_events(&id, Some(u64::MAX))
-        .await
-        .ok_or("native RPC event stream is unavailable")?;
-    let mut events = subscription.receiver;
-    let mut closed = subscription.closing;
-    let session = Session::Local { service, host, id };
-    run_session(&session, screen, &mut JoinSet::new(), async || {
-        tokio::select! {
-            _ = closed.wait_for(|closed| *closed) => Err("native RPC session closed".into()),
-            update = events.recv() => match update {
-                Ok(event) => Ok(Update::Sequenced(event.seq, event.value)),
-                Err(broadcast::error::RecvError::Lagged(_)) => Ok(Update::Refresh(None)),
-                Err(broadcast::error::RecvError::Closed) => Err("native RPC event stream closed".into()),
+    let mut notice = None;
+    loop {
+        let host = service
+            .live_session(&id)
+            .await
+            .ok_or("native RPC session is unavailable")?;
+        let subscription = service
+            .subscribe_events(&id, Some(u64::MAX))
+            .await
+            .ok_or("native RPC event stream is unavailable")?;
+        let mut events = subscription.receiver;
+        let mut closed = subscription.closing;
+        let session = Session::Local {
+            service: service.clone(),
+            host,
+            id: id.clone(),
+        };
+        let action = run_session(&session, screen, &mut JoinSet::new(), can_switch, notice.take(), async || {
+            tokio::select! {
+                _ = closed.wait_for(|closed| *closed) => Err("native RPC session closed".into()),
+                update = events.recv() => match update {
+                    Ok(event) => Ok(Update::Sequenced(event.seq, event.value)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => Ok(Update::Refresh(None)),
+                    Err(broadcast::error::RecvError::Closed) => Err("native RPC event stream closed".into()),
+                }
+            }
+        }).await?;
+        let Some(action) = action else {
+            return Ok(());
+        };
+        match open_next(&service, screen, &id, action, launcher).await {
+            Ok(Some(next)) if next != id => {
+                let reply = service::close_idle_session(&service, id).await;
+                if let Err(error) = checked(reply.kind, reply.value) {
+                    notice = Some(format!("Previous session is still owned: {error}"));
+                }
+                screen.clear_attachments();
+                id = next;
+            }
+            Ok(_) => {}
+            Err(error) => notice = Some(error),
+        }
+    }
+}
+
+enum SessionAction {
+    New,
+    Resume(Option<String>),
+    Fork(Option<String>),
+}
+
+async fn open_next(
+    service: &Service,
+    screen: &Screen,
+    current: &str,
+    action: SessionAction,
+    launcher: Option<&str>,
+) -> Result<Option<String>, String> {
+    match action {
+        SessionAction::New => open_session(service, screen, Open::New, launcher).await,
+        SessionAction::Resume(Some(id)) if id == current => Ok(None),
+        SessionAction::Resume(Some(id)) => reopen(service, id).await.map(Some),
+        SessionAction::Resume(None) => {
+            let mut excluded = vec![current];
+            excluded.extend(launcher);
+            match picker(service, screen, &excluded).await? {
+                Some(id) => reopen(service, id).await.map(Some),
+                None => Ok(None),
             }
         }
-    }).await
+        SessionAction::Fork(entry_id) => {
+            screen.status("Forking native session…");
+            let reply = service::fork_session(
+                service,
+                current.to_owned(),
+                service::ForkRequest {
+                    entry_id,
+                    title: None,
+                },
+            )
+            .await;
+            Ok(Some(required_id(&checked(reply.kind, reply.value)?)?))
+        }
+    }
 }
 
 enum Update {
@@ -123,12 +187,20 @@ async fn run_session(
     session: &Session,
     screen: &mut Screen,
     commands: &mut JoinSet<(String, Result<Value, String>)>,
+    can_switch: bool,
+    notice: Option<String>,
     mut next: impl AsyncFnMut() -> Result<Update, String>,
-) -> Result<(), String> {
-    let mut state = ViewState::default();
+) -> Result<Option<SessionAction>, String> {
+    let mut state = ViewState {
+        can_switch,
+        ..Default::default()
+    };
     state.refresh_snapshot(session, screen).await?;
     state.update_model(session).await?;
     state.render_status(screen);
+    if let Some(notice) = notice {
+        screen.notice(&notice);
+    }
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
@@ -136,7 +208,7 @@ async fn run_session(
             _ = tick.tick() => {
                 if let Some(input) = screen.poll()? {
                     match state.handle_input(session, screen, input, commands).await {
-                        Ok(true) => break Ok(()),
+                        Ok(true) => break Ok(state.next_session),
                         Ok(false) => {},
                         Err(error) => screen.notice(&error),
                     }
@@ -192,7 +264,7 @@ async fn open_session(
             Ok(Some(required_id(&checked(kind, reply)?)?))
         }
         Open::Saved(id) => reopen(service, id).await.map(Some),
-        Open::Picker => match picker(service, screen, launcher).await? {
+        Open::Picker => match picker(service, screen, launcher.as_slice()).await? {
             Some(id) => reopen(service, id).await.map(Some),
             None => Ok(None),
         },
@@ -237,7 +309,7 @@ async fn default_project_sessions(service: &Service) -> Vec<Value> {
 async fn picker(
     service: &Service,
     screen: &Screen,
-    launcher: Option<&str>,
+    excluded: &[&str],
 ) -> Result<Option<String>, String> {
     let mut sessions = default_project_sessions(service).await;
     match service::list_saved_sessions(service, None, 32_768).await {
@@ -246,7 +318,12 @@ async fn picker(
         Err((kind, error)) if sessions.is_empty() => { checked(kind, error)?; }
         Err((_, error)) => screen.status(error["error"].as_str().unwrap_or("Native session listing unavailable")),
     }
-    sessions.retain(|session| launcher.is_none_or(|id| session["sessionId"] != id));
+    let mut seen = HashSet::new();
+    sessions.retain(|session| {
+        session["sessionId"]
+            .as_str()
+            .is_some_and(|id| !excluded.contains(&id) && seen.insert(id.to_owned()))
+    });
     if sessions.is_empty() {
         return Err("no saved sessions for this project".into());
     }
@@ -297,6 +374,8 @@ async fn picker(
 #[derive(Default)]
 struct ViewState {
     seq: u64,
+    can_switch: bool,
+    next_session: Option<SessionAction>,
     running: bool,
     model: String,
     committed: HashSet<String>,
@@ -649,7 +728,33 @@ impl ViewState {
             "" if !screen.has_attachments() => {},
             "/q" | "/quit" | "/exit" => return Ok(true),
             "/abort" => session.abort().await?,
-            "/help" => screen.notice("Enter sends a message. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /thinking LEVEL, /abort, /quit."),
+            "/new" | "/clear" | "/session" | "/resume" | "/clone" | "/fork" => {
+                if !self.can_switch {
+                    return Err("This connection owns one session. Open another terminal to change sessions.".into());
+                }
+                if self.running || !commands.is_empty() {
+                    return Err("Wait for active operations before switching sessions".into());
+                }
+                let arg = (!args.is_empty()).then(|| args.to_owned());
+                self.next_session = Some(match word {
+                    "/new" | "/clear" => SessionAction::New,
+                    "/session" | "/resume" => SessionAction::Resume(arg),
+                    "/clone" => SessionAction::Fork(None),
+                    _ => SessionAction::Fork(arg),
+                });
+                return Ok(true);
+            }
+            "/name" => {
+                let Session::Local { service, id, .. } = session else {
+                    return Err("Session names are stored by the local session service".into());
+                };
+                let reply = service::rename_session(service, id.clone(), service::RenameRequest {
+                    title: args.to_owned(),
+                }).await;
+                checked(reply.kind, reply.value)?;
+                screen.notice(&format!("Session named {args}"));
+            }
+            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /thinking LEVEL, /abort, /quit."),
             "/older" => self.older(session, screen).await?,
             "/tree" => {
                 if self.running {

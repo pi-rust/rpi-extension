@@ -716,6 +716,29 @@ async fn bulk_archive_updates_many_sessions_and_skips_unknown() {
 }
 
 #[tokio::test]
+async fn explicit_idle_close_keeps_a_session_unarchived_and_is_repeatable() {
+    let f = Fixture::new().await;
+    let files = f.native_files();
+    let (host, events, peer) = f.connect().await;
+    let peer = idle_peer(peer, events);
+    let close = || close_idle_session(&f.service, f.id.clone());
+    assert_eq!(bounded(close()).await.kind, ReplyKind::Success);
+    assert!(*host.closed_receiver().borrow());
+    assert!(f.service.live_session(&f.id).await.is_none());
+    assert_eq!(
+        get_session(&f.service, f.id.clone()).await.1["archived"],
+        false
+    );
+    assert!(files.iter().all(|path| path.is_file()));
+    assert_eq!(bounded(close()).await.kind, ReplyKind::Success);
+    assert_eq!(
+        &bounded(peer).await.unwrap()[..2],
+        &["get_state", "get_history"]
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn idle_reaper_closes_expired_host_but_keeps_saved_session() {
     let f = Fixture::new().await;
     let (host, events, peer) = f.connect().await;
