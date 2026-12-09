@@ -9,6 +9,11 @@ include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
 /// Served when the crate is compiled without a generated `assets/` bundle.
 const FALLBACK_INDEX: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>rpi — frontend not built</title></head><body style=\"font-family:system-ui,sans-serif;max-width:34rem;margin:12vh auto;padding:0 1.5rem;line-height:1.6\"><h1>Frontend not built</h1><p>This rpi-web build does not embed the browser workspace. Build the frontend and rebuild, or point <code>--assets</code> at an existing bundle:</p><pre style=\"background:#f5f5f7;padding:1rem;border-radius:.5rem;overflow:auto\">cd packages/rpi-web/frontend\nnpm ci\nnpm run build</pre><p>Documentation: packages/rpi-web/README.md</p></body></html>";
 
+/// Whether this extension ships the built browser workspace.
+pub fn has_frontend() -> bool {
+    FILES.iter().any(|(path, _)| *path == "index.html")
+}
+
 /// Embedded bundle manifest, or the notice served without one.
 pub fn index_html() -> &'static str {
     FILES

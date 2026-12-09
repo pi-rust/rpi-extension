@@ -11,7 +11,7 @@ type SessionEventStreamOptions = {
   events: readonly string[];
   onEvent: (event: MessageEvent<string>) => void;
   onOpen: () => void;
-  onError: () => void;
+  onError: (terminal: boolean) => void;
 };
 
 function decodeSocketEvent(data: unknown): MessageEvent<string> | null {
@@ -90,7 +90,7 @@ export function openSessionEventStream(options: SessionEventStreamOptions) {
       if (source === next) options.onOpen();
     };
     next.onerror = () => {
-      if (source === next) options.onError();
+      if (source === next) options.onError(next.readyState === EventSource.CLOSED);
     };
     for (const name of events)
       next.addEventListener(name, (event) => {

@@ -107,6 +107,7 @@ class MockHost {
   snapshotFailure: Reply | undefined;
   offline = new Set<string>();
   previews: Record<string, string> = {};
+  desktopAttached = false;
   sessionSettlements: Record<string, Json | null> = { [A]: null, [B]: null };
   sessionLastSeq: Record<string, number> = { [A]: 10, [B]: 10 };
   states: Record<string, Json> = { [A]: state(A), [B]: state(B) };
@@ -210,6 +211,7 @@ class MockHost {
             sessionWebSocket: this.sessionWebSocket,
             sessionPush: this.sessionPush,
             sessionIdleTimeoutSeconds: this.idleTimeoutSeconds,
+            desktopAttached: this.desktopAttached,
             supportedCommands: this.commands,
             supportedActions: [
               "projects",
@@ -769,6 +771,35 @@ test("revisiting a cached session keeps its loaded earlier page without fetching
     .toEqual([first[0].entryId, older[0].entryId]);
 });
 
+test("a run-boundary snapshot keeps the first loaded row when its window advances", async ({
+  page,
+  host,
+}) => {
+  const initial = historyMessages("Recent", 0, 40);
+  const advanced = historyMessages("Recent", 1, 41);
+  host.snapshots[A] = snapshot(A, {
+    messages: initial,
+    firstId: initial[0].entryId,
+    hasMore: false,
+  });
+  await start(page, host);
+  await expect(rows(page)).toHaveCount(40);
+  await received(host, A, "events");
+  host.snapshots[A] = snapshot(A, {
+    messages: advanced,
+    firstId: advanced[0].entryId,
+    lastSeq: 11,
+    hasMore: true,
+  });
+  host.emit(A, [
+    { seq: 11, event: { type: "agent_settled", outcome: "completed" } },
+  ]);
+  await received(host, A, "snapshot", 2);
+  await expect(rows(page).last()).toHaveText("Recent message 40");
+  expect(host.count(A, "get_messages")).toBe(0);
+  await expect(rows(page).first()).toHaveText("Recent message 0");
+});
+
 test("late previews cannot paint after navigation or a live snapshot", async ({ page, host }) => {
   host.offline.add(A);
   host.offline.add(B);
@@ -792,6 +823,57 @@ test("late previews cannot paint after navigation or a live snapshot", async ({ 
   await Promise.all([obsolete.finished.promise, opening.finished.promise, late.finished.promise]);
   await expect(rows(page)).toHaveText(`History ${B}`);
   expect(host.count(A, "snapshot")).toBe(0);
+});
+
+test("desktop attachment reads the requested live session without opening or mutating it", async ({
+  page,
+  host,
+}) => {
+  host.desktopAttached = true;
+  host.sessionWebSocket = true;
+  host.sessionPush = true;
+  host.snapshots[B] = snapshot(B, {
+    status: "running",
+    events: [{
+      seq: 9,
+      event: { type: "message_update", message: {
+        role: "assistant", content: [{ type: "text", text: "Already streamed on desktop" }],
+      } },
+    }],
+  });
+  await page.goto(`/?session=${B}`);
+  await expect(page.getByText("Desktop · Read-only")).toBeVisible();
+  await expect(rows(page)).toHaveText(`History ${B}`);
+  await expect(page.getByText("Already streamed on desktop")).toBeVisible();
+  await received(host, B, "events");
+  expect(host.calls.find((call) => call.kind === "snapshot")?.url.searchParams.get("includeLive")).toBe("true");
+  expect(host.calls.find((call) => call.kind === "events")?.url.searchParams.get("after")).toBe("10");
+  await expect(page.locator(".composer-area")).toHaveCount(0);
+  host.emit(B, [{
+    seq: 11,
+    event: { type: "message_end", message: {
+      role: "assistant", content: [{ type: "text", text: "Live desktop reply" }],
+    } },
+  }]);
+  await expect(page.getByText("Live desktop reply")).toBeVisible();
+  await expect(page.getByText("Already streamed on desktop")).toHaveCount(0);
+  expect(host.kinds(A)).toEqual([]);
+  expect(host.calls.filter((call) => call.request.method() !== "GET").map((call) => call.kind)).toEqual([]);
+});
+
+test("a missing desktop session never falls back to another session", async ({ page, host }) => {
+  host.desktopAttached = true;
+  await page.goto("/?session=missing");
+  await expect(page.getByText("Desktop session missing was not found.")).toBeVisible();
+  expect(host.calls).toEqual([]);
+});
+
+test("an inactive desktop session reports that it is offline without reopening it", async ({ page, host }) => {
+  host.desktopAttached = true;
+  host.snapshotFailure = { status: 404, json: { error: "not found" } };
+  await page.goto(`/?session=${B}`);
+  await expect(page.getByText("This desktop session is no longer running.")).toBeVisible();
+  expect(host.kinds(B)).toEqual(["snapshot"]);
 });
 
 test("open finishes before a bounded snapshot, and snapshot paints/connects before state", async ({

@@ -17,6 +17,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
@@ -72,7 +73,13 @@ import { ShellCommand } from "./ShellCommand";
 import { SessionAnswerBadge, SessionIssueBadge } from "./SessionIssueBadge";
 import { ConversationTimeline } from "./ConversationTimeline";
 import { MessageSearch } from "./MessageSearchPanel";
-import { ProviderManager } from "./ProviderManager";
+import { ProviderManager, type ProviderOAuth } from "./ProviderManager";
+import {
+  OAuthApprovalDialog,
+  oauthApproval,
+  parseAuthorizationUrl,
+  type OAuthApproval,
+} from "./OAuthApprovalDialog";
 import {
   readModelPreference,
   writeModelPreference,
@@ -162,6 +169,11 @@ import {
   type TranscriptWindow,
 } from "./transcriptWindow";
 import { openSessionEventStream } from "./sessionEventStream";
+import {
+  createBufferedAssistantView,
+  withBufferedAssistantEvents,
+  type BufferedAssistantView,
+} from "./bufferedAssistant";
 import {
   coalesceRefresh,
   isPushInvalidation,
@@ -409,6 +421,7 @@ type TextRequest =
       kind: "prompt";
       title: string;
       message?: string;
+      actionLink?: { url: string; label: string };
       defaultValue?: string;
     }
   | { kind: "confirm"; title: string; message: string; confirmLabel?: string };
@@ -474,6 +487,7 @@ async function snapshotOf(
     includeHistory?: boolean;
     includeParentIds?: boolean;
     signal?: AbortSignal;
+    desktopAttached?: boolean;
   } = FAST_SNAPSHOT_OPTIONS,
 ) {
   try {
@@ -482,6 +496,7 @@ async function snapshotOf(
     // Aborting a superseded read must not reopen its old session. Authentication
     // failures also belong to the access boundary, not the host lifecycle.
     if (
+      options.desktopAttached ||
       options.signal?.aborted ||
       (cause instanceof ApiError && cause.status === 401)
     )
@@ -826,7 +841,9 @@ export default function App() {
   }
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [sessionSelectionInitialized, setSessionSelectionInitialized] = useState(false);
-  const sessionPush = capabilities?.sessionPush === true;
+  const desktopAttached = capabilities?.desktopAttached === true;
+  const [missingDesktopSession, setMissingDesktopSession] = useState<string | null>(null);
+  const sessionPush = !desktopAttached && capabilities?.sessionPush === true;
   const [nativeMessageQueries, setNativeMessageQueries] = useState(false);
   // `/capabilities` describes the Web service's static command surface, not the
   // native host that happens to be running under it. A session snapshot carries
@@ -929,10 +946,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authChecked || (authRequired && !authenticated)) return;
+    if (!capabilities || desktopAttached || !authChecked || (authRequired && !authenticated)) return;
     if (!readAutoUpdatePreference().enabled) return;
     void checkUpdates();
-  }, [authChecked, authRequired, authenticated, checkUpdates]);
+  }, [authChecked, authRequired, authenticated, capabilities, checkUpdates, desktopAttached]);
 
   useEffect(() => {
     if (!updateTaskId) return;
@@ -1208,6 +1225,9 @@ export default function App() {
   const followingRef = useRef(true);
   const [following, setFollowing] = useState(true);
   const [liveRows, setRows] = useState<Row[]>([]);
+  const [bufferedAssistant, setBufferedAssistant] = useState<
+    (BufferedAssistantView & { binding: string }) | null
+  >(null);
   const [previewRows, setPreviewRows] = useState<{
     sessionId: string;
     navigation: number;
@@ -1358,16 +1378,10 @@ export default function App() {
   const [connectionError, setConnectionError] = useState("");
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
-  // The right-hand slot owns three mutually exclusive sheets: the runtime
-  // settings panel (adjustable options only), the read-only session details
-  // panel (usage, injection, tools, diagnostics and the execution trace) and
-  // the full-height execution trace pane opened from details.
+  // The right-hand slot owns three mutually exclusive sheets: runtime settings,
+  // the session details sheet and the standalone execution trace pane.
   type PanelView = false | "settings" | "details" | "trace";
   const [panel, setPanel] = useState<PanelView>(false);
-  // The details sheet embeds the execution trace; its own Close only hides the
-  // trace section (the sheet itself stays). Reset whenever the sheet reopens or
-  // the session/navigation binding changes.
-  const [traceHidden, setTraceHidden] = useState(false);
   // Deep link: open the provider manager from the details sheet (hosts without
   // set_model hide the composer model menu, so this is their only entry).
   const [providersRequested, setProvidersRequested] = useState(false);
@@ -1465,9 +1479,18 @@ export default function App() {
     beforeId: string;
   } | null>(null);
   const autoEarlierCursor = useRef<string | null>(null);
+  const failedEarlierCursor = useRef<string | null>(null);
   const continueEarlier = useRef<number | null>(null);
+  const viewportFill = useRef({ navigation: -1, pages: 0 });
   const traceBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
   const historical = useHistoricalMessages(sessionId, traceBinding);
+  const visibleBufferedAssistant =
+    !historical.active && bufferedAssistant?.binding === traceBinding
+      ? bufferedAssistant
+      : null;
+  const hasTranscriptRows = Boolean(
+    rows.length || visibleBufferedAssistant?.rows.length,
+  );
   const displayedRows = historical.active ? historical.rows : rows;
   const showToolCallCount = footerMetrics.includes("tools");
   const loadedToolCallCount = useMemo(() => {
@@ -1500,14 +1523,17 @@ export default function App() {
     sessionId,
     rows,
     `${connectionRevision}:${navigationRevision.current}`,
-    !loadingSession && Boolean(capabilities),
+    !desktopAttached && !loadingSession && Boolean(capabilities),
     settleTick,
   );
   const historicalRunTimings = useRunTimings(
     sessionId,
     historical.rows,
     `${connectionRevision}:${navigationRevision.current}`,
-    historical.active && !loadingSession && Boolean(capabilities),
+    !desktopAttached &&
+      historical.active &&
+      !loadingSession &&
+      Boolean(capabilities),
     settleTick,
   );
   const displayedTimings = historical.active
@@ -2166,6 +2192,7 @@ export default function App() {
   }, [historical.active, sessionHydrated, sessionId]);
   useEffect(() => {
     if (
+      desktopAttached ||
       !autoRead ||
       !sessionHydrated ||
       historical.active ||
@@ -2191,6 +2218,7 @@ export default function App() {
     if (!readingRowId) void speakMessage(row.id, row.text);
   }, [
     autoRead,
+    desktopAttached,
     displayedRows,
     historical.active,
     sessionId,
@@ -2205,6 +2233,12 @@ export default function App() {
   const [dialogAnswer, setDialogAnswer] = useState("");
   const [dialogBusy, setDialogBusy] = useState(false);
   const [textRequest, setTextRequest] = useState<TextRequest | null>(null);
+  const [automaticOAuth, setAutomaticOAuth] = useState<{
+    sessionId: string;
+    login: OAuthApproval;
+    onAuthenticated: () => void;
+  } | null>(null);
+  const oauthRevision = useRef(0);
   const textRequestResolver = useRef<((value: string | null) => void) | null>(
     null,
   );
@@ -2274,8 +2308,9 @@ export default function App() {
   const stopPreservesQueue = hostSupports("stop_run");
   const canStopRun = stopPreservesQueue || hostSupports("abort");
   const actions = useMemo(
-    () => new Set(capabilities?.supportedActions ?? []),
-    [capabilities],
+    () =>
+      new Set(desktopAttached ? [] : (capabilities?.supportedActions ?? [])),
+    [capabilities, desktopAttached],
   );
   const busy =
     runActive ||
@@ -2319,9 +2354,10 @@ export default function App() {
   }, []);
   const previouslyBusy = useRef(busy);
   useEffect(() => {
-    if (previouslyBusy.current && !busy) void refreshProjectRoots();
+    if (!desktopAttached && previouslyBusy.current && !busy)
+      void refreshProjectRoots();
     previouslyBusy.current = busy;
-  }, [busy, refreshProjectRoots]);
+  }, [busy, desktopAttached, refreshProjectRoots]);
   const trackQueuedSend = useCallback((pending: QueuedSend | null) => {
     sendNowPendingRef.current = pending;
     setSendNowPending(pending);
@@ -2404,6 +2440,7 @@ export default function App() {
   // Check the current connection again at that boundary.
   function canWriteSession() {
     return (
+      !desktopAttached &&
       liveReady &&
       liveConnection.current === readyConnection &&
       readyConnection.navigation === navigationRevision.current &&
@@ -2615,7 +2652,7 @@ export default function App() {
    */
   const refreshRuntimeContext = useCallback((seq: number) => {
     const id = activeSessionRef.current;
-    if (!id) return;
+    if (desktopAttached || !id) return;
     // A settlement read started after this one reports a newer estimate; its
     // full state patch owns the runtime, so this partial patch must stand down.
     const settlement = lastRuntimeSettlement.current;
@@ -2635,7 +2672,7 @@ export default function App() {
         );
       })
       .catch(() => {});
-  }, []);
+  }, [desktopAttached]);
 
   const applyEvent = useCallback(
     (event: SeqEvent, seq: number) => {
@@ -3033,6 +3070,7 @@ export default function App() {
     setAuthenticated(false);
     setAuthRequired(true);
     setCapabilities(null);
+    setMissingDesktopSession(null);
     setSessionId("");
     setSessions([]);
     setRows([]);
@@ -3041,6 +3079,7 @@ export default function App() {
     activeDialogId.current = "";
     setDialog(null);
     resolveTextRequest(null);
+    setAutomaticOAuth(null);
     setRuntime(null);
     patchCompacting(false);
     setModels([]);
@@ -3287,7 +3326,7 @@ export default function App() {
         return;
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       const key = event.key.toLowerCase();
-      if (key === "n" && !event.shiftKey) {
+      if (key === "n" && !event.shiftKey && !desktopAttached) {
         event.preventDefault();
         void createSession();
       }
@@ -3311,7 +3350,14 @@ export default function App() {
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [createSession, authChecked, authRequired, authenticated, sessionId]);
+  }, [
+    createSession,
+    authChecked,
+    authRequired,
+    authenticated,
+    desktopAttached,
+    sessionId,
+  ]);
 
   useEffect(() => {
     if (!capabilities || sessionPush || !authChecked || (authRequired && !authenticated))
@@ -3330,7 +3376,9 @@ export default function App() {
    * `GET /sessions/{id}` is used: it never opens a host, so a deleted session is
    * still reported instead of being resurrected here.
    */
-  const idleTimeoutSeconds = capabilities?.sessionIdleTimeoutSeconds ?? null;
+  const idleTimeoutSeconds = desktopAttached
+    ? null
+    : (capabilities?.sessionIdleTimeoutSeconds ?? null);
   useEffect(() => {
     if (sessionPush || !sessionId || !idleTimeoutSeconds || idleTimeoutSeconds <= 0)
       return;
@@ -3396,7 +3444,10 @@ export default function App() {
         const caps = await api.capabilities();
         if (cancelled) return;
         setCapabilities(caps);
-        if (caps.supportedActions?.includes("projects")) {
+        if (
+          caps.desktopAttached ||
+          caps.supportedActions?.includes("projects")
+        ) {
           const result = await api.projects();
           if (cancelled) return;
           availableProjects = result.projects;
@@ -3415,6 +3466,21 @@ export default function App() {
         const requestedSession = list.find(
           (session) => session.sessionId === requested,
         );
+        if (caps.desktopAttached) {
+          const match =
+            requested !== null
+              ? requestedSession
+              : [...list]
+                  .filter((entry) => !entry.archived && !entry.deleting)
+                  .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+          if (match) {
+            select(match.sessionId, match.projectId, { readOnly: true });
+          } else {
+            setMissingDesktopSession(requested);
+            setLoadingSession(false);
+          }
+          return;
+        }
         const blockedRequest = sessionSelectionError(requestedSession);
         let activeList = list;
         const sweep = autoArchiveRef.current;
@@ -3546,7 +3612,7 @@ export default function App() {
     refreshSessions,
   ]);
 
-  const sessionWebSocket = capabilities?.sessionWebSocket === true;
+  const sessionWebSocket = !desktopAttached && capabilities?.sessionWebSocket === true;
   const needsInventoryStream = !sessionId || connectionFailed || status === "closed";
   useEffect(() => {
     if (!sessionPush || !sessionSelectionInitialized || !needsInventoryStream) return;
@@ -3703,6 +3769,7 @@ export default function App() {
     let snapshotWindow = cachedTranscript?.window;
     const stopStreamReads = () => {
       bufferedEvents = [];
+      setBufferedAssistant(null);
       requests.abort();
     };
     const resyncStream = () => {
@@ -3731,16 +3798,21 @@ export default function App() {
         return;
       }
       stream?.close();
-      reportConnectionError(errorText(cause));
+      reportConnectionError(
+        desktopAttached && cause instanceof ApiError && cause.status === 404
+          ? t("desktopSessionOffline")
+          : errorText(cause),
+      );
     };
     const restoreSnapshotStatus = (
       snapshot: Awaited<ReturnType<typeof snapshotOf>>,
       preserveDialogs = false,
     ) => {
       setNativeMessageQueries(
-        ["get_message_summaries", "get_message_window"].every((command) =>
-          snapshot.supportedCommands?.includes(command),
-        ),
+        desktopAttached ||
+          ["get_message_summaries", "get_message_window"].every((command) =>
+            snapshot.supportedCommands?.includes(command),
+          ),
       );
       setSupportsStreamingPrompt(snapshot.promptStreamingBehavior === "v1");
       setHostCommands(
@@ -3782,12 +3854,9 @@ export default function App() {
     ) => {
       const previous = initial && previewWindow ? previewWindow : snapshotWindow;
       const earlier = initial
-        ? previewWindow ? null : cachedTranscript?.earlier ?? null
+        ? (previewWindow ? null : (cachedTranscript?.earlier ?? null))
         : earlierPage.current;
-      const retained =
-        initial || earlier
-          ? retainEarlierTranscript(previous, earlier, snapshot)
-          : null;
+      const retained = retainEarlierTranscript(previous, earlier, snapshot);
       const first = retained?.firstId ?? snapshot.firstId ?? "";
       if (earlierRequest.current && earlierRequest.current.beforeId !== first) {
         earlierRequest.current = null;
@@ -3807,11 +3876,15 @@ export default function App() {
         window: snapshotWindow,
         earlier: retained,
       });
-      return prependRows(retained?.rows ?? [], rowsFromMessages(snapshot.messages));
+      return prependRows(
+        retained?.rows ?? [],
+        rowsFromMessages(snapshot.messages),
+      );
     };
 
     const replaySnapshot = (
       snapshot: Awaited<ReturnType<typeof snapshotOf>>,
+      pending: MessageEvent<string>[] = [],
     ) => {
       // History can see a committed entry before its final event reaches SSE.
       // Use native entry IDs across replay and the subsequent live stream.
@@ -3823,7 +3896,7 @@ export default function App() {
       snapshotMessageIds.current = committed;
       for (const entry of eventsAfterSnapshot(
         snapshot.messages,
-        snapshot.events,
+        withBufferedAssistantEvents(snapshot.events, pending, snapshot.lastSeq),
       ))
         applyEvent(entry.event, entry.seq);
       lastSeq.current = snapshot.lastSeq;
@@ -3832,14 +3905,17 @@ export default function App() {
     // Direct prompts are persisted by the native harness without user message
     // events. Refresh at run boundaries so every open page sees that input.
     let connectedEpoch: string | undefined;
+    let projectBufferedAssistant = createBufferedAssistantView();
     const refreshTranscript = async () => {
       if (refreshingTranscript || !isCurrent()) return;
       refreshingTranscript = true;
+      projectBufferedAssistant = createBufferedAssistantView();
       const dialogSeqBeforeRead = dialogEventSeq.current;
       try {
         const snapshot = await snapshotOf(sessionId, {
           ...FAST_SNAPSHOT_OPTIONS,
           signal: requests.signal,
+          desktopAttached,
         });
         if (!isCurrent()) return;
         if (
@@ -3878,7 +3954,7 @@ export default function App() {
         setRecoveryNoticeDismissed(false);
         setFirstId(earlierPage.current?.firstId ?? snapshot.firstId ?? "");
         setHasMore(earlierPage.current?.hasMore ?? Boolean(snapshot.hasMore));
-        replaySnapshot(snapshot);
+        replaySnapshot(snapshot, bufferedEvents);
       } catch (cause) {
         if (!isCurrent()) return;
         if (cause instanceof ApiError && cause.status === 401) {
@@ -3893,6 +3969,7 @@ export default function App() {
         const pending = bufferedEvents;
         bufferedEvents = [];
         if (isCurrent()) {
+          setBufferedAssistant(null);
           let anotherBoundary = false;
           for (const raw of pending) {
             if (Number(raw.lastEventId) <= lastSeq.current) continue;
@@ -3984,14 +4061,19 @@ export default function App() {
             }
           }
           bufferedEvents.push(event);
-          if (bufferedEvents.length > 512) resyncStream();
+          if (bufferedEvents.length > 512) {
+            resyncStream();
+            return;
+          }
+          const view = projectBufferedAssistant(event);
+          if (view) setBufferedAssistant({ ...view, binding: traceBinding });
           return;
         }
         handleEvent(event);
         if (name === "agent_start" || name === "agent_settled")
           void refreshTranscript();
       };
-      const onError = () => {
+      const onError = (terminal: boolean) => {
         if (!isCurrent()) return;
         // `host_closed` is the native host shutting down on purpose, not an idle
         // retirement. Reviving it here would silently undo that decision.
@@ -4001,6 +4083,11 @@ export default function App() {
           if (previous !== "reconnecting") priorStatus = previous;
           return "reconnecting";
         });
+        if (desktopAttached) {
+          if (terminal)
+            failConnection(new Error(t("desktopStreamUnavailable")));
+          return;
+        }
         // EventSource retries 404 forever without ever reopening the host, so a
         // retired session would stay stuck on "reconnecting". Probing first keeps
         // an ordinary reconnect (upload EOF, proxy hiccup) from reopening a host
@@ -4053,6 +4140,7 @@ export default function App() {
       (session) => session.sessionId === sessionId,
     )?.status;
     if (
+      !desktopAttached &&
       !cachedTranscript?.rows.length &&
       (knownStatus === "offline" || knownStatus === "closed")
     ) {
@@ -4080,13 +4168,15 @@ export default function App() {
     void (async () => {
       // Open is idempotent for a live host. Prioritize the bounded transcript:
       // native reads can share a queue, so even a parallel get_state can delay it.
-      try {
-        await api.openSession(sessionId, requests.signal);
-        if (!isCurrent()) return;
-        if (!sessionPush) void refreshSessions();
-      } catch (cause) {
-        failConnection(cause);
-        return;
+      if (!desktopAttached) {
+        try {
+          await api.openSession(sessionId, requests.signal);
+          if (!isCurrent()) return;
+          if (!sessionPush) void refreshSessions();
+        } catch (cause) {
+          failConnection(cause);
+          return;
+        }
       }
 
       const readRuntime = async () => {
@@ -4114,12 +4204,15 @@ export default function App() {
       let stateLoaded = false;
       let eventEpoch: string | undefined;
       try {
-        const snapshot = capabilities.supportedCommands.includes("get_messages")
-          ? await snapshotOf(sessionId, {
-              ...FAST_SNAPSHOT_OPTIONS,
-              signal: requests.signal,
-            })
-          : null;
+        const snapshot =
+          desktopAttached ||
+          capabilities.supportedCommands.includes("get_messages")
+            ? await snapshotOf(sessionId, {
+                ...FAST_SNAPSHOT_OPTIONS,
+                signal: requests.signal,
+                desktopAttached,
+              })
+            : null;
         if (!isCurrent()) return;
 
         if (snapshot) {
@@ -4128,7 +4221,7 @@ export default function App() {
           traceSnapshot(snapshot, "initial");
           const restored = installTranscriptWindow(snapshot, true);
           setRows((previous) => restoreRowsWithNotes(restored, previous));
-            setLeafId(snapshot.leafId ?? "");
+          setLeafId(snapshot.leafId ?? "");
           setInterrupted(Boolean(snapshot.pendingResume));
           setFailedRun(
             ["failed", "error", "interrupted", "aborted", "stopped"].includes(
@@ -4143,7 +4236,10 @@ export default function App() {
         }
         // Older snapshots lack lifecycle status. Paint their rows now, but seed
         // status before replay so a later runtime read cannot undo replay events.
-        if (!snapshot?.status) {
+        if (desktopAttached && !snapshot?.status) {
+          setRunActive(false);
+          setStatus("ready");
+        } else if (!snapshot?.status) {
           const state = await readRuntime();
           if (!isCurrent()) return;
           stateLoaded = true;
@@ -4180,6 +4276,7 @@ export default function App() {
         };
       }
       setLoadingSession(false);
+      if (desktopAttached) return;
 
       // Snapshot + replay own lifecycle status. Metadata never delays first
       // paint/SSE or overwrites a newer running, settled, closed or dialog state.
@@ -4252,6 +4349,7 @@ export default function App() {
     applyToolExecution,
     capabilities,
     clearAccess,
+    desktopAttached,
     handleEvent,
     patchCompacting,
     sessionId,
@@ -4424,13 +4522,16 @@ export default function App() {
   // Older servers only expose the current queue as a read. Modern streams
   // invalidate it after native acceptance and delivery.
   useEffect(() => {
-    if (sessionPush || !sessionId || (!runActive && !pendingSend) || !sessionHydrated)
-      return;
+    if (
+      desktopAttached || sessionPush || !sessionId ||
+      (!runActive && !pendingSend) || !sessionHydrated
+    ) return;
     if (!supported.has("get_queue")) return;
     return startVisibleInterval(1500, () => {
       if (!queueAbort.current) void refreshQueue(sessionId);
     });
   }, [
+    desktopAttached,
     sessionPush,
     sessionId,
     runActive,
@@ -4441,7 +4542,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (!sessionId || loadingSession || !sessionHydrated) return;
+    if (desktopAttached || !sessionId || loadingSession || !sessionHydrated) return;
     const timer = window.setTimeout(() => {
       void refreshDiagnostics(sessionId, !sessionPush);
     }, 450);
@@ -4450,6 +4551,7 @@ export default function App() {
       diagnosticsAbort.current?.abort();
     };
   }, [
+    desktopAttached,
     refreshDiagnostics,
     sessionId,
     sessionPush,
@@ -4504,7 +4606,7 @@ export default function App() {
 
   useEffect(() => {
     // A remembered settlement tick is not a new settlement on session switch.
-    if (lastRuntimeSettlement.current === settleTick) return;
+    if (desktopAttached || lastRuntimeSettlement.current === settleTick) return;
     lastRuntimeSettlement.current = settleTick;
     if (!sessionPush) void refreshSessions();
     if (!sessionId) return;
@@ -4541,7 +4643,7 @@ export default function App() {
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [refreshSessions, sessionId, sessionPush, settleTick]);
+  }, [desktopAttached, refreshSessions, sessionId, sessionPush, settleTick]);
 
   function note(text: string) {
     noteSeq.current += 1;
@@ -4990,7 +5092,9 @@ export default function App() {
         ...previous,
         { kind: "text", id: key, role: "user", text: submissionMessage },
       ]);
-    if (optimisticRun) addOptimistic();
+    // The host can still queue this prompt if another run wins admission.
+    if (optimisticRun || (useStreamingPrompt && !wasBusy && !pendingEdit))
+      addOptimistic();
     if (!shouldQueue) {
       setStatus("running");
       setRunActive(true);
@@ -5022,6 +5126,7 @@ export default function App() {
           navigation === navigationRevision.current &&
           receipt.disposition === "queued"
         ) {
+          setRows((previous) => previous.filter((row) => row.id !== key));
           // A follow-up can be consumed before its HTTP receipt arrives.
           // Read the live queue to avoid resurrecting an already consumed item.
           void refreshDiagnostics(targetSession);
@@ -5207,30 +5312,39 @@ export default function App() {
         loadingSession ||
         mutationPending ||
         earlierRequest.current?.navigation === navigation ||
-        !supported.has("get_messages")
+        (!desktopAttached && !supported.has("get_messages"))
       )
         return;
       const request = { navigation, beforeId: firstId };
       earlierRequest.current = request;
       continueEarlier.current = null;
       // A failed/no-progress cursor is retried only after leaving the top or by button.
-      autoEarlierCursor.current = `${navigation}:${sessionId}:${firstId}`;
+      const cursor = `${navigation}:${sessionId}:${firstId}`;
+      autoEarlierCursor.current = cursor;
       setLoadingEarlier(true);
       try {
-        const page = await api.messages(sessionId, {
-          beforeId: firstId,
-          limit: 48,
-        });
+        const query = { beforeId: firstId, limit: 48 };
+        const page = desktopAttached
+          ? await api.messageWindow(
+              sessionId,
+              { ...query, leafId },
+              sessionReadsAbort.current?.signal,
+            )
+          : await api.messages(sessionId, query);
         if (
           navigation !== navigationRevision.current ||
           earlierRequest.current !== request
         )
           return;
+        if (failedEarlierCursor.current === cursor)
+          failedEarlierCursor.current = null;
         traceSnapshot(page, "older");
         const older = rowsFromMessages(page.messages);
         const nextId = page.firstId ?? "";
         const more = Boolean(
-          page.hasMore && nextId && nextId !== request.beforeId,
+          ("hasMoreBefore" in page ? page.hasMoreBefore : page.hasMore) &&
+          nextId &&
+          nextId !== request.beforeId,
         );
         // Capture at response time: the reader may have moved while the request ran.
         rememberTranscriptPosition();
@@ -5256,6 +5370,7 @@ export default function App() {
           earlierRequest.current !== request
         )
           return;
+        failedEarlierCursor.current = cursor;
         setError(errorText(cause));
       } finally {
         if (earlierRequest.current === request) {
@@ -5268,6 +5383,8 @@ export default function App() {
       sessionId,
       firstId,
       hasMore,
+      desktopAttached,
+      leafId,
       historical.active,
       loadingSession,
       mutationPending,
@@ -5295,16 +5412,137 @@ export default function App() {
     }
   }, [loadEarlier, loadingEarlier, rows, connectionFailed]);
 
-  async function startOAuth(provider: string) {
+  const hasLiveRows = rows.length > 0;
+  useEffect(() => {
+    const node = transcriptRef.current;
+    const list = node?.querySelector(".message-list");
+    if (
+      !node ||
+      !list ||
+      !sessionHydrated ||
+      !hasLiveRows ||
+      !hasMore ||
+      !firstId ||
+      historical.active ||
+      timelineOpen ||
+      loadingSession ||
+      loadingEarlier ||
+      mutationPending ||
+      connectionFailed ||
+      !supported.has("get_messages")
+    )
+      return;
+    const navigation = navigationRevision.current;
+    const cursor = `${navigation}:${sessionId}:${firstId}`;
+    if (viewportFill.current.navigation !== navigation)
+      viewportFill.current = { navigation, pages: 0 };
+    const fill = () => {
+      if (
+        navigation !== navigationRevision.current ||
+        document.hidden ||
+        earlierRequest.current ||
+        autoEarlierCursor.current === cursor ||
+        viewportFill.current.pages >= 3 ||
+        node.clientHeight === 0 ||
+        node.scrollHeight > node.clientHeight + 1
+      )
+        return;
+      // Keep using the normal cursor and request lock. If several pages
+      // collapse into a few rows, stop after three automatic reads.
+      viewportFill.current.pages++;
+      void loadEarlier();
+    };
+    const observer = new ResizeObserver(fill);
+    observer.observe(node);
+    observer.observe(list);
+    document.addEventListener("visibilitychange", fill);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", fill);
+    };
+  }, [
+    connectionFailed,
+    firstId,
+    hasLiveRows,
+    hasMore,
+    historical.active,
+    loadEarlier,
+    loadingEarlier,
+    loadingSession,
+    mutationPending,
+    sessionHydrated,
+    sessionId,
+    supported,
+    timelineOpen,
+  ]);
+
+  async function reportOAuth(
+    provider: string,
+    status: string,
+    onAuthenticated: () => void,
+  ) {
+    const key =
+      status !== "authenticated"
+        ? "oauthStatus"
+        : models.some((model) => model.provider === provider)
+          ? "oauthSaved"
+          : "oauthSavedNewSession";
+    setError(t(key, { provider, status }));
+    if (status === "authenticated") onAuthenticated();
+    await refreshSessionDiagnostics();
+  }
+
+  async function startOAuth(
+    provider: string,
+    onAuthenticated: () => void,
+    manual = false,
+  ) {
     if (!sessionId || !supported.has("oauth")) return;
     const navigation = navigationRevision.current;
+    const revision = ++oauthRevision.current;
+    const isCurrent = () =>
+      navigation === navigationRevision.current &&
+      revision === oauthRevision.current;
+    const isCodex = provider === "openai-codex";
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(
+      window.location.hostname,
+    );
+    const mode = manual ? "manual" : local ? "browser" : "device";
+    setAutomaticOAuth(null);
     try {
-      let result = await api.oauth(sessionId, provider, "begin");
-      if (navigation !== navigationRevision.current) return;
+      let result = await api.oauth(
+        sessionId,
+        provider,
+        "begin",
+        isCodex ? { mode } : {},
+      );
       if (result.status === "interaction") {
         const display = result.display ?? {};
+        const login = oauthApproval(provider, display);
+        if (!isCurrent()) {
+          if (login) {
+            void api
+              .oauth(sessionId, provider, "exchange", {
+                mode: login.mode,
+                value: login.value,
+                cancel: true,
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+        if (login) {
+          setAutomaticOAuth({ sessionId, login, onAuthenticated });
+          return;
+        }
         const url = typeof display.url === "string" ? display.url : "";
-        if (url) window.open(url, "rpi-oauth", "noopener,noreferrer");
+        const actionLink =
+          isCodex &&
+          parseAuthorizationUrl(url)?.origin === "https://auth.openai.com"
+            ? { url, label: t("oauthOpenAuthorization", { provider: "ChatGPT" }) }
+            : undefined;
+        if (url && !actionLink)
+          window.open(url, "rpi-oauth", "noopener,noreferrer");
         const instructions =
           typeof display.instructions === "string"
             ? display.instructions
@@ -5314,26 +5552,22 @@ export default function App() {
         const value = await requestText({
           kind: "prompt",
           title: t("oauthSignIn"),
-          message: `${instructions}${url ? `\n\n${url}` : ""}`,
+          message: `${instructions}${url && !actionLink ? `\n\n${url}` : ""}`,
+          actionLink,
         });
-        if (!value?.trim()) return;
+        if (!value?.trim() || !isCurrent()) return;
         result = await api.oauth(sessionId, provider, "exchange", {
           value: value.trim(),
         });
       }
-      if (navigation !== navigationRevision.current) return;
-      // Reported through the same banner as the failure path: the details
-      // sheet that used to render this message no longer exists.
-      setError(
-        t(result.status === "authenticated" ? "oauthSaved" : "oauthStatus", {
-          provider,
-          status: result.status,
-        }),
-      );
-      await refreshSessionDiagnostics();
+      if (isCurrent()) await reportOAuth(provider, result.status, onAuthenticated);
     } catch (cause) {
-      if (navigation !== navigationRevision.current) return;
-      setError(errorText(cause));
+      if (!isCurrent()) return;
+      if (isCodex && mode === "device") {
+        await startOAuth(provider, onAuthenticated, true);
+      } else {
+        setError(errorText(cause));
+      }
     }
   }
 
@@ -5920,7 +6154,7 @@ export default function App() {
   function select(
     id: string,
     selectedProjectId?: string,
-    options: { keepSidebarOpen?: boolean } = {},
+    options: { keepSidebarOpen?: boolean; panel?: PanelView; readOnly?: boolean } = {},
   ) {
     pendingNotificationContinue.current = null;
     // refreshSessions publishes this ref before React renders: URL initialization
@@ -5928,19 +6162,23 @@ export default function App() {
     const known = (sessionListValue.current ?? sessions).find(
       (entry) => entry.sessionId === id,
     );
-    const blocked = sessionSelectionError(known);
+    const blocked =
+      (options.readOnly ?? desktopAttached)
+        ? null
+        : sessionSelectionError(known);
     if (blocked) {
       setError(errorText(blocked));
       if (!options.keepSidebarOpen && window.innerWidth < 768)
         setSidebar(false);
       return;
     }
+    setMissingDesktopSession(null);
     const nextProject = selectedProjectId ?? known?.projectId;
     if (
       activeSessionRef.current === id &&
       (!nextProject || projectRef.current === nextProject)
     ) {
-      setPanel(false);
+      setPanel(options.panel ?? false);
       if (!options.keepSidebarOpen && window.innerWidth < 768)
         setSidebar(false);
       return;
@@ -5968,7 +6206,7 @@ export default function App() {
     followingRef.current = true;
     setFollowing(true);
     setSessionId(id);
-    setPanel(false);
+    setPanel(options.panel ?? false);
     if (!options.keepSidebarOpen && window.innerWidth < 768) setSidebar(false);
     const url = new URL(location.href);
     if (id) url.searchParams.set("session", id);
@@ -5977,6 +6215,7 @@ export default function App() {
   }
 
   function selectProject(selected: Project) {
+    if (desktopAttached) return;
     if (projectRef.current === selected.id && activeSessionRef.current) return;
     if (activeSessionRef.current || projectRef.current !== selected.id) {
       navigationRevision.current++;
@@ -6337,7 +6576,8 @@ export default function App() {
                       {notification.error && <span>{notification.error}</span>}
                     </span>
                   </button>
-                  {failed &&
+                  {!desktopAttached &&
+                    failed &&
                     (supported.has("prompt") ||
                       supported.has("resume_pending")) && (
                       <button
@@ -6370,11 +6610,39 @@ export default function App() {
           </div>,
           document.body,
         )}
+      {automaticOAuth && automaticOAuth.sessionId === sessionId && (
+        <OAuthApprovalDialog
+          key={`${automaticOAuth.sessionId}:${automaticOAuth.login.provider}:${automaticOAuth.login.value}`}
+          login={automaticOAuth.login}
+          sessionId={automaticOAuth.sessionId}
+          language={language}
+          onClose={() => setAutomaticOAuth(null)}
+          onManual={
+            automaticOAuth.login.provider === "openai-codex"
+              ? () =>
+                  void startOAuth(
+                    "openai-codex",
+                    automaticOAuth.onAuthenticated,
+                    true,
+                  )
+              : undefined
+          }
+          onAuthenticated={() => {
+            setAutomaticOAuth(null);
+            void reportOAuth(
+              automaticOAuth.login.provider,
+              "authenticated",
+              automaticOAuth.onAuthenticated,
+            );
+          }}
+        />
+      )}
       {textRequest?.kind === "prompt" && (
         <PromptDialog
           language={language}
           title={textRequest.title}
           message={textRequest.message}
+          actionLink={textRequest.actionLink}
           defaultValue={textRequest.defaultValue}
           onClose={() => resolveTextRequest(null)}
           onSubmit={(value) => resolveTextRequest(value)}
@@ -6516,6 +6784,7 @@ export default function App() {
                 { value: "en", label: "English" },
               ]}
             />
+            {!desktopAttached && <>
             <div className="auto-update-settings">
               <div className="settings-row">
                 <div className="settings-row-label">
@@ -6811,6 +7080,7 @@ export default function App() {
                   : t("smartNamesDisabled")}
               </p>
             )}
+            </>}
             {authRequired && (
               <button
                 type="button"
@@ -6879,7 +7149,9 @@ export default function App() {
               canCreate={actions.has("create_project")}
               onSelectProject={selectProject}
               onSelectSession={selectSidebarSession}
-              onNewSession={(id) => void createSession(id)}
+              onNewSession={
+                desktopAttached ? undefined : (id) => void createSession(id)
+              }
               onNewProject={() => setProjectDialog(true)}
               onRename={setRenameTarget}
               onClone={(session) => void cloneSession(session)}
@@ -7031,6 +7303,9 @@ export default function App() {
             </button>
           </div>
           <div className="toolbar-actions">
+            {desktopAttached && (
+              <span className="desktop-read-only">{t("desktopReadOnly")}</span>
+            )}
             <button
               type="button"
               className={`icon-button ${messageSearchOpen ? "selected" : ""}`}
@@ -7104,6 +7379,21 @@ export default function App() {
             >
               <ListOrdered size={17} aria-hidden="true" />
             </button>
+            {!desktopAttached && sessionId && (
+              <button
+                type="button"
+                className={`icon-button ${panel === "trace" ? "selected" : ""}`}
+                aria-label={t("executionTrace")}
+                aria-pressed={panel === "trace"}
+                title={t("executionTrace")}
+                onClick={() => {
+                  setWorkbenchOpen(false);
+                  setPanel(panel === "trace" ? false : "trace");
+                }}
+              >
+                <Activity size={17} aria-hidden="true" />
+              </button>
+            )}
             {project && actions.has("files") && (
               <button
                 className={`icon-button ${workbenchOpen && !panel ? "selected" : ""}`}
@@ -7224,7 +7514,7 @@ export default function App() {
           </div>
         )}
 
-        {interrupted && !recoveryNoticeDismissed && (
+        {!desktopAttached && interrupted && !recoveryNoticeDismissed && (
           <div className="notice-banner">
             <AlertTriangle size={14} />
             <span>{t("interruptedRun")}</span>
@@ -7238,7 +7528,7 @@ export default function App() {
           </div>
         )}
 
-        {thinkingPreferenceFailures[sessionId] && (
+        {!desktopAttached && thinkingPreferenceFailures[sessionId] && (
           <div className="error-banner" role="alert">
             <AlertTriangle size={14} />
             <span>
@@ -7273,7 +7563,7 @@ export default function App() {
             </button>
           </div>
         )}
-        {modelPreferenceFailures[sessionId] && (
+        {!desktopAttached && modelPreferenceFailures[sessionId] && (
           <div className="error-banner" role="alert">
             <AlertTriangle size={14} />
             <span>
@@ -7347,7 +7637,7 @@ export default function App() {
 
         <main className="main-content chat-layout">
           <div
-            className={`conversation-column ${!historical.active && rows.length === 0 && !loadingSession && !creatingSession ? "empty-conversation" : ""}`}
+            className={`conversation-column ${!historical.active && !hasTranscriptRows && !loadingSession && !creatingSession ? "empty-conversation" : ""}`}
           >
             <div className="transcript-frame">
               <div
@@ -7355,7 +7645,7 @@ export default function App() {
                 ref={transcriptRef}
                 data-history-window={historical.active ? "true" : undefined}
                 data-live-tail={
-                  !historical.active && rows.length > 0 ? "true" : undefined
+                  !historical.active && hasTranscriptRows ? "true" : undefined
                 }
                 aria-busy={historical.active && historical.loading}
                 onClickCapture={(event) => {
@@ -7510,9 +7800,28 @@ export default function App() {
                   )}
 
                   {!historical.active &&
-                    rows.length === 0 &&
+                    !hasTranscriptRows &&
                     !loadingSession &&
-                    !creatingSession && (
+                    !creatingSession &&
+                    (desktopAttached ? (
+                      <div className="welcome">
+                        {missingDesktopSession !== null ? (
+                          <p role="alert">
+                            {t("desktopSessionMissing", {
+                              id: missingDesktopSession,
+                            })}
+                          </p>
+                        ) : (
+                          <p>
+                            {t(
+                              sessionId
+                                ? "emptyDesktopTranscript"
+                                : "selectDesktopSession",
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
                       <div className="welcome">
                         <div className="welcome-symbol">
                           <Mark large />
@@ -7558,13 +7867,13 @@ export default function App() {
                           </button>
                         </div>
                       </div>
-                    )}
+                    ))}
 
-                  <ProjectImageContext.Provider value={project}>
+                  <ProjectImageContext.Provider value={desktopAttached ? undefined : project}>
                     <ToolProgramProvider
                       key={`${traceBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
                       sessionId={sessionId}
-                      enabled={!loadingSession && !connectionFailed}
+                      enabled={!desktopAttached && !loadingSession && !connectionFailed}
                     >
                       {displayedRows.map((row) => {
                         // A historical window may begin mid-run, without all run
@@ -7584,10 +7893,10 @@ export default function App() {
                                 row={group?.latest ?? row}
                                 todoHistory={group?.previous}
                                 language={language}
-                                onSpeak={speakMessage}
+                                onSpeak={desktopAttached ? undefined : speakMessage}
                                 readingRowId={readingRowId}
                                 onFork={
-                                  visiblePreview
+                                  desktopAttached || visiblePreview
                                     ? undefined
                                     : (entryId) => void forkCurrent(entryId)
                                 }
@@ -7621,7 +7930,7 @@ export default function App() {
                                 }
                               />
                             )}
-                            {group !== null &&
+                            {!desktopAttached && group !== null &&
                               row.kind === "tool" &&
                               parentToolCallId(row) && (
                                 <ToolProgramChildren
@@ -7641,9 +7950,20 @@ export default function App() {
                         );
                       })}
                     </ToolProgramProvider>
+                    {visibleBufferedAssistant?.rows.map((row) => (
+                      <div className="transcript-row" key={row.id}>
+                        <RowView
+                          row={row}
+                          language={language}
+                          thinkingStreaming={row.id.startsWith(
+                            `${visibleBufferedAssistant.streamingPrefix ?? ""}:`,
+                          )}
+                        />
+                      </div>
+                    ))}
                   </ProjectImageContext.Provider>
 
-                  {rows.length > 0 &&
+                  {hasTranscriptRows &&
                     (editingPrompt ? (
                       <button
                         type="button"
@@ -7685,6 +8005,10 @@ export default function App() {
                   language={language}
                   hasMore={hasMore}
                   historyCursor={firstId}
+                  transcriptAutoBlocked={
+                    failedEarlierCursor.current ===
+                    `${navigationRevision.current}:${sessionId}:${firstId}`
+                  }
                   loadingEarlier={
                     loadingEarlier || loadingSession || mutationPending
                   }
@@ -7732,7 +8056,7 @@ export default function App() {
               </button>
             )}
 
-            <form
+            {!desktopAttached && <form
               className={`composer-area${dialog ? " composer-area-answering" : ""}`}
               onSubmit={submit}
             >
@@ -7826,21 +8150,6 @@ export default function App() {
                     void uploadFiles(files);
                   }}
                 />
-                {uploadProgress !== null && (
-                  <div
-                    className="composer-upload"
-                    role="progressbar"
-                    aria-label={t("uploading")}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={Math.round(uploadProgress * 100)}
-                  >
-                    <span
-                      className="composer-upload-fill"
-                      style={{ width: `${Math.round(uploadProgress * 100)}%` }}
-                    />
-                  </div>
-                )}
                 {dropping && (
                   <div className="composer-drop-hint" aria-hidden="true">
                     <Paperclip size={14} />
@@ -7949,28 +8258,45 @@ export default function App() {
                 />
                 <div className="composer-footer">
                   <div className="composer-options">
-                    <button
-                      type="button"
-                      className="composer-attach"
-                      aria-label={t("attachFiles")}
-                      title={t("attachFiles")}
-                      disabled={
-                        Boolean(visiblePreview) ||
-                        !sessionId ||
-                        !projectId ||
-                        uploading
-                      }
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      {uploading ? (
-                        <Loader2 className="spin" size={14} />
-                      ) : (
-                        <Paperclip size={14} />
+                    <div className="composer-attachment-control">
+                      <button
+                        type="button"
+                        className="composer-attach"
+                        aria-label={t("attachFiles")}
+                        title={t("attachFiles")}
+                        disabled={
+                          Boolean(visiblePreview) ||
+                          !sessionId ||
+                          !projectId ||
+                          uploading
+                        }
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        {uploading ? (
+                          <Loader2 className="spin" size={14} />
+                        ) : (
+                          <Paperclip size={14} />
+                        )}
+                        <span className="sr-only">
+                          {uploading ? t("uploading") : t("attachFiles")}
+                        </span>
+                      </button>
+                      {uploadProgress !== null && (
+                        <div
+                          className="composer-upload"
+                          role="progressbar"
+                          aria-label={t("uploading")}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(uploadProgress * 100)}
+                        >
+                          <span
+                            className="composer-upload-fill"
+                            style={{ width: `${Math.round(uploadProgress * 100)}%` }}
+                          />
+                        </div>
                       )}
-                      <span className="sr-only">
-                        {uploading ? t("uploading") : t("attachFiles")}
-                      </span>
-                    </button>
+                    </div>
                     <div className="composer-runtime-controls">
                       {supported.has("set_model") && (
                         <ModelPicker
@@ -7983,7 +8309,6 @@ export default function App() {
                           onSelect={(entry) => void selectModel(entry)}
                           onRuntime={() => {
                             setWorkbenchOpen(false);
-                            setTraceHidden(false);
                             setPanel("settings");
                           }}
                         />
@@ -8100,7 +8425,6 @@ export default function App() {
                     className="slim-metrics-more"
                     onClick={() => {
                       setWorkbenchOpen(false);
-                      setTraceHidden(false);
                       setPanel("details");
                     }}
                   >
@@ -8108,7 +8432,7 @@ export default function App() {
                   </button>
                 </div>
               </div>
-            </form>
+            </form>}
           </div>
 
           {(panel || (workbenchOpen && project && actions.has("files"))) && (
@@ -8141,7 +8465,7 @@ export default function App() {
               supported={supported}
               canAuth={actions.has("provider_auth")}
               runtime={runtime}
-              onOAuth={(provider) => void startOAuth(provider)}
+              onOAuth={(provider, done) => void startOAuth(provider, done)}
               onModelSelected={onModelSelected}
               onThinkingSelected={(level) =>
                 recordThinkingSelected(
@@ -8221,15 +8545,6 @@ export default function App() {
                     {t("queue")}
                   </button>
                 </div>
-              )}
-              {traceHidden ? null : (
-                <ExecutionTrace
-                  key={traceBinding}
-                  view={executionTrace}
-                  language={language}
-                  variant="embedded"
-                  onClose={() => setTraceHidden(true)}
-                />
               )}
               {panel === "details" && project && sessionId ? (
                 <ResourcePanel
@@ -9725,7 +10040,7 @@ function RuntimePanel({
   onDefaultThinkingPreference: (level: string | null) => void;
   onRestoreNativeDefaults: () => void;
   initialProviders?: boolean;
-  onOAuth?: (provider: string) => void;
+  onOAuth?: ProviderOAuth;
   onClose: () => void;
 }) {
   const zh = language === "zh";
@@ -10093,8 +10408,13 @@ function SessionDetailsPanel({
           <X size={15} />
         </button>
       </div>
-      <button type="button" className="provider-manager-entry" onClick={onManageProviders}>
-        <ShieldCheck size={14} aria-hidden="true" /> {language === "zh" ? "管理供应商" : "Manage providers"}
+      <button
+        type="button"
+        className="provider-manager-entry"
+        onClick={onManageProviders}
+      >
+        <ShieldCheck size={14} aria-hidden="true" />{" "}
+        {language === "zh" ? "管理供应商" : "Manage providers"}
       </button>
       {children}
     </aside>

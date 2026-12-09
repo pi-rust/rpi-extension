@@ -215,6 +215,11 @@ function dispose(owner: Owner) {
   owner.controllers.clear();
 }
 
+export type ProviderOAuth = (
+  provider: string,
+  onAuthenticated: () => void,
+) => void;
+
 export interface ProviderManagerProps {
   sessionId: string;
   language: Language;
@@ -225,7 +230,7 @@ export interface ProviderManagerProps {
   onBack: () => void;
   onModelSelected: ModelSelected;
   /** Starts the browser-side OAuth flow for a provider. Absent on hosts without `oauth`. */
-  onOAuth?: (provider: string) => void;
+  onOAuth?: ProviderOAuth;
 }
 
 export function ProviderManager({
@@ -1001,7 +1006,12 @@ export function ProviderManager({
                       <button
                         type="button"
                         className="text-button"
-                        onClick={() => onOAuth(name)}
+                        onClick={() => {
+                          const owner = ownerRef.current;
+                          onOAuth(name, () => {
+                            if (owner) void readProviders(owner);
+                          });
+                        }}
                       >
                         {t.oauthSignIn}
                       </button>

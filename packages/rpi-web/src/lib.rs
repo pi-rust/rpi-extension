@@ -5,6 +5,7 @@
 
 mod assets;
 pub mod config;
+mod desktop;
 mod file_links;
 mod plugin;
 mod server;

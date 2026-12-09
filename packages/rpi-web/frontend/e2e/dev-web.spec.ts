@@ -2749,6 +2749,186 @@ test("split widths persist and separators support the keyboard", async ({
   ).toHaveAttribute("aria-valuenow", "460");
 });
 
+for (const includedInSnapshot of [false, true]) {
+  test(`a slow run snapshot leaves the reply visible ${includedInSnapshot ? "when the snapshot has committed it" : "when the snapshot cursor has passed it"}`, async ({
+    page,
+  }) => {
+    await mockHost(page);
+    const user = {
+      role: "user",
+      entryId: "send-user",
+      content: "Check fast reply",
+    };
+    const reply = {
+      role: "assistant",
+      timestamp: 1234,
+      content: [{ type: "text", text: "Reply streamed before snapshot" }],
+    };
+    const event = (type: string, message = reply) => ({
+      type,
+      messageId: "send-reply",
+      message,
+    });
+    let acceptPrompt!: () => void;
+    let releaseSnapshot!: () => void;
+    const promptReceived = new Promise<void>((resolve) => {
+      acceptPrompt = resolve;
+    });
+    const pendingSnapshot = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    let snapshots = 0;
+    let streams = 0;
+    await page.route(snapshotRoute, async (route) => {
+      const refresh = ++snapshots > 1;
+      if (refresh) await pendingSnapshot;
+      await route.fulfill({
+        json: {
+          sessionId,
+          status: refresh ? "running" : "ready",
+          lastSeq: refresh ? (includedInSnapshot ? 8 : 7) : 4,
+          events: [],
+          promptStreamingBehavior: "v1",
+          messages: refresh
+            ? [
+                user,
+                ...(includedInSnapshot
+                  ? [{ ...reply, entryId: "send-reply" }]
+                  : []),
+              ]
+            : [],
+        },
+      });
+    });
+    await page.route(
+      `**/api/v1/sessions/${sessionId}/commands`,
+      async (route) => {
+        const body = route.request().postDataJSON();
+        if (body.type !== "prompt") return route.fallback();
+        expect(body.streamingBehavior).toBe("followUp");
+        await route.fulfill({
+          json: response({ accepted: true, disposition: "started" }, "prompt"),
+        });
+        acceptPrompt();
+      },
+    );
+    await page.route(
+      `**/api/v1/sessions/${sessionId}/events?*`,
+      async (route) => {
+        await promptReceived;
+        const first = ++streams === 1;
+        if (!first) await pendingSnapshot;
+        const frames = [
+          { type: "agent_start" },
+          event("message_start", { ...reply, content: [] }),
+          event("message_update"),
+          ...(includedInSnapshot ? [event("message_end")] : []),
+        ];
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body:
+            `retry: ${first ? 20 : 60000}\n` +
+            frames
+              .map(
+                (value, index) =>
+                  `id: ${5 + index}\nevent: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`,
+              )
+              .join("") +
+            (!first && !includedInSnapshot
+              ? `id: 8\nevent: message_update\ndata: ${JSON.stringify(
+                  event("message_update", {
+                    ...reply,
+                    content: [
+                      { type: "text", text: "Reply continues after reconnect" },
+                    ],
+                  }),
+                )}\n\n`
+              : ""),
+        });
+      },
+    );
+    try {
+      await page.goto("/");
+      await page.locator(".composer textarea").fill(user.content);
+      const send = page.getByRole("button", {
+        name: "Send message",
+        exact: true,
+      });
+      await expect(send).toBeEnabled();
+      await send.click();
+      const bubble = page.getByText(user.content, { exact: true });
+      const answer = page.getByText(reply.content[0].text, { exact: true });
+      await expect(bubble).toBeVisible();
+      await expect.poll(() => snapshots).toBe(2);
+      // The authoritative snapshot is still pending while both rows are visible.
+      await expect(answer).toBeVisible();
+      await expect(
+        page.locator('.transcript-row[data-transcript-row^="local-"]'),
+      ).toContainText(user.content);
+      releaseSnapshot();
+      await expect(
+        page.locator('.transcript-row[data-transcript-row^="local-"]'),
+      ).toHaveCount(0);
+      await expect(bubble).toHaveCount(1);
+      if (includedInSnapshot) {
+        await expect(answer).toHaveCount(1);
+      } else {
+        await expect(
+          page.getByText("Reply continues after reconnect", { exact: true }),
+        ).toHaveCount(1);
+        await expect(answer).toHaveCount(0);
+      }
+    } finally {
+      releaseSnapshot();
+    }
+  });
+}
+
+test("an idle send that the host queues removes its temporary message", async ({
+  page,
+}) => {
+  await mockHost(page);
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        messages: [],
+        events: [],
+        lastSeq: 4,
+        status: "ready",
+        promptStreamingBehavior: "v1",
+      },
+    }),
+  );
+  let release!: () => void;
+  const receipt = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(`**/api/v1/sessions/${sessionId}/commands`, async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.type !== "prompt") return route.fallback();
+    await receipt;
+    return route.fulfill({
+      json: response({ accepted: true, disposition: "queued" }, "prompt"),
+    });
+  });
+  try {
+    await page.goto("/");
+    const draft = page.locator(".composer textarea");
+    await draft.fill("Queue while another tab starts a run");
+    const send = page.getByRole("button", { name: "Send message", exact: true });
+    await expect(send).toBeEnabled();
+    await send.click();
+    const temporary = page.locator('[data-transcript-row^="local-"]');
+    await expect(temporary).toContainText("Queue while another tab starts a run");
+    release();
+    await expect(temporary).toHaveCount(0);
+    await expect(draft).toHaveValue("");
+  } finally {
+    release();
+  }
+});
+
 test("rejected prompts restore the draft and remove the optimistic message", async ({
   page,
 }) => {
@@ -3816,9 +3996,10 @@ test("a dropped image uploads once, reports byte progress and opens in the viewe
   await expect(card.locator(".attachment-name")).toHaveText("chart.png");
 });
 
-test("a slow upload keeps a byte progress bar on screen and never hangs the composer", async ({
+test("a slow upload shows progress at the attachment control without moving the draft", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
   await mockHost(page);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -3832,12 +4013,14 @@ test("a slow upload keeps a byte progress bar on screen and never hangs the comp
       json: { name, path: `.rpi/uploads/${name}`, size: 5 },
     });
   });
-  await page.goto("/");
-  await expect(
-    page.getByRole("heading", { name: "Mock session" }),
-  ).toBeVisible();
+  await page.goto(`/?session=${sessionId}`, { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("button", { name: "Attach files" })).toBeEnabled();
   // The progress rail is absent at rest and appears only while bytes move.
   await expect(page.locator(".composer-upload")).toHaveCount(0);
+  const composer = page.locator(".composer");
+  const draft = composer.locator("textarea");
+  const offset = () => draft.evaluate((node) => node.offsetTop);
+  const draftOffset = await offset();
   const upload = page.locator('input[type="file"]').setInputFiles({
     name: "big.bin",
     mimeType: "application/octet-stream",
@@ -3845,6 +4028,11 @@ test("a slow upload keeps a byte progress bar on screen and never hangs the comp
   });
   const bar = page.locator(".composer-upload");
   await expect(bar).toBeVisible();
+  await expect(
+    composer.locator(".composer-attachment-control > .composer-upload"),
+  ).toBeVisible();
+  expect(await offset()).toBe(draftOffset);
+  await expect(bar).toHaveCSS("height", "2px");
   await expect(bar).toHaveAttribute("role", "progressbar");
   await expect(bar).toHaveAttribute("aria-valuenow", /^\d+$/);
   // A half-sent file cannot be submitted.
@@ -3855,6 +4043,10 @@ test("a slow upload keeps a byte progress bar on screen and never hangs the comp
   await upload;
   await expect(bar).toHaveCount(0);
   await expect(page.locator(".composer-attachment")).toContainText("big.bin");
+  await expect(composer.locator(".composer-attachments")).toHaveCSS(
+    "background-color",
+    "rgba(0, 0, 0, 0)",
+  );
 });
 
 test("a file drag shows the drop target and a text drag never captures the composer", async ({
@@ -5289,6 +5481,77 @@ test("a short live transcript returns to the composer after closing a disclosure
     })
     .toBeLessThan(48);
 });
+
+for (const stop of ["viewport fills", "cursor stalls", "page limit"]) {
+  test(`short live transcript loads history automatically until ${stop}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockHost(page);
+    await page.route(snapshotRoute, (route) =>
+      route.fulfill({
+        json: {
+          sessionId,
+          firstId: "latest",
+          hasMore: true,
+          lastSeq: 4,
+          status: "ready",
+          events: [],
+          messages: [
+            { role: "user", entryId: "latest", content: "Latest message" },
+          ],
+        },
+      }),
+    );
+    const requests: Array<{ beforeId: string; limit: number }> = [];
+    await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
+      const body = route.request().postDataJSON();
+      if (body.type !== "get_messages" || !body.beforeId) return route.fallback();
+      requests.push({ beforeId: body.beforeId, limit: body.limit });
+      const firstId =
+        stop === "cursor stalls" ? body.beforeId : `older-${requests.length}`;
+      const messages = stop === "viewport fills"
+        ? Array.from({ length: 12 }, (_, index) => ({
+            role: "user",
+            entryId: `history-${index}`,
+            content: `Earlier message ${index}`,
+          }))
+        : [];
+      return route.fulfill({
+        json: response({ firstId, messages, hasMore: true }, body.type),
+      });
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Latest message", { exact: true })).toBeVisible();
+    const transcript = page.locator(".transcript");
+    const earlier = page.getByRole("button", { name: "Load earlier messages" });
+    if (stop === "viewport fills") {
+      await expect(
+        page.getByText("Earlier message 11", { exact: true }),
+      ).toBeAttached();
+      await expect
+        .poll(() =>
+          transcript.evaluate(
+            (node) => node.scrollHeight - node.clientHeight - node.scrollTop,
+          ),
+        )
+        .toBeLessThan(2);
+      await expect(earlier).toBeEnabled();
+    } else if (stop === "cursor stalls") {
+      await expect.poll(() => requests.length).toBe(1);
+      await expect(earlier).toHaveCount(0);
+    } else {
+      await expect.poll(() => requests.length).toBe(3);
+      await expect(earlier).toBeEnabled();
+      await earlier.click();
+      await expect.poll(() => requests.length).toBe(4);
+      await expect(earlier).toBeEnabled();
+    }
+    const cursors =
+      stop === "page limit" ? ["latest", "older-1", "older-2", "older-3"] : ["latest"];
+    expect(requests).toEqual(cursors.map((beforeId) => ({ beforeId, limit: 48 })));
+  });
+}
 
 test("streaming thinking grows up to a bounded scrollable height", async ({
   page,

@@ -2,6 +2,7 @@
 pub mod antigravity;
 pub mod codex;
 pub mod deepseek;
+mod github_copilot;
 mod inventory;
 pub mod llama_cpp;
 mod oauth;
@@ -16,7 +17,8 @@ mod transport;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 mod entry {
     use crate::{
-        antigravity, codex, deepseek, inventory, llama_cpp, oauth, opencode_go, openrouter, proxy,
+        antigravity, codex, deepseek, github_copilot, inventory, llama_cpp, oauth, opencode_go,
+        openrouter, proxy,
     };
 
     // The shared-image Host provides registration lifecycle hooks. Legacy Hosts
@@ -30,6 +32,7 @@ mod entry {
             proxy::register,
             antigravity::register,
             codex::register,
+            github_copilot::register,
             opencode_go::register,
             oauth::register,
         ] {

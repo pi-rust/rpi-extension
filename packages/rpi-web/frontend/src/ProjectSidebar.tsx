@@ -117,6 +117,7 @@ export function PromptDialog({
   language,
   title,
   message,
+  actionLink,
   defaultValue = "",
   onClose,
   onSubmit,
@@ -124,6 +125,7 @@ export function PromptDialog({
   language: Language;
   title: string;
   message?: string;
+  actionLink?: { url: string; label: string };
   defaultValue?: string;
   onClose: () => void;
   onSubmit: (value: string) => void;
@@ -140,6 +142,11 @@ export function PromptDialog({
         }}
       >
         {message && <p className="dialog-description">{message}</p>}
+        {actionLink && (
+          <a href={actionLink.url} target="_blank" rel="noopener noreferrer">
+            {actionLink.label}
+          </a>
+        )}
         <input
           autoFocus
           value={value}
@@ -939,7 +946,7 @@ interface SidebarProps {
   canCreate: boolean;
   onSelectProject: (project: Project) => void;
   onSelectSession: (session: SessionSummary) => void;
-  onNewSession: (projectId: string) => void;
+  onNewSession?: (projectId: string) => void;
   onNewProject: () => void;
   onRename: (session: SessionSummary) => void;
   onClone: (session: SessionSummary) => void;
@@ -1396,15 +1403,17 @@ export function ProjectSidebar({
         </div>
       )}
       <div className="sidebar-primary-actions">
-        <button
-          className="sidebar-new-chat"
-          onClick={() => onNewSession(activeProjectId)}
-          disabled={creating}
-        >
-          <SquarePen size={16} />
-          <span>{zh ? "新建会话" : "New session"}</span>
-          <kbd>Ctrl N</kbd>
-        </button>
+        {onNewSession && (
+          <button
+            className="sidebar-new-chat"
+            onClick={() => onNewSession(activeProjectId)}
+            disabled={creating}
+          >
+            <SquarePen size={16} />
+            <span>{zh ? "新建会话" : "New session"}</span>
+            <kbd>Ctrl N</kbd>
+          </button>
+        )}
         {/* Two primary navigation actions beside New session. Search finds
             sessions across projects; Recent chats shows cross-project recency.
             Both open as floating windows so the tree keeps its height. */}
@@ -1638,46 +1647,53 @@ export function ProjectSidebar({
                       )}
                   </>
                 )}
-                <button
-                  className="icon-button project-new-session"
-                  aria-label={`${zh ? "项目内新建会话" : "New session in"}: ${project.name}`}
-                  onClick={() => {
-                    setArchivedView(false);
-                    setCollapsed((current) => {
-                      const next = new Set(current);
-                      next.delete(project.id);
-                      return next;
-                    });
-                    onNewSession(project.id);
-                  }}
-                  disabled={archived || Boolean(project.archived) || creating}
-                >
-                  <Plus size={14} />
-                </button>
+                {onNewSession && (
+                  <button
+                    className="icon-button project-new-session"
+                    aria-label={`${zh ? "项目内新建会话" : "New session in"}: ${project.name}`}
+                    onClick={() => {
+                      setArchivedView(false);
+                      setCollapsed((current) => {
+                        const next = new Set(current);
+                        next.delete(project.id);
+                        return next;
+                      });
+                      onNewSession(project.id);
+                    }}
+                    disabled={archived || Boolean(project.archived) || creating}
+                  >
+                    <Plus size={14} />
+                  </button>
+                )}
               </div>
               {expanded && (
                 <div className="project-chats">
                   {chats.map((session) => sessionRow(session))}
-                  {!chats.length && (
-                    <button
-                      className="project-empty"
-                      disabled={archived || creating}
-                      onClick={() => onNewSession(project.id)}
-                    >
-                      {archived
-                        ? project.archived
-                          ? zh
-                            ? "没有会话"
-                            : "No chats"
+                  {!chats.length &&
+                    (onNewSession ? (
+                      <button
+                        className="project-empty"
+                        disabled={archived || creating}
+                        onClick={() => onNewSession(project.id)}
+                      >
+                        {archived
+                          ? project.archived
+                            ? zh
+                              ? "没有会话"
+                              : "No chats"
+                            : zh
+                              ? "没有已归档会话"
+                              : "No archived chats"
                           : zh
-                            ? "没有已归档会话"
-                            : "No archived chats"
-                        : zh
-                          ? "开始第一个会话"
-                          : "Start your first chat"}
-                      {!archived && <Plus size={12} />}
-                    </button>
-                  )}
+                            ? "开始第一个会话"
+                            : "Start your first chat"}
+                        {!archived && <Plus size={12} />}
+                      </button>
+                    ) : (
+                      <span className="project-empty">
+                        {translate(language, "noSessions")}
+                      </span>
+                    ))}
                 </div>
               )}
             </section>

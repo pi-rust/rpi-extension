@@ -31,7 +31,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rpi-httpcore = { path = "../rpi-httpcore", version = "0.1.33" }
-rpi-plugin-sdk.workspace = true
+rpi-plugin-sdk = { workspace = true, features = ["stdio"] }
 axum = "0.8.9"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
