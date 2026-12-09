@@ -1,6 +1,7 @@
 //! Work launches this mode with a private parent pipe and a fixed control address.
 use crate::{assets, server};
 use rpi_httpcore::desktop::{self, DesktopUpstream};
+use rpi_plugin_sdk::stdio::{InputLine, StdinLines};
 use std::{
     env,
     future::{pending, Future},
@@ -123,62 +124,17 @@ fn parse_digest(text: &str) -> Result<[u8; 32], &'static str> {
 }
 
 async fn stdin_eof() {
-    let stdin = io::stdin();
-    if stdin.is_terminal() {
+    if io::stdin().is_terminal() {
         pending::<()>().await;
     }
-    // A blocking stdin worker could outlive SessionShutdown and the loaded dylib.
-    while pipe_open(&stdin) {
+    // The SDK polls the parent pipe without leaving a reader active after unload.
+    let mut stdin = StdinLines::default();
+    while matches!(
+        stdin.poll_line(),
+        Ok(InputLine::Pending | InputLine::Line(_))
+    ) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[cfg(unix)]
-fn pipe_open(stdin: &io::Stdin) -> bool {
-    use rustix::{
-        event::{poll, PollFd, PollFlags, Timespec},
-        io::{read, Errno},
-    };
-    let mut fds = [PollFd::new(stdin, PollFlags::IN)];
-    match poll(&mut fds, Some(&Timespec::default())) {
-        Ok(0) | Err(Errno::INTR) => true,
-        Ok(_)
-            if fds[0]
-                .revents()
-                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) =>
-        {
-            false
-        }
-        Ok(_) => match read(stdin, &mut [0; 4096]) {
-            Ok(count) => count != 0,
-            Err(error) => error == Errno::INTR || error == Errno::AGAIN,
-        },
-        Err(_) => false,
-    }
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn pipe_open(stdin: &io::Stdin) -> bool {
-    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-    // SAFETY: the borrowed stdin handle remains valid during this call. No
-    // output pointers or buffers are supplied. Work gives the child a pipe.
-    unsafe {
-        PeekNamedPipe(
-            stdin.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-        ) != 0
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pipe_open(_: &io::Stdin) -> bool {
-    false
 }
 
 #[cfg(test)]
