@@ -162,6 +162,10 @@ pub(super) fn poll(owner: Arc<State>, input: &Value) -> Result<Value, String> {
         active.take();
         return Ok(cancelled());
     }
+    if attempt.expired() {
+        active.take();
+        return Err("ChatGPT browser authorization expired".into());
+    }
     let (code, verifier) = match attempt.code.try_recv() {
         Ok(code) => (code, attempt.login.verifier.clone()),
         Err(mpsc::TryRecvError::Empty) => return Ok(attempt.display()),
@@ -188,6 +192,28 @@ pub(super) fn poll(owner: Arc<State>, input: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_expires_the_attempt_even_if_the_callback_worker_has_not_closed() {
+        let (_sender, code) = mpsc::channel();
+        let owner = Arc::new(State {
+            browser_login: std::sync::Mutex::new(Some(BrowserLogin {
+                state: "fixture-state".into(),
+                url: "https://auth.openai.com/oauth/authorize".into(),
+                login: auth::PendingLogin {
+                    verifier: "fixture-verifier".into(),
+                },
+                deadline: Instant::now(),
+                code,
+                stop: CancellationToken::new(),
+                worker: None,
+            })),
+            ..State::default()
+        });
+        let result = poll(owner.clone(), &serde_json::json!({"value":"fixture-state"}));
+        assert_eq!(result.unwrap_err(), "ChatGPT browser authorization expired");
+        assert!(owner.browser_login.lock().unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn callback_requires_matching_state_and_host_and_never_echoes_the_code() {

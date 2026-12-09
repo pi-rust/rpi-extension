@@ -77,6 +77,7 @@ import { ProviderManager, type ProviderOAuth } from "./ProviderManager";
 import {
   OAuthApprovalDialog,
   oauthApproval,
+  parseAuthorizationUrl,
   type OAuthApproval,
 } from "./OAuthApprovalDialog";
 import {
@@ -5417,7 +5418,8 @@ export default function App() {
         }
         const url = typeof display.url === "string" ? display.url : "";
         const actionLink =
-          isCodex && URL.parse(url)?.origin === "https://auth.openai.com"
+          isCodex &&
+          parseAuthorizationUrl(url)?.origin === "https://auth.openai.com"
             ? { url, label: t("oauthOpenAuthorization", { provider: "ChatGPT" }) }
             : undefined;
         if (url && !actionLink)

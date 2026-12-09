@@ -1436,6 +1436,9 @@ test("ChatGPT browser OAuth completes through polling without pasting a callback
     expect(body.input).toEqual({ mode: "browser", value: "mock-state" });
     return { status: "authenticated" };
   };
+  await page.addInitScript(() => {
+    Object.defineProperty(URL, "parse", { value: undefined });
+  });
   await start(page);
   await openManager(page);
   await card(page, "openai-codex")

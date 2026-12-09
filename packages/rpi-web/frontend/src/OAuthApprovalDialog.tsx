@@ -22,14 +22,24 @@ export type OAuthApproval = {
   mode: "browser" | "device";
 };
 
+export function parseAuthorizationUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && !url.username && !url.password) return url;
+  } catch {
+    return;
+  }
+}
+
 export function oauthApproval(
   provider: string,
   display: Record<string, unknown>,
 ): OAuthApproval | undefined {
   const { verification_uri: url, user_code: code } = display;
   if (typeof url !== "string") return;
-  const link = URL.parse(url);
-  if (!link || link.username || link.password) return;
+  const link = parseAuthorizationUrl(url);
+  if (!link) return;
   const devicePage =
     provider === "opencode-go" ? link.origin : link.origin + link.pathname;
   if (
