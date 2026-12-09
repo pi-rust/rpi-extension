@@ -10,6 +10,7 @@
 import type { MessageKey } from "./i18n";
 import type { SeqEvent } from "./api";
 import { isAskTool } from "./ask";
+import { extensionToolPresentation } from "./extensionToolPresentation";
 
 function snapshotMessageKey(message: unknown): string | null {
   if (!message || typeof message !== "object") return null;
@@ -185,6 +186,7 @@ const COMMAND_KEY_SET = new Set<string>(COMMAND_KEYS);
 /** Split shell arguments into the command line and its scalar extras. */
 export function shellCommand(args: unknown): {
   command: string;
+  description?: string;
   meta: string;
 } {
   if (typeof args === "string") return { command: args.trim(), meta: "" };
@@ -199,10 +201,14 @@ export function shellCommand(args: unknown): {
       break;
     }
   }
+  const description = typeof record.description === "string"
+    ? record.description.trim() || undefined
+    : undefined;
   const meta = Object.entries(record)
     .filter(
       ([key, value]) =>
         !COMMAND_KEY_SET.has(key) &&
+        (key !== "description" || description === undefined) &&
         (typeof value === "string" ||
           typeof value === "number" ||
           typeof value === "boolean") &&
@@ -210,7 +216,7 @@ export function shellCommand(args: unknown): {
     )
     .map(([key, value]) => `${key}=${String(value)}`)
     .join(" · ");
-  return { command, meta };
+  return { command, description, meta };
 }
 
 const ANSI_ESCAPE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
@@ -234,26 +240,32 @@ function blocksToText(value: unknown): string {
     .join("\n");
 }
 
-/** Extract text blocks returned by the read tool without rendering its transport envelope. */
-export function readOutput(result: unknown): string | null {
-  if (typeof result === "string") {
-    try {
-      const parsed: unknown = JSON.parse(result);
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        Array.isArray((parsed as Record<string, unknown>).content) &&
-        ("details" in parsed || "usage" in parsed || "terminate" in parsed)
-      ) {
-        return readOutput(parsed);
-      }
-    } catch {
-      // A normal source file is not necessarily JSON.
-    }
-    return result;
+function toolResultRecord(result: unknown): Record<string, unknown> | null {
+  if (typeof result !== "string") {
+    return result && typeof result === "object"
+      ? (result as Record<string, unknown>)
+      : null;
   }
-  if (!result || typeof result !== "object") return null;
-  const record = result as Record<string, unknown>;
+  if (!result.trimStart().startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(result) as Record<string, unknown> | null;
+    if (
+      parsed &&
+      Array.isArray(parsed.content) &&
+      ("details" in parsed || "usage" in parsed || "terminate" in parsed)
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Plain tool text can contain JSON-like output.
+  }
+  return null;
+}
+
+/** Extract text blocks without rendering the native tool result envelope. */
+export function readOutput(result: unknown): string | null {
+  const record = toolResultRecord(result);
+  if (!record) return typeof result === "string" ? result : null;
   if (Array.isArray(record.content)) {
     const text = blocksToText(record.content);
     return text || null;
@@ -263,42 +275,105 @@ export function readOutput(result: unknown): string | null {
   }
   return null;
 }
-/** Shell results are text or `{stdout, stderr}` objects, not JSON payloads. */
-export function shellOutput(result: unknown): string {
-  if (result === undefined || result === null) return "";
-  let text = "";
-  if (typeof result === "string") {
-    text = result;
-  } else if (typeof result === "object") {
-    const record = result as Record<string, unknown>;
-    const streams = [record.stdout, record.stderr].filter(
-      (value): value is string => typeof value === "string" && !!value.trim(),
-    );
-    if (streams.length > 0) {
-      text = streams.join("\n");
-    } else if (Array.isArray(record.content)) {
-      text = blocksToText(record.content);
-    } else {
-      for (const key of ["output", "text", "result"]) {
-        const value = record[key];
-        if (typeof value === "string" && value.trim()) {
-          text = value;
-          break;
-        }
-      }
-      if (!text.trim()) {
-        try {
-          text = JSON.stringify(result, null, 2);
-        } catch {
-          text = String(result);
-        }
-      }
+export function fileToolKind(name: string) {
+  const tool = name.trim().toLowerCase().replace(/^functions\./, "");
+  if (["read", "read_file", "readfile", "cat"].includes(tool)) return "read";
+  if (["write", "write_file", "writefile"].includes(tool)) return "write";
+  if (["edit", "apply_patch"].includes(tool)) return "edit";
+}
+
+export function toolResultSummaryKind(name: string) {
+  const tool = name.trim().toLowerCase().replace(/^functions\./, "");
+  if (["ls", "list", "list_files", "list_directory"].includes(tool)) return "directory";
+  if (["rg", "grep", "glob", "find", "search", "search_files", "file_search", "websearch", "web_search"].includes(tool)) return "search";
+  if (["fetch", "webfetch", "web_fetch", "http_get", "open_url"].includes(tool)) return "page";
+}
+
+export function toolResultMetadata(
+  name: string,
+  kind: NonNullable<ReturnType<typeof toolResultSummaryKind>>,
+  result: unknown,
+): { key: "toolEntryCount" | "toolMatchCount"; count: number } | { key: "toolHttpStatus"; code: number } | undefined {
+  const record = toolResultRecord(result);
+  const details = toolResultRecord(record?.details);
+  const number = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = details?.[key] ?? record?.[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
     }
-  } else {
-    text = String(result);
+  };
+  if (kind === "page") {
+    const code = number("statusCode", "status_code", "httpStatus", "http_status", "status");
+    return code !== undefined && code >= 100 && code <= 599
+      ? { key: "toolHttpStatus", code }
+      : undefined;
   }
-  const cleaned = stripAnsi(text).replace(/\n+$/, "");
-  return cleaned.trim().length > 0 ? cleaned : "";
+
+  const key = kind === "directory" ? "toolEntryCount" : "toolMatchCount";
+  const total = kind === "directory"
+    ? number("totalEntries", "total_entries")
+    : number("totalMatches", "total_matches");
+  if (total !== undefined) return { key, count: total };
+  if (
+    details?.truncation || details?.entry_limit_reached || details?.entryLimitReached ||
+    details?.match_limit_reached || details?.matchLimitReached
+  ) return;
+  const count = kind === "directory"
+    ? number("entryCount", "entry_count")
+    : number("matchCount", "match_count");
+  if (count !== undefined) return { key, count };
+
+  // Native ls prints one item per line. Grep uses ':' for matches and '-' for
+  // context. Other tools may print prose or arbitrary command output.
+  const tool = name.trim().toLowerCase().replace(/^functions\./, "");
+  const text = readOutput(result)?.trim();
+  if (!text) return;
+  if (tool === "ls") {
+    if (text === "(empty directory)") return { key, count: 0 };
+    if (/\n\s*\n/.test(text)) return;
+    return { key, count: text.split(/\r?\n/).length };
+  }
+  if (tool !== "rg" && tool !== "grep") return;
+  if (text === "No matches found") return { key, count: 0 };
+  const lines = text.split(/\r?\n/);
+  const match = /^.+?:[1-9]\d*:/;
+  const context = /^(?:.+?-[1-9]\d*-|--$)/;
+  if (lines.every((line) => match.test(line) || context.test(line))) {
+    const count = lines.filter((line) => match.test(line)).length;
+    if (count > 0) return { key, count };
+  }
+}
+
+export function shellResult(result: unknown) {
+  const record = toolResultRecord(result);
+  const details = toolResultRecord(record?.details);
+  const exitCode = [
+    record?.exitCode,
+    record?.exit_code,
+    record?.code,
+    details?.exit_code,
+  ].find(
+    (code): code is number =>
+      typeof code === "number" && Number.isInteger(code),
+  );
+  const stderr = typeof record?.stderr === "string" && !!record.stderr.trim();
+  const streams = [record?.stdout, record?.stderr].filter(
+    (value): value is string => typeof value === "string" && !!value.trim(),
+  );
+  let text = streams.length
+    ? streams.join("\n")
+    : readOutput(record ?? result) ?? "";
+  if (!text.trim() && result != null && !Array.isArray(record?.content)) {
+    try {
+      text = typeof result === "object"
+        ? JSON.stringify(result, null, 2)
+        : String(result);
+    } catch {
+      text = String(result);
+    }
+  }
+  const output = stripAnsi(text).replace(/\n+$/, "");
+  return { output: output.trim() ? output : "", exitCode, stderr };
 }
 
 /** One node of an orchestrator execution DAG (`details.nodes`). */
@@ -555,6 +630,18 @@ export function editInfo(name: string, args: unknown): EditInfo | null {
 }
 
 /** Heuristic for tool results that are prose worth rendering as Markdown. */
+export function formattedToolJson(text: string): string | undefined {
+  if (text.length > 128 * 1024 || !/^\s*[{[]/.test(text)) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    const tokens = text.replace(/("(?:[^"\\]|\\.)*")|\s+/g, "$1");
+    if (JSON.stringify(value) === tokens) return JSON.stringify(value, null, 2);
+  } catch {
+    // Tool output can start with a brace without being valid JSON.
+  }
+  return undefined;
+}
+
 export function isMarkdownText(text: string): boolean {
   if (/\*\*[^*]+\*\*|__[^_]+__|\[[^\]]+\]\([^)]+\)/.test(text)) return true;
   return /(^|\n)\s*(#{1,6}\s|[-*+]\s|\d+\.\s|```|>\s|\|.*\|)/.test(text);
@@ -684,11 +771,13 @@ export function rowsFromAssistant(
  * latter a restored or refreshed plan renders the tool's raw text as prose.
  */
 export function resultOf(message: Record<string, unknown>): unknown {
+  const name = String(message.toolName ?? "");
   if (
     message.details &&
     typeof message.details === "object" &&
-    (isAskTool(String(message.toolName ?? "")) ||
-      isPlanTool(String(message.toolName ?? "")))
+    (isAskTool(name) || isPlanTool(name) || toolResultSummaryKind(name) ||
+      extensionToolPresentation(name)?.group ||
+      (isShellTool(name) && Number.isInteger((message.details as Record<string, unknown>).exit_code)))
   )
     return { content: message.content, details: message.details };
   const texts = textBlocks(message);

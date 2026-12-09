@@ -70,6 +70,10 @@ import type { ProjectFileLink } from "./messageLinks";
 import { speakableText, splitForSpeech } from "./speech";
 import { MarkdownBody } from "./MarkdownBody";
 import { ShellCommand } from "./ShellCommand";
+import { GrepResult, parseGrepOutput } from "./GrepResult";
+import { extensionToolPresentation } from "./extensionToolPresentation";
+import { StructuredToolResult } from "./StructuredToolResult";
+import { playwrightFailure, ShellTestFailure } from "./ShellTestFailure";
 import { SessionAnswerBadge, SessionIssueBadge } from "./SessionIssueBadge";
 import { ConversationTimeline } from "./ConversationTimeline";
 import { MessageSearch } from "./MessageSearchPanel";
@@ -195,6 +199,8 @@ import { traceView } from "./executionTrace";
 import { AttachmentCard, UserMessageBody } from "./AttachmentCard";
 import {
   ToolDisclosure,
+  ToolDetailDisclosure,
+  ToolOutputPane,
   toolSummary,
   useToolExpansion,
   type ToolExpansion,
@@ -227,7 +233,11 @@ import {
   isShellTool,
   readOutput,
   shellCommand,
-  shellOutput,
+  shellResult,
+  fileToolKind,
+  formattedToolJson,
+  toolResultSummaryKind,
+  toolResultMetadata,
   planInfo,
   isPlanTool,
   todoInfo,
@@ -582,23 +592,53 @@ function fencedCode(text: string, syntax: string) {
   return `${fence}${syntax}\n${text.replace(/\r\n/g, "\n")}\n${fence}`;
 }
 
+function nativeReadRange(args: unknown, text: string) {
+  const offset = args && typeof args === "object" && "offset" in args ? args.offset : 1;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || !text || /^\[Line \d+ is /.test(text)) return;
+  const first = Math.max(offset, 1);
+  const normalized = text.replace(/\r\n/g, "\n");
+  const suffix = /\n\n(\[(?:Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\])$/.exec(normalized);
+  const source = suffix ? normalized.slice(0, suffix.index) : normalized;
+  const last = first + source.split("\n").length - 1;
+  if (Number.isSafeInteger(last)) return { first, last, source, notice: suffix?.[1] };
+}
+
 /** Render read results as source code instead of wrapping them as prose. */
 function ReadCode({
   path,
   text,
+  range,
   language,
 }: {
   path: string;
   text: string;
+  range?: ReturnType<typeof nativeReadRange>;
   language: Language;
 }) {
+  const syntax = syntaxForPath(path);
+  const filename = path.split(/[/\\]/).at(-1);
+  const title = filename === "SKILL.md" ? filename : path;
   return (
     <div className="read-code">
-      {path && <div className="read-code-path">{path}</div>}
       <MarkdownBody
-        text={fencedCode(text, syntaxForPath(path))}
+        text={fencedCode(range?.source ?? text, syntax)}
         language={language}
+        allowCodeWrap
+        firstCodeLine={range?.first}
+        codeHeader={title ? (
+          <span className="read-code-file">
+            <span className="read-code-path" title={path}>{title}</span>
+            {range ? (
+              <span className="read-code-syntax">
+                {range.first === range.last
+                  ? translate(language, "readCodeLine", { line: range.first })
+                  : translate(language, "readCodeLines", { first: range.first, last: range.last })}
+              </span>
+            ) : syntax !== "text" && <span className="read-code-syntax">{syntax.toUpperCase()}</span>}
+          </span>
+        ) : undefined}
       />
+      {range?.notice && <p className="read-code-notice">{range.notice}</p>}
     </div>
   );
 }
@@ -9394,17 +9434,46 @@ function ToolRowView({
         language={language}
       />
     );
-  const resultText = typeof row.result === "string" ? row.result : null;
-  const isRead = ["read", "read_file", "readfile", "cat"].includes(
-    row.name
-      .trim()
-      .toLowerCase()
-      .replace(/^functions\./, ""),
+  const resultKind = toolResultSummaryKind(row.name);
+  const resultMetadata = row.status === "done" && resultKind
+    ? toolResultMetadata(row.name, resultKind, row.result)
+    : undefined;
+  const formatMetadata = (metadata: NonNullable<typeof resultMetadata>) => {
+    if (metadata.key === "toolHttpStatus")
+      return translate(language, metadata.key, { code: metadata.code });
+    const key = metadata.count !== 1
+      ? metadata.key
+      : metadata.key === "toolEntryCount" ? "toolSingleEntry" : "toolSingleMatch";
+    return translate(language, key, { count: metadata.count });
+  };
+  const extension = extensionToolPresentation(row.name);
+  const resultRecord = row.result && typeof row.result === "object" && !Array.isArray(row.result)
+    ? row.result as Record<string, unknown>
+    : undefined;
+  const envelope = Array.isArray(resultRecord?.content);
+  const resultDetails = extension?.group && envelope ? resultRecord?.details : undefined;
+  const resultText = (
+    resultKind || (extension && envelope)
+      ? readOutput(row.result)
+      : typeof row.result === "string"
+        ? row.result
+        : extension && row.result != null && !row.images?.length
+          ? safeJson(row.result)
+          : null
   );
+  const formattedJson = resultText ? formattedToolJson(resultText) : undefined;
+  const isRead = fileToolKind(row.name) === "read";
   const readResultText =
     isRead && row.status !== "error" ? readOutput(row.result) : null;
-  const readResult = readResultText !== null;
   const readPath = isRead ? pathOfArgs(row.args) : "";
+  const toolName = row.name.trim().toLowerCase().replace(/^functions\./, "");
+  const grep = row.status === "done" && (toolName === "grep" || toolName === "rg") && resultText && !formattedJson
+    ? parseGrepOutput(resultText)
+    : null;
+  const grepPattern = grep && row.args && typeof row.args === "object" && "pattern" in row.args
+    ? row.args.pattern
+    : undefined;
+  const readRange = readResultText && toolName === "read" ? nativeReadRange(row.args, readResultText) : undefined;
   const showReadImages =
     isRead && row.status !== "error" && !!row.images?.length;
   const filename = readPath.split(/[\\/]/).pop();
@@ -9416,49 +9485,71 @@ function ToolRowView({
     />
   ));
   const summary = toolSummary(row.name, row.args, row.status, language);
-  const output = readResult ? (
-    <ReadCode path={readPath} text={readResultText} language={language} />
-  ) : showReadImages ? null : resultText !== null ? (
-    isMarkdownText(resultText) ? (
-      <MarkdownBody text={resultText} language={language} />
-    ) : (
-      <pre className="tool-result-pre">{resultText}</pre>
-    )
-  ) : row.result !== undefined ? (
-    <pre>{safeJson(row.result)}</pre>
-  ) : (
-    <pre className="muted">{t("noOutput")}</pre>
-  );
+  const outputHeading = (resultKind === "search" ? "toolMatches" : resultKind === "directory" ? "toolDirectoryContents" : resultKind === "page" ? "toolPageExcerpt" : undefined) ??
+    (formattedJson ? "toolStructuredOutput" : "output");
   return (
     <>
       <ToolDisclosure
         expansion={expansion}
         toolName={row.name}
         {...summary}
+        targetIsPath={Boolean(fileToolKind(row.name) && readPath)}
         status={row.status}
         language={language}
+        meta={resultMetadata && formatMetadata(resultMetadata)}
         timing={
           row.timing && <ToolElapsed timing={row.timing} language={language} />
         }
       >
         <div className="tool-detail">
-          {!showReadImages && images}
-          {row.args !== undefined && (
-            <>
-              <h4>{t("input")}</h4>
-              <pre className="tool-arguments">{safeJson(row.args)}</pre>
-            </>
+          {!showReadImages && (
+            readResultText !== null ? (
+              <ReadCode path={readPath} text={readResultText} range={readRange} language={language} />
+            ) : (
+              <ToolOutputPane title={t(outputHeading)}>
+                {resultText !== null && resultText.trim() ? (
+                  grep ? (
+                    <GrepResult result={grep} query={typeof grepPattern === "string" ? grepPattern : ""} />
+                  ) : formattedJson && extension ? (
+                    <StructuredToolResult text={formattedJson} language={language} />
+                  ) : !formattedJson && isMarkdownText(resultText) ? (
+                    <MarkdownBody text={resultText} language={language} />
+                  ) : (
+                    <pre className="tool-result-pre">{formattedJson ?? resultText}</pre>
+                  )
+                ) : resultText === null && row.result !== undefined &&
+                    (!extension || !envelope || (!row.images?.length && resultDetails == null)) ? (
+                  <pre>{safeJson(row.result)}</pre>
+                ) : !images?.length && (
+                  <pre className="muted">{t("noOutput")}</pre>
+                )}
+                {images}
+              </ToolOutputPane>
+            )
           )}
-          {output && (
-            <>
-              <h4>{t("output")}</h4>
-              {output}
-            </>
+          {resultDetails != null && (
+            <ToolDetailDisclosure label={t("toolResultDetails")}>
+              <pre className="tool-arguments">{safeJson(resultDetails)}</pre>
+            </ToolDetailDisclosure>
+          )}
+          {row.args !== undefined && (
+            <ToolDetailDisclosure
+              label={t("toolCallArguments")}
+            >
+              <pre className="tool-arguments">{safeJson(row.args)}</pre>
+            </ToolDetailDisclosure>
           )}
           {history}
         </div>
       </ToolDisclosure>
-      {showReadImages && <div className="read-image-previews">{images}</div>}
+      {showReadImages && (
+        <div className="read-image-previews">
+          {images}
+          {readResultText?.trim() && (
+            <p className="read-image-caption">{readResultText}</p>
+          )}
+        </div>
+      )}
     </>
   );
 }
@@ -9893,26 +9984,13 @@ function ShellCard({
   language: Language;
 }) {
   const t = (key: MessageKey) => translate(language, key);
-  const { command, meta } = shellCommand(row.args);
-  const output = shellOutput(row.result);
-  const resultObj =
-    row.result && typeof row.result === "object" && !Array.isArray(row.result)
-      ? (row.result as Record<string, unknown>)
-      : null;
-  const exitCode =
-    resultObj && typeof resultObj.exitCode === "number"
-      ? String(resultObj.exitCode)
-      : resultObj && typeof resultObj.code === "number"
-        ? String(resultObj.code)
-        : "";
-  const hasStderr =
-    resultObj &&
-    typeof resultObj.stderr === "string" &&
-    !!resultObj.stderr.trim();
+  const { command, description, meta } = shellCommand(row.args);
+  const { output, exitCode, stderr } = shellResult(row.result);
+  const testFailure = row.status === "error" ? playwrightFailure(output) : undefined;
   const metaParts = [
     meta,
-    exitCode ? `exit ${exitCode}` : "",
-    hasStderr ? "stderr" : "",
+    exitCode === undefined ? "" : "exit " + exitCode,
+    stderr ? "stderr" : "",
   ].filter(Boolean);
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -9938,6 +10016,9 @@ function ShellCard({
       language={language}
       target={command || row.name}
       targetClassName="shell-command"
+      meta={testFailure
+        ? translate(language, "shellTestsFailed", { count: testFailure.count })
+        : exitCode !== undefined && exitCode !== 0 ? `exit ${exitCode}` : undefined}
       timing={
         row.timing && <ToolElapsed timing={row.timing} language={language} />
       }
@@ -9945,33 +10026,50 @@ function ShellCard({
       <div className="tool-detail shell-detail">
         <div className="shell-window">
           <div className="shell-command-heading">
-            <span className="shell-branch" aria-hidden="true">
-              └
-            </span>
-            <span className="shell-title">{row.name}</span>
+            {command ? (
+              <div className="shell-command-text">
+                <ShellCommand command={command} language={language} />
+              </div>
+            ) : (
+              <span className="shell-title">{row.name}</span>
+            )}
             {command && (
               <button
                 type="button"
                 className="shell-copy"
+                aria-label={t(copied ? "copied" : "copyCommand")}
+                title={t(copied ? "copied" : "copyCommand")}
                 onClick={() => void copyCommand()}
               >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-                {copied ? t("copied") : t("copyCommand")}
+                {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
               </button>
+            )}
+            {(description || metaParts.length > 0) && (
+              <div className="shell-command-context">
+                {description && <span className="shell-description">{description}</span>}
+                {metaParts.length > 0 && (
+                  <span className="shell-meta">{metaParts.join(" · ")}</span>
+                )}
+              </div>
             )}
           </div>
           <div className="shell-body">
-            {command && <ShellCommand command={command} language={language} />}
-            {output ? (
+            {testFailure ? (
+              <>
+                <ShellTestFailure result={testFailure} language={language} />
+                <ToolDetailDisclosure label={t("shellTerminalOutput")} className="shell-full-output">
+                  <pre className="shell-output">{output}</pre>
+                </ToolDetailDisclosure>
+              </>
+            ) : output ? (
               <pre className="shell-output">{output}</pre>
             ) : (
-              <pre className="shell-empty muted">{t("noOutput")}</pre>
+              <pre className="shell-empty muted">
+                {t(row.status === "pending" ? "toolWaitingToStart" : row.status === "running" ? "toolWaitingForOutput" : "noOutput")}
+              </pre>
             )}
           </div>
         </div>
-        {metaParts.length > 0 && (
-          <p className="shell-meta">{metaParts.join(" · ")}</p>
-        )}
       </div>
     </ToolDisclosure>
   );

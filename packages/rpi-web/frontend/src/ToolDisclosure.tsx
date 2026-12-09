@@ -1,22 +1,61 @@
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   BookOpen,
   Check,
   ChevronRight,
   CircleAlert,
+  Clock,
+  FilePlus2,
+  FileSearch,
   FileText,
+  FolderOpen,
   Globe,
-  ListChecks,
   Loader2,
   MessageCircleQuestion,
-  Network,
   Pencil,
   Search,
   Terminal,
   Wrench,
+  type LucideIcon,
 } from "lucide-react";
 import { translate, type Language } from "./i18n";
+import {
+  extensionToolPresentation,
+  extensionToolTarget,
+  toolArgumentRecord,
+} from "./extensionToolPresentation";
 import { isShellTool, type ToolStatus } from "./transcript";
+
+const toolIcons = new Map<string, LucideIcon>([
+  ["ask", MessageCircleQuestion],
+  ["cat", FileText],
+  ["apply_patch", Pencil],
+  ["fetch", Globe],
+  ["file_search", FileSearch],
+  ["find", FileSearch],
+  ["glob", FileSearch],
+  ["grep", Search],
+  ["http_get", Globe],
+  ["list", FolderOpen],
+  ["list_directory", FolderOpen],
+  ["list_files", FolderOpen],
+  ["ls", FolderOpen],
+  ["open_url", Globe],
+  ["read", FileText],
+  ["read_file", FileText],
+  ["readfile", FileText],
+  ["rg", Search],
+  ["search_files", FileSearch],
+  ["web_fetch", Globe],
+  ["web_search", Globe],
+  ["write", FilePlus2],
+  ["write_file", FilePlus2],
+  ["writefile", FilePlus2],
+]);
 
 function iconForTool(name: string) {
   const tool = name
@@ -24,35 +63,7 @@ function iconForTool(name: string) {
     .toLowerCase()
     .replace(/^functions\./, "");
   if (isShellTool(tool)) return Terminal;
-  if (tool === "delegate_task") return Network;
-  if (["read", "read_file", "readfile", "cat"].includes(tool)) return FileText;
-  if (
-    ["edit", "apply_patch", "write", "write_file", "writefile"].includes(tool)
-  )
-    return Pencil;
-  if (["plan", "todo"].includes(tool)) return ListChecks;
-  if (["ask_user", "ask"].includes(tool)) return MessageCircleQuestion;
-  if (["fetch", "webfetch", "web_fetch", "http_get", "open_url"].includes(tool))
-    return Globe;
-  if (
-    [
-      "grep",
-      "glob",
-      "find",
-      "search",
-      "search_files",
-      "file_search",
-      "rg",
-      "websearch",
-      "web_search",
-      "ls",
-      "list",
-      "list_files",
-      "list_directory",
-    ].includes(tool)
-  )
-    return Search;
-  return Wrench;
+  return extensionToolPresentation(tool)?.icon ?? toolIcons.get(tool) ?? Wrench;
 }
 
 export function useToolExpansion(status: ToolStatus) {
@@ -78,12 +89,17 @@ export function ToolDisclosure({
   language,
   className = "",
   targetClassName = "",
+  targetIsPath = false,
+  targetIsProse = false,
+  toolIcon,
   timing,
   meta,
+  runningIndicator,
   children,
 }: {
   expansion: ToolExpansion;
   toolName: string;
+  action?: string;
   target?: string;
   status: ToolStatus;
   doneLabel?: string;
@@ -91,13 +107,18 @@ export function ToolDisclosure({
   language: Language;
   className?: string;
   targetClassName?: string;
+  targetIsPath?: boolean;
+  targetIsProse?: boolean;
+  toolIcon?: LucideIcon;
   timing?: ReactNode;
   meta?: ReactNode;
+  runningIndicator?: ReactNode;
   children: ReactNode;
 }) {
   const { open, setOpen } = expansion;
   const displayName = skillName ? `skills:${skillName}` : toolName;
-  const Icon = skillName ? BookOpen : iconForTool(toolName);
+  const Icon = toolIcon ?? (skillName ? BookOpen : iconForTool(toolName));
+  const targetText = target?.replace(/\s+/g, " ").trim();
   const label =
     status === "done" && doneLabel
       ? doneLabel
@@ -111,6 +132,13 @@ export function ToolDisclosure({
                 ? "toolError"
                 : "toolDone",
         );
+  const stateText =
+    status === "running"
+      ? translate(language, "toolRowRunning")
+      : status === "pending"
+        ? translate(language, "toolRowPending")
+        : label;
+  const customIndicator = status === "running" && runningIndicator;
   return (
     <details
       className={`tool-card tool-${status} ${status === "error" ? "failed" : ""} ${className}`}
@@ -119,13 +147,7 @@ export function ToolDisclosure({
     >
       <summary>
         <span className="tool-status" title={label}>
-          {status === "running" || status === "pending" ? (
-            <Loader2 size={14} className="spin" aria-hidden="true" />
-          ) : status === "error" ? (
-            <CircleAlert size={14} aria-hidden="true" />
-          ) : (
-            <Icon size={14} aria-hidden="true" />
-          )}
+          <Icon size={14} aria-hidden="true" />
           <span className="sr-only">{label}</span>
         </span>
         <span className="tool-summary-text">
@@ -135,18 +157,94 @@ export function ToolDisclosure({
           >
             {displayName}
           </span>
-          {target && (
-            <code className={`tool-target ${targetClassName}`} title={target}>
-              {target.replace(/\s+/g, " ").trim()}
+          {targetText && (
+            <code
+              className={`tool-target ${targetClassName}${targetIsPath ? " tool-path-target" : ""}${targetIsProse ? " tool-prose-target" : ""}`}
+              title={target}
+            >
+              {targetIsPath ? <bdi dir="ltr">{targetText}</bdi> : targetText}
             </code>
           )}
         </span>
-        {meta && <span className="tool-summary-meta">{meta}</span>}
-        {timing}
-        {status === "done" && (
-          <Check size={12} className="tool-success-mark" aria-hidden="true" />
-        )}
+        <span className="tool-summary-facts">
+          {meta != null && meta !== false && (
+            <span className="tool-summary-meta">{meta}</span>
+          )}
+          {timing}
+          {customIndicator ? (
+            <span className="tool-row-state">{customIndicator}</span>
+          ) : (
+            <span className="tool-row-state" aria-hidden="true">
+              {status === "running" && (
+                <Loader2
+                  size={12}
+                  className="tool-state spin"
+                  aria-hidden="true"
+                />
+              )}
+              {status === "pending" && (
+                <Clock size={12} className="tool-state" aria-hidden="true" />
+              )}
+              {status === "error" && (
+                <CircleAlert
+                  size={12}
+                  className="tool-state"
+                  aria-hidden="true"
+                />
+              )}
+              {status === "done" && (
+                <Check
+                  size={12}
+                  className="tool-success-mark"
+                  aria-hidden="true"
+                />
+              )}
+              {status !== "done" && (
+                <span className="tool-status-text">{stateText}</span>
+              )}
+            </span>
+          )}
+        </span>
         <ChevronRight size={14} className="tool-chevron" aria-hidden="true" />
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+export function ToolOutputPane({
+  title,
+  children,
+  className = "",
+  headingClassName,
+}: {
+  title: ReactNode;
+  children: ReactNode;
+  className?: string;
+  headingClassName?: string;
+}) {
+  return (
+    <section className={"tool-output-pane " + className}>
+      <h4 className={headingClassName}>{title}</h4>
+      <div className="tool-output-body">{children}</div>
+    </section>
+  );
+}
+
+export function ToolDetailDisclosure({
+  label,
+  children,
+  className = "",
+}: {
+  label: string;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <details className={"tool-detail-disclosure " + className}>
+      <summary>
+        <ChevronRight size={12} aria-hidden="true" />
+        {label}
       </summary>
       {children}
     </details>
@@ -160,10 +258,7 @@ export function toolSummary(
   status: ToolStatus,
   language: Language,
 ) {
-  const record =
-    args && typeof args === "object" && !Array.isArray(args)
-      ? (args as Record<string, unknown>)
-      : {};
+  const record = toolArgumentRecord(args) ?? {};
   const field = (...keys: string[]) =>
     keys
       .map((key) => record[key])
@@ -173,6 +268,7 @@ export function toolSummary(
     .toLowerCase()
     .replace(/^functions\./, "");
   const path = field("path", "filePath", "file_path", "directory");
+  const extensionTarget = extensionToolTarget(extensionToolPresentation(tool), record);
   const active = status === "running" || status === "pending";
   const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
   if (["read", "read_file", "readfile", "cat"].includes(tool)) {
@@ -214,7 +310,7 @@ export function toolSummary(
     return {
       action: t(active ? "toolSearching" : "toolSearched"),
       target:
-        [field("query", "pattern", "glob", "search"), path]
+        [field("query", "pattern", "glob", "search") || extensionTarget, path]
           .filter(Boolean)
           .join(" · ") || name,
     };
@@ -240,6 +336,6 @@ export function toolSummary(
     };
   return {
     action: name,
-    target: field("description", "query", "path", "filePath", "url", "action"),
+    target: extensionTarget || field("description", "query", "path", "filePath", "url", "action", "name", "symbol", "method"),
   };
 }

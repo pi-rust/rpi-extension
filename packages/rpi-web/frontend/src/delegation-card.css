@@ -3,7 +3,7 @@
 }
 .delegation-detail {
   display: grid;
-  gap: 12px;
+  gap: 5px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -18,6 +18,7 @@
 }
 .delegation-task {
   margin: 0;
+  color: var(--muted);
   white-space: pre-wrap;
   font-size: 12px;
   line-height: 1.6;
@@ -51,30 +52,64 @@
 .delegation-error {
   color: var(--danger);
 }
-.delegation-card .tool-summary-meta {
-  max-inline-size: 50%;
+.delegation-summary-role {
+  display: block;
+  min-inline-size: 0;
+  max-inline-size: 14ch;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.delegation-summary-meta,
-.delegation-progress {
-  display: flex;
+.delegation-progress-ring {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-.delegation-summary-role {
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.delegation-progress {
-  flex-shrink: 0;
+  font: 10px/1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
-.delegation-progress progress {
-  inline-size: clamp(24px, 8vw, 72px);
-  block-size: 6px;
-  accent-color: var(--blue);
+.delegation-progress-ring::before {
+  content: "";
+  inline-size: 13px;
+  block-size: 13px;
+  border-radius: 50%;
+  background: conic-gradient(
+    currentColor var(--delegation-progress),
+    var(--line) 0
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 1.8px),
+    #000 calc(100% - 1.3px)
+  );
+}
+@media (forced-colors: active) {
+  .delegation-progress-ring::before {
+    display: none;
+  }
+}
+.delegation-live-progress {
+  padding: 6px 9px 8px;
+  margin-block-end: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.delegation-live-progress > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.delegation-live-progress strong {
+  color: var(--text);
+  font-family: var(--mono);
+}
+.delegation-live-progress progress {
+  display: block;
+  inline-size: 100%;
+  block-size: 5px;
+  margin-block-start: 5px;
+  accent-color: var(--green);
 }
 .delegation-report {
   font-size: 12px;
@@ -83,11 +118,15 @@
 .delegation-report pre {
   max-width: 100%;
 }
-.delegation-execution > summary,
-.delegation-raw > summary {
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 11px;
+.delegation-detail .delegation-overview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+}
+.delegation-detail .delegation-overview > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 .delegation-execution dl {
   margin-top: 8px;
