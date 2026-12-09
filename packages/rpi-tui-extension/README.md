@@ -68,8 +68,11 @@ when the current draft is sent, or use `/draft-next` when the editor is empty.
 `/thinking LEVEL` sets the reasoning level directly. `/quit` exits. Ctrl+C cancels
 an active run or exits an idle session. Use Page Up or `/history older` for earlier messages. `/history newer` moves
 toward the newest page and `/history latest` jumps to the latest view.
-`/usage` reads the native session's token totals and `/context` lists the files
-used to compose the native system prompt. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
+`/usage` reads the native session's token totals. `/context` browses loaded
+context files, skills, and prompt templates. `/skills NAME` invokes a loaded
+skill with optional instructions, while `/skill:NAME` uses native live-file
+behavior when the resource is not pinned. `/prompts` lists templates, and
+`/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
 selector or editor can continue through the TUI. User questions use a separate
 editor, preserving the current chat draft. Paste a PNG or JPEG path to stage an
 image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/detach-images` to remove staged images. Fullscreen selection

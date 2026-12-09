@@ -6,6 +6,7 @@ mod options_picker;
 mod plugin;
 mod registry_owner;
 mod remote;
+mod resource_browser;
 mod session;
 mod tree;
 mod ui;

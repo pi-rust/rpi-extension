@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::options_picker::{OptionRow, OptionsPicker, Pick};
 use crate::remote::{RemoteEvent, RemoteSession};
+use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
 use crate::tree::Tree;
 use crate::ui::{Draft, Input, Screen};
@@ -382,6 +383,7 @@ struct ViewState {
     model: String,
     thinking: Option<String>,
     options: Option<OptionsPicker>,
+    resources: Option<ResourceBrowser>,
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
     messages: Vec<Value>,
@@ -531,6 +533,8 @@ impl ViewState {
             );
         } else if let Some(options) = &self.options {
             screen.dialog(Some("native-options"), &options.text(), None);
+        } else if let Some(resources) = &self.resources {
+            screen.dialog(Some("loaded-resources"), &resources.text(), None);
         } else if let Some(tree) = &self.tree {
             screen.dialog(Some("session-tree"), &tree.text(), None);
         } else {
@@ -704,6 +708,22 @@ impl ViewState {
             self.handle_options(session, screen, input).await?;
             return Ok(false);
         }
+        if let Some(resources) = &mut self.resources {
+            match input {
+                Input::Escape | Input::Interrupt => self.resources = None,
+                Input::Submit { text, .. } => {
+                    let selected = resources.select(session, &text).await?;
+                    screen.clear_dialog_input();
+                    if let Some(prompt) = selected {
+                        self.resources = None;
+                        screen.prepare_prompt(&prompt);
+                    }
+                }
+                Input::Older | Input::Dequeue => unreachable!(),
+            }
+            self.render_status(screen);
+            return Ok(false);
+        }
         if let Some(tree) = &mut self.tree {
             match input {
                 Input::Escape | Input::Interrupt => self.tree = None,
@@ -839,7 +859,7 @@ impl ViewState {
                 checked(reply.kind, reply.value)?;
                 screen.notice(&format!("Session named {args}"));
             }
-            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /usage shows token use. /context lists context files. /compact, /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /usage shows token use. /context, /skills and /prompts browse loaded resources. /compact, /thinking LEVEL, /abort, /quit."),
             "/older" => self.older(session, screen).await?,
             "/history" => match args {
                 "" | "older" => self.older(session, screen).await?,
@@ -856,16 +876,23 @@ impl ViewState {
             }
             "/usage" => screen.notice(&usage_text(session).await?),
             "/context" => {
-                let data = session.command(json!({"type":"get_context_files"})).await?;
-                let files = data["files"].as_array().ok_or("Context files are unavailable on this host")?;
-                if files.is_empty() {
-                    screen.notice("No context files loaded");
-                }
-                for file in files {
-                    if let Some(path) = file["path"].as_str() {
-                        screen.notice(path);
-                    }
-                }
+                let group = if args.is_empty() { Group::Files } else {
+                    Group::parse(args).ok_or("Use /context [files|skills|templates]")?
+                };
+                self.browse_resources(session, screen, group).await?;
+            }
+            "/skills" if args.is_empty() => self.browse_resources(session, screen, Group::Skills).await?,
+            "/prompts" if args.is_empty() => self.browse_resources(session, screen, Group::Templates).await?,
+            "/skills" => {
+                let name = args.split_whitespace().next().ok_or("Choose a skill name")?;
+                self.submit_resource(session, screen, Group::Skills, name,
+                    &format!("/skills {args}"), follow_up).await?;
+            }
+            word if word.starts_with("/skill:") || word.starts_with("/template:") => {
+                let (prefix, name) = word.split_once(':').expect("resource command prefix");
+                let group = if prefix == "/skill" { Group::Skills } else { Group::Templates };
+                self.submit_resource(session, screen, group, name,
+                    &format!("{word} {args}"), follow_up).await?;
             }
             "/tree" => {
                 if self.running {
@@ -952,17 +979,95 @@ impl ViewState {
             }
             word if word.starts_with('/') => {
                 if !commands.is_empty() { return Err("An extension command is already running".into()); }
-                spawn_command(commands, session, word, args);
+                let name = word.trim_start_matches('/');
+                if self.is_template_command(session, name).await? {
+                    self.submit_prompt_or_restore(session, screen, &format!("/template:{name} {args}"), follow_up).await?;
+                } else {
+                    spawn_command(commands, session, word, args);
+                }
             }
             _ => {
-                if let Err(error) = self.submit_prompt(session, screen, &text, follow_up).await {
-                    screen.restore_prompt_text(&text);
-                    return Err(error);
-                }
+                self.submit_prompt_or_restore(session, screen, &text, follow_up).await?;
             }
         }
         Ok(false)
     }
+    async fn browse_resources(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        group: Group,
+    ) -> Result<(), String> {
+        match ResourceBrowser::open(session, group).await {
+            Ok(browser) => {
+                self.resources = Some(browser);
+                self.render_status(screen);
+            }
+            Err(error) if matches!(group, Group::Files) => {
+                let data = session
+                    .command(json!({"type":"get_context_files"}))
+                    .await
+                    .map_err(|_| error)?;
+                let files = data["files"]
+                    .as_array()
+                    .ok_or("Context files are unavailable on this host")?;
+                if files.is_empty() {
+                    screen.notice("No context files loaded");
+                }
+                for path in files.iter().filter_map(|file| file["path"].as_str()) {
+                    screen.notice(path);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn submit_resource(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        group: Group,
+        name: &str,
+        prompt: &str,
+        follow_up: bool,
+    ) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("A loaded resource name is required".into());
+        }
+        if session.supports("get_context_inventory") {
+            if !ResourceBrowser::contains(session, group, name).await? {
+                return Err(format!("No loaded resource named {name}"));
+            }
+        } else if !prompt.starts_with("/skill:") {
+            return Err("This RPC host cannot invoke loaded resources".into());
+        }
+        self.submit_prompt_or_restore(session, screen, prompt, follow_up)
+            .await
+    }
+
+    async fn is_template_command(&self, session: &Session, name: &str) -> Result<bool, String> {
+        if name.is_empty() || !session.supports("get_context_inventory") {
+            return Ok(false);
+        }
+        // The native interactive registry gives extension slash commands
+        // precedence over prompt templates with the same name.
+        if session.supports("get_commands") {
+            let data = session.command(json!({"type":"get_commands"})).await?;
+            let commands = data["commands"].as_array().into_iter().flatten();
+            if commands
+                .filter_map(|command| command["name"].as_str())
+                .any(|command| command.trim_start_matches('/') == name)
+            {
+                return Ok(false);
+            }
+        }
+        match ResourceBrowser::contains(session, Group::Templates, name).await {
+            Err(error) if error.contains("unknown command type") => Ok(false),
+            result => result,
+        }
+    }
+
     async fn open_model_picker(
         &mut self,
         session: &Session,
@@ -1158,6 +1263,20 @@ impl ViewState {
             ));
         }
         true
+    }
+
+    async fn submit_prompt_or_restore(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        text: &str,
+        follow_up: bool,
+    ) -> Result<(), String> {
+        if let Err(error) = self.submit_prompt(session, screen, text, follow_up).await {
+            screen.restore_prompt_text(text);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn submit_prompt(

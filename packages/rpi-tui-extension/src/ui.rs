@@ -211,7 +211,15 @@ impl Screen {
         } else {
             format!("{text}\n{current}")
         };
-        self.editor.set_text(&restored);
+        self.prepare_prompt(&restored);
+    }
+
+    pub(crate) fn prepare_prompt(&self, text: &str) {
+        self.editor.set_text(text);
+        let mut lines = text.split('\n');
+        let row = lines.clone().count().saturating_sub(1);
+        self.editor
+            .set_cursor(row, lines.next_back().map(str::len).unwrap_or(0));
         self.terminal.request_render(false);
     }
 
@@ -227,12 +235,7 @@ impl Screen {
         } else {
             self.show_attachment_count(images);
         }
-        self.editor.set_text(&draft.text);
-        let mut lines = draft.text.split('\n');
-        let row = lines.clone().count().saturating_sub(1);
-        self.editor
-            .set_cursor(row, lines.next_back().map(str::len).unwrap_or(0));
-        self.terminal.request_render(false);
+        self.prepare_prompt(&draft.text);
     }
 
     pub fn clear_dialog_input(&self) {

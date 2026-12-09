@@ -63,6 +63,12 @@ class Model(BaseHTTPRequestHandler):
             self.server.resume_context = messages
             deltas = [{"content": "Native answer for queue fixture resume source"}]
             reason = "stop"
+        elif any(marker in content for marker in ("Private skill marker", "Fixture rendered")):
+            self.server.resource_prompts.append(content)
+            if not self.server.prompt_reply_release.wait(35):
+                return
+            deltas = [{"content": "Native model received the resource fixture."}]
+            reason = "stop"
         elif content == "draft-must-survive":
             deltas = [{"content": "Native model received the preserved draft."}]
             reason = "stop"
@@ -563,6 +569,51 @@ def verify_control_options(host, tui, root, env, server):
         terminal.quit()
 
 
+def verify_loaded_resources(host, tui, root, env, server):
+    skill_dir = root / "agent/skills/context-check"
+    skill_dir.mkdir(parents=True)
+    template_dir = root / "agent/prompts"
+    template_dir.mkdir(parents=True, exist_ok=True)
+    skill = skill_dir / "SKILL.md"
+    metadata = "---\nname: context-check\ndescription: Native fixture skill\n---\n"
+    skill.write_text(metadata + "Private skill marker SNAPSHOT\n")
+    (template_dir / "greet-fixture.md").write_text(
+        "---\ndescription: Greeting template fixture\n---\nFixture rendered $1 / $2\n")
+    server.resource_prompts = []
+    server.finish_response.set()
+    command = [tui, "--rpi", host, "--registry", root / "resources-index.json"]
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+
+        def submit(data):
+            offset = submit_running_prompt(terminal, server, data)
+            reply = b"Native model received the resource fixture."
+            terminal.wait_for(reply, offset=offset, timeout=40)
+            terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(reply, offset), timeout=30)
+
+        terminal.send(b"/skills\r")
+        terminal.wait_for(b"Native fixture skill")
+        assert b"Private skill marker" not in terminal.output, "inventory exposed a skill body"
+        terminal.send(b"1\r")
+        terminal.wait_for(b"/skills context-check")
+        skill.write_text(metadata + "Private skill marker LIVE-EDIT\n")
+        submit(b"first instructions\r")
+        submit(b"/skill:context-check second instructions\r")
+        submit(b'/greet-fixture "two words" last\r')
+        terminal.send(b"/prompts\r")
+        terminal.wait_for(b"Greeting template fixture")
+        terminal.send(b"1\r")
+        terminal.wait_for(b"/template:greet-fixture")
+        submit(b'"another phrase" tail\r')
+        assert "Private skill marker SNAPSHOT" in server.resource_prompts[0]
+        assert "first instructions" in server.resource_prompts[0]
+        assert "Private skill marker LIVE-EDIT" in server.resource_prompts[1]
+        assert "second instructions" in server.resource_prompts[1]
+        assert "Fixture rendered two words / last" in server.resource_prompts[2]
+        assert "Fixture rendered another phrase / tail" in server.resource_prompts[3]
+        terminal.quit()
+
+
 def verify_tree_reload(host, tui, root, env, server):
     server.finish_response.set()
     marker = "Live RPC reload fixture system prompt"
@@ -591,6 +642,8 @@ def verify_tree_reload(host, tui, root, env, server):
         terminal.wait_for(b"Reloaded", timeout=110)
         terminal.send(b"/context\r")
         terminal.wait_for(b"APPEND_SYSTEM.md")
+        if b"Context files" in terminal.output:
+            terminal.send(b"\x03")
         for label in ("second", "third", "fourth", "discarded tip"):
             prompt(label)
         assert any(message["role"] == "system" and marker in str(message["content"])
@@ -916,6 +969,8 @@ def main():
                     verify_pending_resume(host, tui, root, env, server)
                     print("PASS resumes an interrupted native run after a real child crash", flush=True)
                 if args.tree_reload:
+                    verify_loaded_resources(host, tui, root, env, server)
+                    print("PASS loaded skill and quoted template invocation through native prompts", flush=True)
                     verify_control_options(host, tui, root, env, server)
                     print("PASS native model, provider, thinking and tool selectors", flush=True)
                     verify_tree_reload(host, tui, root, env, server)
