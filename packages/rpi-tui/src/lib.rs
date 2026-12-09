@@ -1,18 +1,12 @@
-//! rpi-tui — a cdylib TUI backend that reproduces the native
+//! rpi-tui-plugin — a cdylib TUI backend that reproduces the native
 //! `rpi-cli` interactive TUI 1:1, loaded as a plugin extension.
 //!
 //! The host (`rpi-cli`) loads this cdylib via `libloading` when the user
-//! passes `--tui-backend rpi-tui`. The plugin exports three symbols:
+//! passes `--tui-backend rpi-tui-plugin`. The plugin exports three symbols:
 //!
 //! - `rpi_plugin_register` — registers the TUI backend with the host.
 //! - `tui_start` — starts a TUI session (blocks until the user quits).
 //! - `tui_destroy` — cleans up the TUI session handle.
-//!
-//! All harness interaction happens through the host-provided callback
-//! vtable (`HostTuiCallbacks`), which the plugin calls from its blocking
-//! thread. Events flow through the existing event-handler system.
-
-#![allow(unsafe_code)]
 
 use std::ffi::c_void;
 
@@ -40,7 +34,7 @@ pub extern "C" fn tui_start(
             return 1;
         }
         let callbacks = unsafe { &*callbacks };
-        let session = match session::TuiSession::new(callbacks) {
+        let mut session = match session::TuiSession::new(callbacks) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("TUI session init failed: {e}");
@@ -56,5 +50,8 @@ pub extern "C" fn tui_start(
 /// Destroy a TUI session handle.
 #[no_mangle]
 pub extern "C" fn tui_destroy(_handle: *mut c_void) -> i32 {
+    // The session is already run()'d and cleaned up by tui_start.
+    // This is a no-op for now; in a streaming variant it would cancel
+    // the session.
     0
 }
