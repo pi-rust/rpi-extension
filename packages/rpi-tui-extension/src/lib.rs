@@ -1,60 +1,138 @@
-//! Plugin registration and the process-terminal negotiation entry point.
+//! A terminal frontend over the existing native RPC session service.
 
-mod abi;
-mod terminal;
+mod app;
+mod plugin;
+mod ui;
 
-use rpi_plugin_sdk::{
-    EventTag, PluginApi, RuntimeActionId, StablePluginEvent, StbStringRef, EVENT_HANDLER_ABORT,
-};
-use std::ffi::c_void;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
-extern "C" fn require_companion_host(_: StablePluginEvent, _: *mut c_void) -> i32 {
-    rpi_plugin_sdk::guard_or(EVENT_HANDLER_ABORT, || {
-        eprintln!("error: --tui requires an rpi host with process-terminal driver support");
-        EVENT_HANDLER_ABORT
-    })
+const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir PATH]\n\
+    \x20              [--resume | --session-id ID | --host-area NAME]\n\
+    \x20              [--host-socket PATH] [--tui-mode regular|fullscreen]\n\
+    Run in the project directory. Use /help inside the terminal.";
+
+#[derive(Default)]
+enum Open {
+    #[default]
+    New,
+    Picker,
+    Saved(String),
+    Area(String),
 }
 
-fn register(api: &PluginApi) -> i32 {
-    let Some(register_flag) = api.register_flag else {
-        return 1;
-    };
-    if register_flag(
-        StbStringRef::from_str("tui"),
-        StbStringRef::from_str("Use the native TUI with the extension's process terminal"),
-    ) != 0
-    {
-        return 1;
-    }
+struct Options {
+    native: PathBuf,
+    registry: PathBuf,
+    session_dir: Option<PathBuf>,
+    host_socket: Option<PathBuf>,
+    open: Open,
+    fullscreen: bool,
+}
 
-    // Supporting hosts consume --tui as a native flag. Older hosts expose it
-    // here as an unknown flag and would otherwise start their built-in TUI.
-    let (status, body) =
-        rpi_plugin_sdk::call_action!(api, RuntimeActionId::GetCliFlag, r#"{"name":"tui"}"#);
-    if status == 0
-        && serde_json::from_str::<serde_json::Value>(&body)
-            .is_ok_and(|value| !value["value"].is_null())
-    {
-        let Some(handler) = api.register_event_handler else {
-            return 1;
+impl Default for Options {
+    fn default() -> Self {
+        let registry = rpi_extcore::registry::default_path();
+        let registry = registry
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(".rpi-tui")
+            .join("sessions.json");
+        Self {
+            native: PathBuf::from("rpi"),
+            registry,
+            session_dir: None,
+            host_socket: None,
+            open: Open::New,
+            fullscreen: true,
+        }
+    }
+}
+
+pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+    let mut options = Options::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("{} requires a value", arg.to_string_lossy()))
         };
-        return handler(
-            EventTag::BeforeTuiStart,
-            require_companion_host,
-            std::ptr::null_mut(),
-        );
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some("--rpi") => options.native = value()?.into(),
+            Some("--registry") => options.registry = value()?.into(),
+            Some("--session-dir") => options.session_dir = Some(value()?.into()),
+            Some("--resume") => options.set_open(Open::Picker)?,
+            Some("--session-id") => options.set_open(Open::Saved(option_text(value()?)?))?,
+            Some("--host-area") if cfg!(target_os = "macos") => {
+                options.set_open(Open::Area(option_text(value()?)?))?;
+            }
+            Some("--host-area") => return Err(
+                "--host-area requires a macOS native Host; use --host-socket for a local Unix Host"
+                    .into(),
+            ),
+            Some("--host-socket") => options.host_socket = Some(value()?.into()),
+            Some("--tui-mode") => options.fullscreen = fullscreen(&option_text(value()?)?)?,
+            _ => {
+                return Err(format!(
+                    "unknown option {}; use --help",
+                    arg.to_string_lossy()
+                ))
+            }
+        }
     }
-    0
+    if options.host_socket.is_some() && matches!(options.open, Open::Area(_)) {
+        return Err("choose one of --host-area and --host-socket".into());
+    }
+    runtime()?.block_on(app::run(options, terminal_signal()))
 }
 
-rpi_plugin_sdk::export_shared_plugin!(register);
-
-// SAFETY: this symbol implements the host SDK's process-terminal entry point.
-#[allow(unsafe_code)]
-#[no_mangle]
-extern "C" fn rpi_plugin_process_terminal(version: u32) -> *const c_void {
-    match version {
-        abi::ABI_V1 => std::ptr::from_ref(&terminal::DRIVER_V1).cast(),
-        _ => std::ptr::null(),
+impl Options {
+    fn set_open(&mut self, open: Open) -> Result<(), String> {
+        if !matches!(self.open, Open::New) {
+            return Err("choose one of --resume, --session-id and --host-area".into());
+        }
+        self.open = open;
+        Ok(())
     }
+}
+
+fn option_text(value: OsString) -> Result<String, String> {
+    value
+        .into_string()
+        .map_err(|_| "expected a UTF-8 option value".into())
+}
+
+fn fullscreen(value: &str) -> Result<bool, String> {
+    match value {
+        "regular" => Ok(false),
+        "fullscreen" => Ok(true),
+        _ => Err("--tui-mode must be regular or fullscreen".into()),
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+async fn terminal_signal() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

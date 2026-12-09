@@ -1,0 +1,240 @@
+//! `rpi --tui` uses the SDK's generic CLI flag and stdio lifecycle.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rpi_plugin_sdk::{EventTag, PluginApi, RuntimeActionId, StablePluginEvent, StbStringRef};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use crate::{app, runtime, Open, Options, HELP};
+
+static OWNER: Mutex<Option<Arc<Owner>>> = Mutex::new(None);
+static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
+
+struct Owner {
+    token: usize,
+    api: PluginApi,
+    stop: watch::Sender<bool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+fn action(api: &PluginApi, id: RuntimeActionId, args: Value) -> Option<Value> {
+    let (code, body) = rpi_plugin_sdk::call_action!(*api, id, &args.to_string());
+    (code == 0)
+        .then(|| serde_json::from_str(&body).ok())
+        .flatten()
+}
+
+fn flag(api: &PluginApi, name: &str) -> Value {
+    action(api, RuntimeActionId::GetCliFlag, json!({"name":name}))
+        .and_then(|mut response| response.get_mut("value").map(Value::take))
+        .unwrap_or_default()
+}
+
+fn enabled(value: &Value) -> bool {
+    value == true
+        || value
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && !text.eq_ignore_ascii_case("false"))
+}
+
+fn owner(token: *mut c_void) -> Option<Arc<Owner>> {
+    OWNER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .filter(|owner| owner.token == token as usize)
+        .cloned()
+}
+
+fn finish(api: &PluginApi, result: Result<(), String>) {
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("rpi-tui: {error}");
+            1
+        }
+    };
+    action(
+        api,
+        RuntimeActionId::StdioLifecycle,
+        json!({"op":"finish","exitCode":code}),
+    );
+}
+
+extern "C" fn start(_: StablePluginEvent, token: *mut c_void) -> i32 {
+    rpi_plugin_sdk::guard_or(1, || {
+        let Some(owner) = owner(token) else { return 0 };
+        let mut worker = owner
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let shutdown = owner.stop.subscribe();
+        if worker.is_some() || *shutdown.borrow() {
+            return 0;
+        }
+        let api = owner.api;
+        let result = std::thread::Builder::new()
+            .name("rpi-tui".into())
+            .spawn(move || {
+                let result =
+                    rpi_plugin_sdk::guard_or(Err("terminal worker panicked".into()), || {
+                        run_plugin(&api, shutdown)
+                    });
+                finish(&api, result);
+            });
+        match result {
+            Ok(thread) => *worker = Some(thread),
+            Err(error) => finish(&api, Err(error.to_string())),
+        }
+        0
+    })
+}
+
+fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let mode = flag(api, "tui");
+    let open = match mode.as_str() {
+        None | Some("true") => Open::New,
+        Some("help") => {
+            println!("rpi --tui[=resume|help]\n{HELP}");
+            return Ok(());
+        }
+        Some("resume") => Open::Picker,
+        _ => return Err("use --tui, --tui=resume or --tui=help".into()),
+    };
+    #[cfg(unix)]
+    retain_signal_handler_image()?;
+    let options = Options {
+        native: std::env::current_exe().map_err(|error| error.to_string())?,
+        fullscreen: flag(api, "tui-mode")
+            .as_str()
+            .map(crate::fullscreen)
+            .transpose()?
+            .unwrap_or(true),
+        open,
+        ..Default::default()
+    };
+    runtime()?.block_on(app::run(options, async {
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => {},
+            _ = crate::terminal_signal() => {},
+        }
+    }))
+}
+
+#[cfg(unix)]
+fn retain_signal_handler_image() -> Result<(), String> {
+    static RETAINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let retained = RETAINED.get_or_init(|| {
+        let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+        // SAFETY: dladdr initializes info on success. Its loader-owned path is
+        // valid while this registration is live. Keep one reference because
+        // crossterm's SIGWINCH handler can still run after plugin teardown.
+        #[allow(unsafe_code)]
+        unsafe {
+            if libc::dladdr(start as *const c_void, info.as_mut_ptr()) == 0 {
+                return false;
+            }
+            let path = info.assume_init().dli_fname;
+            !path.is_null() && !libc::dlopen(path, libc::RTLD_NOW | libc::RTLD_NOLOAD).is_null()
+        }
+    });
+    if *retained {
+        Ok(())
+    } else {
+        Err("could not retain the terminal event handler image".into())
+    }
+}
+
+extern "C" fn begin_shutdown(token: *mut c_void) {
+    rpi_plugin_sdk::guard_or((), || {
+        if let Some(owner) = owner(token) {
+            owner.stop.send_replace(true);
+        }
+    });
+}
+
+extern "C" fn end_shutdown(token: *mut c_void) -> i32 {
+    rpi_plugin_sdk::guard_or(1, || {
+        let Some(owner) = owner(token) else { return 0 };
+        owner.stop.send_replace(true);
+        let mut worker = owner
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(worker) = worker.take() {
+            let _ = worker.join();
+        }
+        let mut slot = OWNER.lock().unwrap_or_else(|error| error.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.token == owner.token)
+        {
+            slot.take();
+        }
+        0
+    })
+}
+
+extern "C" fn stop(_: StablePluginEvent, token: *mut c_void) -> i32 {
+    end_shutdown(token)
+}
+
+fn register(api: &PluginApi) -> i32 {
+    let Some(register_flag) = api.register_flag else {
+        return 1;
+    };
+    if register_flag(
+        StbStringRef::from_str("tui"),
+        StbStringRef::from_str("Open the RPC terminal frontend"),
+    ) != 0
+    {
+        return 1;
+    }
+    if !enabled(&flag(api, "tui")) {
+        return 0;
+    }
+    if ["webserver", "web", "acp", "http", "mcp", "webui", "server"]
+        .iter()
+        .any(|other| enabled(&flag(api, other)))
+    {
+        eprintln!("rpi-tui: --tui uses the terminal and cannot share it with another frontend");
+        return 1;
+    }
+    if action(api, RuntimeActionId::StdioLifecycle, json!({"op":"status"})).is_none() {
+        return 1;
+    }
+    let (Some(declare), Some(handler)) = (api.declare, api.register_event_handler) else {
+        return 1;
+    };
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let context = token as *mut c_void;
+    if let Some(lifecycle) = api.register_plugin_lifecycle {
+        if lifecycle(begin_shutdown, end_shutdown, context) != 0 {
+            return 1;
+        }
+    }
+    if handler(EventTag::SessionStart, start, context) != 0
+        || handler(EventTag::SessionShutdown, stop, context) != 0
+    {
+        return 1;
+    }
+    let mut slot = OWNER.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.is_some() || declare(StbStringRef::from_str("{\"ownsStdio\":true}")) != 0 {
+        return 1;
+    }
+    *slot = Some(Arc::new(Owner {
+        token,
+        api: *api,
+        stop: watch::channel(false).0,
+        worker: Mutex::new(None),
+    }));
+    0
+}
+
+rpi_plugin_sdk::export_shared_plugin!(register);

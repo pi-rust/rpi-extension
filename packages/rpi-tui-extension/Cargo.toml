@@ -6,25 +6,32 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Process-terminal extension for the native rpi interactive UI"
+description = "Terminal frontend for native rpi RPC sessions"
 readme = "README.md"
 publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "rpi-tui"
+path = "src/main.rs"
+
 [package.metadata.rpi.prebuilt]
 supported-targets = []
 
 [dependencies]
-crossterm = { version = "=0.27.0", features = ["bracketed-paste", "events", "serde"] }
+crossterm = { version = "=0.27.0", features = ["bracketed-paste", "events"] }
+rpi-extcore = { path = "../rpi-extcore" }
 rpi-plugin-sdk.workspace = true
-# Keep the process terminal implementation identical to the host baseline.
+# Only the reusable terminal components are linked into this frontend.
 rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a9646c4fdfa65c9ed457f1ed9b635825" }
-serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "signal"] }
 
 [target.'cfg(unix)'.dependencies]
+# Use level-triggered input so a resize and a paste cannot lose tty readiness.
+crossterm = { version = "=0.27.0", features = ["use-dev-tty"] }
 libc = "0.2"
 
 [lints.rust]
