@@ -2644,7 +2644,7 @@ export default function App() {
    */
   const refreshRuntimeContext = useCallback((seq: number) => {
     const id = activeSessionRef.current;
-    if (!id) return;
+    if (desktopAttached || !id) return;
     // A settlement read started after this one reports a newer estimate; its
     // full state patch owns the runtime, so this partial patch must stand down.
     const settlement = lastRuntimeSettlement.current;
@@ -2664,7 +2664,7 @@ export default function App() {
         );
       })
       .catch(() => {});
-  }, []);
+  }, [desktopAttached]);
 
   const applyEvent = useCallback(
     (event: SeqEvent, seq: number) => {
@@ -4479,13 +4479,16 @@ export default function App() {
   // Older servers only expose the current queue as a read. Modern streams
   // invalidate it after native acceptance and delivery.
   useEffect(() => {
-    if (sessionPush || !sessionId || (!runActive && !pendingSend) || !sessionHydrated)
-      return;
+    if (
+      desktopAttached || sessionPush || !sessionId ||
+      (!runActive && !pendingSend) || !sessionHydrated
+    ) return;
     if (!supported.has("get_queue")) return;
     return startVisibleInterval(1500, () => {
       if (!queueAbort.current) void refreshQueue(sessionId);
     });
   }, [
+    desktopAttached,
     sessionPush,
     sessionId,
     runActive,

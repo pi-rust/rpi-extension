@@ -723,7 +723,7 @@ test("desktop attachment reads the requested live session without opening or mut
   await expect(page.getByText("Live desktop reply")).toBeVisible();
   await expect(page.getByText("Already streamed on desktop")).toHaveCount(0);
   expect(host.kinds(A)).toEqual([]);
-  expect(host.calls.every((call) => call.request.method() === "GET")).toBe(true);
+  expect(host.calls.filter((call) => call.request.method() !== "GET").map((call) => call.kind)).toEqual([]);
 });
 
 test("a missing desktop session never falls back to another session", async ({ page, host }) => {
