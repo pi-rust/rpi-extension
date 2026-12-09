@@ -481,6 +481,7 @@ async function snapshotOf(
     includeHistory?: boolean;
     includeParentIds?: boolean;
     signal?: AbortSignal;
+    desktopAttached?: boolean;
   } = FAST_SNAPSHOT_OPTIONS,
 ) {
   try {
@@ -489,6 +490,7 @@ async function snapshotOf(
     // Aborting a superseded read must not reopen its old session. Authentication
     // failures also belong to the access boundary, not the host lifecycle.
     if (
+      options.desktopAttached ||
       options.signal?.aborted ||
       (cause instanceof ApiError && cause.status === 401)
     )
@@ -833,7 +835,9 @@ export default function App() {
   }
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [sessionSelectionInitialized, setSessionSelectionInitialized] = useState(false);
-  const sessionPush = capabilities?.sessionPush === true;
+  const desktopAttached = capabilities?.desktopAttached === true;
+  const [missingDesktopSession, setMissingDesktopSession] = useState<string | null>(null);
+  const sessionPush = !desktopAttached && capabilities?.sessionPush === true;
   const [nativeMessageQueries, setNativeMessageQueries] = useState(false);
   // `/capabilities` describes the Web service's static command surface, not the
   // native host that happens to be running under it. A session snapshot carries
@@ -936,10 +940,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authChecked || (authRequired && !authenticated)) return;
+    if (!capabilities || desktopAttached || !authChecked || (authRequired && !authenticated)) return;
     if (!readAutoUpdatePreference().enabled) return;
     void checkUpdates();
-  }, [authChecked, authRequired, authenticated, checkUpdates]);
+  }, [authChecked, authRequired, authenticated, capabilities, checkUpdates, desktopAttached]);
 
   useEffect(() => {
     if (!updateTaskId) return;
@@ -1511,14 +1515,17 @@ export default function App() {
     sessionId,
     rows,
     `${connectionRevision}:${navigationRevision.current}`,
-    !loadingSession && Boolean(capabilities),
+    !desktopAttached && !loadingSession && Boolean(capabilities),
     settleTick,
   );
   const historicalRunTimings = useRunTimings(
     sessionId,
     historical.rows,
     `${connectionRevision}:${navigationRevision.current}`,
-    historical.active && !loadingSession && Boolean(capabilities),
+    !desktopAttached &&
+      historical.active &&
+      !loadingSession &&
+      Boolean(capabilities),
     settleTick,
   );
   const displayedTimings = historical.active
@@ -2177,6 +2184,7 @@ export default function App() {
   }, [historical.active, sessionHydrated, sessionId]);
   useEffect(() => {
     if (
+      desktopAttached ||
       !autoRead ||
       !sessionHydrated ||
       historical.active ||
@@ -2202,6 +2210,7 @@ export default function App() {
     if (!readingRowId) void speakMessage(row.id, row.text);
   }, [
     autoRead,
+    desktopAttached,
     displayedRows,
     historical.active,
     sessionId,
@@ -2291,8 +2300,9 @@ export default function App() {
   const stopPreservesQueue = hostSupports("stop_run");
   const canStopRun = stopPreservesQueue || hostSupports("abort");
   const actions = useMemo(
-    () => new Set(capabilities?.supportedActions ?? []),
-    [capabilities],
+    () =>
+      new Set(desktopAttached ? [] : (capabilities?.supportedActions ?? [])),
+    [capabilities, desktopAttached],
   );
   const busy =
     runActive ||
@@ -2336,9 +2346,10 @@ export default function App() {
   }, []);
   const previouslyBusy = useRef(busy);
   useEffect(() => {
-    if (previouslyBusy.current && !busy) void refreshProjectRoots();
+    if (!desktopAttached && previouslyBusy.current && !busy)
+      void refreshProjectRoots();
     previouslyBusy.current = busy;
-  }, [busy, refreshProjectRoots]);
+  }, [busy, desktopAttached, refreshProjectRoots]);
   const trackQueuedSend = useCallback((pending: QueuedSend | null) => {
     sendNowPendingRef.current = pending;
     setSendNowPending(pending);
@@ -2421,6 +2432,7 @@ export default function App() {
   // Check the current connection again at that boundary.
   function canWriteSession() {
     return (
+      !desktopAttached &&
       liveReady &&
       liveConnection.current === readyConnection &&
       readyConnection.navigation === navigationRevision.current &&
@@ -3050,6 +3062,7 @@ export default function App() {
     setAuthenticated(false);
     setAuthRequired(true);
     setCapabilities(null);
+    setMissingDesktopSession(null);
     setSessionId("");
     setSessions([]);
     setRows([]);
@@ -3305,7 +3318,7 @@ export default function App() {
         return;
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       const key = event.key.toLowerCase();
-      if (key === "n" && !event.shiftKey) {
+      if (key === "n" && !event.shiftKey && !desktopAttached) {
         event.preventDefault();
         void createSession();
       }
@@ -3329,7 +3342,14 @@ export default function App() {
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [createSession, authChecked, authRequired, authenticated, sessionId]);
+  }, [
+    createSession,
+    authChecked,
+    authRequired,
+    authenticated,
+    desktopAttached,
+    sessionId,
+  ]);
 
   useEffect(() => {
     if (!capabilities || sessionPush || !authChecked || (authRequired && !authenticated))
@@ -3348,7 +3368,9 @@ export default function App() {
    * `GET /sessions/{id}` is used: it never opens a host, so a deleted session is
    * still reported instead of being resurrected here.
    */
-  const idleTimeoutSeconds = capabilities?.sessionIdleTimeoutSeconds ?? null;
+  const idleTimeoutSeconds = desktopAttached
+    ? null
+    : (capabilities?.sessionIdleTimeoutSeconds ?? null);
   useEffect(() => {
     if (sessionPush || !sessionId || !idleTimeoutSeconds || idleTimeoutSeconds <= 0)
       return;
@@ -3414,7 +3436,10 @@ export default function App() {
         const caps = await api.capabilities();
         if (cancelled) return;
         setCapabilities(caps);
-        if (caps.supportedActions?.includes("projects")) {
+        if (
+          caps.desktopAttached ||
+          caps.supportedActions?.includes("projects")
+        ) {
           const result = await api.projects();
           if (cancelled) return;
           availableProjects = result.projects;
@@ -3433,6 +3458,21 @@ export default function App() {
         const requestedSession = list.find(
           (session) => session.sessionId === requested,
         );
+        if (caps.desktopAttached) {
+          const match =
+            requested !== null
+              ? requestedSession
+              : [...list]
+                  .filter((entry) => !entry.archived && !entry.deleting)
+                  .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+          if (match) {
+            select(match.sessionId, match.projectId, { readOnly: true });
+          } else {
+            setMissingDesktopSession(requested);
+            setLoadingSession(false);
+          }
+          return;
+        }
         const blockedRequest = sessionSelectionError(requestedSession);
         let activeList = list;
         const sweep = autoArchiveRef.current;
@@ -3564,7 +3604,7 @@ export default function App() {
     refreshSessions,
   ]);
 
-  const sessionWebSocket = capabilities?.sessionWebSocket === true;
+  const sessionWebSocket = !desktopAttached && capabilities?.sessionWebSocket === true;
   const needsInventoryStream = !sessionId || connectionFailed || status === "closed";
   useEffect(() => {
     if (!sessionPush || !sessionSelectionInitialized || !needsInventoryStream) return;
@@ -3747,16 +3787,21 @@ export default function App() {
         return;
       }
       stream?.close();
-      reportConnectionError(errorText(cause));
+      reportConnectionError(
+        desktopAttached && cause instanceof ApiError && cause.status === 404
+          ? t("desktopSessionOffline")
+          : errorText(cause),
+      );
     };
     const restoreSnapshotStatus = (
       snapshot: Awaited<ReturnType<typeof snapshotOf>>,
       preserveDialogs = false,
     ) => {
       setNativeMessageQueries(
-        ["get_message_summaries", "get_message_window"].every((command) =>
-          snapshot.supportedCommands?.includes(command),
-        ),
+        desktopAttached ||
+          ["get_message_summaries", "get_message_window"].every((command) =>
+            snapshot.supportedCommands?.includes(command),
+          ),
       );
       setSupportsStreamingPrompt(snapshot.promptStreamingBehavior === "v1");
       setHostCommands(
@@ -3825,6 +3870,7 @@ export default function App() {
         const snapshot = await snapshotOf(sessionId, {
           ...FAST_SNAPSHOT_OPTIONS,
           signal: requests.signal,
+          desktopAttached,
         });
         if (!isCurrent()) return;
         if (
@@ -3985,7 +4031,7 @@ export default function App() {
         if (name === "agent_start" || name === "agent_settled")
           void refreshTranscript();
       };
-      const onError = () => {
+      const onError = (terminal: boolean) => {
         if (!isCurrent()) return;
         // `host_closed` is the native host shutting down on purpose, not an idle
         // retirement. Reviving it here would silently undo that decision.
@@ -3995,6 +4041,11 @@ export default function App() {
           if (previous !== "reconnecting") priorStatus = previous;
           return "reconnecting";
         });
+        if (desktopAttached) {
+          if (terminal)
+            failConnection(new Error(t("desktopStreamUnavailable")));
+          return;
+        }
         // EventSource retries 404 forever without ever reopening the host, so a
         // retired session would stay stuck on "reconnecting". Probing first keeps
         // an ordinary reconnect (upload EOF, proxy hiccup) from reopening a host
@@ -4047,6 +4098,7 @@ export default function App() {
       (session) => session.sessionId === sessionId,
     )?.status;
     if (
+      !desktopAttached &&
       !rowsBySession.current.get(sessionId)?.length &&
       (knownStatus === "offline" || knownStatus === "closed")
     ) {
@@ -4072,13 +4124,15 @@ export default function App() {
     void (async () => {
       // Open is idempotent for a live host. Prioritize the bounded transcript:
       // native reads can share a queue, so even a parallel get_state can delay it.
-      try {
-        await api.openSession(sessionId, requests.signal);
-        if (!isCurrent()) return;
-        if (!sessionPush) void refreshSessions();
-      } catch (cause) {
-        failConnection(cause);
-        return;
+      if (!desktopAttached) {
+        try {
+          await api.openSession(sessionId, requests.signal);
+          if (!isCurrent()) return;
+          if (!sessionPush) void refreshSessions();
+        } catch (cause) {
+          failConnection(cause);
+          return;
+        }
       }
 
       const readRuntime = async () => {
@@ -4106,12 +4160,15 @@ export default function App() {
       let stateLoaded = false;
       let eventEpoch: string | undefined;
       try {
-        const snapshot = capabilities.supportedCommands.includes("get_messages")
-          ? await snapshotOf(sessionId, {
-              ...FAST_SNAPSHOT_OPTIONS,
-              signal: requests.signal,
-            })
-          : null;
+        const snapshot =
+          desktopAttached ||
+          capabilities.supportedCommands.includes("get_messages")
+            ? await snapshotOf(sessionId, {
+                ...FAST_SNAPSHOT_OPTIONS,
+                signal: requests.signal,
+                desktopAttached,
+              })
+            : null;
         if (!isCurrent()) return;
 
         if (snapshot) {
@@ -4137,7 +4194,10 @@ export default function App() {
         }
         // Older snapshots lack lifecycle status. Paint their rows now, but seed
         // status before replay so a later runtime read cannot undo replay events.
-        if (!snapshot?.status) {
+        if (desktopAttached && !snapshot?.status) {
+          setRunActive(false);
+          setStatus("ready");
+        } else if (!snapshot?.status) {
           const state = await readRuntime();
           if (!isCurrent()) return;
           stateLoaded = true;
@@ -4174,6 +4234,7 @@ export default function App() {
         };
       }
       setLoadingSession(false);
+      if (desktopAttached) return;
 
       // Snapshot + replay own lifecycle status. Metadata never delays first
       // paint/SSE or overwrites a newer running, settled, closed or dialog state.
@@ -4246,6 +4307,7 @@ export default function App() {
     applyToolExecution,
     capabilities,
     clearAccess,
+    desktopAttached,
     handleEvent,
     patchCompacting,
     sessionId,
@@ -4434,7 +4496,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (!sessionId || loadingSession || !sessionHydrated) return;
+    if (desktopAttached || !sessionId || loadingSession || !sessionHydrated) return;
     const timer = window.setTimeout(() => {
       void refreshDiagnostics(sessionId, !sessionPush);
     }, 450);
@@ -4443,6 +4505,7 @@ export default function App() {
       diagnosticsAbort.current?.abort();
     };
   }, [
+    desktopAttached,
     refreshDiagnostics,
     sessionId,
     sessionPush,
@@ -4497,7 +4560,7 @@ export default function App() {
 
   useEffect(() => {
     // A remembered settlement tick is not a new settlement on session switch.
-    if (lastRuntimeSettlement.current === settleTick) return;
+    if (desktopAttached || lastRuntimeSettlement.current === settleTick) return;
     lastRuntimeSettlement.current = settleTick;
     if (!sessionPush) void refreshSessions();
     if (!sessionId) return;
@@ -4534,7 +4597,7 @@ export default function App() {
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [refreshSessions, sessionId, sessionPush, settleTick]);
+  }, [desktopAttached, refreshSessions, sessionId, sessionPush, settleTick]);
 
   function note(text: string) {
     noteSeq.current += 1;
@@ -5203,7 +5266,7 @@ export default function App() {
         loadingSession ||
         mutationPending ||
         earlierRequest.current?.navigation === navigation ||
-        !supported.has("get_messages")
+        (!desktopAttached && !supported.has("get_messages"))
       )
         return;
       const request = { navigation, beforeId: firstId };
@@ -5214,10 +5277,14 @@ export default function App() {
       autoEarlierCursor.current = cursor;
       setLoadingEarlier(true);
       try {
-        const page = await api.messages(sessionId, {
-          beforeId: firstId,
-          limit: 48,
-        });
+        const query = { beforeId: firstId, limit: 48 };
+        const page = desktopAttached
+          ? await api.messageWindow(
+              sessionId,
+              { ...query, leafId },
+              sessionReadsAbort.current?.signal,
+            )
+          : await api.messages(sessionId, query);
         if (
           navigation !== navigationRevision.current ||
           earlierRequest.current !== request
@@ -5229,7 +5296,9 @@ export default function App() {
         const older = rowsFromMessages(page.messages);
         const nextId = page.firstId ?? "";
         const more = Boolean(
-          page.hasMore && nextId && nextId !== request.beforeId,
+          ("hasMoreBefore" in page ? page.hasMoreBefore : page.hasMore) &&
+          nextId &&
+          nextId !== request.beforeId,
         );
         // Capture at response time: the reader may have moved while the request ran.
         rememberTranscriptPosition();
@@ -5266,6 +5335,8 @@ export default function App() {
       sessionId,
       firstId,
       hasMore,
+      desktopAttached,
+      leafId,
       historical.active,
       loadingSession,
       mutationPending,
@@ -6035,7 +6106,7 @@ export default function App() {
   function select(
     id: string,
     selectedProjectId?: string,
-    options: { keepSidebarOpen?: boolean; panel?: PanelView } = {},
+    options: { keepSidebarOpen?: boolean; panel?: PanelView; readOnly?: boolean } = {},
   ) {
     pendingNotificationContinue.current = null;
     // refreshSessions publishes this ref before React renders: URL initialization
@@ -6043,13 +6114,17 @@ export default function App() {
     const known = (sessionListValue.current ?? sessions).find(
       (entry) => entry.sessionId === id,
     );
-    const blocked = sessionSelectionError(known);
+    const blocked =
+      (options.readOnly ?? desktopAttached)
+        ? null
+        : sessionSelectionError(known);
     if (blocked) {
       setError(errorText(blocked));
       if (!options.keepSidebarOpen && window.innerWidth < 768)
         setSidebar(false);
       return;
     }
+    setMissingDesktopSession(null);
     const nextProject = selectedProjectId ?? known?.projectId;
     if (
       activeSessionRef.current === id &&
@@ -6092,6 +6167,7 @@ export default function App() {
   }
 
   function selectProject(selected: Project) {
+    if (desktopAttached) return;
     if (projectRef.current === selected.id && activeSessionRef.current) return;
     if (activeSessionRef.current || projectRef.current !== selected.id) {
       navigationRevision.current++;
@@ -6452,7 +6528,8 @@ export default function App() {
                       {notification.error && <span>{notification.error}</span>}
                     </span>
                   </button>
-                  {failed &&
+                  {!desktopAttached &&
+                    failed &&
                     (supported.has("prompt") ||
                       supported.has("resume_pending")) && (
                       <button
@@ -6659,6 +6736,7 @@ export default function App() {
                 { value: "en", label: "English" },
               ]}
             />
+            {!desktopAttached && <>
             <div className="auto-update-settings">
               <div className="settings-row">
                 <div className="settings-row-label">
@@ -6954,6 +7032,7 @@ export default function App() {
                   : t("smartNamesDisabled")}
               </p>
             )}
+            </>}
             {authRequired && (
               <button
                 type="button"
@@ -7022,7 +7101,9 @@ export default function App() {
               canCreate={actions.has("create_project")}
               onSelectProject={selectProject}
               onSelectSession={selectSidebarSession}
-              onNewSession={(id) => void createSession(id)}
+              onNewSession={
+                desktopAttached ? undefined : (id) => void createSession(id)
+              }
               onNewProject={() => setProjectDialog(true)}
               onRename={setRenameTarget}
               onClone={(session) => void cloneSession(session)}
@@ -7174,6 +7255,9 @@ export default function App() {
             </button>
           </div>
           <div className="toolbar-actions">
+            {desktopAttached && (
+              <span className="desktop-read-only">{t("desktopReadOnly")}</span>
+            )}
             <button
               type="button"
               className={`icon-button ${messageSearchOpen ? "selected" : ""}`}
@@ -7247,7 +7331,7 @@ export default function App() {
             >
               <ListOrdered size={17} aria-hidden="true" />
             </button>
-            {sessionId && (
+            {!desktopAttached && sessionId && (
               <button
                 type="button"
                 className={`icon-button ${panel === "trace" ? "selected" : ""}`}
@@ -7382,7 +7466,7 @@ export default function App() {
           </div>
         )}
 
-        {interrupted && !recoveryNoticeDismissed && (
+        {!desktopAttached && interrupted && !recoveryNoticeDismissed && (
           <div className="notice-banner">
             <AlertTriangle size={14} />
             <span>{t("interruptedRun")}</span>
@@ -7396,7 +7480,7 @@ export default function App() {
           </div>
         )}
 
-        {thinkingPreferenceFailures[sessionId] && (
+        {!desktopAttached && thinkingPreferenceFailures[sessionId] && (
           <div className="error-banner" role="alert">
             <AlertTriangle size={14} />
             <span>
@@ -7431,7 +7515,7 @@ export default function App() {
             </button>
           </div>
         )}
-        {modelPreferenceFailures[sessionId] && (
+        {!desktopAttached && modelPreferenceFailures[sessionId] && (
           <div className="error-banner" role="alert">
             <AlertTriangle size={14} />
             <span>
@@ -7670,7 +7754,26 @@ export default function App() {
                   {!historical.active &&
                     !hasTranscriptRows &&
                     !loadingSession &&
-                    !creatingSession && (
+                    !creatingSession &&
+                    (desktopAttached ? (
+                      <div className="welcome">
+                        {missingDesktopSession !== null ? (
+                          <p role="alert">
+                            {t("desktopSessionMissing", {
+                              id: missingDesktopSession,
+                            })}
+                          </p>
+                        ) : (
+                          <p>
+                            {t(
+                              sessionId
+                                ? "emptyDesktopTranscript"
+                                : "selectDesktopSession",
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
                       <div className="welcome">
                         <div className="welcome-symbol">
                           <Mark large />
@@ -7716,13 +7819,13 @@ export default function App() {
                           </button>
                         </div>
                       </div>
-                    )}
+                    ))}
 
-                  <ProjectImageContext.Provider value={project}>
+                  <ProjectImageContext.Provider value={desktopAttached ? undefined : project}>
                     <ToolProgramProvider
                       key={`${traceBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
                       sessionId={sessionId}
-                      enabled={!loadingSession && !connectionFailed}
+                      enabled={!desktopAttached && !loadingSession && !connectionFailed}
                     >
                       {displayedRows.map((row) => {
                         // A historical window may begin mid-run, without all run
@@ -7742,10 +7845,10 @@ export default function App() {
                                 row={group?.latest ?? row}
                                 todoHistory={group?.previous}
                                 language={language}
-                                onSpeak={speakMessage}
+                                onSpeak={desktopAttached ? undefined : speakMessage}
                                 readingRowId={readingRowId}
                                 onFork={
-                                  visiblePreview
+                                  desktopAttached || visiblePreview
                                     ? undefined
                                     : (entryId) => void forkCurrent(entryId)
                                 }
@@ -7779,7 +7882,7 @@ export default function App() {
                                 }
                               />
                             )}
-                            {group !== null &&
+                            {!desktopAttached && group !== null &&
                               row.kind === "tool" &&
                               parentToolCallId(row) && (
                                 <ToolProgramChildren
@@ -7905,7 +8008,7 @@ export default function App() {
               </button>
             )}
 
-            <form
+            {!desktopAttached && <form
               className={`composer-area${dialog ? " composer-area-answering" : ""}`}
               onSubmit={submit}
             >
@@ -8281,7 +8384,7 @@ export default function App() {
                   </button>
                 </div>
               </div>
-            </form>
+            </form>}
           </div>
 
           {(panel || (workbenchOpen && project && actions.has("files"))) && (

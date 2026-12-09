@@ -51,6 +51,7 @@ export interface UpdateTaskStatus {
 }
 
 export interface Capabilities {
+  desktopAttached?: boolean;
   /** Installed build reported by the host; absent on older services. */
   version?: string;
   /**
@@ -1179,6 +1180,7 @@ export const api = {
       limit?: number;
       includeHistory?: boolean;
       includeParentIds?: boolean;
+      desktopAttached?: boolean;
       signal?: AbortSignal;
     } = {},
   ) => {
@@ -1187,6 +1189,7 @@ export const api = {
     if (params.includeHistory !== undefined)
       query.set("includeHistory", String(params.includeHistory));
     if (params.includeParentIds) query.set("includeParentIds", "true");
+    if (params.desktopAttached) query.set("includeLive", "true");
     const suffix = query.toString() ? `?${query}` : "";
     return request<SnapshotFrame>(`/sessions/${id}/snapshot${suffix}`, {
       signal: params.signal,

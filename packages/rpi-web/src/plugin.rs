@@ -142,7 +142,7 @@ fn start_owner(token: usize) -> i32 {
         .worker
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let mut receiver = owner.stop.subscribe();
+    let receiver = owner.stop.subscribe();
     if worker.started || *receiver.borrow() {
         return 0;
     }
@@ -163,6 +163,16 @@ fn start_owner(token: usize) -> i32 {
             return 0;
         }
     };
+    if mode.as_ref().and_then(Value::as_str) == Some("desktop") {
+        match crate::desktop::Launch::from_env(flag_value(host, "bind"), flag_value(host, "port")) {
+            Ok(config) => spawn_worker(host, &mut worker, receiver, move |stop| config.run(stop)),
+            Err(error) => {
+                eprintln!("[rpi-web] {error}");
+                host.finish(2);
+            }
+        }
+        return 0;
+    }
     let args = match mode {
         Some(Value::String(mode)) if mode.eq_ignore_ascii_case("true") => vec![],
         Some(Value::String(mode)) if mode == "init" => vec!["--init".into()],
@@ -181,7 +191,7 @@ fn start_owner(token: usize) -> i32 {
         }
         Ok((Launch::Help, _)) => {
             println!(
-                "rpi --webserver[=CONFIG|init|help]\nAlias: --web\n{}",
+                "rpi --webserver[=CONFIG|desktop|init|help]\nAlias: --web\n{}",
                 config::HELP
             );
             host.finish(0);
@@ -208,6 +218,22 @@ fn start_owner(token: usize) -> i32 {
             }
         }
     }
+    spawn_worker(host, &mut worker, receiver, move |stop| {
+        crate::server::run_until(config, area, stop)
+    });
+    0
+}
+
+type Stop = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+fn spawn_worker<F>(
+    host: Host,
+    worker: &mut Worker,
+    mut receiver: tokio::sync::watch::Receiver<bool>,
+    run: impl FnOnce(Stop) -> F + Send + 'static,
+) where
+    F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
     let thread = std::thread::Builder::new().spawn(move || {
         if *receiver.borrow() {
             return;
@@ -216,12 +242,11 @@ fn start_owner(token: usize) -> i32 {
             .worker_threads(2)
             .enable_all()
             .build();
+        let stop = Box::pin(async move {
+            let _ = receiver.wait_for(|stopping| *stopping).await;
+        });
         let result = match runtime {
-            Ok(runtime) => runtime.block_on(crate::server::run_until(config, area, async move {
-                if !*receiver.borrow_and_update() {
-                    let _ = receiver.changed().await;
-                }
-            })),
+            Ok(runtime) => runtime.block_on(run(stop)),
             Err(error) => Err(error.into()),
         };
         let code = match result {
@@ -240,7 +265,6 @@ fn start_owner(token: usize) -> i32 {
             host.finish(1);
         }
     }
-    0
 }
 
 fn find_owner(token: usize) -> Option<Arc<Owner>> {
@@ -298,7 +322,7 @@ fn register(api: &PluginApi) -> i32 {
     for (name, description) in [
         (
             "webserver",
-            "Start Web server; optional configuration path, init or help",
+            "Start Web server; optional configuration path, desktop, init or help",
         ),
         ("web", "Compatibility alias for --webserver"),
     ] {

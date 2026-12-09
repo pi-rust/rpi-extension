@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod access;
 pub mod config;
+pub mod desktop;
 pub mod node;
 pub mod security;
 mod server;

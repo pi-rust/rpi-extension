@@ -3181,11 +3181,13 @@ dependencies = [
  "axum",
  "rpi-httpcore",
  "rpi-plugin-sdk",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
  "tower-http",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -369,6 +369,8 @@ Web shares one implementation between a native extension and a standalone execut
 
 ### Native extension
 
+WorkrPi can start the installed extension in desktop attachment mode. In WorkrPi, open **Settings → Collaboration → rpi-web** and choose **Open Current Session in rpi-web**. This mode shares the desktop session list, native transcript snapshots and live updates in a read-only workbench. WorkrPi supplies the private node connection and configures trusted domains and browser login. Closing Web leaves the desktop session running.
+
 ```bash
 rpi install rpi-web --github pi-rust/rpi-extension
 rpi --webserver=init  # Create project .rpi/web.json once.

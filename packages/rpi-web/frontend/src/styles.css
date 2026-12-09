@@ -726,6 +726,14 @@ code {
   flex-shrink: 0;
   gap: 6px;
 }
+.desktop-read-only {
+  padding: 3px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
 .connection {
   display: flex;
   align-items: center;
