@@ -554,6 +554,7 @@
     "type": "extension",
     "tool": "tui_backend",
     "install": "rpi install rpi-tui-plugin --github pi-rust/rpi-extension",
-    "repository": "https://github.com/pi-rust/rpi-extension"
+    "repository": "https://github.com/pi-rust/rpi-extension",
+    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-tui-plugin-v0.1.19/rpi-extension.json"
   }
 ]
