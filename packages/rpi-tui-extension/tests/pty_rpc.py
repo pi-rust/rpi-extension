@@ -283,12 +283,15 @@ def main():
                     assert ALT_ENTER not in terminal.output
                 print("PASS saved session picker and native transcript reload in regular mode", flush=True)
 
-                with Terminal([host, "--local-only", "--extension", extension, "--tui=resume"], project, env) as terminal:
+                plugin = [host, "--local-only", "--extension", extension,
+                          "--tui=resume", "--tui-screen=regular"]
+                with Terminal(plugin, project, env) as terminal:
                     terminal.wait_for(b"Resume a session", timeout=60)
                     terminal.send(b"1\r")
                     terminal.wait_for(TAIL.encode(), timeout=60)
                     terminal.quit()
-                print("PASS stock host plugin entrypoint and shared saved-session index", flush=True)
+                    assert ALT_ENTER not in terminal.output
+                print("PASS stock host plugin flags and shared saved-session index", flush=True)
 
                 verify_signal_cleanup(host, tui, root, env)
                 print("PASS SIGTERM restores the terminal and reaps the RPC child", flush=True)

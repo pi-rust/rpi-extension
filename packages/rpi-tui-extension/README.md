@@ -34,7 +34,8 @@ rpi --extension /path/to/librpi_tui_extension.dylib --tui=resume
 Use `.so` on Linux or `.dll` on Windows. The plugin uses the existing SDK CLI
 flag and stdio lifecycle. It runs the same frontend as the standalone command
 and starts RPC with the executable that loaded it. The plugin takes optional
-`--tui=resume` or `--tui=help` values. It needs a terminal on stdin and stdout.
+`--tui=resume` or `--tui=help` values and uses `--tui-screen=regular` to
+select regular mode. It needs a terminal on stdin and stdout.
 
 Enter submits. `/models` lists models, `/model [provider/]id` switches models,
 `/thinking LEVEL` sets the reasoning level, and `/quit` exits. Ctrl+C cancels

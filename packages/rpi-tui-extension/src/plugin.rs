@@ -101,7 +101,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
     let open = match mode.as_str() {
         None | Some("true") => Open::New,
         Some("help") => {
-            println!("rpi --tui[=resume|help]\n{HELP}");
+            println!("rpi --tui[=resume|help] [--tui-screen=regular|fullscreen]\n{HELP}");
             return Ok(());
         }
         Some("resume") => Open::Picker,
@@ -111,7 +111,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
     retain_signal_handler_image()?;
     let options = Options {
         native: std::env::current_exe().map_err(|error| error.to_string())?,
-        fullscreen: flag(api, "tui-mode")
+        fullscreen: flag(api, "tui-screen")
             .as_str()
             .map(crate::fullscreen)
             .transpose()?
@@ -195,12 +195,20 @@ fn register(api: &PluginApi) -> i32 {
     let Some(register_flag) = api.register_flag else {
         return 1;
     };
-    if register_flag(
-        StbStringRef::from_str("tui"),
-        StbStringRef::from_str("Open the RPC terminal frontend"),
-    ) != 0
-    {
-        return 1;
+    for (name, description) in [
+        ("tui", "Open the RPC terminal frontend"),
+        (
+            "tui-screen",
+            "Set the RPC terminal screen to regular or fullscreen",
+        ),
+    ] {
+        if register_flag(
+            StbStringRef::from_str(name),
+            StbStringRef::from_str(description),
+        ) != 0
+        {
+            return 1;
+        }
     }
     if !enabled(&flag(api, "tui")) {
         return 0;
