@@ -71,6 +71,8 @@ settlement, saved-session discovery, command continuations, draft preservation,
 concurrent windows, plugin startup options and terminal restoration. The Linux
 run checks that closing an RPC session leaves a shared Host running. Pass
 `--server-extension` with a built `rpi-server` library for the TCP fixture.
+On macOS, pass `--macos-host-area` with a host built with the area RPC changes
+to exercise a detached Host, model switching, and an explicitly granted question.
 
 ```sh
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user

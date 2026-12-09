@@ -255,6 +255,47 @@ def verify_linux_host_area(host, tui, root, env):
                 daemon.wait(timeout=10)
 
 
+def verify_macos_host_area(host, tui, root, env, server):
+    area = "qa"
+    agent_dir = Path(env["RPI_CODING_AGENT_DIR"])
+    config = agent_dir / "hosts" / area / "host.json"
+    settings = agent_dir / "host.json"
+    settings.write_text(json.dumps({"defaultArea": area, "areas": {area: {"tools": ["ask_user"]}}}))
+    settings.chmod(0o600)
+    command = f"{host} host __supervisor --config {config}"
+
+    def supervisors():
+        listing = subprocess.check_output(["ps", "-axww", "-o", "pid=", "-o", "command="], text=True)
+        entries = (line.split(maxsplit=1) for line in listing.splitlines())
+        return [int(entry[0]) for entry in entries if len(entry) == 2 and entry[1] == command]
+
+    server.ask_now.set()
+    server.finish_response.set()
+    answers = len(server.answers)
+    try:
+        with Terminal([tui, "--rpi", host, "--host-area", area], root / "project", env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            terminal.send(b"/model alternate-model\r")
+            terminal.wait_for("alternate-model · ready".encode(), timeout=30)
+            terminal.send(b"named Host question fixture\r")
+            terminal.wait_for(b"Enter a number or a written answer", timeout=60)
+            terminal.send(b"1\r")
+            terminal.wait_for(TAIL.encode(), timeout=40)
+            terminal.quit()
+        assert any("First fixture" in answer for answer in server.answers[answers:])
+        assert supervisors(), "TUI shutdown stopped the named Host"
+    finally:
+        for pid in supervisors():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 20
+        while supervisors() and time.monotonic() < deadline:
+            time.sleep(.1)
+        assert not supervisors(), "fixture Host supervisor failed to exit"
+
+
 def verify_long_history(tui, root, env):
     launcher = root / "history-rpc-fixture"
     launcher.write_text(f"#!{sys.executable}\n" + """
@@ -338,11 +379,16 @@ def main():
     parser.add_argument("--extension", required=True, type=Path)
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
+    parser.add_argument("--macos-host-area", action="store_true", help="exercise the detached macOS Host")
     args = parser.parse_args()
+    if args.macos_host_area and sys.platform != "darwin":
+        parser.error("--macos-host-area requires macOS")
     host, tui, extension, ask_user = (value.resolve() for value in
                                      (args.host, args.tui, args.extension, args.ask_user))
     version = subprocess.check_output([host, "--version"], text=True).split()[-1]
-    with tempfile.TemporaryDirectory(prefix="rpi-tui-rpc-") as directory:
+    # Darwin's socket path budget also includes the canonical temporary directory.
+    prefix = "rpi-" if args.macos_host_area else "rpi-tui-rpc-"
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         root = Path(directory)
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
             server.daemon_threads = True
@@ -429,6 +475,9 @@ def main():
                 if sys.platform.startswith("linux"):
                     verify_linux_host_area(host, tui, root, env)
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
+                if args.macos_host_area:
+                    verify_macos_host_area(host, tui, root, env, server)
+                    print("PASS macOS named Host profile, model switch, question, detach and cleanup", flush=True)
             finally:
                 server.finish_response.set()
                 server.ask_now.set()
