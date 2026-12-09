@@ -192,8 +192,11 @@ def verify_transcript(terminal, server):
     terminal.wait_for(b"fixture/parity-model", timeout=90)
     terminal.resize(33, 100)
     terminal.send(b"\x1b[200~" + PROMPT.encode() + b"\x1b[201~\r")
-    assert server.prompt_started.wait(18), "fixture did not receive the prompt"
-    terminal.send(b"draft-must-survive")
+    deadline = time.monotonic() + 30
+    while not server.prompt_started.is_set() and time.monotonic() < deadline:
+        terminal.receive(.1)
+    assert server.prompt_started.is_set(), "fixture did not receive the prompt"
+    terminal.send(b"\x1b[200~draft-must-survive\x1b[201~")
     terminal.wait_for(b"draft-must-survive", timeout=15)
     server.ask_now.set()
     terminal.wait_for(b"Enter a number or a written answer", timeout=60)
