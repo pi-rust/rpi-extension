@@ -257,7 +257,9 @@ async fn simultaneous_requests_use_each_providers_own_factory_and_credentials() 
     for provider in providers.into_iter().filter(|provider| {
         !matches!(
             provider.id(),
-            rpi_provider::antigravity::PROVIDER_ID | rpi_provider::codex::PROVIDER_ID | "github-copilot"
+            rpi_provider::antigravity::PROVIDER_ID
+                | rpi_provider::codex::PROVIDER_ID
+                | "github-copilot"
         )
     }) {
         let mut model = provider.models()[0].clone();
