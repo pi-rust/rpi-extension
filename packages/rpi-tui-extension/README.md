@@ -79,8 +79,20 @@ image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/d
 can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
 support depend on the native model and transport capabilities.
 
+`/settings` opens the terminal selectors. `/scoped-models` chooses the local
+model cycle list. Ctrl+P and Ctrl+Shift+P cycle through that list, and Shift+Tab
+cycles the native model’s supported thinking levels. On editable local
+sessions, the Default model and Default thinking selectors save the host's
+native defaults. The same menu controls thinking visibility, copy on selection,
+and the chat editor's padding on the next launch.
+
 `/version` displays the frontend and native host versions. `/changelog [all]`
 shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
+
+`/theme` selects a preset or a theme installed in the local agent `themes`
+directory. `/theme NAME` applies one directly. `/images [on|off]` controls inline
+image rendering, including images already in the transcript. The frontend saves
+these choices in the local agent's `tui-settings.json`.
 
 `/name NAME` saves a display name in the native transcript. `/export [md|html|jsonl]`
 writes the native export into the frontend's working directory. `/share` copies
@@ -89,12 +101,35 @@ the transcript as a gist. `/import PATH` validates and copies a native session
 file into the current project's session directory, then opens it. It is
 available on local connections that can switch sessions.
 
+On local sessions, `/trust [yes|no|clear]` updates the native project's trust
+record. `/login [provider]` prompts for a masked API key or OAuth response.
+`/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
+The terminal asks the native host to refresh providers after a credential change.
+TCP and named Host sessions use credentials and trust managed by their owners.
+
+Supporting local RPC sessions expose extension footer text, notifications and
+editor edits through an explicit UI subscription. The main editor publishes its
+draft to that local session. Remote TCP sessions can display extension status
+without transmitting unsent text. Named Host owns its UI dialog mailbox.
+
 With a host that advertises tree RPC, `/tree` opens the current session tree.
 Use `n` and `p` to page through entries across branches. Enter a row number to
 move to that entry, or press Esc to close the chooser. Continuing from an older
 entry creates a new branch. `/reload` asks a supporting native RPC session to
 reload extensions, skills, prompts and settings in place. Frozen named Host
 profiles and exact resource selections require a host-side restart or rebind.
+
+## Connection capabilities
+
+| Connection | Session control | Native editing and resources |
+| --- | --- | --- |
+| Standalone and `rpi --tui` | Create, resume, import, fork and close local sessions | Local credentials and trust, live reload, extension editor and status |
+| Unix `--host-socket` | Create and switch sessions through the shared Host | Host startup options govern resources. Active sessions can negotiate the same UI subscription. |
+| `--connect` to `rpi-server` | Start and close the connection's session | The server owns startup, trust and credentials. The terminal can render status and download exports. |
+| macOS `--host-area` | Attach and detach from the Host-owned session | The Host profile grants models and dialogs. Profile changes and resource replacement go through the Host owner. |
+
+Read and mutation commands depend on the native host version and resource profile.
+Exact resource profiles retain their pinned resources and owner-managed settings.
 
 ## Verify with a pseudo-terminal
 
@@ -110,18 +145,25 @@ Pass `--tree-reload` with a host that supports session tree and resource reload 
 to verify branch navigation and an edited system prompt in the same session. Pass
 `--queue` to verify steering, follow-ups, rejected drafts, large-image queue
 recovery and manual compaction.
-Pass `--session-switch` to verify session switching, name, clone and idle child reaping.
+Pass `--session-switch` to verify session switching, naming, cloning, import,
+export, sharing, trust and idle child reaping. Pass `--ui-extension` with the
+built `rpc_ui_fixture` example to verify native SDK status, notification,
+editor edits, delayed submission and command inputs.
 
 ```sh
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user
+cargo build --locked -p rpi-tui-extension --example rpc_ui_fixture
 python3 packages/rpi-tui-extension/tests/pty_rpc.py \
   --host /path/to/rpi \
   --tui target/debug/rpi-tui \
   --extension target/debug/librpi_tui_extension.dylib \
-  --ask-user target/debug/librpi_ask_user.dylib
+  --ask-user target/debug/librpi_ask_user.dylib \
+  --ui-extension target/debug/examples/librpc_ui_fixture.dylib \
+  --queue --tree-reload --session-switch --macos-host-area
 ```
 
-Use `.so` library paths for the same Unix test on Linux.
+On Linux, use `.so` library paths and pass `--server-extension` in place of
+`--macos-host-area` to include the authenticated TCP fixture.
 
 On Windows, run the ConPTY smoke fixture with an installed `pywinpty` and native
 Windows builds. It runs both entry points against a loopback model and checks

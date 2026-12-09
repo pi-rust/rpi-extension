@@ -109,6 +109,14 @@ class Model(BaseHTTPRequestHandler):
             if not self.server.ask_now.wait(20):
                 return
             arguments = {"question": QUESTION, "options": ["First fixture", "Second fixture"]}
+            if content == "batch dialog fixture":
+                arguments = {"questions": [
+                    {"id": "choices", "question": "Select fixture items", "allowMultiple": True,
+                     "options": ["First item", "Second item", "Third item"]},
+                    {"id": "text", "question": "Type a fixture response", "suggest": "Suggested value"},
+                ]}
+            if content == "confirm dialog fixture":
+                arguments = {"type": "confirm", "summary": "Confirm fixture action"}
             deltas = [{"tool_calls": [{"index": 0, "id": "parity-tool", "type": "function",
                         "function": {"name": "ask_user", "arguments": json.dumps(arguments)}}]}]
             reason = "tool_calls"
@@ -228,9 +236,7 @@ def configure(root, port, version):
     # The fixture uses only its isolated agent resources. Decline workspace
     # resources so native startup does not scan the machine's ancestor folders.
     project = str((root / "project").resolve())
-    (root / "agent/trust.json").write_text(json.dumps({project: {
-        "path": project, "decision": "nottrusted",
-    }}))
+    (root / "agent/trust.json").write_text(json.dumps({project: False}))
     return {
         "HOME": str(root / "home"), "PATH": os.environ.get("PATH", os.defpath),
         "RPI_CODING_AGENT_DIR": str(root / "agent"), "TERM": "xterm-256color",
@@ -326,8 +332,18 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
     registry = root / "abort-queue-index.json"
     command = [tui, "--connect", remote] if remote else [tui, "--rpi", host, "--registry", registry]
     try:
+        if dequeue:
+            env = dict(env, TERM="xterm-kitty", KITTY_WINDOW_ID="1")
+            env.pop("TMUX", None)
         with Terminal(command, root / "project", env) as terminal:
             terminal.wait_for(b"fixture/parity-model", timeout=60)
+            if dequeue:
+                terminal.send(b"/images\r")
+                terminal.wait_for(b"Placeholders")
+                terminal.send(b"2\r")
+                terminal.wait_for(b"Image placeholders enabled")
+                preferences = root / "agent/tui-settings.json"
+                assert json.loads(preferences.read_text())["showImages"] is False
             terminal.send(b"/resume-pending\r")
             terminal.wait_for(b"No interrupted run to resume")
             terminal.send(b"\x1b[200~queue fixture abort source\x1b[201~\r")
@@ -362,6 +378,12 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
                 terminal.wait_for(reply, offset=offset, timeout=40)
                 terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(reply, offset), timeout=30)
             assert server.recovered_images == expected, "recovered prompts did not retain their original image pairings"
+            if dequeue:
+                terminal.wait_for(b"[Image]")
+                assert b"\x1b_Ga=T," not in terminal.output, "hidden images were uploaded"
+                image_at = len(terminal.output)
+                terminal.send(b"/images on\r")
+                terminal.wait_for(b"\x1b_Ga=T,", offset=image_at, visible=False, timeout=30)
             terminal.quit()
     finally:
         server.queue_release.set()
@@ -576,6 +598,13 @@ def verify_session_switch(host, tui, root, env, server):
         assert source.read_bytes() == original_bytes
         terminal.send(command)
         terminal.wait_for(b"already exists", timeout=30)
+        terminal.send(b"/trust no\r")
+        terminal.wait_for(b"Current project marked untrusted", timeout=30)
+        trust = root / "agent/trust.json"
+        assert json.loads(trust.read_text())[str(target.resolve())] is False
+        terminal.send(b"/trust clear\r")
+        terminal.wait_for(b"Current project trust decision cleared", timeout=30)
+        assert str(target.resolve()) not in json.loads(trust.read_text())
         terminal.quit()
 
 
@@ -597,6 +626,25 @@ def verify_control_options(host, tui, root, env, server):
         terminal.wait_for(b"fixture/alternate-model", offset=model_at)
         terminal.send(b"1\r")
         terminal.wait_for("alternate-model · ready".encode())
+        terminal.send(b"/settings\r")
+        terminal.wait_for(b"Model cycle scope")
+        terminal.send(b"3\r")
+        terminal.wait_for(b"Scoped models")
+        terminal.send(b"alternate-model\r")
+        terminal.wait_for(b"[off] fixture/alternate-model")
+        terminal.send(b"1\r")
+        terminal.wait_for(b"[on] fixture/alternate-model")
+        assert json.loads((root / "agent/tui-settings.json").read_text())["scopedModels"] == ["fixture/alternate-model"]
+        terminal.send(b"\x03")
+        offset = len(terminal.output)
+        terminal.send(b"/model parity-model\r")
+        terminal.wait_for("parity-model · ready".encode(), offset=offset)
+        offset = len(terminal.output)
+        terminal.send(b"\x10")
+        terminal.wait_for("alternate-model · ready".encode(), offset=offset)
+        offset = len(terminal.output)
+        terminal.send(b"\x1b[Z")
+        terminal.wait_for("Thinking ·".encode(), offset=offset)
         terminal.send(b"/thinking\r")
         terminal.wait_for(b"Thinking levels")
         terminal.send(b"1\r")
@@ -616,6 +664,28 @@ def verify_control_options(host, tui, root, env, server):
         assert server.selected_controls is not None, "native provider never received the prompt"
         model, tools = server.selected_controls
         assert model == "alternate-model" and "read" not in tools, server.selected_controls
+        terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(b"Native branch response tree fixture tools changed", offset), timeout=30)
+        settings = root / "agent/settings.json"
+
+        def set_default(page, choice, field, value):
+            start = len(terminal.output)
+            terminal.send(b"/settings\r")
+            terminal.wait_for(b"Current model", offset=start)
+            terminal.send(page + b"\r")
+            terminal.wait_for(b"1. " + page, offset=start)
+            terminal.send(b"1\r")
+            terminal.send(choice + b"\r")
+            terminal.send(b"1\r")
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                terminal.receive(.1)
+                if json.loads(settings.read_text()).get(field) == value:
+                    return
+            raise AssertionError(f"native default {field} did not persist as {value}")
+
+        set_default(b"Default model", b"alternate-model", "defaultModel", "alternate-model")
+        set_default(b"Default thinking", b"off", "defaultThinkingLevel", "off")
+        set_default(b"Default model", b"parity-model", "defaultModel", "parity-model")
         terminal.quit()
 
 
@@ -624,6 +694,9 @@ def verify_loaded_resources(host, tui, root, env, server):
     skill_dir.mkdir(parents=True)
     template_dir = root / "agent/prompts"
     template_dir.mkdir(parents=True, exist_ok=True)
+    custom_theme = root / "agent/themes/Fixture.json"
+    custom_theme.parent.mkdir(parents=True, exist_ok=True)
+    custom_theme.write_text(json.dumps({"name": "Fixture", "colors": {"accent": "#1155aa"}}))
     skill = skill_dir / "SKILL.md"
     metadata = "---\nname: context-check\ndescription: Native fixture skill\n---\n"
     skill.write_text(metadata + "Private skill marker SNAPSHOT\n")
@@ -640,6 +713,16 @@ def verify_loaded_resources(host, tui, root, env, server):
         terminal.wait_for(b"Alt+Enter queues a follow-up", timeout=30)
         terminal.send(b"/changelog\r")
         terminal.wait_for(b"keep the parsed prefix", timeout=30)
+        terminal.send(b"/theme\r")
+        terminal.wait_for(b"3. monochrome", timeout=30)
+        terminal.send(b"3\r")
+        terminal.wait_for(b"Theme set to monochrome", timeout=30)
+        terminal.send(b"/theme light\r")
+        terminal.wait_for(b"Theme set to light", timeout=30)
+        terminal.send(b"/theme Fixture\r")
+        terminal.wait_for(b"Theme set to Fixture", timeout=30)
+        prefs = json.loads((root / "agent/tui-settings.json").read_text())
+        assert Path(prefs["theme"]).resolve() == custom_theme.resolve()
 
         def submit(data):
             offset = submit_running_prompt(terminal, server, data)
@@ -667,6 +750,40 @@ def verify_loaded_resources(host, tui, root, env, server):
         assert "second instructions" in server.resource_prompts[1]
         assert "Fixture rendered two words / last" in server.resource_prompts[2]
         assert "Fixture rendered another phrase / tail" in server.resource_prompts[3]
+        start = len(terminal.output)
+        terminal.send(b"/login anthropic\r")
+        terminal.wait_for(b"Enter API key for anthropic", timeout=30)
+        key = b"masked-fixture-value"
+        terminal.send(key)
+        terminal.receive(.2)
+        assert key not in terminal.output[start:], "credential was echoed to the terminal"
+        terminal.send(b"\r")
+        terminal.wait_for(b"Saved credentials for anthropic", timeout=30)
+        auth = root / "agent/auth.json"
+        assert key in auth.read_bytes()
+        terminal.wait_for(b"loaded ", offset=start, timeout=45)
+        start = len(terminal.output)
+        terminal.send(b"/logout anthropic\r")
+        terminal.wait_for(b"moved saved credentials for anthropic", offset=start, timeout=30)
+        assert "anthropic" not in json.loads(auth.read_text())
+        terminal.wait_for(b"loaded ", offset=start, timeout=45)
+        assert key not in terminal.output, "credential leaked in a rendered event"
+        server.ask_now.set()
+        for prompt, steps, expected in [
+            (b"batch dialog fixture", [(b"comma-separated numbers", b"1,3"),
+                                      (b"Suggested answer: Suggested value", b"typed fixture response")],
+             ["First item", "Third item", "typed fixture response"]),
+            (b"confirm dialog fixture", [(b"1. Yes", b"2")], ["Declined: Confirm fixture action"]),
+        ]:
+            start = len(terminal.output)
+            terminal.send(prompt + b"\r")
+            for marker, answer in steps:
+                terminal.wait_for(marker, offset=start, timeout=40)
+                terminal.send(answer + b"\r")
+            terminal.wait_for(TAIL.encode(), offset=start, timeout=40)
+            end = terminal.output.find(TAIL.encode(), start)
+            terminal.wait_for("eady · /help".encode(), offset=end, timeout=30)
+            assert all(value in server.answers[-1] for value in expected), server.answers[-1]
         terminal.quit()
 
 
@@ -694,6 +811,8 @@ def verify_tree_reload(host, tui, root, env, server):
         encoded = base64.b64encode(b"Native branch response tree fixture initial history")
         terminal.wait_for(b"\x1b]52;c;" + encoded + b"\x07", visible=False)
         (root / "agent/APPEND_SYSTEM.md").write_text(marker)
+        terminal.send(b"/trust yes\r")
+        terminal.wait_for(b"Current project marked trusted")
         terminal.send(b"/reload\r")
         terminal.wait_for(b"Reloaded", timeout=110)
         terminal.send(b"/context\r")
@@ -819,6 +938,39 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
         assert not supervisors(), "fixture Host supervisor failed to exit"
 
 
+def verify_extension_ui(host, tui, extension, root, env, server):
+    server.finish_response.set()
+    server.prompt_reply_release.clear()
+    installed = root / "agent/extensions" / extension.name
+    shutil.copyfile(extension, installed)
+    try:
+        with Terminal([tui, "--rpi", host, "--registry", root / "extension-ui-index.json"],
+                      root / "project", env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            terminal.send(b"/rpc_ui_fixture\r")
+            terminal.wait_for(b"Fixture footer active", timeout=30)
+            terminal.wait_for(b"Fixture native notification", timeout=30)
+            terminal.wait_for("unning · Ctrl+C cancels".encode(), timeout=30)
+            server.prompt_reply_release.set()
+            reply = b"Native branch response tree fixture editor bridge"
+            terminal.wait_for(reply, timeout=35)
+            terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(reply), timeout=30)
+            terminal.send(b"/rpc_ui_fixture editor\r")
+            terminal.wait_for(b"prefilled editor fixture", timeout=30)
+            terminal.send(b"\r")
+            terminal.wait_for(b"Fixture accepted prefilled editor fixture", timeout=30)
+            terminal.send(b"/rpc_ui_fixture input\r")
+            terminal.wait_for(b"Fixture input", timeout=30)
+            terminal.send(b"standalone input fixture\r")
+            terminal.wait_for(b"Fixture accepted standalone input fixture", timeout=30)
+            terminal.send(b"/rpc_ui_fixture status-clear\r")
+            terminal.wait_for(b"Fixture footer cleared", timeout=30)
+            terminal.quit()
+    finally:
+        server.prompt_reply_release.set()
+        installed.unlink()
+
+
 def verify_long_history(tui, root, env):
     launcher = root / "history-rpc-fixture"
     launcher.write_text(f"#!{sys.executable}\n" + """
@@ -911,6 +1063,7 @@ def main():
     parser.add_argument("--extension", required=True, type=Path)
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
+    parser.add_argument("--ui-extension", type=Path, help="exercise the native SDK UI fixture")
     parser.add_argument("--session-switch", action="store_true", help="exercise saved session switching and cloning")
     parser.add_argument("--queue", action="store_true", help="exercise live steering and follow-ups")
     parser.add_argument("--tree-reload", action="store_true", help="exercise native tree and live reload RPC")
@@ -1041,6 +1194,9 @@ def main():
                     print("PASS native model, provider, thinking and tool selectors", flush=True)
                     verify_tree_reload(host, tui, root, env, server)
                     print("PASS native tree, live reload, usage, context files and terminal copy", flush=True)
+                if args.ui_extension:
+                    verify_extension_ui(host, tui, args.ui_extension.resolve(), root, env, server)
+                    print("PASS attached extension status, notification, editor draft, auto-send and input dialogs", flush=True)
                 if args.macos_host_area:
                     verify_macos_host_area(host, tui, root, env, server, tree=args.tree_reload)
                     print("PASS macOS named Host profile, model switch, question, detach and cleanup", flush=True)

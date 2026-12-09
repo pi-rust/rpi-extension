@@ -15,11 +15,16 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rpi_tui::{
-    AssistantBlock, AssistantMessageComponent, Container, Editor, Focusable, Markdown,
-    ProcessTerminal, ScrollView, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
+    display_context::{self, DisplayContext},
+    theme,
+    theme_json::ThemeJson,
+    AssistantBlock, AssistantMessageComponent, Component, Container, Editor, EditorOptions,
+    EditorStyle, Focusable, Markdown, ProcessTerminal, ScrollView, StackChild, StackEntry, Text,
+    TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
+use crate::appearance::{resolve_theme, Preferences, ThemeChoice};
 use images::{ImageBudget, StagedImages};
 use tools::{safe_excerpt, ToolRow};
 
@@ -29,6 +34,13 @@ pub enum Input {
     Escape,
     Older,
     Dequeue,
+    Shortcut(Shortcut),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Shortcut {
+    Model { backwards: bool },
+    Thinking,
 }
 
 pub(crate) struct Draft {
@@ -53,6 +65,10 @@ impl Draft {
 
 pub struct Screen {
     fullscreen: bool,
+    display: Arc<DisplayContext>,
+    show_images: AtomicBool,
+    hide_thinking: AtomicBool,
+    auto_copy: AtomicBool,
     terminal: Arc<TuiAltScreen>,
     editor: Arc<Editor>,
     submissions: mpsc::Receiver<String>,
@@ -74,7 +90,59 @@ pub struct Screen {
 
 struct Question {
     id: String,
-    editor: Arc<Editor>,
+    editor: DialogEditor,
+}
+
+enum DialogEditor {
+    Text(Arc<Editor>),
+    Secret(Arc<rpi_tui::Input>),
+}
+
+impl DialogEditor {
+    fn component(&self) -> Arc<dyn Component> {
+        match self {
+            Self::Text(editor) => editor.clone(),
+            Self::Secret(editor) => editor.clone(),
+        }
+    }
+
+    fn focus(&self, focused: bool) {
+        match self {
+            Self::Text(editor) => editor.set_focused(focused),
+            Self::Secret(editor) => editor.set_focused(focused),
+        }
+    }
+
+    fn value(&self) -> String {
+        match self {
+            Self::Text(editor) => editor.get_expanded_text(),
+            Self::Secret(editor) => editor.get_value(),
+        }
+    }
+
+    fn clear(&self) {
+        match self {
+            Self::Text(editor) => editor.set_text(""),
+            Self::Secret(editor) => editor.clear(),
+        }
+    }
+
+    fn key(&self, key: crossterm::event::KeyEvent) {
+        match self {
+            Self::Text(editor) => {
+                editor.handle_key(key);
+            }
+            Self::Secret(editor) => editor.handle_key(key),
+        }
+    }
+
+    fn paste(&self, text: &str) {
+        let text = safe_text(text);
+        match self {
+            Self::Text(editor) => editor.handle_paste(&text),
+            Self::Secret(editor) => editor.handle_paste(&text),
+        }
+    }
 }
 
 struct AssistantRow {
@@ -107,7 +175,19 @@ impl Screen {
         let rows = Arc::new(Container::new());
         let status = Arc::new(Text::new("rpi-tui", 1, 0));
         let dialog = Arc::new(Text::new("", 1, 0));
-        let editor = Arc::new(Editor::simple());
+        let preferences = Preferences::load();
+        let editor_padding = preferences
+            .as_ref()
+            .map(|value| value.editor_padding.min(3))
+            .unwrap_or_default();
+        let editor = Arc::new(Editor::new(
+            EditorOptions {
+                padding_x: editor_padding,
+                ..Default::default()
+            },
+            EditorStyle::default(),
+            Arc::new(rpi_tui::keybindings::Keybindings::new()),
+        ));
         let editor_slot = Arc::new(Container::new());
         editor_slot.add_child(editor.clone());
         let attachment_status = Arc::new(Container::new());
@@ -125,11 +205,14 @@ impl Screen {
             StackChild::Entry(StackEntry::new(attachment_status.clone())),
             StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
         ]));
-        let terminal = Arc::new(TuiAltScreen::new(
-            Box::new(ProcessTerminal::new()),
-            false,
-            None,
-        ));
+        let display = Arc::new(DisplayContext::new(rpi_tui::get_capabilities()));
+        let terminal = display_context::with(Some(&display), || {
+            Arc::new(TuiAltScreen::new(
+                Box::new(ProcessTerminal::new()),
+                false,
+                None,
+            ))
+        });
         terminal.set_main_screen_mode(!fullscreen);
         terminal.set_layout_root(Some(root));
         terminal.set_focus(Some(editor.clone()));
@@ -140,6 +223,10 @@ impl Screen {
         }));
         let mut screen = Self {
             fullscreen,
+            display,
+            show_images: AtomicBool::new(true),
+            hide_thinking: AtomicBool::new(false),
+            auto_copy: AtomicBool::new(true),
             terminal,
             editor,
             submissions,
@@ -161,6 +248,19 @@ impl Screen {
         screen.terminal.start_render_scheduler();
         screen.terminal.start_readerless();
         screen.input = Some(TerminalInput::start().map_err(|error| error.to_string())?);
+        match preferences {
+            Ok(preferences) => {
+                screen.set_hide_thinking(preferences.hide_thinking);
+                screen.set_copy_on_select(preferences.copy_on_select);
+                screen.set_image_visibility(preferences.show_images);
+                if let Err(error) =
+                    resolve_theme(&preferences.theme).and_then(|choice| screen.apply_theme(&choice))
+                {
+                    screen.notice(&format!("Could not load the terminal theme: {error}"));
+                }
+            }
+            Err(error) => screen.notice(&format!("Could not load terminal appearance: {error}")),
+        }
         Ok(screen)
     }
 
@@ -170,6 +270,20 @@ impl Screen {
     }
 
     pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
+        self.show_dialog(request_id, text, initial, false);
+    }
+
+    pub(crate) fn secret_dialog(&self, text: &str) {
+        self.show_dialog(Some("provider-auth"), text, None, true);
+    }
+
+    fn show_dialog(
+        &self,
+        request_id: Option<&str>,
+        text: &str,
+        initial: Option<&str>,
+        masked: bool,
+    ) {
         if self.dialog.get_text() != safe_text(text) {
             self.dialog.set_text(safe_text(text));
             self.terminal.request_render(false);
@@ -179,25 +293,34 @@ impl Screen {
             return;
         }
         if let Some(previous) = question.take() {
-            previous.editor.set_focused(false);
+            previous.editor.focus(false);
         }
-        let editor = if let Some(id) = request_id {
+        if let Some(id) = request_id {
             self.editor.set_focused(false);
-            let editor = Arc::new(Editor::simple());
-            if let Some(initial) = initial {
-                editor.set_text(&safe_text(initial));
-            }
+            let editor = if masked {
+                let input = Arc::new(rpi_tui::Input::new());
+                input.set_masked(true);
+                DialogEditor::Secret(input)
+            } else {
+                let editor = Arc::new(Editor::simple());
+                if let Some(initial) = initial {
+                    editor.set_text(&safe_text(initial));
+                }
+                DialogEditor::Text(editor)
+            };
+            editor.focus(true);
+            let component = editor.component();
+            self.editor_slot.replace_children(vec![component.clone()]);
+            self.terminal.set_focus(Some(component));
             *question = Some(Question {
                 id: id.to_owned(),
-                editor: editor.clone(),
+                editor,
             });
-            editor
         } else {
-            self.editor.clone()
-        };
-        self.editor_slot.replace_children(vec![editor.clone()]);
-        self.terminal.set_focus(Some(editor.clone()));
-        editor.set_focused(true);
+            self.editor_slot.replace_children(vec![self.editor.clone()]);
+            self.terminal.set_focus(Some(self.editor.clone()));
+            self.editor.set_focused(true);
+        }
         self.terminal.request_render(false);
     }
 
@@ -223,6 +346,44 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn editor_draft(&self) -> (String, usize) {
+        let text = self.editor.get_text();
+        let (row, column) = self.editor.cursor_position();
+        let mut lines = text.split_inclusive('\n');
+        let line_offset: usize = lines.by_ref().take(row).map(str::len).sum();
+        let line = lines.next().unwrap_or_default().trim_end_matches('\n');
+        let column_offset = line
+            .char_indices()
+            .nth(column)
+            .map_or(line.len(), |(offset, _)| offset);
+        (text, line_offset + column_offset)
+    }
+
+    pub(crate) fn apply_editor_edit(&self, mode: &str, text: &str) -> Option<String> {
+        let text = safe_text(text);
+        let text = match mode {
+            "append" => {
+                let current = self.editor.get_expanded_text();
+                if current.trim().is_empty() {
+                    text
+                } else {
+                    format!("{current} {text}")
+                }
+            }
+            "replace" => text,
+            _ => return None,
+        };
+        self.prepare_prompt(&text);
+        Some(text)
+    }
+
+    pub(crate) fn take_editor_text(&self) -> String {
+        let text = self.editor.get_expanded_text();
+        self.editor.clear();
+        self.terminal.request_render(false);
+        text
+    }
+
     pub(crate) fn has_prompt_draft(&self) -> bool {
         self.has_attachments() || !self.editor.get_expanded_text().is_empty()
     }
@@ -238,9 +399,13 @@ impl Screen {
         self.prepare_prompt(&draft.text);
     }
 
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.question.lock().expect("question editor").is_some()
+    }
+
     pub fn clear_dialog_input(&self) {
         if let Some(question) = self.question.lock().expect("question editor").as_ref() {
-            question.editor.set_text("");
+            question.editor.clear();
             self.terminal.request_render(false);
         }
     }
@@ -249,6 +414,60 @@ impl Screen {
         self.rows
             .add_child(Arc::new(Text::new(safe_text(text), 1, 0)));
         self.terminal.request_render(false);
+    }
+
+    pub(crate) fn apply_theme(&self, choice: &ThemeChoice) -> Result<(), String> {
+        display_context::with(Some(&self.display), || -> Result<(), String> {
+            match choice {
+                ThemeChoice::Preset(_, preset) => {
+                    theme::apply_theme_preset(*preset);
+                    Ok(())
+                }
+                ThemeChoice::File(_, path) => {
+                    let theme = ThemeJson::from_file(path)
+                        .and_then(|parsed| parsed.to_theme())
+                        .map_err(|error| error.to_string())?;
+                    theme::set_theme(theme);
+                    Ok(())
+                }
+            }
+        })?;
+        self.terminal.request_render(true);
+        Ok(())
+    }
+
+    pub(crate) fn set_hide_thinking(&self, hide: bool) {
+        self.hide_thinking.store(hide, Ordering::Relaxed);
+        for assistant in &self.assistants {
+            assistant.component.set_hide_thinking(hide);
+            assistant.render_error();
+        }
+        self.terminal.request_render(true);
+    }
+
+    pub(crate) fn set_copy_on_select(&self, copy: bool) {
+        self.auto_copy.store(copy, Ordering::Relaxed);
+    }
+
+    pub(crate) fn images_visible(&self) -> bool {
+        self.show_images.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_image_visibility(&self, visible: bool) {
+        self.show_images.store(visible, Ordering::Relaxed);
+        let mut pending = self.rows.get_children();
+        while let Some(child) = pending.pop() {
+            if let Some(container) = child.as_any().downcast_ref::<Container>() {
+                pending.extend(container.get_children());
+            }
+            if let Some(image) = child.as_any().downcast_ref::<rpi_tui::Image>() {
+                image.set_inline_visible(visible);
+            }
+            if let Some(assistant) = child.as_any().downcast_ref::<AssistantMessageComponent>() {
+                assistant.set_show_images(visible);
+            }
+        }
+        self.terminal.request_render(true);
     }
 
     pub(crate) fn markdown(&self, text: &str) {
@@ -326,11 +545,13 @@ impl Screen {
     }
 
     pub fn message(&mut self, message: &Value, finished: bool) {
+        let show_images = self.images_visible();
         match message["role"].as_str() {
             Some("assistant") => {
                 let index = *self.assistant.get_or_insert_with(|| {
                     let component = Arc::new(AssistantMessageComponent::default());
-                    component.set_show_images(true);
+                    component.set_show_images(show_images);
+                    component.set_hide_thinking(self.hide_thinking.load(Ordering::Relaxed));
                     self.rows.add_child(component.clone());
                     self.assistants.push(AssistantRow {
                         component,
@@ -386,7 +607,7 @@ impl Screen {
                     .flatten()
                     .filter(|b| b["type"] == "image")
                 {
-                    self.rows.add_child(images.component(block));
+                    self.rows.add_child(images.component(block, show_images));
                 }
             }
             Some("toolResult") if finished => {
@@ -399,7 +620,12 @@ impl Screen {
                         )
                     });
                     if !row.finished {
-                        row.result(&message["content"], true, message["isError"] == true);
+                        row.result(
+                            &message["content"],
+                            true,
+                            message["isError"] == true,
+                            show_images,
+                        );
                     }
                 } else {
                     self.notice(&format!(
@@ -415,6 +641,7 @@ impl Screen {
     }
 
     pub fn tool_event(&mut self, event: &Value) {
+        let show_images = self.images_visible();
         let Some(id) = event["toolCallId"].as_str() else {
             return;
         };
@@ -436,6 +663,7 @@ impl Screen {
                 output.get("content").unwrap_or(output),
                 finished,
                 event["isError"] == true,
+                show_images,
             );
         }
         self.terminal.request_render(false);
@@ -582,6 +810,13 @@ impl Screen {
             MouseEventKind::ScrollDown => self.terminal.scroll_by(3),
             _ => {
                 self.terminal.handle_selection_mouse_event(&mouse);
+                if self.fullscreen
+                    && mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                    && self.auto_copy.load(Ordering::Relaxed)
+                    && self.terminal.selection_dragged()
+                {
+                    self.copy_selection();
+                }
             }
         }
     }
@@ -601,6 +836,23 @@ impl Screen {
                 let question = self.question.lock().expect("question editor");
                 if key.code == KeyCode::PageUp && question.is_none() {
                     return Ok(Some(Input::Older));
+                }
+                if question.is_none() {
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Char('p' | 'P'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && !modifiers
+                                    .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                        {
+                            let backwards = key.code == KeyCode::Char('P')
+                                || modifiers.contains(KeyModifiers::SHIFT);
+                            return Ok(Some(Input::Shortcut(Shortcut::Model { backwards })));
+                        }
+                        (KeyCode::BackTab, _) | (KeyCode::Tab, KeyModifiers::SHIFT) => {
+                            return Ok(Some(Input::Shortcut(Shortcut::Thinking)));
+                        }
+                        _ => {}
+                    }
                 }
                 if question.is_none() && key.modifiers == KeyModifiers::ALT {
                     let shortcut = if cfg!(windows) {
@@ -626,10 +878,18 @@ impl Screen {
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
-                    let editor = question
-                        .as_ref()
-                        .map_or(self.editor.as_ref(), |question| question.editor.as_ref());
-                    if self.paste_clipboard(editor, question.is_none()) {
+                    let pasted = match question.as_ref().map(|question| &question.editor) {
+                        Some(DialogEditor::Secret(editor)) => self
+                            .clipboard(|clipboard| clipboard.get_text().ok())
+                            .flatten()
+                            .is_some_and(|text| {
+                                editor.handle_paste(&safe_text(&text));
+                                true
+                            }),
+                        Some(DialogEditor::Text(editor)) => self.paste_clipboard(editor, false),
+                        None => self.paste_clipboard(&self.editor, true),
+                    };
+                    if pasted {
                         self.terminal.request_render(false);
                         return Ok(None);
                     }
@@ -637,11 +897,11 @@ impl Screen {
                 if let Some(question) = question.as_ref() {
                     if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                         return Ok(Some(Input::Submit {
-                            text: question.editor.get_expanded_text(),
+                            text: question.editor.value(),
                             follow_up: false,
                         }));
                     }
-                    question.editor.handle_key(key);
+                    question.editor.key(key);
                 } else if (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::ALT)
                     || (cfg!(windows)
                         && key.code == KeyCode::Char('q')
@@ -661,7 +921,7 @@ impl Screen {
             Event::Paste(text) => {
                 let question = self.question.lock().expect("question editor");
                 if let Some(question) = question.as_ref() {
-                    question.editor.handle_paste(&safe_text(&text));
+                    question.editor.paste(&text);
                 } else {
                     self.paste(&text);
                 }

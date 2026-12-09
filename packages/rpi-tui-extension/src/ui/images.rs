@@ -230,9 +230,13 @@ impl ImageBudget {
         Some(data)
     }
 
-    pub(super) fn component(&mut self, block: &Value) -> Arc<dyn Component> {
+    pub(super) fn component(&mut self, block: &Value, visible: bool) -> Arc<dyn Component> {
         match self.decode(block) {
-            Some(data) => Arc::new(Image::from_data(data, ImageOptions::default())),
+            Some(data) => {
+                let image = Image::from_data(data, ImageOptions::default());
+                image.set_inline_visible(visible);
+                Arc::new(image)
+            }
             None => Arc::new(Text::new("[Image]", 1, 0)),
         }
     }

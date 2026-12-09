@@ -19,6 +19,9 @@ pub fn titles(ui: &Value) -> Option<Vec<&str>> {
             titles.push(title);
         }
     }
+    if titles.is_empty() && ui["kind"] == "confirm" {
+        titles.extend(["Yes", "No"]);
+    }
     Some(titles)
 }
 
@@ -51,10 +54,12 @@ pub fn answer(request_id: &str, ui: &Value, result: &Value) -> Value {
     let Some(options) = titles(ui) else {
         return cancelled();
     };
-    let input = ui.get("kind").and_then(Value::as_str) == Some("input");
+    let kind = ui.get("kind").and_then(Value::as_str);
+    let input = kind == Some("input");
+    let confirm = kind == Some("confirm");
     if values.is_empty()
         || values.len() > 64
-        || (!flag(ui, "allowMultiple", false) && values.len() != 1)
+        || ((confirm || !flag(ui, "allowMultiple", false)) && values.len() != 1)
         || (input && values.len() != 1)
     {
         return cancelled();
@@ -67,7 +72,8 @@ pub fn answer(request_id: &str, ui: &Value, result: &Value) -> Value {
         if value.trim().is_empty()
             || value.len() > MAX_TEXT
             || selected.contains(&value)
-            || (!flag(ui, "allowFreeform", input) && !options.contains(&value))
+            || ((confirm || !flag(ui, "allowFreeform", input || options.is_empty()))
+                && !options.contains(&value))
         {
             return cancelled();
         }
@@ -89,4 +95,20 @@ pub fn answer(request_id: &str, ui: &Value, result: &Value) -> Value {
         normalized["text"] = json!(selected[0]);
     }
     json!({"type":"ui_dialog_response", "requestId":request_id, "answer": normalized})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirms_default_to_one_explicit_yes_or_no() {
+        let confirm = json!({"kind":"confirm","allowMultiple":true,"allowFreeform":true});
+        assert_eq!(titles(&confirm), Some(vec!["Yes", "No"]));
+        let confirm_with =
+            |values| answer("fixture", &confirm, &json!({"answer":{"values":values}}));
+        assert_eq!(confirm_with(vec!["No"])["answer"]["values"], json!(["No"]));
+        assert_eq!(confirm_with(vec!["Maybe"])["cancelled"], true);
+        assert_eq!(confirm_with(vec!["Yes", "No"])["cancelled"], true);
+    }
 }

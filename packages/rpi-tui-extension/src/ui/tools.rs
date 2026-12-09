@@ -31,7 +31,13 @@ impl ToolRow {
         self.card.set_args(args);
     }
 
-    pub(super) fn result(&mut self, content: &Value, finished: bool, error: bool) {
+    pub(super) fn result(
+        &mut self,
+        content: &Value,
+        finished: bool,
+        error: bool,
+        show_images: bool,
+    ) {
         let mut text = String::new();
         let mut rows = Vec::new();
         let mut images = ImageBudget::default();
@@ -51,7 +57,7 @@ impl ToolRow {
                         }
                     }
                 }
-                Some("image") => rows.push(images.component(block)),
+                Some("image") => rows.push(images.component(block, show_images)),
                 _ => {}
             }
         }

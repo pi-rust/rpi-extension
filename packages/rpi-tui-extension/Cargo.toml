@@ -17,6 +17,11 @@ crate-type = ["cdylib", "rlib"]
 name = "rpi-tui"
 path = "src/main.rs"
 
+[[example]]
+name = "rpc_ui_fixture"
+path = "tests/fixtures/rpc_ui.rs"
+crate-type = ["cdylib"]
+
 [package.metadata.rpi.prebuilt]
 supported-targets = []
 

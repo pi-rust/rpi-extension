@@ -2,11 +2,34 @@ use serde_json::Value;
 
 const PAGE_SIZE: usize = 8;
 
+#[derive(Clone, Copy)]
+pub(crate) enum SettingsPage {
+    Model,
+    Thinking,
+    DefaultModel,
+    DefaultThinking,
+    Scope,
+    Theme,
+    Images,
+    ThinkingVisibility,
+    CopySelection,
+    EditorPadding,
+}
+
 #[derive(Clone)]
 pub(crate) enum Pick {
     Set(Value),
     Provider(String),
     ToggleTool(String),
+    Theme(crate::appearance::ThemeChoice),
+    InlineImages(bool),
+    HideThinking(bool),
+    CopyOnSelect(bool),
+    EditorPadding(usize),
+    ToggleScopedModel(String),
+    Settings(SettingsPage),
+    Login { provider: String, oauth: bool },
+    Logout(String),
 }
 
 pub(crate) struct OptionRow {

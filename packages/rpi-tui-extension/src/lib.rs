@@ -1,9 +1,11 @@
 //! A terminal frontend over the existing native RPC session service.
 
 mod app;
+mod appearance;
 mod launch;
 mod options_picker;
 mod plugin;
+mod provider_auth;
 mod registry_owner;
 mod remote;
 mod resource_browser;

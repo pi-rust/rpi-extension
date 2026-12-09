@@ -10,13 +10,15 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
-use crate::options_picker::{OptionRow, OptionsPicker, Pick};
+use crate::appearance::{self, Preferences, ThemeChoice};
+use crate::options_picker::{OptionRow, OptionsPicker, Pick, SettingsPage};
+use crate::provider_auth::Login;
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
 use crate::session_export::Export;
 use crate::tree::Tree;
-use crate::ui::{Draft, Input, Screen};
+use crate::ui::{Draft, Input, Screen, Shortcut};
 use crate::{Open, Options};
 
 const TICK: Duration = Duration::from_millis(16);
@@ -213,22 +215,32 @@ async fn run_session(
     };
     state.refresh_snapshot(session, screen).await?;
     state.update_model(session).await?;
+    state.configure_extension_ui(session).await;
     state.render_status(screen);
     if let Some(notice) = notice {
         screen.notice(&notice);
     }
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut editor_tick = tokio::time::interval(Duration::from_millis(100));
+    editor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Some(input) = screen.poll()? {
+                let input = screen.poll()?.or_else(|| state.editor_auto_submit(screen));
+                if let Some(input) = input {
+                    if matches!(input, Input::Submit { .. } | Input::Interrupt | Input::Escape) {
+                        state.auto_submit = None;
+                    }
                     match state.handle_input(session, screen, input, commands).await {
                         Ok(true) => break Ok(state.next_session),
                         Ok(false) => {},
                         Err(error) => screen.notice(&error),
                     }
                 }
+            }
+            _ = editor_tick.tick(), if state.share_editor => {
+                state.publish_editor(session, screen).await;
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
@@ -387,6 +399,46 @@ async fn picker(
     }
 }
 
+fn model_identity(model: &Value) -> Option<(&str, &str, String)> {
+    let provider = model["provider"].as_str()?;
+    let id = model["id"].as_str()?;
+    Some((provider, id, format!("{provider}/{id}")))
+}
+
+fn cycle_index(len: usize, current: Option<usize>, backwards: bool) -> usize {
+    if backwards {
+        current
+            .and_then(|index| index.checked_sub(1))
+            .unwrap_or_else(|| len.saturating_sub(1))
+    } else {
+        current.map_or(0, |index| if index + 1 == len { 0 } else { index + 1 })
+    }
+}
+
+fn apply_theme(screen: &Screen, choice: &ThemeChoice) -> Result<(), String> {
+    screen.apply_theme(choice)?;
+    if let Err(error) = Preferences::update(|preferences| preferences.theme = choice.setting()) {
+        screen.notice(&format!("Could not save the theme: {error}"));
+    }
+    screen.notice(&format!("Theme set to {}", choice.label()));
+    Ok(())
+}
+
+fn apply_images(screen: &Screen, visible: bool) {
+    screen.set_image_visibility(visible);
+    let note = if !visible {
+        "Image placeholders enabled"
+    } else if rpi_tui::get_capabilities().protocol == rpi_tui::ImageProtocol::None {
+        "Inline images enabled where the terminal supports them"
+    } else {
+        "Inline images enabled"
+    };
+    if let Err(error) = Preferences::update(|preferences| preferences.show_images = visible) {
+        screen.notice(&format!("Could not save image visibility: {error}"));
+    }
+    screen.notice(note);
+}
+
 async fn changelog(session: &Session, all: bool) -> Result<String, String> {
     let mut markdown = String::new();
     loop {
@@ -430,8 +482,13 @@ struct ViewState {
     pending_resume: bool,
     model: String,
     session_name: String,
+    extension_status: String,
+    share_editor: bool,
+    last_editor: Option<(String, usize)>,
+    auto_submit: Option<(tokio::time::Instant, String)>,
     thinking: Option<String>,
     options: Option<OptionsPicker>,
+    login: Option<Login>,
     resources: Option<ResourceBrowser>,
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
@@ -446,6 +503,50 @@ struct ViewState {
 }
 
 impl ViewState {
+    async fn configure_extension_ui(&mut self, session: &Session) {
+        if session.supports("configure_extension_ui") {
+            let editor = self.can_switch && matches!(session, Session::Local { .. });
+            if let Ok(reply) = session
+                .command(json!({"type":"configure_extension_ui","status":true,"draft":editor}))
+                .await
+            {
+                self.share_editor = editor && reply["draft"] == true;
+            }
+        }
+    }
+
+    async fn publish_editor(&mut self, session: &Session, screen: &Screen) {
+        let draft = screen.editor_draft();
+        if draft.0.len() > 65_536 || self.last_editor.as_ref() == Some(&draft) {
+            return;
+        }
+        if session
+            .command(json!({"type":"publish_editor_draft","text":draft.0,"cursor":draft.1}))
+            .await
+            .is_ok()
+        {
+            self.last_editor = Some(draft);
+        } else {
+            self.share_editor = false;
+        }
+    }
+
+    fn editor_auto_submit(&mut self, screen: &Screen) -> Option<Input> {
+        let (deadline, draft) = self.auto_submit.as_ref()?;
+        if screen.editor_draft().0 != *draft {
+            self.auto_submit = None;
+            return None;
+        }
+        if tokio::time::Instant::now() < *deadline || self.running || screen.dialog_open() {
+            return None;
+        }
+        self.auto_submit = None;
+        Some(Input::Submit {
+            text: screen.take_editor_text(),
+            follow_up: false,
+        })
+    }
+
     async fn update_model(&mut self, session: &Session) -> Result<(), String> {
         let native = session.command(json!({"type":"get_state"})).await?;
         self.model = match (
@@ -577,6 +678,10 @@ impl ViewState {
             status.push_str(" · ");
             status.push_str(&self.session_name);
         }
+        if !self.extension_status.is_empty() {
+            status.push_str(" · ");
+            status.push_str(&self.extension_status);
+        }
         screen.status(&status);
         if let Some(dialog) = self.dialogs.front() {
             screen.dialog(dialog["requestId"].as_str(), &dialog_text(dialog), None);
@@ -586,6 +691,8 @@ impl ViewState {
                 &dialog.text(),
                 dialog.value["initialText"].as_str(),
             );
+        } else if let Some(login) = &self.login {
+            screen.secret_dialog(&login.text());
         } else if let Some(options) = &self.options {
             screen.dialog(Some("native-options"), &options.text(), None);
         } else if let Some(resources) = &self.resources {
@@ -622,14 +729,72 @@ impl ViewState {
             self.refresh_snapshot(session, screen).await?;
             self.update_model(session).await?;
             self.render_status(screen);
+        } else if event["type"] == "session_entry_committed"
+            && event["messageRole"] == "user"
+            && event["lane"] == "main"
+        {
+            if let Some(id) = event["entryId"]
+                .as_str()
+                .filter(|id| !self.committed.contains(*id))
+            {
+                if let Ok(mut page) = session
+                    .command(json!({"type":"get_message_window","anchorId":id,"limit":1}))
+                    .await
+                {
+                    let message = page
+                        .get_mut("messages")
+                        .and_then(|messages| messages.get_mut(0))
+                        .filter(|message| message["entryId"] == id && message["role"] == "user");
+                    if let Some(message) = message {
+                        self.commit_message(screen, Some(id), message.take());
+                    }
+                }
+            }
         } else {
             self.on_event(screen, event);
         }
         Ok(())
     }
 
+    fn commit_message(&mut self, screen: &mut Screen, id: Option<&str>, mut message: Value) {
+        if id.is_some_and(|id| !self.committed.insert(id.to_owned())) {
+            return;
+        }
+        if message["role"] == "assistant" {
+            self.live_assistant = None;
+        }
+        if let Some(id) = id {
+            message["entryId"] = json!(id);
+        }
+        screen.message(&message, true);
+        self.messages.push(message);
+    }
+
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
         match event["type"].as_str() {
+            Some("extension_status") => {
+                self.extension_status = event["text"].as_str().unwrap_or_default().to_owned();
+            }
+            Some("extension_editor_edit") if self.share_editor => {
+                let content = event["text"].as_str().zip(event["mode"].as_str());
+                if let Some(draft) =
+                    content.and_then(|(text, mode)| screen.apply_editor_edit(mode, text))
+                {
+                    self.auto_submit = event["autoSendMs"]
+                        .as_u64()
+                        .filter(|millis| *millis > 0)
+                        .and_then(|millis| {
+                            tokio::time::Instant::now().checked_add(Duration::from_millis(millis))
+                        })
+                        .filter(|_| !draft.trim().is_empty())
+                        .map(|deadline| (deadline, draft));
+                }
+            }
+            Some("extension_ui_request") if event["method"] == "notify" => {
+                if let Some(message) = event["message"].as_str() {
+                    screen.notice(message);
+                }
+            }
             Some("session_name_changed") => {
                 self.session_name = display_name(&event["sessionName"]);
                 self.render_status(screen);
@@ -640,19 +805,11 @@ impl ViewState {
                 self.live_assistant = Some(message);
             }
             Some("message_end") if event["message"].is_object() => {
-                let id = event["messageId"].as_str();
-                if id.is_some_and(|id| !self.committed.insert(id.to_owned())) {
-                    return;
-                }
-                if event["message"]["role"] == "assistant" {
-                    self.live_assistant = None;
-                }
-                let mut message = event["message"].clone();
-                if let Some(id) = id {
-                    message["entryId"] = json!(id);
-                }
-                screen.message(&message, true);
-                self.messages.push(message);
+                self.commit_message(
+                    screen,
+                    event["messageId"].as_str(),
+                    event["message"].clone(),
+                );
             }
             Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
                 screen.tool_event(event)
@@ -740,6 +897,10 @@ impl ViewState {
         input: Input,
         commands: &mut JoinSet<(String, Result<Value, String>)>,
     ) -> Result<bool, String> {
+        if let Input::Shortcut(shortcut) = input {
+            self.cycle_setting(session, screen, shortcut).await?;
+            return Ok(false);
+        }
         if matches!(input, Input::Older) {
             self.older(session, screen).await?;
             return Ok(false);
@@ -763,8 +924,25 @@ impl ViewState {
             self.render_status(screen);
             return Ok(false);
         }
+        if let Some(login) = &mut self.login {
+            match input {
+                Input::Escape | Input::Interrupt => self.login = None,
+                Input::Submit { text, .. } => {
+                    screen.clear_dialog_input();
+                    if login.submit(session, &text).await? {
+                        screen.notice(&format!("Saved credentials for {}", login.provider));
+                        self.login = None;
+                        reload_provider_catalog(commands, session, screen);
+                    }
+                }
+                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+            }
+            self.render_status(screen);
+            return Ok(false);
+        }
         if self.options.is_some() {
-            self.handle_options(session, screen, input).await?;
+            self.handle_options(session, screen, input, commands)
+                .await?;
             return Ok(false);
         }
         if let Some(resources) = &mut self.resources {
@@ -778,7 +956,7 @@ impl ViewState {
                         screen.prepare_prompt(&prompt);
                     }
                 }
-                Input::Older | Input::Dequeue => unreachable!(),
+                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -814,7 +992,7 @@ impl ViewState {
                         screen.notice("Moved to the selected session entry");
                     }
                 },
-                Input::Older | Input::Dequeue => unreachable!(),
+                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -828,7 +1006,7 @@ impl ViewState {
                 return Ok(matches!(input, Input::Interrupt));
             }
             Input::Submit { text, follow_up } => (text, follow_up),
-            Input::Older | Input::Dequeue => unreachable!(),
+            Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
         let trimmed = text.trim();
         let (word, args) = trimmed
@@ -947,7 +1125,7 @@ impl ViewState {
             }
             "/hotkeys" => {
                 let (follow_up, dequeue) = if cfg!(windows) { ("Ctrl+Q", "Alt+Q") } else { ("Alt+Enter", "Alt+Up") };
-                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+C copies a selection, cancels a run, or exits · Esc closes a dialog or cancels a run"));
+                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nCtrl+P and Ctrl+Shift+P cycle models · Shift+Tab cycles thinking\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+C copies a selection, cancels a run, or exits · Esc closes a dialog or cancels a run"));
             }
             "/older" => self.older(session, screen).await?,
             "/history" => match args {
@@ -1007,6 +1185,55 @@ impl ViewState {
                 self.submit_resource(session, screen, group, name,
                     &format!("{word} {args}"), follow_up).await?;
             }
+            "/login" | "/logout" => {
+                if !self.can_switch || !matches!(session, Session::Local { .. }) {
+                    return Err("Provider credentials are managed by the session owner".into());
+                }
+                if self.running || !commands.is_empty() {
+                    return Err("Wait for active operations before changing provider credentials".into());
+                }
+                let logout = word == "/logout";
+                let data = session.command(json!({"type":"get_auth_status"})).await?;
+                let mut rows: Vec<_> = data["providers"].as_array().into_iter().flatten()
+                    .filter(|item| !logout || item["saved"] == true)
+                    .filter_map(|item| {
+                        let provider = item["provider"].as_str()?.to_owned();
+                        let oauth = item["oauthAvailable"] == true;
+                        let pick = if logout { Pick::Logout(provider.clone()) } else {
+                            Pick::Login { provider: provider.clone(), oauth }
+                        };
+                        Some(OptionRow { label: provider, pick })
+                    }).collect();
+                if args.is_empty() {
+                    self.options = Some(OptionsPicker::new(if logout { "Saved providers" } else { "Sign in to provider" }, rows)?);
+                } else {
+                    let pick = rows.drain(..).find(|row| row.label.eq_ignore_ascii_case(args))
+                        .ok_or("Choose a provider from the credential selector")?.pick;
+                    self.select_provider_auth(session, screen, commands, pick).await?;
+                }
+                self.render_status(screen);
+            }
+            "/trust" => {
+                let Session::Local { service, .. } = session else {
+                    return Err("Project trust is set by the local workspace owner".into());
+                };
+                if !self.can_switch {
+                    return Err("Project trust is set by the named Host owner".into());
+                }
+                let value = match args.to_ascii_lowercase().as_str() {
+                    "" | "yes" | "y" | "true" => Some(true),
+                    "no" | "n" | "false" => Some(false),
+                    "clear" | "reset" | "none" => None,
+                    _ => return Err("Use /trust [yes|no|clear]".into()),
+                };
+                service::set_workspace_trust(service, value).await.map_err(|(_, error)|
+                    error["error"].as_str().unwrap_or("Could not save project trust").to_owned())?;
+                screen.notice(match value {
+                    Some(true) => "Current project marked trusted",
+                    Some(false) => "Current project marked untrusted",
+                    None => "Current project trust decision cleared",
+                });
+            }
             "/tree" => {
                 if self.running {
                     return Err("Wait for the current run before opening the session tree".into());
@@ -1021,6 +1248,42 @@ impl ViewState {
                 screen.notice("Reloading extensions and resources…");
                 spawn_request(commands, session, "/reload", json!({"type":"reload_resources"}));
             }
+            "/settings" => {
+                let mut pages = vec![
+                    ("Current model", SettingsPage::Model),
+                    ("Current thinking level", SettingsPage::Thinking),
+                    ("Model cycle scope", SettingsPage::Scope),
+                    ("Theme", SettingsPage::Theme),
+                    ("Images", SettingsPage::Images),
+                    ("Thinking visibility", SettingsPage::ThinkingVisibility),
+                    ("Copy on selection", SettingsPage::CopySelection),
+                    ("Editor padding", SettingsPage::EditorPadding),
+                ];
+                if self.can_switch && matches!(session, Session::Local { .. }) && session.supports("set_model_defaults") {
+                    pages.extend([( "Default model", SettingsPage::DefaultModel), ("Default thinking", SettingsPage::DefaultThinking)]);
+                }
+                let rows = pages.into_iter().map(|(label, page)| OptionRow { label: label.into(), pick: Pick::Settings(page) }).collect();
+                self.options = Some(OptionsPicker::new("Settings", rows)?);
+                self.render_status(screen);
+            }
+            "/scoped-models" => self.open_settings_page(session, screen, SettingsPage::Scope).await?,
+            "/theme" if args.is_empty() => {
+                self.open_settings_page(session, screen, SettingsPage::Theme).await?;
+            }
+            "/theme" => {
+                apply_theme(screen, &appearance::resolve_theme(args)?)?;
+            }
+            "/images" if args.is_empty() => {
+                self.open_settings_page(session, screen, SettingsPage::Images).await?;
+            }
+            "/images" => {
+                let visible = match args.to_ascii_lowercase().as_str() {
+                    "on" | "yes" => true,
+                    "off" | "no" => false,
+                    _ => return Err("Use /images [on|off]".into()),
+                };
+                apply_images(screen, visible);
+            }
             "/detach-images" => screen.clear_attachments(),
             "/provider" if args.is_empty() => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
@@ -1034,12 +1297,11 @@ impl ViewState {
                 self.render_status(screen);
             }
             "/provider" => {
-                self.open_model_picker(session, Some(args)).await?;
+                self.open_model_picker(session, Some(args), false).await?;
                 self.render_status(screen);
             }
             "/model" if args.is_empty() => {
-                self.open_model_picker(session, None).await?;
-                self.render_status(screen);
+                self.open_settings_page(session, screen, SettingsPage::Model).await?;
             }
             "/models" => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
@@ -1055,14 +1317,7 @@ impl ViewState {
                 self.render_status(screen);
             }
             "/thinking" if args.is_empty() => {
-                let data = session.command(json!({"type":"get_available_thinking_levels"})).await?;
-                let levels = data["levels"].as_array().into_iter().flatten().filter_map(Value::as_str);
-                let rows = levels.map(|level| OptionRow {
-                    label: option_label(level, self.thinking.as_deref() == Some(level)),
-                    pick: Pick::Set(json!({"type":"set_thinking_level","level":level})),
-                }).collect();
-                self.options = Some(OptionsPicker::new("Thinking levels", rows)?);
-                self.render_status(screen);
+                self.open_settings_page(session, screen, SettingsPage::Thinking).await?;
             }
             "/thinking" => {
                 let reply = session.command(json!({"type":"set_thinking_level","level":args})).await?;
@@ -1183,6 +1438,7 @@ impl ViewState {
         &mut self,
         session: &Session,
         provider: Option<&str>,
+        save_default: bool,
     ) -> Result<(), String> {
         let data = session
             .command(json!({"type":"get_available_models"}))
@@ -1201,12 +1457,20 @@ impl ViewState {
                 Some(OptionRow {
                     label: option_label(&name, self.model == name),
                     pick: Pick::Set(
-                        json!({"type":"set_model","modelId":id,"provider":provider_id}),
+                        json!({"type":if save_default { "set_model_defaults" } else { "set_model" },
+                        "modelId":id,"provider":provider_id}),
                     ),
                 })
             })
             .collect();
-        self.options = Some(OptionsPicker::new("Models", rows)?);
+        self.options = Some(OptionsPicker::new(
+            if save_default {
+                "Default model"
+            } else {
+                "Models"
+            },
+            rows,
+        )?);
         Ok(())
     }
 
@@ -1235,11 +1499,238 @@ impl ViewState {
         Ok(())
     }
 
+    async fn open_settings_page(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        page: SettingsPage,
+    ) -> Result<(), String> {
+        let rows = match page {
+            SettingsPage::Model | SettingsPage::DefaultModel => {
+                self.open_model_picker(session, None, matches!(page, SettingsPage::DefaultModel))
+                    .await?;
+                self.render_status(screen);
+                return Ok(());
+            }
+            SettingsPage::Thinking | SettingsPage::DefaultThinking => {
+                let save_default = matches!(page, SettingsPage::DefaultThinking);
+                let data = session
+                    .command(json!({"type":"get_available_thinking_levels"}))
+                    .await?;
+                let rows = data["levels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|level| OptionRow {
+                        label: option_label(level, self.thinking.as_deref() == Some(level)),
+                        pick: Pick::Set(if save_default {
+                            json!({"type":"set_model_defaults","thinkingLevel":level})
+                        } else {
+                            json!({"type":"set_thinking_level","level":level})
+                        }),
+                    })
+                    .collect();
+                (
+                    if save_default {
+                        "Default thinking"
+                    } else {
+                        "Thinking levels"
+                    },
+                    rows,
+                )
+            }
+            SettingsPage::Scope => {
+                let scope = Preferences::load()?.scoped_models;
+                let data = session
+                    .command(json!({"type":"get_available_models"}))
+                    .await?;
+                let rows = data["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(model_identity)
+                    .map(|(_, _, name)| OptionRow {
+                        label: format!(
+                            "[{}] {name}",
+                            if scope.contains(&name) { "on" } else { "off" }
+                        ),
+                        pick: Pick::ToggleScopedModel(name),
+                    })
+                    .collect();
+                ("Scoped models (empty selection cycles all)", rows)
+            }
+            SettingsPage::ThinkingVisibility => {
+                let current = Preferences::load()?.hide_thinking;
+                (
+                    "Thinking visibility",
+                    [false, true]
+                        .into_iter()
+                        .map(|hide| OptionRow {
+                            label: option_label(
+                                if hide {
+                                    "Hide thinking"
+                                } else {
+                                    "Show thinking"
+                                },
+                                hide == current,
+                            ),
+                            pick: Pick::HideThinking(hide),
+                        })
+                        .collect(),
+                )
+            }
+            SettingsPage::CopySelection => {
+                let current = Preferences::load()?.copy_on_select;
+                (
+                    "Copy on selection",
+                    [true, false]
+                        .into_iter()
+                        .map(|copy| OptionRow {
+                            label: option_label(
+                                if copy {
+                                    "Copy on selection"
+                                } else {
+                                    "Manual copy"
+                                },
+                                copy == current,
+                            ),
+                            pick: Pick::CopyOnSelect(copy),
+                        })
+                        .collect(),
+                )
+            }
+            SettingsPage::EditorPadding => {
+                let current = Preferences::load()?.editor_padding;
+                (
+                    "Editor padding on next launch",
+                    (0..=3)
+                        .map(|padding| OptionRow {
+                            label: option_label(&padding.to_string(), padding == current),
+                            pick: Pick::EditorPadding(padding),
+                        })
+                        .collect(),
+                )
+            }
+            SettingsPage::Theme => (
+                "Themes",
+                appearance::themes()
+                    .into_iter()
+                    .map(|choice| OptionRow {
+                        label: choice.label().to_owned(),
+                        pick: Pick::Theme(choice),
+                    })
+                    .collect(),
+            ),
+            SettingsPage::Images => {
+                let rows = [(true, "Inline images"), (false, "Placeholders")]
+                    .into_iter()
+                    .map(|(visible, label)| OptionRow {
+                        label: option_label(label, screen.images_visible() == visible),
+                        pick: Pick::InlineImages(visible),
+                    })
+                    .collect();
+                ("Images", rows)
+            }
+        };
+        self.options = Some(OptionsPicker::new(rows.0, rows.1)?);
+        self.render_status(screen);
+        Ok(())
+    }
+
+    async fn cycle_setting(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        shortcut: Shortcut,
+    ) -> Result<(), String> {
+        if self.running {
+            return Err("Wait for the current run before cycling model settings".into());
+        }
+        let request = match shortcut {
+            Shortcut::Model { backwards } => {
+                let scope = Preferences::load()?.scoped_models;
+                let data = session
+                    .command(json!({"type":"get_available_models"}))
+                    .await?;
+                let models = data["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(model_identity)
+                    .filter(|(_, _, name)| scope.is_empty() || scope.contains(name))
+                    .collect::<Vec<_>>();
+                let current = models.iter().position(|(_, _, name)| *name == self.model);
+                let (provider, id, _) = models
+                    .get(cycle_index(models.len(), current, backwards))
+                    .ok_or("No scoped models are available for this session")?;
+                json!({"type":"set_model","provider":provider,"modelId":id})
+            }
+            Shortcut::Thinking => {
+                let data = session
+                    .command(json!({"type":"get_available_thinking_levels"}))
+                    .await?;
+                let levels = data["levels"]
+                    .as_array()
+                    .ok_or("Thinking levels are unavailable")?;
+                let current = levels
+                    .iter()
+                    .position(|level| level.as_str() == self.thinking.as_deref());
+                let level = levels
+                    .get(cycle_index(levels.len(), current, false))
+                    .ok_or("No thinking levels are available")?;
+                json!({"type":"set_thinking_level","level":level})
+            }
+        };
+        session.command(request).await?;
+        self.update_model(session).await?;
+        self.render_status(screen);
+        if matches!(shortcut, Shortcut::Thinking) {
+            if let Some(level) = &self.thinking {
+                screen.notice(&format!("Thinking · {level}"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn select_provider_auth(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        pick: Pick,
+    ) -> Result<(), String> {
+        match pick {
+            Pick::Login { provider, oauth } => {
+                self.login = Login::begin(session, provider.clone(), oauth).await?;
+                if self.login.is_none() {
+                    screen.notice(&format!("Saved credentials for {provider}"));
+                    reload_provider_catalog(commands, session, screen);
+                }
+            }
+            Pick::Logout(provider) => {
+                let response = session
+                    .command(json!({"type":"logout_provider","provider":provider}))
+                    .await?;
+                if response["removed"] == true {
+                    screen.notice(&format!("Removed saved credentials for {provider}"));
+                    reload_provider_catalog(commands, session, screen);
+                } else {
+                    screen.notice(&format!("No saved credentials for {provider}"));
+                }
+            }
+            _ => unreachable!("provider picker item"),
+        }
+        self.options = None;
+        Ok(())
+    }
+
     async fn handle_options(
         &mut self,
         session: &Session,
         screen: &Screen,
         input: Input,
+        commands: &mut JoinSet<(String, Result<Value, String>)>,
     ) -> Result<(), String> {
         let pick = match input {
             Input::Escape | Input::Interrupt => {
@@ -1252,16 +1743,67 @@ impl ViewState {
                 screen.clear_dialog_input();
                 result
             }
-            Input::Older | Input::Dequeue => unreachable!(),
+            Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
         match pick {
             Some(Pick::Provider(provider)) => {
-                self.open_model_picker(session, Some(&provider)).await?
+                self.open_model_picker(session, Some(&provider), false)
+                    .await?
             }
             Some(Pick::Set(request)) => {
-                session.command(request).await?;
+                let reply = session.command(request).await?;
                 self.options = None;
                 self.update_model(session).await?;
+                if reply["saved"] == true {
+                    screen.notice("Default saved");
+                } else if let Some(error) = reply["saveError"].as_str() {
+                    screen.notice(&format!(
+                        "Applied to this session. Could not save the default: {error}"
+                    ));
+                }
+            }
+            Some(pick @ (Pick::Login { .. } | Pick::Logout(_))) => {
+                self.select_provider_auth(session, screen, commands, pick)
+                    .await?;
+            }
+            Some(Pick::Settings(page)) => self.open_settings_page(session, screen, page).await?,
+            Some(Pick::ToggleScopedModel(name)) => {
+                Preferences::update(|preferences| {
+                    if let Some(index) = preferences
+                        .scoped_models
+                        .iter()
+                        .position(|model| *model == name)
+                    {
+                        preferences.scoped_models.remove(index);
+                    } else {
+                        preferences.scoped_models.push(name);
+                    }
+                })?;
+                self.open_settings_page(session, screen, SettingsPage::Scope)
+                    .await?;
+            }
+            Some(Pick::HideThinking(hide)) => {
+                Preferences::update(|preferences| preferences.hide_thinking = hide)?;
+                screen.set_hide_thinking(hide);
+                self.options = None;
+            }
+            Some(Pick::CopyOnSelect(copy)) => {
+                Preferences::update(|preferences| preferences.copy_on_select = copy)?;
+                screen.set_copy_on_select(copy);
+                self.options = None;
+            }
+            Some(Pick::EditorPadding(padding)) => {
+                Preferences::update(|preferences| preferences.editor_padding = padding)?;
+                screen.notice("Editor padding saved for the next terminal launch");
+                self.options = None;
+            }
+            Some(Pick::Theme(choice)) => {
+                apply_theme(screen, &choice)?;
+                self.options = None;
+            }
+            Some(Pick::InlineImages(visible)) => {
+                apply_images(screen, visible);
+                self.options = None;
             }
             Some(Pick::ToggleTool(name)) => {
                 let mut data = session
@@ -1419,6 +1961,23 @@ impl ViewState {
     }
 }
 
+fn reload_provider_catalog(
+    commands: &mut JoinSet<(String, Result<Value, String>)>,
+    session: &Session,
+    screen: &Screen,
+) {
+    if session.supports("reload_resources") {
+        spawn_request(
+            commands,
+            session,
+            "/reload",
+            json!({"type":"reload_resources"}),
+        );
+    } else {
+        screen.notice("Reopen the session to refresh the provider catalog");
+    }
+}
+
 async fn usage_text(session: &Session) -> Result<String, String> {
     let (tokens, cached, uncached, messages, cost) =
         match session.command(json!({"type":"get_branch_overview"})).await {
@@ -1571,11 +2130,42 @@ fn index(text: &str) -> Option<usize> {
     text.parse::<usize>().ok()?.checked_sub(1)
 }
 
+fn dialog_ui(raw: &Value) -> Value {
+    let mut ui = raw.clone();
+    if let Some(question) = raw["questions"]
+        .as_array()
+        .and_then(|questions| questions.first())
+    {
+        for key in [
+            "question",
+            "summary",
+            "title",
+            "header",
+            "context",
+            "options",
+            "suggest",
+            "allowMultiple",
+            "allowFreeform",
+            "allowComment",
+        ] {
+            if let Some(value) = question.get(key).filter(|value| !value.is_null()) {
+                ui[key] = value.clone();
+            }
+        }
+    }
+    if ui["kind"] == "confirm" {
+        ui["allowMultiple"] = json!(false);
+        ui["allowFreeform"] = json!(false);
+    }
+    ui
+}
+
 fn dialog_text(dialog: &Value) -> String {
-    let ui = &dialog["ui"];
+    let ui = &dialog_ui(&dialog["ui"]);
     let question = ui["question"]
         .as_str()
         .or_else(|| ui["summary"].as_str())
+        .or_else(|| ui["title"].as_str())
         .unwrap_or("Input requested");
     let Some(options) = rpi_extcore::dialogs::titles(ui) else {
         return format!("{question} · Esc to cancel");
@@ -1585,8 +2175,18 @@ fn dialog_text(dialog: &Value) -> String {
         .filter(|text| !text.is_empty())
         .map(|text| format!("\n{text}"))
         .unwrap_or_default();
+    let header = ui["header"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| format!("{text}\n"))
+        .unwrap_or_default();
     if options.is_empty() {
-        return format!("{question}{context} · Enter submits, Esc cancels");
+        let suggestion = ui["suggest"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("\nSuggested answer: {text}"))
+            .unwrap_or_default();
+        return format!("{header}{question}{context}{suggestion} · Enter submits, Esc cancels");
     }
     let options = options
         .iter()
@@ -1618,7 +2218,7 @@ fn dialog_text(dialog: &Value) -> String {
         ""
     };
     format!(
-        "{question}{context}\n{}\nEnter {instruction}{freeform}, or Esc to cancel{comment}",
+        "{header}{question}{context}\n{}\nEnter {instruction}{freeform}, or Esc to cancel{comment}",
         options.join(" · ")
     )
 }
@@ -1627,7 +2227,7 @@ fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
     let id = dialog["requestId"]
         .as_str()
         .ok_or("dialog has no request ID")?;
-    let ui = &dialog["ui"];
+    let ui = &dialog_ui(&dialog["ui"]);
     let Input::Submit { text, .. } = input else {
         return Ok(rpi_extcore::dialogs::answer(
             id,
