@@ -91,3 +91,13 @@ python3 packages/rpi-tui-extension/tests/pty_rpc.py \
 ```
 
 Use `.so` library paths for the same Unix test on Linux.
+
+On Windows, run the ConPTY smoke fixture with an installed `pywinpty` and native
+Windows builds. It runs both entry points against a loopback model and checks
+Unicode input, resizing, alternate-screen restoration and RPC child exit.
+
+```powershell
+python packages/rpi-tui-extension/tests/conpty_rpc.py `
+  --host C:\path\to\rpi.exe --tui target\debug\rpi-tui.exe `
+  --extension target\debug\rpi_tui_extension.dll
+```
