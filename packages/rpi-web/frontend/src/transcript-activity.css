@@ -1,13 +1,10 @@
-.workspace .transcript-row {
-  --transcript-tool-inset: 4px;
-  --transcript-tool-gap: 8px;
-}
 .workspace .transcript-row:has(> .tool-card) {
   container: tool-row / inline-size;
 }
 .workspace .transcript-row :is(.tool-card, .read-image-previews) {
-  --tool-summary-inline-padding: var(--transcript-tool-inset);
-  --tool-summary-gap: var(--transcript-tool-gap);
+  --tool-summary-inline-padding: 2px;
+  --tool-status-width: 15px;
+  --tool-summary-gap: 9px;
 }
 /* A disclosure changes height immediately. The short reveal only animates paint. */
 .workspace .transcript-row > .tool-card {
@@ -16,10 +13,10 @@
 }
 .workspace .transcript-row .tool-card > summary {
   display: grid;
-  grid-template-columns: 15px minmax(0, 1fr) minmax(0, auto) 14px;
-  gap: 9px;
+  grid-template-columns: var(--tool-status-width) minmax(0, 1fr) minmax(0, auto) 14px;
+  gap: var(--tool-summary-gap);
   min-height: 36px;
-  padding: 5px 5px 5px 2px;
+  padding: 5px 5px 5px var(--tool-summary-inline-padding);
 }
 .workspace .transcript-row .tool-summary-text {
   gap: 8px;
@@ -101,9 +98,12 @@
   }
 }
 @container tool-row (max-width: 480px) {
+  .workspace .transcript-row :is(.tool-card, .read-image-previews) {
+    --tool-status-width: 14px;
+    --tool-summary-gap: 6px;
+  }
   .workspace .transcript-row .tool-card > summary {
-    grid-template-columns: 14px minmax(0, 1fr) auto 14px;
-    column-gap: 6px;
+    grid-template-columns: var(--tool-status-width) minmax(0, 1fr) auto 14px;
     min-height: 43px;
   }
   .workspace .transcript-row .tool-summary-facts,
