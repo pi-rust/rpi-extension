@@ -8478,10 +8478,11 @@ test("snapshot overlap neither duplicates committed messages nor downgrades comp
   await page.goto("/");
   await expect(page.locator(".message.assistant")).toHaveCount(1);
   await expect(page.locator(".tool-card.tool-done")).toHaveCount(1);
-  await page.locator(".tool-card summary").click();
+  await page.locator(".tool-card > summary").click();
   await expect(page.locator(".tool-card")).toContainText("const value = 1;");
   await expect(page.locator(".tool-card")).not.toContainText('"content"');
   await expect(page.locator(".read-code-path")).toHaveText("src/main.ts");
+  await expect(page.locator(".source-code-line")).toHaveAttribute("data-line", "1");
   await expect(page.locator(".read-code pre code")).toHaveClass(
     /language-typescript/,
   );
@@ -8672,7 +8673,8 @@ test("read images show outside tool details on live completion and reload", asyn
     await page.keyboard.press("Escape");
     await expect(viewer).toHaveCount(0);
     await expect(preview).toBeFocused();
-    await card.locator("summary").click();
+    await card.locator(":scope > summary").click();
+    await card.getByText("Call arguments", { exact: true }).click();
     await expect(card.locator(".tool-arguments")).toContainText("diagram.png");
     await expect(card).not.toContainText(data);
     await expect(preview).toHaveCount(1);
