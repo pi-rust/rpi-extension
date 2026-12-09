@@ -55,6 +55,14 @@ class Model(BaseHTTPRequestHandler):
             self.server.compaction_requests.append(messages)
             deltas = [{"content": "## Goal\nSummarize the native fixture conversation."}]
             reason = "stop"
+        elif (getattr(self.server, "resume_interrupted", None) is not None
+              and self.server.resume_interrupted.is_set()
+              and any("queue fixture resume source" in str(message["content"]) for message in messages)):
+            # Recovery may append a continuation directive as the latest user
+            # message. The original request must remain in the model context.
+            self.server.resume_context = messages
+            deltas = [{"content": "Native answer for queue fixture resume source"}]
+            reason = "stop"
         elif content == "draft-must-survive":
             deltas = [{"content": "Native model received the preserved draft."}]
             reason = "stop"
@@ -70,10 +78,16 @@ class Model(BaseHTTPRequestHandler):
                 self.server.queue_started.set()
                 if not self.server.queue_release.wait(40) or content == "queue fixture abort source":
                     return
+            if content == "queue fixture resume source" and not self.server.resume_interrupted.is_set():
+                self.server.queue_started.set()
+                self.server.queue_release.wait(40)
+                return
             deltas = [{"content": f"Native answer for {content}"}]
             reason = "stop"
         elif content.startswith("tree fixture "):
             self.server.tree_requests.append(messages)
+            if content == "tree fixture tools changed":
+                self.server.selected_controls = (request["model"], [tool["function"]["name"] for tool in request.get("tools", [])])
             if not self.server.prompt_reply_release.wait(35):
                 return
             deltas = [{"content": f"Native branch response {content}"}]
@@ -348,6 +362,42 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
         models_path.write_bytes(original)
 
 
+def verify_pending_resume(host, tui, root, env, server):
+    server.finish_response.set()
+    server.queue_started.clear()
+    server.queue_release.clear()
+    server.resume_interrupted = threading.Event()
+    server.resume_context = None
+    registry = root / "resume-crash-index.json"
+    pid_file = root / "resume-crash-child"
+    wrapper = root / "resume-crash-native"
+    wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$$" > "$TUI_RESUME_PID"\nexec "$TEST_RPI" "$@"\n')
+    wrapper.chmod(0o700)
+    try:
+        command = [tui, "--rpi", wrapper, "--registry", registry]
+        with Terminal(command, root / "project", dict(env, TUI_RESUME_PID=str(pid_file), TEST_RPI=str(host))) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            session = json.loads(registry.read_text())["sessions"][0]["sessionId"]
+            terminal.send(b"\x1b[200~queue fixture resume source\x1b[201~\r")
+            deadline = time.monotonic() + 20
+            while not server.queue_started.is_set() and time.monotonic() < deadline:
+                terminal.receive(.1)
+            assert server.queue_started.is_set(), "model never received the interrupted request"
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            terminal.finish(1)
+            terminal.assert_restored()
+    finally:
+        server.resume_interrupted.set()
+        server.queue_release.set()
+    command = [tui, "--rpi", host, "--registry", registry, "--session-id", session]
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"/resume-pending", timeout=60)
+        terminal.send(b"/resume-pending\r")
+        terminal.wait_for(b"Native answer for queue fixture resume source", timeout=45)
+        assert server.resume_context, "resumed model call did not retain the interrupted prompt"
+        terminal.quit()
+
+
 def verify_compaction(host, tui, root, env, server):
     path = root / "agent/settings.json"
     original = path.read_bytes()
@@ -473,11 +523,51 @@ def verify_session_switch(host, tui, root, env, server):
         terminal.quit()
 
 
+def verify_control_options(host, tui, root, env, server):
+    server.finish_response.set()
+    server.selected_controls = None
+    command = [tui, "--rpi", host, "--registry", root / "options-index.json"]
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"/provider\r")
+        terminal.wait_for(b"Providers")
+        terminal.send(b"fixture\r")
+        terminal.send(b"1\r")
+        terminal.wait_for(b"Models")
+        terminal.send(b"no-model-with-this-name\r")
+        terminal.wait_for(b"No matches")
+        model_at = len(terminal.output)
+        terminal.send(b"alternate-model\r")
+        terminal.wait_for(b"fixture/alternate-model", offset=model_at)
+        terminal.send(b"1\r")
+        terminal.wait_for("alternate-model · ready".encode())
+        terminal.send(b"/thinking\r")
+        terminal.wait_for(b"Thinking levels")
+        terminal.send(b"1\r")
+        terminal.send(b"/tools\r")
+        terminal.wait_for(b"Tools")
+        no_tool_at = len(terminal.output)
+        terminal.send(b"no-tool-with-this-name\r")
+        terminal.wait_for(b"No matches", offset=no_tool_at)
+        tool_at = len(terminal.output)
+        terminal.send(b"read\r")
+        terminal.wait_for(b"[on] read", offset=tool_at)
+        terminal.send(b"1\r")
+        terminal.wait_for(b"ff] read", offset=tool_at)
+        terminal.send(b"\x03")
+        offset = submit_running_prompt(terminal, server, b"\x1b[200~tree fixture tools changed\x1b[201~\r")
+        terminal.wait_for(b"Native branch response tree fixture tools changed", offset=offset)
+        assert server.selected_controls is not None, "native provider never received the prompt"
+        model, tools = server.selected_controls
+        assert model == "alternate-model" and "read" not in tools, server.selected_controls
+        terminal.quit()
+
+
 def verify_tree_reload(host, tui, root, env, server):
     server.finish_response.set()
     marker = "Live RPC reload fixture system prompt"
     with Terminal([tui, "--rpi", host, "--registry", root / "tree-index.json"],
-                  root / "project", env) as terminal:
+                  root / "project", dict(env, SSH_CONNECTION="terminal-clipboard-fixture")) as terminal:
         terminal.wait_for(b"fixture/parity-model", timeout=60)
 
         def prompt(label):
@@ -491,9 +581,16 @@ def verify_tree_reload(host, tui, root, env, server):
 
         prompt("initial history")
         assert not any(marker in str(message["content"]) for message in server.tree_requests[-1])
+        terminal.send(b"/usage\r")
+        terminal.wait_for(b"Tokens 15")
+        terminal.send(b"/copy\r")
+        encoded = base64.b64encode(b"Native branch response tree fixture initial history")
+        terminal.wait_for(b"\x1b]52;c;" + encoded + b"\x07", visible=False)
         (root / "agent/APPEND_SYSTEM.md").write_text(marker)
         terminal.send(b"/reload\r")
         terminal.wait_for(b"Reloaded", timeout=110)
+        terminal.send(b"/context\r")
+        terminal.wait_for(b"APPEND_SYSTEM.md")
         for label in ("second", "third", "fourth", "discarded tip"):
             prompt(label)
         assert any(message["role"] == "system" and marker in str(message["content"])
@@ -641,7 +738,7 @@ for line in sys.stdin:
                    "--tui-mode", "regular"], root / "project", env) as terminal:
         terminal.wait_for(b"fixture/history-model", timeout=45)
         assert b"oldest paged message" not in terminal.output
-        terminal.send(b"/older\r")
+        terminal.send(b"/history older\r")
         terminal.wait_for(b"oldest paged message", timeout=25)
         terminal.quit()
 
@@ -816,9 +913,13 @@ def main():
                     print("PASS dequeue restores drafts without cancelling the active run", flush=True)
                     verify_compaction(host, tui, root, env, server)
                     print("PASS manual compaction uses the native provider and custom guidance", flush=True)
+                    verify_pending_resume(host, tui, root, env, server)
+                    print("PASS resumes an interrupted native run after a real child crash", flush=True)
                 if args.tree_reload:
+                    verify_control_options(host, tui, root, env, server)
+                    print("PASS native model, provider, thinking and tool selectors", flush=True)
                     verify_tree_reload(host, tui, root, env, server)
-                    print("PASS native session tree branches and live system resource reload", flush=True)
+                    print("PASS native tree, live reload, usage, context files and terminal copy", flush=True)
                 if args.macos_host_area:
                     verify_macos_host_area(host, tui, root, env, server, tree=args.tree_reload)
                     print("PASS macOS named Host profile, model switch, question, detach and cleanup", flush=True)

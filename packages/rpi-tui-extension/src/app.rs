@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
+use crate::options_picker::{OptionRow, OptionsPicker, Pick};
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::session::Session;
 use crate::tree::Tree;
@@ -377,7 +378,10 @@ struct ViewState {
     can_switch: bool,
     next_session: Option<SessionAction>,
     running: bool,
+    pending_resume: bool,
     model: String,
+    thinking: Option<String>,
+    options: Option<OptionsPicker>,
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
     messages: Vec<Value>,
@@ -403,6 +407,7 @@ impl ViewState {
             (_, Some(model)) => model.to_owned(),
             _ => "no model".into(),
         };
+        self.thinking = native["thinkingLevel"].as_str().map(str::to_owned);
         self.running |= native["activeOperation"].is_object();
         self.paged_reclaim = native["queue"]["draftRecovery"] == 1;
         Ok(())
@@ -422,6 +427,9 @@ impl ViewState {
             }
         };
         self.before = page_cursor(&snapshot);
+        if let Some(pending) = snapshot["pendingResume"].as_bool() {
+            self.pending_resume = pending;
+        }
         self.messages = snapshot
             .get_mut("messages")
             .and_then(Value::as_array_mut)
@@ -502,6 +510,8 @@ impl ViewState {
     fn render_status(&self, screen: &Screen) {
         let label = if self.running {
             "running · Ctrl+C cancels"
+        } else if self.pending_resume {
+            "interrupted · /resume-pending"
         } else {
             "ready · /help"
         };
@@ -519,6 +529,8 @@ impl ViewState {
                 &dialog.text(),
                 dialog.value["initialText"].as_str(),
             );
+        } else if let Some(options) = &self.options {
+            screen.dialog(Some("native-options"), &options.text(), None);
         } else if let Some(tree) = &self.tree {
             screen.dialog(Some("session-tree"), &tree.text(), None);
         } else {
@@ -606,6 +618,9 @@ impl ViewState {
                     );
                 }
             }
+            Some("thinking_level_changed") => {
+                self.thinking = event["thinkingLevel"].as_str().map(str::to_owned);
+            }
             Some("ui_dialog_request") if event["requestId"].is_string() => {
                 if !self
                     .dialogs
@@ -620,6 +635,9 @@ impl ViewState {
                 .retain(|dialog| dialog["requestId"] != event["requestId"]),
             Some("agent_settled") => {
                 self.running = false;
+                if let Some(pending) = event["pendingResume"].as_bool() {
+                    self.pending_resume = pending;
+                }
                 self.dialogs.clear();
             }
             _ => {}
@@ -680,6 +698,10 @@ impl ViewState {
             self.command_dialog = None;
             spawn_command(commands, session, &name, &args.to_string());
             self.render_status(screen);
+            return Ok(false);
+        }
+        if self.options.is_some() {
+            self.handle_options(session, screen, input).await?;
             return Ok(false);
         }
         if let Some(tree) = &mut self.tree {
@@ -749,6 +771,8 @@ impl ViewState {
                 };
                 let reply = session.command(request).await?;
                 if reply["resumed"] == false {
+                    self.pending_resume = false;
+                    self.render_status(screen);
                     screen.notice("No interrupted run to resume");
                 } else if reply["accepted"] == true {
                     self.running = true;
@@ -815,8 +839,34 @@ impl ViewState {
                 checked(reply.kind, reply.value)?;
                 screen.notice(&format!("Session named {args}"));
             }
-            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /compact, /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /usage shows token use. /context lists context files. /compact, /thinking LEVEL, /abort, /quit."),
             "/older" => self.older(session, screen).await?,
+            "/history" => match args {
+                "" | "older" => self.older(session, screen).await?,
+                "newer" | "latest" => {
+                    if !screen.scroll_toward_latest(args == "latest") {
+                        self.refresh_snapshot(session, screen).await?;
+                    }
+                }
+                _ => return Err("Use /history [older|newer|latest]".into()),
+            },
+            "/copy" => {
+                screen.copy_last_reply(&self.messages)?;
+                screen.notice("Copied the last assistant reply");
+            }
+            "/usage" => screen.notice(&usage_text(session).await?),
+            "/context" => {
+                let data = session.command(json!({"type":"get_context_files"})).await?;
+                let files = data["files"].as_array().ok_or("Context files are unavailable on this host")?;
+                if files.is_empty() {
+                    screen.notice("No context files loaded");
+                }
+                for file in files {
+                    if let Some(path) = file["path"].as_str() {
+                        screen.notice(path);
+                    }
+                }
+            }
             "/tree" => {
                 if self.running {
                     return Err("Wait for the current run before opening the session tree".into());
@@ -832,7 +882,28 @@ impl ViewState {
                 spawn_request(commands, session, "/reload", json!({"type":"reload_resources"}));
             }
             "/detach-images" => screen.clear_attachments(),
-            "/models" | "/model" if args.is_empty() => {
+            "/version" => screen.notice(concat!("rpi-tui ", env!("CARGO_PKG_VERSION"))),
+            "/hotkeys" => screen.notice("Enter submits or steers · Alt+Enter follows up · Page Up loads earlier history\nCtrl+C cancels or copies a selection · Esc closes a chooser or cancels a run"),
+            "/provider" if args.is_empty() => {
+                let data = session.command(json!({"type":"get_available_models"})).await?;
+                let providers = data["models"].as_array().into_iter().flatten()
+                    .filter_map(|model| model["provider"].as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let rows = providers.into_iter().map(|provider| OptionRow {
+                    label: provider.to_owned(), pick: Pick::Provider(provider.to_owned()),
+                }).collect();
+                self.options = Some(OptionsPicker::new("Providers", rows)?);
+                self.render_status(screen);
+            }
+            "/provider" => {
+                self.open_model_picker(session, Some(args)).await?;
+                self.render_status(screen);
+            }
+            "/model" if args.is_empty() => {
+                self.open_model_picker(session, None).await?;
+                self.render_status(screen);
+            }
+            "/models" => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
                 let models = data["models"].as_array().into_iter().flatten().filter_map(|model| Some(format!("{}/{}", model["provider"].as_str()?, model["id"].as_str()?))).collect::<Vec<_>>();
                 screen.notice(&models.join(" · "));
@@ -845,9 +916,31 @@ impl ViewState {
                 self.update_model(session).await?;
                 self.render_status(screen);
             }
+            "/thinking" if args.is_empty() => {
+                let data = session.command(json!({"type":"get_available_thinking_levels"})).await?;
+                let levels = data["levels"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                let rows = levels.map(|level| OptionRow {
+                    label: option_label(level, self.thinking.as_deref() == Some(level)),
+                    pick: Pick::Set(json!({"type":"set_thinking_level","level":level})),
+                }).collect();
+                self.options = Some(OptionsPicker::new("Thinking levels", rows)?);
+                self.render_status(screen);
+            }
             "/thinking" => {
-                session.command(json!({"type":"set_thinking_level","level":args})).await?;
-                screen.notice(&format!("Thinking: {args}"));
+                let reply = session.command(json!({"type":"set_thinking_level","level":args})).await?;
+                self.thinking = reply["thinkingLevel"].as_str().map(str::to_owned);
+                screen.notice(&format!("Thinking · {args}"));
+            }
+            "/tools" => {
+                if session.supports("get_available_tools") {
+                    let data = session.command(json!({"type":"get_available_tools"})).await?;
+                    self.show_tool_picker(&data)?;
+                    self.render_status(screen);
+                } else {
+                    let state = session.command(json!({"type":"get_state"})).await?;
+                    let tools = state["activeTools"].as_array().ok_or("This host does not report active tools")?;
+                    screen.notice(&tools.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" · "));
+                }
             }
             "/commands" => {
                 let commands = session.command(json!({"type":"get_commands"})).await?;
@@ -870,6 +963,116 @@ impl ViewState {
         }
         Ok(false)
     }
+    async fn open_model_picker(
+        &mut self,
+        session: &Session,
+        provider: Option<&str>,
+    ) -> Result<(), String> {
+        let data = session
+            .command(json!({"type":"get_available_models"}))
+            .await?;
+        let rows = data["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| {
+                let provider_id = model["provider"].as_str()?;
+                let id = model["id"].as_str()?;
+                if provider.is_some_and(|provider| !provider.eq_ignore_ascii_case(provider_id)) {
+                    return None;
+                }
+                let name = format!("{provider_id}/{id}");
+                Some(OptionRow {
+                    label: option_label(&name, self.model == name),
+                    pick: Pick::Set(
+                        json!({"type":"set_model","modelId":id,"provider":provider_id}),
+                    ),
+                })
+            })
+            .collect();
+        self.options = Some(OptionsPicker::new("Models", rows)?);
+        Ok(())
+    }
+
+    fn show_tool_picker(&mut self, data: &Value) -> Result<(), String> {
+        let active = data["activeTools"]
+            .as_array()
+            .ok_or("This host does not report active tools")?;
+        let rows = data["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|name| OptionRow {
+                label: format!(
+                    "{} {name}",
+                    if active.iter().any(|tool| tool == name) {
+                        "[on]"
+                    } else {
+                        "[off]"
+                    }
+                ),
+                pick: Pick::ToggleTool(name.to_owned()),
+            })
+            .collect();
+        self.options = Some(OptionsPicker::new("Tools", rows)?);
+        Ok(())
+    }
+
+    async fn handle_options(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        input: Input,
+    ) -> Result<(), String> {
+        let pick = match input {
+            Input::Escape | Input::Interrupt => {
+                self.options = None;
+                None
+            }
+            Input::Submit { text, .. } => {
+                let picker = self.options.as_mut().expect("visible options picker");
+                let result = picker.select(&text)?;
+                screen.clear_dialog_input();
+                result
+            }
+            Input::Older | Input::Dequeue => unreachable!(),
+        };
+        match pick {
+            Some(Pick::Provider(provider)) => {
+                self.open_model_picker(session, Some(&provider)).await?
+            }
+            Some(Pick::Set(request)) => {
+                session.command(request).await?;
+                self.options = None;
+                self.update_model(session).await?;
+            }
+            Some(Pick::ToggleTool(name)) => {
+                let mut data = session
+                    .command(json!({"type":"get_available_tools"}))
+                    .await?;
+                let tools = data["activeTools"]
+                    .as_array_mut()
+                    .ok_or("This host does not report active tools")?;
+                if let Some(index) = tools.iter().position(|tool| tool == &name) {
+                    tools.remove(index);
+                } else {
+                    tools.push(json!(name));
+                }
+                let reply = session
+                    .command(json!({"type":"set_active_tools","tools":tools}))
+                    .await?;
+                if let Some(active) = reply.get("activeTools") {
+                    data["activeTools"] = active.clone();
+                }
+                self.show_tool_picker(&data)?;
+            }
+            None => {}
+        }
+        self.render_status(screen);
+        Ok(())
+    }
+
     async fn abort(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
         if self.paged_reclaim {
             self.recover_paged(session, screen).await?;
@@ -983,6 +1186,54 @@ impl ViewState {
             self.render_status(screen);
         }
         Ok(())
+    }
+}
+
+async fn usage_text(session: &Session) -> Result<String, String> {
+    let (tokens, cached, uncached, messages, cost) =
+        match session.command(json!({"type":"get_branch_overview"})).await {
+            Ok(overview) => {
+                let cached = overview["cacheRead"]
+                    .as_i64()
+                    .ok_or("Invalid branch usage")?;
+                let uncached = overview["input"].as_i64().ok_or("Invalid branch usage")?
+                    + overview["cacheWrite"]
+                        .as_i64()
+                        .ok_or("Invalid branch usage")?;
+                let tokens = cached
+                    + uncached
+                    + overview["output"].as_i64().ok_or("Invalid branch usage")?;
+                (
+                    tokens,
+                    cached,
+                    uncached,
+                    overview["messageCount"].as_u64(),
+                    overview["costTotal"].as_f64(),
+                )
+            }
+            Err(_) => {
+                let state = session.command(json!({"type":"get_state"})).await?;
+                let stats = &state["stats"];
+                (
+                    stats["totalTokens"]
+                        .as_i64()
+                        .ok_or("Session usage is unavailable on this host")?,
+                    stats["cachedTokens"].as_i64().unwrap_or_default(),
+                    stats["uncachedTokens"].as_i64().unwrap_or_default(),
+                    stats["messageCount"].as_u64(),
+                    stats["costTotal"].as_f64(),
+                )
+            }
+        };
+    Ok(format!("Tokens {tokens} · Cached input {cached} · Uncached input {uncached}\nMessages {} · Cost ${:.4}",
+        messages.unwrap_or_default(), cost.unwrap_or_default()))
+}
+
+fn option_label(name: &str, current: bool) -> String {
+    if current {
+        format!("{name} (current)")
+    } else {
+        name.to_owned()
     }
 }
 

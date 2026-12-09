@@ -292,6 +292,18 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub fn scroll_toward_latest(&self, latest: bool) -> bool {
+        if !self.fullscreen {
+            return false;
+        }
+        if latest {
+            self.terminal.scroll_to_bottom();
+        } else {
+            self.terminal.scroll_by(12);
+        }
+        true
+    }
+
     pub fn snapshot(&mut self, messages: &[Value]) {
         self.rows.clear();
         self.assistant = None;
@@ -437,32 +449,46 @@ impl Screen {
         self.attachments.lock().expect("image attachments").len() > 0
     }
 
+    pub fn copy_last_reply(&self, messages: &[Value]) -> Result<(), String> {
+        let text = messages
+            .iter()
+            .rev()
+            .filter(|message| message["role"] == "assistant")
+            .map(|message| text_content(&message["content"]))
+            .find(|text| !text.trim().is_empty())
+            .ok_or("No assistant reply to copy")?;
+        self.copy_text(&text)
+    }
+
     fn copy_selection(&self) -> bool {
         let Some(text) = self.terminal.selection_text() else {
             return false;
         };
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if std::env::var_os("SSH_CONNECTION").is_none()
-            && self
-                .clipboard(|clipboard| clipboard.set_text(text.clone()).is_ok())
-                .unwrap_or(false)
-        {
-            self.terminal.clear_selection();
-            self.terminal.request_render(false);
-            return true;
-        }
-        if text.len() <= 75_000 {
-            use std::io::Write;
-            let _ = write!(
-                io::stdout().lock(),
-                "\x1b]52;c;{}\x07",
-                STANDARD.encode(text)
-            );
-            let _ = io::stdout().flush();
+        if let Err(error) = self.copy_text(&text) {
+            self.notice(&error);
         }
         self.terminal.clear_selection();
         self.terminal.request_render(false);
         true
+    }
+
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if std::env::var_os("SSH_CONNECTION").is_none()
+            && self
+                .clipboard(|clipboard| clipboard.set_text(text.to_owned()).is_ok())
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if text.len() > 75_000 {
+            return Err("Text is too large for the terminal clipboard".into());
+        }
+        use std::io::Write;
+        let mut output = io::stdout().lock();
+        write!(output, "\x1b]52;c;{}\x07", STANDARD.encode(text))
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("Could not write to the terminal clipboard: {error}"))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

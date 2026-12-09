@@ -63,10 +63,13 @@ retain their individual text and attachments. The next recovered draft loads
 when the current draft is sent, or use `/draft-next` when the editor is empty.
 `/compact` summarizes a conversation, with optional guidance after the command.
 `/resume-pending` continues an interrupted native run when one is available.
-`/models` lists models, `/model [provider/]id` switches models,
-`/thinking LEVEL` sets the reasoning level, and `/quit` exits. Ctrl+C cancels
-an active run or exits an idle session. Use Page Up or `/older` for earlier
-messages. `/commands` lists host extension commands. Commands that return a
+`/model`, `/provider`, `/thinking`, and `/tools` open searchable native selectors.
+`/models` lists models and `/model [provider/]id` selects one directly.
+`/thinking LEVEL` sets the reasoning level directly. `/quit` exits. Ctrl+C cancels
+an active run or exits an idle session. Use Page Up or `/history older` for earlier messages. `/history newer` moves
+toward the newest page and `/history latest` jumps to the latest view.
+`/usage` reads the native session's token totals and `/context` lists the files
+used to compose the native system prompt. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
 selector or editor can continue through the TUI. User questions use a separate
 editor, preserving the current chat draft. Paste a PNG or JPEG path to stage an
 image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/detach-images` to remove staged images. Fullscreen selection

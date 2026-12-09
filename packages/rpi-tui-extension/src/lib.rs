@@ -2,6 +2,7 @@
 
 mod app;
 mod launch;
+mod options_picker;
 mod plugin;
 mod registry_owner;
 mod remote;
@@ -78,6 +79,10 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!("{HELP}");
+                return Ok(());
+            }
+            Some("--version" | "-V") => {
+                println!("rpi-tui {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             Some("--rpi") => options.native = value()?.into(),

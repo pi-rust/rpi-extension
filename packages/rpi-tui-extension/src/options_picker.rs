@@ -1,0 +1,85 @@
+use serde_json::Value;
+
+const PAGE_SIZE: usize = 8;
+
+#[derive(Clone)]
+pub(crate) enum Pick {
+    Set(Value),
+    Provider(String),
+    ToggleTool(String),
+}
+
+pub(crate) struct OptionRow {
+    pub label: String,
+    pub pick: Pick,
+}
+
+pub(crate) struct OptionsPicker {
+    title: &'static str,
+    rows: Vec<OptionRow>,
+    filter: String,
+    offset: usize,
+}
+
+impl OptionsPicker {
+    pub fn new(title: &'static str, rows: Vec<OptionRow>) -> Result<Self, String> {
+        if rows.is_empty() {
+            return Err(format!("{title} are unavailable for this session"));
+        }
+        Ok(Self {
+            title,
+            rows,
+            filter: String::new(),
+            offset: 0,
+        })
+    }
+
+    fn filtered(&self) -> impl Iterator<Item = &OptionRow> {
+        self.rows
+            .iter()
+            .filter(|row| row.label.to_lowercase().contains(&self.filter))
+    }
+
+    fn page(&self) -> impl Iterator<Item = &OptionRow> {
+        self.filtered().skip(self.offset).take(PAGE_SIZE)
+    }
+
+    pub fn select(&mut self, input: &str) -> Result<Option<Pick>, String> {
+        match input.trim() {
+            "n" => {
+                if self.filtered().count() > self.offset + PAGE_SIZE {
+                    self.offset += PAGE_SIZE;
+                }
+            }
+            "p" => self.offset = self.offset.saturating_sub(PAGE_SIZE),
+            text => {
+                if let Ok(row) = text.parse::<usize>() {
+                    let row = row
+                        .checked_sub(1)
+                        .and_then(|index| self.page().nth(index))
+                        .ok_or("Choose a visible row number")?;
+                    return Ok(Some(row.pick.clone()));
+                }
+                self.filter = text.to_lowercase();
+                self.offset = 0;
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn text(&self) -> String {
+        let mut lines = vec![format!(
+            "{} · page {}",
+            self.title,
+            self.offset / PAGE_SIZE + 1
+        )];
+        for (index, row) in self.page().enumerate() {
+            lines.push(format!("{}. {}", index + 1, row.label));
+        }
+        if lines.len() == 1 {
+            lines.push("No matches".into());
+        }
+        lines.push("Enter a row number or filter text · n next · p previous · Esc closes".into());
+        lines.join("\n")
+    }
+}
