@@ -73,12 +73,12 @@ import { ShellCommand } from "./ShellCommand";
 import { SessionAnswerBadge, SessionIssueBadge } from "./SessionIssueBadge";
 import { ConversationTimeline } from "./ConversationTimeline";
 import { MessageSearch } from "./MessageSearchPanel";
-import { ProviderManager } from "./ProviderManager";
+import { ProviderManager, type ProviderOAuth } from "./ProviderManager";
 import {
-  ChatGptOAuthDialog,
-  chatGptOAuth,
-  type ChatGptOAuth,
-} from "./ChatGptOAuthDialog";
+  OAuthApprovalDialog,
+  oauthApproval,
+  type OAuthApproval,
+} from "./OAuthApprovalDialog";
 import {
   readModelPreference,
   writeModelPreference,
@@ -414,6 +414,7 @@ type TextRequest =
       kind: "prompt";
       title: string;
       message?: string;
+      actionLink?: { url: string; label: string };
       defaultValue?: string;
     }
   | { kind: "confirm"; title: string; message: string; confirmLabel?: string };
@@ -2216,7 +2217,8 @@ export default function App() {
   const [textRequest, setTextRequest] = useState<TextRequest | null>(null);
   const [automaticOAuth, setAutomaticOAuth] = useState<{
     sessionId: string;
-    login: ChatGptOAuth;
+    login: OAuthApproval;
+    onAuthenticated: () => void;
   } | null>(null);
   const oauthRevision = useRef(0);
   const textRequestResolver = useRef<((value: string | null) => void) | null>(
@@ -3055,6 +3057,7 @@ export default function App() {
     activeDialogId.current = "";
     setDialog(null);
     resolveTextRequest(null);
+    setAutomaticOAuth(null);
     setRuntime(null);
     patchCompacting(false);
     setModels([]);
@@ -5353,17 +5356,27 @@ export default function App() {
     timelineOpen,
   ]);
 
-  async function reportOAuth(provider: string, status: string) {
-    setError(
-      t(status === "authenticated" ? "oauthSaved" : "oauthStatus", {
-        provider,
-        status,
-      }),
-    );
+  async function reportOAuth(
+    provider: string,
+    status: string,
+    onAuthenticated: () => void,
+  ) {
+    const key =
+      status !== "authenticated"
+        ? "oauthStatus"
+        : models.some((model) => model.provider === provider)
+          ? "oauthSaved"
+          : "oauthSavedNewSession";
+    setError(t(key, { provider, status }));
+    if (status === "authenticated") onAuthenticated();
     await refreshSessionDiagnostics();
   }
 
-  async function startOAuth(provider: string, manual = false) {
+  async function startOAuth(
+    provider: string,
+    onAuthenticated: () => void,
+    manual = false,
+  ) {
     if (!sessionId || !supported.has("oauth")) return;
     const navigation = navigationRevision.current;
     const revision = ++oauthRevision.current;
@@ -5385,7 +5398,7 @@ export default function App() {
       );
       if (result.status === "interaction") {
         const display = result.display ?? {};
-        const login = isCodex ? chatGptOAuth(display) : undefined;
+        const login = oauthApproval(provider, display);
         if (!isCurrent()) {
           if (login) {
             void api
@@ -5399,11 +5412,16 @@ export default function App() {
           return;
         }
         if (login) {
-          setAutomaticOAuth({ sessionId, login });
+          setAutomaticOAuth({ sessionId, login, onAuthenticated });
           return;
         }
         const url = typeof display.url === "string" ? display.url : "";
-        if (url) window.open(url, "rpi-oauth", "noopener,noreferrer");
+        const actionLink =
+          isCodex && URL.parse(url)?.origin === "https://auth.openai.com"
+            ? { url, label: t("oauthOpenAuthorization", { provider: "ChatGPT" }) }
+            : undefined;
+        if (url && !actionLink)
+          window.open(url, "rpi-oauth", "noopener,noreferrer");
         const instructions =
           typeof display.instructions === "string"
             ? display.instructions
@@ -5413,18 +5431,19 @@ export default function App() {
         const value = await requestText({
           kind: "prompt",
           title: t("oauthSignIn"),
-          message: `${instructions}${url ? `\n\n${url}` : ""}`,
+          message: `${instructions}${url && !actionLink ? `\n\n${url}` : ""}`,
+          actionLink,
         });
         if (!value?.trim() || !isCurrent()) return;
         result = await api.oauth(sessionId, provider, "exchange", {
           value: value.trim(),
         });
       }
-      if (isCurrent()) await reportOAuth(provider, result.status);
+      if (isCurrent()) await reportOAuth(provider, result.status, onAuthenticated);
     } catch (cause) {
       if (!isCurrent()) return;
       if (isCodex && mode === "device") {
-        await startOAuth(provider, true);
+        await startOAuth(provider, onAuthenticated, true);
       } else {
         setError(errorText(cause));
       }
@@ -6465,15 +6484,29 @@ export default function App() {
           document.body,
         )}
       {automaticOAuth && automaticOAuth.sessionId === sessionId && (
-        <ChatGptOAuthDialog
+        <OAuthApprovalDialog
+          key={`${automaticOAuth.sessionId}:${automaticOAuth.login.provider}:${automaticOAuth.login.value}`}
           login={automaticOAuth.login}
           sessionId={automaticOAuth.sessionId}
           language={language}
           onClose={() => setAutomaticOAuth(null)}
-          onManual={() => void startOAuth("openai-codex", true)}
+          onManual={
+            automaticOAuth.login.provider === "openai-codex"
+              ? () =>
+                  void startOAuth(
+                    "openai-codex",
+                    automaticOAuth.onAuthenticated,
+                    true,
+                  )
+              : undefined
+          }
           onAuthenticated={() => {
             setAutomaticOAuth(null);
-            void reportOAuth("openai-codex", "authenticated");
+            void reportOAuth(
+              automaticOAuth.login.provider,
+              "authenticated",
+              automaticOAuth.onAuthenticated,
+            );
           }}
         />
       )}
@@ -6482,6 +6515,7 @@ export default function App() {
           language={language}
           title={textRequest.title}
           message={textRequest.message}
+          actionLink={textRequest.actionLink}
           defaultValue={textRequest.defaultValue}
           onClose={() => resolveTextRequest(null)}
           onSubmit={(value) => resolveTextRequest(value)}
@@ -8278,7 +8312,7 @@ export default function App() {
               supported={supported}
               canAuth={actions.has("provider_auth")}
               runtime={runtime}
-              onOAuth={(provider) => void startOAuth(provider)}
+              onOAuth={(provider, done) => void startOAuth(provider, done)}
               onModelSelected={onModelSelected}
               onThinkingSelected={(level) =>
                 recordThinkingSelected(
@@ -9853,7 +9887,7 @@ function RuntimePanel({
   onDefaultThinkingPreference: (level: string | null) => void;
   onRestoreNativeDefaults: () => void;
   initialProviders?: boolean;
-  onOAuth?: (provider: string) => void;
+  onOAuth?: ProviderOAuth;
   onClose: () => void;
 }) {
   const zh = language === "zh";

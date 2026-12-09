@@ -10,6 +10,7 @@
 
 | provider ID | 默认模型 | 认证声明 |
 | --- | --- | --- |
+| `github-copilot` | `gpt-5-mini` | GitHub.com 设备码授权 |
 | `deepseek` | `deepseek-v4-pro`、`deepseek-flash` | 必须认证，`DEEPSEEK_API_KEY` |
 | `openrouter` | `openrouter/auto` | 浏览器授权或 `OPENROUTER_API_KEY` |
 | `opencode-go` | `kimi-k3` 等 33 个目录模型 | OpenCode Console 浏览器授权或 `OPENCODE_API_KEY` |
@@ -18,7 +19,7 @@
 | `antigravity` | `antigravity-gemini-3.8-flash` 等 6 个目录模型 | 必须认证，仅 OAuth 登录，无 API key 环境变量 |
 | `openai-codex` | `gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-5.6-luna` | 必须认证，仅 OAuth 登录，无 API key 环境变量 |
 
-包名 `rpi-provider` 与 provider ID 不同。一次安装注册七份目录，认证仍按 provider ID
+包名 `rpi-provider` 与 provider ID 不同。一次安装注册八份目录，认证仍按 provider ID
 隔离，不能借用 `OPENAI_API_KEY` 或其他供应商的 key。已有 models.json、auth.json 的
 provider ID 不变，无需合并凭据。匿名目录就绪不代表本地服务已经启动，使用时指定 provider。
 
@@ -74,7 +75,7 @@ rpi --provider proxy --model default --base-url http://localhost:8080/v1
 
 也可以直接设置相应环境变量。`auth check` 只检查本地就绪状态，不发网络请求。
 默认凭据优先级仍由宿主管理：显式 `--api-key` → auth.json → models.json → 专属 env。
-扩展为 `openai`、`openrouter`、`opencode-go`、`antigravity` 和 `openai-codex` 注册 OAuth 登录。
+扩展为 `github-copilot`、`openai`、`openrouter`、`opencode-go`、`antigravity` 和 `openai-codex` 注册 OAuth 登录。
 
 ## ChatGPT 订阅与 OpenRouter 登录
 
@@ -89,6 +90,18 @@ rpi auth check --provider openrouter --json
 - `openai` 使用宿主已有的 OpenAI Responses 模型目录。浏览器完成授权后会跳转到 `http://127.0.0.1:1455/auth/callback`。即使浏览器提示无法连接，也请将地址栏中的完整 URL（包含 `?` 后的参数）复制到发起登录的终端。`openai-codex` 使用 `http://localhost:1455/auth/callback`，有独立的登录流程。扩展在 agent 目录保存安装级 UUID，并将 OpenAI 签发的客户端 ID 与 refresh token 一起保存在宿主凭据中。`rpi 0.31.0` 会在请求前自动续期。
 - `openrouter` 使用浏览器显示的授权码换取账号下的 API key。可在 OpenRouter 授权页选择 key 的有效期和额度。key 到期或被撤销后可重新登录。 [OpenRouter OAuth 文档](https://openrouter.ai/docs/guides/overview/auth/oauth)
 - 每次登录会替换同一 provider ID 已保存的凭据。用 `rpi auth login --provider <id> --no-extensions` 可手动保存 API key。也可以通过 `--api-key` 显式指定，或退出后用环境变量或 `models.json` 提供。`rpi auth logout --provider <id>` 移除本地凭据，账号侧的授权或 key 可在各服务的设置中管理。
+
+## GitHub Copilot
+
+```sh
+rpi auth login --provider github-copilot
+rpi auth check --provider github-copilot --json
+rpi --provider github-copilot --model gpt-5-mini
+```
+
+使用具有 Copilot Chat 权限的 GitHub.com 账号，在 GitHub 页面输入设备码。rpi Web 会自动检查授权结果。
+在终端中，可输入同一个设备码来检查授权。rpi 在短期 Copilot 令牌过期前续期。
+初始目录提供通过 Chat Completions 调用的 `gpt-5-mini`，具体可用性取决于 Copilot 订阅和组织策略。
 
 ## OpenCode Go 登录
 

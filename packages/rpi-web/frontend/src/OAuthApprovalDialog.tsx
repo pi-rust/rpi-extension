@@ -3,29 +3,54 @@ import { api } from "./api";
 import { translate, type Language } from "./i18n";
 import { Modal } from "./ProjectSidebar";
 
-export type ChatGptOAuth = {
+const devicePages: Readonly<Record<string, string>> = {
+  "openai-codex": "https://auth.openai.com/codex/device",
+  "github-copilot": "https://github.com/login/device",
+  "opencode-go": "https://opencode.ai",
+};
+
+const names: Readonly<Record<string, string>> = {
+  "openai-codex": "ChatGPT",
+  "github-copilot": "GitHub Copilot",
+  "opencode-go": "OpenCode Go",
+};
+
+export type OAuthApproval = {
+  provider: string;
   url: string;
   value: string;
   mode: "browser" | "device";
 };
 
-export function chatGptOAuth(
+export function oauthApproval(
+  provider: string,
   display: Record<string, unknown>,
-): ChatGptOAuth | undefined {
+): OAuthApproval | undefined {
   const { verification_uri: url, user_code: code } = display;
   if (typeof url !== "string") return;
   const link = URL.parse(url);
-  if (link?.origin !== "https://auth.openai.com") return;
-  if (link.pathname === "/codex/device" && typeof code === "string" && code) {
-    return { url, value: code, mode: "device" };
+  if (!link || link.username || link.password) return;
+  const devicePage =
+    provider === "opencode-go" ? link.origin : link.origin + link.pathname;
+  if (
+    devicePage === devicePages[provider] &&
+    typeof code === "string" &&
+    code
+  ) {
+    return { provider, url, value: code, mode: "device" };
   }
   const state = link.searchParams.get("state");
-  if (link.pathname === "/oauth/authorize" && state) {
-    return { url, value: state, mode: "browser" };
+  if (
+    provider === "openai-codex" &&
+    link.origin === "https://auth.openai.com" &&
+    link.pathname === "/oauth/authorize" &&
+    state
+  ) {
+    return { provider, url, value: state, mode: "browser" };
   }
 }
 
-export function ChatGptOAuthDialog({
+export function OAuthApprovalDialog({
   login,
   sessionId,
   language,
@@ -33,11 +58,11 @@ export function ChatGptOAuthDialog({
   onManual,
   onAuthenticated,
 }: {
-  login: ChatGptOAuth;
+  login: OAuthApproval;
   sessionId: string;
   language: Language;
   onClose: () => void;
-  onManual: () => void;
+  onManual?: () => void;
   onAuthenticated: () => void;
 }) {
   const [error, setError] = useState(false);
@@ -52,7 +77,7 @@ export function ChatGptOAuthDialog({
       try {
         const result = await api.oauth(
           sessionId,
-          "openai-codex",
+          login.provider,
           "exchange",
           { mode: login.mode, value: login.value },
           controller.signal,
@@ -81,7 +106,7 @@ export function ChatGptOAuthDialog({
         // Strict Mode immediately remounts effects in development.
         cancelTimer.current = window.setTimeout(() => {
           void api
-            .oauth(sessionId, "openai-codex", "exchange", {
+            .oauth(sessionId, login.provider, "exchange", {
               mode: login.mode,
               value: login.value,
               cancel: true,
@@ -92,7 +117,10 @@ export function ChatGptOAuthDialog({
     };
   }, [login, sessionId]);
 
-  const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
+  const t = (key: Parameters<typeof translate>[1]) =>
+    translate(language, key, {
+      provider: names[login.provider] ?? login.provider,
+    });
   return (
     <Modal title={t("oauthSignIn")} language={language} onClose={onClose}>
       <div className="project-form">
@@ -111,12 +139,20 @@ export function ChatGptOAuthDialog({
           />
         )}
         <p role={error ? "alert" : "status"}>
-          {t(error ? "oauthAutomaticFailed" : "oauthWaiting")}
+          {t(
+            error
+              ? onManual
+                ? "oauthAutomaticFailed"
+                : "oauthApprovalEnded"
+              : "oauthWaiting",
+          )}
         </p>
         <div className="dialog-actions">
-          <button type="button" onClick={onManual}>
-            {t("oauthUseManual")}
-          </button>
+          {onManual && (
+            <button type="button" onClick={onManual}>
+              {t("oauthUseManual")}
+            </button>
+          )}
           <a href={login.url} target="_blank" rel="noopener noreferrer">
             {t("oauthOpenAuthorization")}
           </a>

@@ -5,6 +5,7 @@ use std::fmt::Write;
 const PROVIDERS: &[(&str, &str, Api)] = &[
     ("antigravity", "Google", Api::GoogleGenerativeAi),
     ("deepseek", "DeepSeek", Api::OpenaiCompletions),
+    ("github-copilot", "GitHub", Api::OpenaiCompletions),
     ("llama-cpp", "ggml-org (community)", Api::OpenaiCompletions),
     ("openai", "OpenAI", Api::OpenaiResponses),
     ("openai-codex", "OpenAI", Api::OpenaiCodexResponses),
