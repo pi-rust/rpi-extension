@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::remote::RemoteSession;
 
+pub(crate) const RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Clone)]
 pub enum Session {
     Local {
@@ -54,7 +56,12 @@ impl Session {
             Self::Local { host, .. } => {
                 let params = request.as_object_mut().expect("command is an object");
                 params.remove("type");
-                host.command(&kind, request, Duration::from_secs(30)).await
+                let timeout = if kind == "reload_resources" {
+                    RELOAD_TIMEOUT
+                } else {
+                    Duration::from_secs(30)
+                };
+                host.command(&kind, request, timeout).await
             }
             Self::Remote(session) => session.command(request).await,
         }

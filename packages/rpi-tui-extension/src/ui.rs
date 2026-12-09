@@ -180,6 +180,13 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub fn clear_dialog_input(&self) {
+        if let Some(question) = self.question.lock().expect("question editor").as_ref() {
+            question.editor.set_text("");
+            self.terminal.request_render(false);
+        }
+    }
+
     pub fn notice(&self, text: &str) {
         self.rows
             .add_child(Arc::new(Text::new(safe_text(text), 1, 0)));

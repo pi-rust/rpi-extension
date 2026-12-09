@@ -58,10 +58,12 @@ image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/d
 can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
 support depend on the native model and transport capabilities.
 
-The stock `rpi --connect`, `--host`, and macOS `--native-host` entry points
-remain available for their native clients. The standalone frontend targets
-local native RPC and shared Host area RPC. Native-only features such as `/reload`
-and the original native session-tree UI remain available from the built-in TUI.
+With a host that advertises tree RPC, `/tree` opens the current session tree.
+Use `n` and `p` to page through entries across branches. Enter a row number to
+move to that entry, or press Esc to close the chooser. Continuing from an older
+entry creates a new branch. `/reload` asks a supporting native RPC session to
+reload extensions, skills, prompts and settings in place. Frozen named Host
+profiles and exact resource selections require a host-side restart or rebind.
 
 ## Verify with a pseudo-terminal
 
@@ -73,6 +75,8 @@ run checks that closing an RPC session leaves a shared Host running. Pass
 `--server-extension` with a built `rpi-server` library for the TCP fixture.
 On macOS, pass `--macos-host-area` with a host built with the area RPC changes
 to exercise a detached Host, model switching, and an explicitly granted question.
+Pass `--tree-reload` with a host that supports session tree and resource reload RPC
+to verify branch navigation and an edited system prompt in the same session.
 
 ```sh
 cargo build --locked -p rpi-tui-extension -p rpi-ask-user

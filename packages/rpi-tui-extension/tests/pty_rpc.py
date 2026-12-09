@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the RPC terminal frontend against an unchanged native host."""
+"""Exercise the terminal frontend against native RPC sessions."""
 
 import argparse
 import errno
@@ -47,7 +47,11 @@ class Model(BaseHTTPRequestHandler):
             content = "".join(part.get("text", "") for part in content)
         self.server.prompts.append(content)
 
-        if messages[-1]["role"] == "tool":
+        if content.startswith("tree fixture "):
+            self.server.tree_requests.append(messages)
+            deltas = [{"content": f"Native branch response {content}"}]
+            reason = "stop"
+        elif messages[-1]["role"] == "tool":
             self.server.answers.append(messages[-1]["content"])
             # Exceed the native provider's 64-byte batch before gating the tail.
             prefix = "The terminal fixture streams this paragraph before settling.\n\nParity answer "
@@ -213,6 +217,48 @@ def verify_transcript(terminal, server):
     terminal.send(b"\x15")  # clear the restored draft before /quit
 
 
+def verify_tree_reload(host, tui, root, env, server):
+    server.finish_response.set()
+    marker = "Live RPC reload fixture system prompt"
+    with Terminal([tui, "--rpi", host, "--registry", root / "tree-index.json"],
+                  root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+
+        def prompt(label):
+            text = "tree fixture " + label
+            offset = len(terminal.output)
+            terminal.send(b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+            answer = f"Native branch response {text}".encode()
+            terminal.wait_for(answer, offset=offset, timeout=40)
+            answer_at = terminal.output.find(answer, offset)
+            # The diff renderer can retain the shared leading r from running.
+            terminal.wait_for("eady · /help".encode(), offset=answer_at, timeout=30)
+
+        prompt("initial history")
+        assert not any(marker in str(message["content"]) for message in server.tree_requests[-1])
+        (root / "agent/APPEND_SYSTEM.md").write_text(marker)
+        terminal.send(b"/reload\r")
+        terminal.wait_for(b"Reloaded", timeout=110)
+        for label in ("second", "third", "fourth", "discarded tip"):
+            prompt(label)
+        assert any(message["role"] == "system" and marker in str(message["content"])
+                   for message in server.tree_requests[-1])
+
+        terminal.send(b"/tree\r")
+        terminal.wait_for(b"Session tree", timeout=30)
+        older_at = len(terminal.output)
+        terminal.send(b"n\r")
+        terminal.wait_for(b"initial history", offset=older_at, timeout=30)
+        terminal.send(b"1\r")
+        terminal.wait_for(b"Moved to the selected session entry", timeout=30)
+        prompt("new branch")
+        user_messages = [message["content"] for message in server.tree_requests[-1]
+                         if message["role"] == "user"]
+        assert "tree fixture initial history" in user_messages, user_messages
+        assert "tree fixture discarded tip" not in user_messages, user_messages
+        terminal.quit()
+
+
 def verify_signal_cleanup(host, tui, root, env):
     wrapper = root / "record-native-pid"
     pid_file = root / "native.pid"
@@ -255,7 +301,7 @@ def verify_linux_host_area(host, tui, root, env):
                 daemon.wait(timeout=10)
 
 
-def verify_macos_host_area(host, tui, root, env, server):
+def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
     area = "qa"
     agent_dir = Path(env["RPI_CODING_AGENT_DIR"])
     config = agent_dir / "hosts" / area / "host.json"
@@ -281,6 +327,17 @@ def verify_macos_host_area(host, tui, root, env, server):
             terminal.wait_for(b"Enter a number or a written answer", timeout=60)
             terminal.send(b"1\r")
             terminal.wait_for(TAIL.encode(), timeout=40)
+            if tree:
+                answer_at = terminal.output.find(TAIL.encode())
+                terminal.wait_for("eady · /help".encode(), offset=answer_at, timeout=30)
+                chooser_at = len(terminal.output)
+                terminal.send(b"/tree\r")
+                terminal.wait_for(b"named Host question fixture", offset=chooser_at, timeout=30)
+                text = CONTROL.sub(b"", terminal.output[chooser_at:])
+                row = re.search(rb"(\d+)\. message #\d+ [0-9a-f-]+ named Host question fixture", text)
+                assert row, text
+                terminal.send(row[1] + b"\r")
+                terminal.wait_for(b"Moved to the selected session entry", timeout=30)
             terminal.quit()
         assert any("First fixture" in answer for answer in server.answers[answers:])
         assert supervisors(), "TUI shutdown stopped the named Host"
@@ -379,6 +436,7 @@ def main():
     parser.add_argument("--extension", required=True, type=Path)
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
+    parser.add_argument("--tree-reload", action="store_true", help="exercise native tree and live reload RPC")
     parser.add_argument("--macos-host-area", action="store_true", help="exercise the detached macOS Host")
     args = parser.parse_args()
     if args.macos_host_area and sys.platform != "darwin":
@@ -397,6 +455,7 @@ def main():
             server.prompt_started = threading.Event()
             server.prompts = []
             server.answers = []
+            server.tree_requests = []
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -475,8 +534,11 @@ def main():
                 if sys.platform.startswith("linux"):
                     verify_linux_host_area(host, tui, root, env)
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
+                if args.tree_reload:
+                    verify_tree_reload(host, tui, root, env, server)
+                    print("PASS native session tree branches and live system resource reload", flush=True)
                 if args.macos_host_area:
-                    verify_macos_host_area(host, tui, root, env, server)
+                    verify_macos_host_area(host, tui, root, env, server, tree=args.tree_reload)
                     print("PASS macOS named Host profile, model switch, question, detach and cleanup", flush=True)
             finally:
                 server.finish_response.set()

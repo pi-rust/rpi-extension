@@ -3515,6 +3515,7 @@ dependencies = [
  "rpi-extcore",
  "rpi-plugin-sdk",
  "rpi-tui",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

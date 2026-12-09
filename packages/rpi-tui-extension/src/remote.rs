@@ -223,6 +223,11 @@ async fn drive(
                     let _ = reply.send(Err("too many remote RPC commands in flight".into()));
                     continue;
                 }
+                let timeout = if value["type"] == "reload_resources" {
+                    crate::session::RELOAD_TIMEOUT
+                } else {
+                    COMMAND_TIMEOUT
+                };
                 let id = connection.next_id();
                 value["id"] = json!(format!("{NATIVE_ID_PREFIX}{id}"));
                 let mut params = json!({"sessionId": session_id});
@@ -240,7 +245,7 @@ async fn drive(
                 }
                 pending.insert(id, Pending {
                     reply,
-                    deadline: Instant::now() + COMMAND_TIMEOUT,
+                    deadline: Instant::now() + timeout,
                     acknowledged: false,
                     native: None,
                 });

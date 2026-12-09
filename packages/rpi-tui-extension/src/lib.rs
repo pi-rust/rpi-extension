@@ -6,6 +6,7 @@ mod plugin;
 mod registry_owner;
 mod remote;
 mod session;
+mod tree;
 mod ui;
 
 use std::ffi::OsString;

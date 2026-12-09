@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::session::Session;
+use crate::tree::Tree;
 use crate::ui::{Input, Screen};
 use crate::{Open, Options};
 
@@ -143,6 +144,16 @@ async fn run_session(
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
+                    Some(Ok((name, Ok(result)))) if name == "/reload" => {
+                        screen.notice(result["summary"].as_str().unwrap_or("Resource reload finished"));
+                        for detail in result["details"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            screen.notice(detail);
+                        }
+                        if result["hadErrors"] != true {
+                            state.update_model(session).await?;
+                            state.render_status(screen);
+                        }
+                    }
                     Some(Ok((name, Ok(result)))) => state.command_result(screen, name, result),
                     Some(Ok((_, Err(error)))) => screen.notice(&error),
                     Some(Err(error)) => screen.notice(&error.to_string()),
@@ -150,11 +161,11 @@ async fn run_session(
                 }
             }
             update = next() => match update? {
-                Update::Event(value) => state.on_event(screen, &value),
+                Update::Event(value) => state.apply_event(session, screen, &value).await?,
                 Update::Sequenced(seq, _) if seq <= state.seq => {},
                 Update::Sequenced(seq, value) if seq == state.seq + 1 => {
                     state.seq = seq;
-                    state.on_event(screen, &value);
+                    state.apply_event(session, screen, &value).await?;
                 }
                 Update::Sequenced(..) | Update::Refresh(None) => state.refresh_snapshot(session, screen).await?,
                 Update::Refresh(Some(skipped)) => {
@@ -294,6 +305,7 @@ struct ViewState {
     before: Option<String>,
     live_assistant: Option<Value>,
     command_dialog: Option<CommandDialog>,
+    tree: Option<Tree>,
 }
 
 impl ViewState {
@@ -424,6 +436,8 @@ impl ViewState {
                 &dialog.text(),
                 dialog.value["initialText"].as_str(),
             );
+        } else if let Some(tree) = &self.tree {
+            screen.dialog(Some("session-tree"), &tree.text(), None);
         } else {
             screen.dialog(None, "", None);
         }
@@ -442,6 +456,22 @@ impl ViewState {
         } else if !result.is_null() {
             screen.notice(&result.to_string());
         }
+    }
+
+    async fn apply_event(
+        &mut self,
+        session: &Session,
+        screen: &mut Screen,
+        event: &Value,
+    ) -> Result<(), String> {
+        if event["type"] == "session_tree_changed" {
+            self.refresh_snapshot(session, screen).await?;
+            self.update_model(session).await?;
+            self.render_status(screen);
+        } else {
+            self.on_event(screen, event);
+        }
+        Ok(())
     }
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
@@ -563,6 +593,42 @@ impl ViewState {
             self.render_status(screen);
             return Ok(false);
         }
+        if let Some(tree) = &mut self.tree {
+            match input {
+                Input::Escape | Input::Interrupt => self.tree = None,
+                Input::Submit(text) => match text.trim() {
+                    "n" => {
+                        tree.older(session).await?;
+                        screen.clear_dialog_input();
+                    }
+                    "p" => {
+                        tree.newer(session).await?;
+                        screen.clear_dialog_input();
+                    }
+                    text => {
+                        let target = index(text)
+                            .and_then(|row| tree.entry(row))
+                            .ok_or("Choose a visible row number")?;
+                        let result = session
+                            .command(json!({"type":"navigate","targetId":target}))
+                            .await?;
+                        if result["outcome"] != "completed" {
+                            return Err(result["error"]
+                                .as_str()
+                                .unwrap_or("Could not move to that entry")
+                                .into());
+                        }
+                        self.tree = None;
+                        self.refresh_snapshot(session, screen).await?;
+                        self.update_model(session).await?;
+                        screen.notice("Moved to the selected session entry");
+                    }
+                },
+                Input::Older => unreachable!(),
+            }
+            self.render_status(screen);
+            return Ok(false);
+        }
         let text = match input {
             Input::Interrupt | Input::Escape => {
                 if self.running {
@@ -583,8 +649,22 @@ impl ViewState {
             "" if !screen.has_attachments() => {},
             "/q" | "/quit" | "/exit" => return Ok(true),
             "/abort" => session.abort().await?,
-            "/help" => screen.notice("Enter sends a message. /older loads history. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /thinking LEVEL, /abort, /quit."),
             "/older" => self.older(session, screen).await?,
+            "/tree" => {
+                if self.running {
+                    return Err("Wait for the current run before opening the session tree".into());
+                }
+                self.tree = Some(Tree::open(session).await?);
+                self.render_status(screen);
+            }
+            "/reload" => {
+                if self.running || !commands.is_empty() {
+                    return Err("Wait for active operations before reloading resources".into());
+                }
+                screen.notice("Reloading extensions and resources…");
+                spawn_request(commands, session, "/reload", json!({"type":"reload_resources"}));
+            }
             "/detach-images" => screen.clear_attachments(),
             "/models" | "/model" if args.is_empty() => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
@@ -639,7 +719,20 @@ fn spawn_command(
     name: &str,
     args: &str,
 ) {
-    let request = json!({"type":"execute_command","command":name,"args":args});
+    spawn_request(
+        commands,
+        session,
+        name,
+        json!({"type":"execute_command","command":name,"args":args}),
+    );
+}
+
+fn spawn_request(
+    commands: &mut JoinSet<(String, Result<Value, String>)>,
+    session: &Session,
+    name: &str,
+    request: Value,
+) {
     let session = session.clone();
     let name = name.to_owned();
     commands.spawn(async move { (name, session.command(request).await) });

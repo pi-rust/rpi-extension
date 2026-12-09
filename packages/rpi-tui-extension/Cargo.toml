@@ -27,6 +27,7 @@ rpi-extcore = { path = "../rpi-extcore" }
 rpi-plugin-sdk.workspace = true
 # Only the reusable terminal components are linked into this frontend.
 rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a9646c4fdfa65c9ed457f1ed9b635825" }
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "signal"] }
