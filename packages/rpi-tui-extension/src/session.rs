@@ -126,10 +126,48 @@ impl Session {
         ))
     }
 
-    pub async fn abort(&self) -> Result<(), String> {
+    pub async fn abort(&self, reclaim_drafts: bool) -> Result<Value, String> {
         match self {
-            Self::Local { host, .. } => host.abort_run().await,
-            Self::Remote(_) => self.command(json!({"type":"abort"})).await.map(|_| ()),
+            Self::Local { host, .. } => host.abort_run_with_receipt(reclaim_drafts).await,
+            Self::Remote(_) => {
+                let request = if reclaim_drafts {
+                    json!({"type":"abort","reclaimDrafts":true})
+                } else {
+                    json!({"type":"abort"})
+                };
+                self.command(request).await
+            }
+        }
+    }
+
+    pub async fn read_reclaimed_draft(
+        &self,
+        batch_id: &str,
+        index: usize,
+    ) -> Result<Value, String> {
+        // A complete draft may be much larger than a frame over TCP. The
+        // offset is always the byte length received from the same batch.
+        const MAX_DRAFT_BYTES: usize = 4 * 1024 * 1024;
+        let mut draft = String::new();
+        loop {
+            let page = self
+                .command(json!({"type":"get_reclaimed_draft", "batchId":batch_id,
+                "index":index,"offset":draft.len()}))
+                .await?;
+            let chunk = page["chunk"]
+                .as_str()
+                .filter(|chunk| !chunk.is_empty())
+                .ok_or("missing recalled draft chunk")?;
+            if draft.len().saturating_add(chunk.len()) > MAX_DRAFT_BYTES {
+                return Err("Recalled draft exceeds the prompt byte limit".into());
+            }
+            draft.push_str(chunk);
+            if page["nextOffset"].is_null() {
+                return serde_json::from_str(&draft).map_err(|error| error.to_string());
+            }
+            if page["nextOffset"].as_u64() != Some(draft.len() as u64) {
+                return Err("Invalid recalled draft cursor".into());
+            }
         }
     }
 }

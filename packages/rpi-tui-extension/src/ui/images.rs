@@ -97,6 +97,34 @@ impl StagedImages {
         Ok(())
     }
 
+    pub(super) fn from_reclaimed(images: &[Value]) -> Result<Self, String> {
+        let mut blocks = Vec::new();
+        let mut bytes = 0;
+        for image in images {
+            let data = image["data"]
+                .as_str()
+                .ok_or("Reclaimed image has no data")?;
+            let mime_type = image["mediaType"]
+                .as_str()
+                .ok_or("Reclaimed image has no media type")?;
+            let decoded = STANDARD
+                .decode(data)
+                .map_err(|_| "Reclaimed image is invalid")?;
+            bytes += decoded.len();
+            blocks.push(PromptBlock::Image {
+                data: data.to_owned(),
+                mime_type: mime_type.to_owned(),
+            });
+        }
+        if !blocks.is_empty() {
+            PromptContent::new(blocks.clone())?;
+        }
+        Ok(Self {
+            images: blocks,
+            bytes,
+        })
+    }
+
     pub(super) fn prompt(&self, text: &str) -> Result<Value, String> {
         if self.images.is_empty() {
             return Ok(json!({"type":"prompt", "message":text}));

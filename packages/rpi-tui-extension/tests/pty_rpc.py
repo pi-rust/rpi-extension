@@ -2,6 +2,7 @@
 """Exercise the terminal frontend against native RPC sessions."""
 
 import argparse
+import base64
 import errno
 import fcntl
 import json
@@ -9,6 +10,7 @@ import os
 import pty
 from pathlib import Path
 import re
+import random
 import select
 import shutil
 import signal
@@ -20,6 +22,7 @@ import tempfile
 import termios
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -47,16 +50,32 @@ class Model(BaseHTTPRequestHandler):
             content = "".join(part.get("text", "") for part in content)
         self.server.prompts.append(content)
 
-        if content.startswith("queue fixture "):
+        if any(message["role"] == "system" and "context summarization assistant" in str(message["content"])
+               for message in messages):
+            self.server.compaction_requests.append(messages)
+            deltas = [{"content": "## Goal\nSummarize the native fixture conversation."}]
+            reason = "stop"
+        elif content == "draft-must-survive":
+            deltas = [{"content": "Native model received the preserved draft."}]
+            reason = "stop"
+        elif content.startswith("queue fixture "):
             self.server.queue_prompts.append(content)
-            if content == "queue fixture initial":
+            if content.startswith("queue fixture recovered "):
+                blocks = user["content"] if isinstance(user["content"], list) else []
+                images = [part["image_url"]["url"] for part in blocks if part["type"] == "image_url"]
+                self.server.recovered_images[content] = images
+                if not self.server.prompt_reply_release.wait(35):
+                    return
+            if content in ("queue fixture initial", "queue fixture abort source"):
                 self.server.queue_started.set()
-                if not self.server.queue_release.wait(40):
+                if not self.server.queue_release.wait(40) or content == "queue fixture abort source":
                     return
             deltas = [{"content": f"Native answer for {content}"}]
             reason = "stop"
         elif content.startswith("tree fixture "):
             self.server.tree_requests.append(messages)
+            if not self.server.prompt_reply_release.wait(35):
+                return
             deltas = [{"content": f"Native branch response {content}"}]
             reason = "stop"
         elif messages[-1]["role"] == "tool":
@@ -212,7 +231,6 @@ def verify_transcript(terminal, server):
     terminal.wait_for(b"draft-must-survive", timeout=15)
     server.ask_now.set()
     terminal.wait_for(b"Enter a number or a written answer", timeout=60)
-    answer_at = len(terminal.output)
     terminal.send(b"1\r")
     terminal.wait_for(b"fixture streams this paragraph", timeout=60)
     assert TAIL.encode() not in terminal.output, "fixture tail displayed before release"
@@ -221,12 +239,31 @@ def verify_transcript(terminal, server):
     terminal.wait_for(b"ready", offset=terminal.output.find(TAIL.encode()), timeout=30)
     assert server.prompts == [PROMPT, PROMPT], server.prompts
     assert any("First fixture" in answer for answer in server.answers), server.answers
-    terminal.wait_for(b"draft-must-survive", offset=answer_at, timeout=15)
-    terminal.send(b"\x15")  # clear the restored draft before /quit
+    # Submit the restored editor, since a diff renderer may keep existing
+    # characters on screen without printing the whole draft a second time.
+    terminal.send(b"\r")
+    terminal.wait_for(b"Native model received the preserved draft.", timeout=30)
+    assert server.prompts[-1] == "draft-must-survive", server.prompts
+
+
+def submit_running_prompt(terminal, server, data):
+    # Keep the provider response gated until the running status has been
+    # rendered. A fast response may otherwise settle between redraws.
+    offset = len(terminal.output)
+    server.prompt_reply_release.clear()
+    try:
+        terminal.send(data)
+        terminal.wait_for(b"unning", offset=offset, timeout=25)
+    finally:
+        server.prompt_reply_release.set()
+    return offset
 
 
 def verify_queue(host, tui, root, env, server):
     server.finish_response.set()
+    server.queue_started.clear()
+    server.queue_release.clear()
+    server.queue_prompts.clear()
     with Terminal([tui, "--rpi", host, "--registry", root / "queue-index.json"],
                   root / "project", env) as terminal:
         terminal.wait_for(b"fixture/parity-model", timeout=60)
@@ -244,6 +281,101 @@ def verify_queue(host, tui, root, env, server):
         terminal.wait_for(final, timeout=45)
         assert server.queue_prompts == ["queue fixture initial", "queue fixture steering", "queue fixture follow-up"], server.queue_prompts
         terminal.quit()
+
+
+def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, dequeue=False):
+    def png(seed):
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+        side = 416
+        rng = random.Random(seed)
+        rows = b"".join(b"\0" + rng.randbytes(side * 3) for _ in range(side))
+        header = struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+    models_path = root / "agent/models.json"
+    original = models_path.read_bytes()
+    models = json.loads(original)
+    models["providers"]["fixture"]["models"][0]["input"] = ["text", "image"]
+    models_path.write_text(json.dumps(models))
+    server.queue_started.clear()
+    server.queue_release.clear()
+    server.recovered_images = {}
+    colors = {"red": 1, "blue": 2}
+    expected = {}
+    registry = root / "abort-queue-index.json"
+    command = [tui, "--connect", remote] if remote else [tui, "--rpi", host, "--registry", registry]
+    try:
+        with Terminal(command, root / "project", env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            terminal.send(b"/resume-pending\r")
+            terminal.wait_for(b"No interrupted run to resume")
+            terminal.send(b"\x1b[200~queue fixture abort source\x1b[201~\r")
+            deadline = time.monotonic() + 20
+            while not server.queue_started.is_set() and time.monotonic() < deadline:
+                terminal.receive(.1)
+            assert server.queue_started.is_set(), "native model never received the abort test prompt"
+            for color, seed in colors.items():
+                image = png(seed)
+                path = root / f"{color}.png"
+                path.write_bytes(image)
+                text = f"queue fixture recovered {color}"
+                expected[text] = ["data:image/png;base64," + base64.b64encode(image).decode()]
+                terminal.send(b"\x1b[200~" + os.fsencode(path) + b"\x1b[201~")
+                terminal.send(b"\x1b[200~" + text.encode() + b"\x1b[201~" + (b"\r" if color == "red" else b"\x1b\r"))
+                terminal.wait_for(b"Queued steering message" if color == "red" else b"Queued follow-up message")
+            terminal.send(b"/queue\r")
+            terminal.wait_for("Follow-up · queue fixture recovered blue".encode())
+            abort_at = len(terminal.output)
+            if dequeue:
+                terminal.send(b"/dequeue\r")
+                terminal.wait_for(b"Recovered 2 queued draft(s)", timeout=35)
+                terminal.send(b"\x03")
+            else:
+                terminal.send(b"\x03")
+                terminal.wait_for(b"Recovered 2 queued draft(s)", timeout=35)
+            terminal.wait_for("eady · /help".encode(), offset=abort_at, timeout=30)
+            server.queue_release.set()
+            for text in expected:
+                offset = submit_running_prompt(terminal, server, b"\r")
+                reply = f"Native answer for {text}".encode()
+                terminal.wait_for(reply, offset=offset, timeout=40)
+                terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(reply, offset), timeout=30)
+            assert server.recovered_images == expected, "recovered prompts did not retain their original image pairings"
+            terminal.quit()
+    finally:
+        server.queue_release.set()
+        models_path.write_bytes(original)
+
+
+def verify_compaction(host, tui, root, env, server):
+    path = root / "agent/settings.json"
+    original = path.read_bytes()
+    settings = json.loads(original)
+    settings["compaction"] = {"keepRecentTokens": 0}
+    path.write_text(json.dumps(settings))
+    server.finish_response.set()
+    try:
+        command = [tui, "--rpi", host, "--registry", root / "compaction-index.json"]
+        with Terminal(command, root / "project", env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            for label in ("begin", "middle", "last"):
+                text = f"tree fixture compaction {label}"
+                offset = submit_running_prompt(terminal, server, b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+                reply = f"Native branch response {text}".encode()
+                terminal.wait_for(reply, offset=offset, timeout=40)
+                terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(reply, offset), timeout=30)
+            focus = "Retain native fixture progress"
+            first_call = len(server.compaction_requests)
+            terminal.send(f"/compact {focus}\r".encode())
+            terminal.wait_for(b"Conversation compacted", timeout=45)
+            # A split turn also triggers a distinct prefix summary without the
+            # custom focus. Check the requests from this compaction operation.
+            assert any(focus in str(message["content"])
+                       for request in server.compaction_requests[first_call:] for message in request)
+            terminal.quit()
+    finally:
+        path.write_bytes(original)
 
 
 def verify_rejected_draft(tui, root, env):
@@ -306,7 +438,7 @@ def verify_session_switch(host, tui, root, env, server):
         original = json.loads(registry.read_text())["sessions"][0]["sessionId"]
         terminal.send(b"/name Original fixture session\r")
         terminal.wait_for(b"Session named Original fixture session", timeout=30)
-        terminal.send(b"\x1b[200~tree fixture switch origin\x1b[201~\r")
+        submit_running_prompt(terminal, server, b"\x1b[200~tree fixture switch origin\x1b[201~\r")
         original_reply = b"Native branch response tree fixture switch origin"
         terminal.wait_for(original_reply, timeout=45)
         terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(original_reply), timeout=30)
@@ -350,8 +482,7 @@ def verify_tree_reload(host, tui, root, env, server):
 
         def prompt(label):
             text = "tree fixture " + label
-            offset = len(terminal.output)
-            terminal.send(b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+            offset = submit_running_prompt(terminal, server, b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
             answer = f"Native branch response {text}".encode()
             terminal.wait_for(answer, offset=offset, timeout=40)
             answer_at = terminal.output.find(answer, offset)
@@ -515,7 +646,7 @@ for line in sys.stdin:
         terminal.quit()
 
 
-def verify_remote_server(host, tui, extension, root, env):
+def verify_remote_server(host, tui, extension, root, env, server, *, queue_drafts=False):
     token = "local-tui-fixture-token"
     log = root / "rpc-server.log"
     with socket.socket() as probe:
@@ -538,6 +669,10 @@ def verify_remote_server(host, tui, extension, root, env):
                 terminal.send(b"/models\r")
                 terminal.wait_for(b"fixture/alternate-model", timeout=25)
                 terminal.quit()
+            if queue_drafts:
+                verify_abort_reclaims_images(host, tui, root, dict(env, RPI_SERVER_TOKEN=token), server,
+                                             remote=address)
+                print("PASS authenticated TCP recovers image drafts exceeding the server event frame", flush=True)
             with socket.create_connection(("127.0.0.1", port), timeout=4) as rpc, rpc.makefile("rb") as responses:
                 for request in [
                     {"id": 1, "method": "authenticate", "params": {"token": token}},
@@ -582,9 +717,12 @@ def main():
             server.prompts = []
             server.answers = []
             server.tree_requests = []
+            server.compaction_requests = []
             server.queue_prompts = []
             server.queue_started = threading.Event()
             server.queue_release = threading.Event()
+            server.prompt_reply_release = threading.Event()
+            server.prompt_reply_release.set()
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -654,7 +792,8 @@ def main():
                 print("PASS long transcript pages backwards through native cursors", flush=True)
 
                 if args.server_extension:
-                    verify_remote_server(host, tui, args.server_extension.resolve(), root, env)
+                    verify_remote_server(host, tui, args.server_extension.resolve(), root, env, server,
+                                         queue_drafts=args.queue)
                     print("PASS authenticated stock TCP RPC startup, commands and remote cleanup", flush=True)
 
                 verify_signal_cleanup(host, tui, root, env)
@@ -671,6 +810,12 @@ def main():
                     print("PASS live steering and follow-up queue delivery", flush=True)
                     verify_rejected_draft(tui, root, env)
                     print("PASS rejected prompt preserves the complete draft for retry", flush=True)
+                    verify_abort_reclaims_images(host, tui, root, env, server)
+                    print("PASS abort restores separate queued text and image pairs", flush=True)
+                    verify_abort_reclaims_images(host, tui, root, env, server, dequeue=True)
+                    print("PASS dequeue restores drafts without cancelling the active run", flush=True)
+                    verify_compaction(host, tui, root, env, server)
+                    print("PASS manual compaction uses the native provider and custom guidance", flush=True)
                 if args.tree_reload:
                     verify_tree_reload(host, tui, root, env, server)
                     print("PASS native session tree branches and live system resource reload", flush=True)

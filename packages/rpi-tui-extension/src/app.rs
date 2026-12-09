@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::session::Session;
 use crate::tree::Tree;
-use crate::ui::{Input, Screen};
+use crate::ui::{Draft, Input, Screen};
 use crate::{Open, Options};
 
 const TICK: Duration = Duration::from_millis(16);
@@ -385,6 +385,9 @@ struct ViewState {
     live_assistant: Option<Value>,
     command_dialog: Option<CommandDialog>,
     tree: Option<Tree>,
+    reclaimed: VecDeque<Draft>,
+    paged_reclaim: bool,
+    last_recovered_batch: Option<String>,
 }
 
 impl ViewState {
@@ -401,6 +404,7 @@ impl ViewState {
             _ => "no model".into(),
         };
         self.running |= native["activeOperation"].is_object();
+        self.paged_reclaim = native["queue"]["draftRecovery"] == 1;
         Ok(())
     }
 
@@ -581,6 +585,8 @@ impl ViewState {
             Some("agent_settled") => {
                 if let Some(error) = event["error"].as_str() {
                     screen.notice(error);
+                } else if event["outcome"] == "compacted" {
+                    screen.notice("Conversation compacted");
                 }
                 self.update_lifecycle(event);
             }
@@ -657,6 +663,10 @@ impl ViewState {
             self.older(session, screen).await?;
             return Ok(false);
         }
+        if matches!(input, Input::Dequeue) {
+            self.dequeue(session, screen).await?;
+            return Ok(false);
+        }
         if let Some(dialog) = self.dialogs.front() {
             let request = dialog_response(dialog, input)?;
             session.command(request).await?;
@@ -703,7 +713,7 @@ impl ViewState {
                         screen.notice("Moved to the selected session entry");
                     }
                 },
-                Input::Older => unreachable!(),
+                Input::Older | Input::Dequeue => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -711,13 +721,13 @@ impl ViewState {
         let (text, follow_up) = match input {
             Input::Interrupt | Input::Escape => {
                 if self.running {
-                    session.abort().await?;
+                    self.abort(session, screen).await?;
                     return Ok(false);
                 }
                 return Ok(matches!(input, Input::Interrupt));
             }
             Input::Submit { text, follow_up } => (text, follow_up),
-            Input::Older => unreachable!(),
+            Input::Older | Input::Dequeue => unreachable!(),
         };
         let trimmed = text.trim();
         let (word, args) = trimmed
@@ -727,7 +737,58 @@ impl ViewState {
         match word {
             "" if !screen.has_attachments() => {},
             "/q" | "/quit" | "/exit" => return Ok(true),
-            "/abort" => session.abort().await?,
+            "/abort" => self.abort(session, screen).await?,
+            "/compact" | "/resume-pending" => {
+                if self.running || !commands.is_empty() {
+                    return Err("Wait for active operations before starting another operation".into());
+                }
+                let request = if word == "/compact" {
+                    json!({"type":"compact","customInstructions":(!args.is_empty()).then_some(args)})
+                } else {
+                    json!({"type":"resume_pending"})
+                };
+                let reply = session.command(request).await?;
+                if reply["resumed"] == false {
+                    screen.notice("No interrupted run to resume");
+                } else if reply["accepted"] == true {
+                    self.running = true;
+                    self.render_status(screen);
+                }
+            }
+            "/queue" => {
+                let state = session.command(json!({"type":"get_state"})).await?;
+                let queue = &state["queue"];
+                if !queue.is_object() {
+                    return Err("Queue details are unavailable on this host".into());
+                }
+                let mut lines = Vec::new();
+                for (key, label) in [("steering", "Steering"), ("followUp", "Follow-up")] {
+                    for text in queue[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        lines.push(format!("{label} · {text}"));
+                    }
+                }
+                if lines.is_empty() {
+                    screen.notice("No queued messages");
+                }
+                for line in lines {
+                    screen.notice(&line);
+                }
+            }
+            "/dequeue" => self.dequeue(session, screen).await?,
+            "/draft-next" => {
+                if screen.has_prompt_draft() {
+                    return Err("Finish the current draft before loading a recovered one".into());
+                }
+                if self.reclaimed.is_empty() && self.paged_reclaim {
+                    self.recover_paged(session, screen).await?;
+                    if screen.has_prompt_draft() {
+                        return Ok(false);
+                    }
+                }
+                if !self.load_reclaimed(screen) {
+                    screen.notice("No recovered drafts");
+                }
+            }
             "/new" | "/clear" | "/session" | "/resume" | "/clone" | "/fork" => {
                 if !self.can_switch {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
@@ -754,7 +815,7 @@ impl ViewState {
                 checked(reply.kind, reply.value)?;
                 screen.notice(&format!("Session named {args}"));
             }
-            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /older loads history. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /compact, /thinking LEVEL, /abort, /quit."),
             "/older" => self.older(session, screen).await?,
             "/tree" => {
                 if self.running {
@@ -809,6 +870,93 @@ impl ViewState {
         }
         Ok(false)
     }
+    async fn abort(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+        if self.paged_reclaim {
+            self.recover_paged(session, screen).await?;
+            session.abort(true).await?;
+            return self.recover_paged(session, screen).await;
+        }
+        let receipt = session.abort(false).await?;
+        let restored = ["steer", "followUp"]
+            .into_iter()
+            .flat_map(|key| receipt[key].as_array().into_iter().flatten())
+            .map(Draft::from_reclaimed)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.store_reclaimed(screen, restored);
+        Ok(())
+    }
+
+    async fn dequeue(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+        if !self.paged_reclaim {
+            return Err("This RPC host cannot return dequeued drafts with attachments".into());
+        }
+        self.recover_paged(session, screen).await?;
+        let reply = session
+            .command(json!({"type":"clear_queue","reclaimDrafts":true}))
+            .await?;
+        if reply["cleared"] == 0 {
+            screen.notice("No queued messages to restore");
+        }
+        self.recover_paged(session, screen).await
+    }
+
+    async fn recover_paged(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+        let manifest = session
+            .command(json!({"type":"get_reclaimed_draft"}))
+            .await?;
+        if manifest.is_null() {
+            return Ok(());
+        }
+        let id = manifest["batchId"]
+            .as_str()
+            .ok_or("Missing recalled draft batch ID")?;
+        if self.last_recovered_batch.as_deref() != Some(id) {
+            let count = manifest["count"]
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or("Invalid recalled draft count")?;
+            let mut drafts = Vec::new();
+            for index in 0..count {
+                drafts.push(Draft::from_reclaimed(
+                    &session.read_reclaimed_draft(id, index).await?,
+                )?);
+            }
+            self.last_recovered_batch = Some(id.to_owned());
+            self.store_reclaimed(screen, drafts);
+        }
+        session
+            .command(json!({"type":"release_reclaimed_drafts","batchId":id}))
+            .await?;
+        Ok(())
+    }
+
+    fn store_reclaimed(&mut self, screen: &Screen, restored: Vec<Draft>) {
+        if restored.is_empty() {
+            return;
+        }
+        screen.notice(&format!("Recovered {} queued draft(s)", restored.len()));
+        self.reclaimed.extend(restored);
+        if !screen.has_prompt_draft() {
+            self.load_reclaimed(screen);
+        } else {
+            screen.notice("Recovered drafts are available via /draft-next");
+        }
+    }
+
+    fn load_reclaimed(&mut self, screen: &Screen) -> bool {
+        let Some(draft) = self.reclaimed.pop_front() else {
+            return false;
+        };
+        screen.load_draft(draft);
+        if !self.reclaimed.is_empty() {
+            screen.notice(&format!(
+                "{} more recovered draft(s) · /draft-next",
+                self.reclaimed.len()
+            ));
+        }
+        true
+    }
+
     async fn submit_prompt(
         &mut self,
         session: &Session,
@@ -823,6 +971,7 @@ impl ViewState {
             .submit_prompt(screen.prompt(text)?, delivery)
             .await?;
         screen.clear_attachments();
+        self.load_reclaimed(screen);
         if result["disposition"] == "queued" {
             screen.notice(if follow_up {
                 "Queued follow-up message"

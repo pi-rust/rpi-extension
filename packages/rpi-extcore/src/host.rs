@@ -1701,6 +1701,23 @@ impl HostSession {
         Ok(run)
     }
     pub async fn abort_run(&self) -> Result<(), String> {
+        self.signal_abort();
+        self.notify(json!({"type":"abort"})).await
+    }
+
+    /// Abort and return the native receipt, including any reclaimed queue entries.
+    pub async fn abort_run_with_receipt(&self, reclaim_drafts: bool) -> Result<Value, String> {
+        self.signal_abort();
+        let payload = if reclaim_drafts {
+            json!({"reclaimDrafts":true})
+        } else {
+            json!({})
+        };
+        self.command("abort", payload, Duration::from_secs(30))
+            .await
+    }
+
+    fn signal_abort(&self) {
         if let Some(service) = self.runtime.file_io() {
             service.cancel_calls();
         }
@@ -1709,7 +1726,6 @@ impl HostSession {
         }
         self.cancellation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
-        self.notify(json!({"type":"abort"})).await
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<Value> {

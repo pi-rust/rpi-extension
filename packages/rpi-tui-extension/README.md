@@ -56,6 +56,13 @@ including `--local-only` and `--project-only` to its RPC child.
 
 Enter submits. During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
+`/queue` lists pending messages. With a host that advertises draft recovery,
+`/dequeue` recalls them without interrupting the current run. Ctrl+C, Esc and
+`/abort` cancel an active run and recover unconsumed prompts. Recovered prompts
+retain their individual text and attachments. The next recovered draft loads
+when the current draft is sent, or use `/draft-next` when the editor is empty.
+`/compact` summarizes a conversation, with optional guidance after the command.
+`/resume-pending` continues an interrupted native run when one is available.
 `/models` lists models, `/model [provider/]id` switches models,
 `/thinking LEVEL` sets the reasoning level, and `/quit` exits. Ctrl+C cancels
 an active run or exits an idle session. Use Page Up or `/older` for earlier
@@ -85,7 +92,8 @@ On macOS, pass `--macos-host-area` with a host built with the area RPC changes
 to exercise a detached Host, model switching, and an explicitly granted question.
 Pass `--tree-reload` with a host that supports session tree and resource reload RPC
 to verify branch navigation and an edited system prompt in the same session. Pass
-`--queue` to verify steering, follow-ups, and preservation of a rejected draft.
+`--queue` to verify steering, follow-ups, rejected drafts, large-image queue
+recovery and manual compaction.
 Pass `--session-switch` to verify session switching, name, clone and idle child reaping.
 
 ```sh

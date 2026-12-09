@@ -28,6 +28,27 @@ pub enum Input {
     Interrupt,
     Escape,
     Older,
+    Dequeue,
+}
+
+pub(crate) struct Draft {
+    text: String,
+    attachments: StagedImages,
+}
+
+impl Draft {
+    pub fn from_reclaimed(value: &Value) -> Result<Self, String> {
+        let text = value["text"]
+            .as_str()
+            .ok_or("Reclaimed draft has no text")?;
+        let images = value["images"]
+            .as_array()
+            .ok_or("Reclaimed draft has no image list")?;
+        Ok(Self {
+            text: text.to_owned(),
+            attachments: StagedImages::from_reclaimed(images)?,
+        })
+    }
 }
 
 pub struct Screen {
@@ -191,6 +212,26 @@ impl Screen {
             format!("{text}\n{current}")
         };
         self.editor.set_text(&restored);
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn has_prompt_draft(&self) -> bool {
+        self.has_attachments() || !self.editor.get_expanded_text().is_empty()
+    }
+
+    pub(crate) fn load_draft(&self, draft: Draft) {
+        let images = draft.attachments.len();
+        *self.attachments.lock().expect("image attachments") = draft.attachments;
+        if images == 0 {
+            self.attachment_status.clear();
+        } else {
+            self.show_attachment_count(images);
+        }
+        self.editor.set_text(&draft.text);
+        let mut lines = draft.text.split('\n');
+        let row = lines.clone().count().saturating_sub(1);
+        self.editor
+            .set_cursor(row, lines.next_back().map(str::len).unwrap_or(0));
         self.terminal.request_render(false);
     }
 
@@ -525,6 +566,16 @@ impl Screen {
                 let question = self.question.lock().expect("question editor");
                 if key.code == KeyCode::PageUp && question.is_none() {
                     return Ok(Some(Input::Older));
+                }
+                if question.is_none() && key.modifiers == KeyModifiers::ALT {
+                    let shortcut = if cfg!(windows) {
+                        KeyCode::Char('q')
+                    } else {
+                        KeyCode::Up
+                    };
+                    if key.code == shortcut {
+                        return Ok(Some(Input::Dequeue));
+                    }
                 }
                 if key.code == KeyCode::Char('c')
                     && key.modifiers == KeyModifiers::CONTROL
