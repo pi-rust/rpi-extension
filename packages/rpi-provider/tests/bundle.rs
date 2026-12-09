@@ -43,8 +43,8 @@ fn load() -> (rpi_extensions::ExtensionSession, Vec<Arc<dyn Provider>>) {
 async fn one_library_declares_all_provider_catalogs_and_auth_policies() {
     let (session, providers) = load();
     let snapshot = session.snapshot().expect("bundle loaded");
-    assert_eq!(providers.len(), 7);
-    assert_eq!(snapshot.providers().len(), 7);
+    assert_eq!(providers.len(), 8);
+    assert_eq!(snapshot.providers().len(), 8);
     let oauth = rpi_extensions::list_oauth_providers(snapshot);
     let mut oauth_ids: Vec<_> = oauth.iter().map(|provider| provider.id.as_str()).collect();
     oauth_ids.sort_unstable();
@@ -52,6 +52,7 @@ async fn one_library_declares_all_provider_catalogs_and_auth_policies() {
         oauth_ids,
         [
             "antigravity",
+            "github-copilot",
             "openai",
             "openai-codex",
             "opencode-go",
@@ -69,6 +70,7 @@ async fn one_library_declares_all_provider_catalogs_and_auth_policies() {
         ("proxy", Some("PROXY_API_KEY"), false),
         ("antigravity", None, true),
         ("openai-codex", None, true),
+        ("github-copilot", None, true),
     ] {
         let manifest = snapshot
             .provider_manifest(id)
@@ -251,11 +253,13 @@ async fn simultaneous_requests_use_each_providers_own_factory_and_credentials() 
         }
     });
     let mut requests = vec![];
-    // Antigravity and Codex have separate fixtures for their streaming protocols.
+    // Antigravity and Codex have separate streaming fixtures. Copilot pins its OAuth endpoint.
     for provider in providers.into_iter().filter(|provider| {
         !matches!(
             provider.id(),
-            rpi_provider::antigravity::PROVIDER_ID | rpi_provider::codex::PROVIDER_ID
+            rpi_provider::antigravity::PROVIDER_ID
+                | rpi_provider::codex::PROVIDER_ID
+                | "github-copilot"
         )
     }) {
         let mut model = provider.models()[0].clone();

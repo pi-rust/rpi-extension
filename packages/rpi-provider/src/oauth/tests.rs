@@ -10,6 +10,7 @@ use serde_json::Value;
 pub(super) struct Request {
     pub content_type: String,
     pub body: String,
+    pub authorization: String,
 }
 
 pub(super) fn server(
@@ -19,6 +20,14 @@ pub(super) fn server(
 }
 
 pub(super) fn server_with_status(
+    status: &'static str,
+    respond: impl FnOnce(Request) -> Value + Send + 'static,
+) -> (String, JoinHandle<()>) {
+    server_for("POST", status, respond)
+}
+
+pub(super) fn server_for(
+    method: &'static str,
     status: &'static str,
     respond: impl FnOnce(Request) -> Value + Send + 'static,
 ) -> (String, JoinHandle<()>) {
@@ -32,9 +41,10 @@ pub(super) fn server_with_status(
         let mut reader = BufReader::new(&mut socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line.trim_end(), "POST /token HTTP/1.1");
+        assert_eq!(line.trim_end(), format!("{method} /token HTTP/1.1"));
         let mut content_type = String::new();
-        let mut length = None;
+        let mut authorization = String::new();
+        let mut length = 0;
         loop {
             line.clear();
             assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -44,14 +54,16 @@ pub(super) fn server_with_status(
             let (name, value) = line.split_once(':').unwrap();
             match name.to_ascii_lowercase().as_str() {
                 "content-type" => content_type = value.trim().into(),
-                "content-length" => length = Some(value.trim().parse().unwrap()),
+                "authorization" => authorization = value.trim().into(),
+                "content-length" => length = value.trim().parse().unwrap(),
                 _ => (),
             }
         }
-        let mut body = vec![0; length.unwrap()];
+        let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         let response = respond(Request {
             content_type,
+            authorization,
             body: String::from_utf8(body).unwrap(),
         })
         .to_string();

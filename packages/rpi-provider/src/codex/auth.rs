@@ -293,6 +293,16 @@ pub async fn exchange(
     code: &str,
     login: &PendingLogin,
 ) -> Result<serde_json::Value, String> {
+    exchange_with_redirect(port, endpoints, code, &login.verifier, REDIRECT_URI).await
+}
+
+pub(super) async fn exchange_with_redirect(
+    port: &impl Port,
+    endpoints: &Endpoints,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<serde_json::Value, String> {
     let response = port
         .send(Request {
             url: endpoints.token.clone(),
@@ -310,8 +320,8 @@ pub async fn exchange(
                 ("grant_type", "authorization_code"),
                 ("client_id", CLIENT_ID),
                 ("code", code),
-                ("code_verifier", &login.verifier),
-                ("redirect_uri", REDIRECT_URI),
+                ("code_verifier", verifier),
+                ("redirect_uri", redirect_uri),
             ])),
         })
         .await?;

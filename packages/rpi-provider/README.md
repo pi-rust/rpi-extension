@@ -2,12 +2,13 @@
 
 [简体中文](README.zh-CN.md)
 
-One native extension registers seven inference providers and adds browser
+One native extension registers eight inference providers and adds browser
 sign-in for the host's OpenAI Responses provider. Models and credentials retain
 their own provider IDs in `models.json` and `auth.json`.
 
 | Provider ID | Bundled catalog | Authentication |
 | --- | --- | --- |
+| `github-copilot` | `gpt-5-mini` | GitHub.com device authorization |
 | `deepseek` | `deepseek-v4-pro`, `deepseek-flash` | `DEEPSEEK_API_KEY` or host-supplied credential |
 | `openrouter` | `openrouter/auto` | Browser authorization or `OPENROUTER_API_KEY` |
 | `opencode-go` | 33 models, starting with `kimi-k3` | OpenCode Console authorization or `OPENCODE_API_KEY` |
@@ -91,6 +92,20 @@ provider's authorization page controls the key's expiry and spending limit.
 Log in again after expiry or revocation. Use `rpi auth logout --provider <id>`
 to remove a local credential. [OpenRouter OAuth](https://openrouter.ai/docs/guides/overview/auth/oauth)
 
+### GitHub Copilot
+
+```sh
+rpi auth login --provider github-copilot
+rpi auth check --provider github-copilot --json
+rpi --provider github-copilot --model gpt-5-mini
+```
+
+Connect a GitHub.com account with Copilot Chat access. Enter the code at GitHub.
+rpi Web checks authorization automatically. In a terminal, enter the same code at
+the rpi prompt to check approval. rpi renews the short-lived Copilot token before
+expiry. The initial catalog contains `gpt-5-mini` through Chat Completions. Model
+access depends on your plan and organization policy.
+
 ### OpenCode Go
 
 ```sh
@@ -102,7 +117,7 @@ rpi --provider opencode-go --model kimi-k3
 
 Open the URL printed by the command, confirm the device code in OpenCode
 Console, choose a workspace with a Go subscription, and paste the same code
-into the terminal. Inference uses
+into the terminal. rpi Web checks device approval automatically. Inference uses
 `https://opencode.ai/inference/go/openai/v1/chat/completions`. It uses the
 `rpi-provider` user agent and can send the host session ID in
 `x-opencode-session`. The workspace controls available models. Refresh rotates
@@ -142,9 +157,13 @@ rpi auth login --provider openai-codex
 rpi auth refresh --provider openai-codex
 ```
 
-Codex has its own PKCE flow using `http://localhost:1455/auth/callback` and a
-public OAuth client. Paste the callback URL or code within ten minutes. Refresh
-rotates the refresh token. Logout removes the local credential. The provider
+Codex uses a public OAuth client. In rpi Web on localhost, open the ChatGPT
+authorization page and rpi receives the browser callback on port 1455. For a
+remote Web page, enter the displayed device code on ChatGPT and rpi checks for
+approval automatically. You can switch to manual entry from the sign-in dialog.
+
+For terminal sign-in or manual entry, paste the callback URL or code within ten
+minutes. Refresh rotates the refresh token. Logout removes the local credential. The provider
 extracts `chatgpt_account_id` from the access token for `ChatGPT-Account-Id` and
 rejects access tokens missing the claim.
 

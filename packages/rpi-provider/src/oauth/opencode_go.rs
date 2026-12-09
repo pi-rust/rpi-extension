@@ -33,6 +33,19 @@ pub(super) fn action(
 ) -> Result<Value, String> {
     match action {
         "begin" => begin(pending, DEVICE_URL),
+        "exchange" if input["cancel"] == true => {
+            let code = input["value"].as_str().unwrap_or_default();
+            let mut active = pending
+                .lock()
+                .map_err(|_| "OpenCode OAuth login state unavailable")?;
+            if active
+                .as_ref()
+                .is_some_and(|login| login.user_code.eq_ignore_ascii_case(code))
+            {
+                active.take();
+            }
+            Ok(envelope("success", json!({})))
+        }
         "exchange" => exchange(
             pending,
             input["value"].as_str().unwrap_or_default(),
@@ -91,14 +104,17 @@ impl DeviceLogin {
     }
 
     fn prompt(&self, status: &str) -> Value {
-        interaction(
+        let mut response = interaction(
             "Sign in to OpenCode Go",
             &self.url,
             &format!(
                 "{status} Confirm code {} in Console, select a Go workspace, then paste the same code here.",
                 self.user_code
             ),
-        )
+        );
+        response["payload"]["display"]["verification_uri"] = json!(self.url.as_str());
+        response["payload"]["display"]["user_code"] = json!(self.user_code);
+        response
     }
 }
 

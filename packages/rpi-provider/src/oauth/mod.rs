@@ -1,4 +1,5 @@
 //! OAuth registrations for providers with an existing inference path.
+mod github_copilot;
 mod openai;
 mod opencode_go;
 mod openrouter;
@@ -22,6 +23,7 @@ const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 struct State {
     openai: Mutex<Option<openai::Pending>>,
+    github_copilot: Mutex<Option<github_copilot::DeviceLogin>>,
     openrouter: Mutex<Option<Login>>,
     opencode_go: Mutex<Option<opencode_go::DeviceLogin>>,
 }
@@ -51,6 +53,8 @@ pub(crate) fn register(api: &rpi_plugin_sdk::PluginApi) -> i32 {
     for manifest in [
         json!({"id": "openai", "displayName": "OpenAI (ChatGPT subscription)",
                "loginLabel": "Sign in with ChatGPT", "supportsPkce": true, "isSubscription": true}),
+        json!({"id": crate::github_copilot::PROVIDER_ID, "displayName": "GitHub Copilot",
+               "loginLabel": "Sign in with GitHub", "isSubscription": true}),
         json!({"id": "openrouter", "displayName": "OpenRouter", "loginLabel": "Sign in with OpenRouter",
                "supportsPkce": true}),
         json!({"id": crate::opencode_go::PROVIDER_ID, "displayName": "OpenCode Go",
@@ -83,6 +87,9 @@ rpi_plugin_sdk::string_handler! {
             let action = request["action"].as_str().unwrap_or_default();
             match request["providerId"].as_str() {
                 Some("openai") => openai::action(&state.openai, action, input),
+                Some(crate::github_copilot::PROVIDER_ID) => {
+                    github_copilot::action(&state.github_copilot, action, input)
+                }
                 Some("openrouter") => openrouter::action(&state.openrouter, action, input),
                 Some(crate::opencode_go::PROVIDER_ID) => {
                     opencode_go::action(&state.opencode_go, action, input)
@@ -198,6 +205,18 @@ fn post_oauth(
     content_type: &'static str,
     body: String,
 ) -> Result<(reqwest::StatusCode, Value), String> {
+    oauth_json(url, move |client, url| {
+        client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+    })
+}
+
+fn oauth_json(
+    url: &str,
+    request: impl FnOnce(reqwest::Client, String) -> reqwest::RequestBuilder + Send + 'static,
+) -> Result<(reqwest::StatusCode, Value), String> {
     let url = url.to_owned();
     std::thread::Builder::new()
         .name("rpi-provider-oauth".into())
@@ -212,12 +231,9 @@ fn post_oauth(
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|_| "Could not initialize the OAuth HTTP client")?;
-                let mut response = client
-                    .post(url)
+                let mut response = request(client, url)
                     .header(reqwest::header::ACCEPT, "application/json")
-                    .header(reqwest::header::CONTENT_TYPE, content_type)
                     .timeout(TOKEN_TIMEOUT)
-                    .body(body)
                     .send()
                     .await
                     .map_err(|_| "OAuth token request failed")?;

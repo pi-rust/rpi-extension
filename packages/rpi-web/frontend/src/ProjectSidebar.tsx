@@ -117,6 +117,7 @@ export function PromptDialog({
   language,
   title,
   message,
+  actionLink,
   defaultValue = "",
   onClose,
   onSubmit,
@@ -124,6 +125,7 @@ export function PromptDialog({
   language: Language;
   title: string;
   message?: string;
+  actionLink?: { url: string; label: string };
   defaultValue?: string;
   onClose: () => void;
   onSubmit: (value: string) => void;
@@ -140,6 +142,11 @@ export function PromptDialog({
         }}
       >
         {message && <p className="dialog-description">{message}</p>}
+        {actionLink && (
+          <a href={actionLink.url} target="_blank" rel="noopener noreferrer">
+            {actionLink.label}
+          </a>
+        )}
         <input
           autoFocus
           value={value}

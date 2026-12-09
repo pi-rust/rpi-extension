@@ -94,6 +94,7 @@ class ProviderHost {
     for (const command of ["update_provider_config", "delete_provider_config"])
       if (!this.commands.includes(command)) this.commands.push(command);
   }
+  oauth?: (body: Json) => unknown;
   commands = [
     "get_state",
     "get_messages",
@@ -262,6 +263,10 @@ class ProviderHost {
         "get_provider_models",
         "test_provider_config",
       ];
+      if (type === "oauth" && this.oauth) {
+        this.calls.push({ session, type, body });
+        return route.fulfill({ json: envelope(type, this.oauth(body)) });
+      }
       if (endpoint === "commands" && !reads.includes(type)) {
         const key = `${session}:${type}`;
         const permitted = this.permits.get(key) ?? 0;
@@ -436,7 +441,7 @@ async function rendered(page: Page) {
       ),
   );
 }
-async function start(page: Page, language: Language = "en") {
+async function start(page: Page, language: Language = "en", origin = "") {
   // Flush the scheduled bootstrap diagnostics before any per-operation hold is
   // armed, so a background auth read cannot consume a manager refresh ticket.
   await page.clock.install();
@@ -449,7 +454,7 @@ async function start(page: Page, language: Language = "en") {
       response.url().includes(`/sessions/${A}/commands`) &&
       response.request().postDataJSON().type === "get_available_models",
   );
-  await page.goto(`/?session=${A}`);
+  await page.goto(`${origin}/?session=${A}`);
   await (await warmup).finished();
   await rendered(page);
   await page.clock.runFor(500);
@@ -1406,5 +1411,131 @@ for (const language of ["en", "zh"] as const) {
     await provider.fill("openai");
     await expect(modal.getByLabel("API Key", { exact: true })).toHaveValue("");
     expect(host.writes).toEqual([]);
+  });
+}
+
+test("ChatGPT browser OAuth completes through polling without pasting a callback", async ({
+  host,
+  page,
+}) => {
+  host.commands.push("oauth");
+  host.actions.push("oauth");
+  host.providers.push({
+    ...auth("openai-codex"),
+    ready: false,
+    oauthAvailable: true,
+  });
+  const url = "https://auth.openai.com/oauth/authorize?state=mock-state";
+  host.oauth = (body) => {
+    expect(body.provider).toBe("openai-codex");
+    if (body.action === "begin") {
+      expect(body.input).toEqual({ mode: "browser" });
+      return { status: "interaction", display: { url, verification_uri: url } };
+    }
+    expect(body.action).toBe("exchange");
+    expect(body.input).toEqual({ mode: "browser", value: "mock-state" });
+    return { status: "authenticated" };
+  };
+  await page.addInitScript(() => {
+    Object.defineProperty(URL, "parse", { value: undefined });
+  });
+  await start(page);
+  await openManager(page);
+  await card(page, "openai-codex")
+    .getByRole("button", { name: "Sign in with OAuth" })
+    .click();
+  const signIn = page.getByRole("dialog", { name: "Sign in with OAuth" });
+  await expect(
+    signIn.getByRole("link", { name: "Open ChatGPT authorization" }),
+  ).toHaveAttribute("href", url);
+  await expect(signIn.getByRole("status")).toHaveText(
+    "Waiting for ChatGPT authorization…",
+  );
+  await page.clock.runFor(1000);
+  await expect(signIn).toBeHidden();
+  expect(host.count("oauth")).toBe(2);
+});
+
+for (const { provider, name, url } of [
+  {
+    provider: "openai-codex",
+    name: "ChatGPT",
+    url: "https://auth.openai.com/codex/device",
+  },
+  {
+    provider: "github-copilot",
+    name: "GitHub Copilot",
+    url: "https://github.com/login/device",
+  },
+  {
+    provider: "opencode-go",
+    name: "OpenCode Go",
+    url: "https://opencode.ai/console/auth/device",
+  },
+]) {
+  test(`${name} device authorization displays a code and completes automatically`, async ({
+    host,
+    page,
+  }) => {
+    const remote = provider === "openai-codex" ? "http://rpi.fixture.test" : "";
+    if (remote) {
+      await page.route(`${remote}/**`, async (route) => {
+        const request = new URL(route.request().url());
+        if (request.pathname.startsWith("/api/")) return route.fallback();
+        const response = await route.fetch({
+          url: `http://127.0.0.1:4191${request.pathname}${request.search}`,
+        });
+        await route.fulfill({ response });
+      });
+    }
+    host.commands.push("oauth");
+    host.actions.push("oauth");
+    host.providers.push({
+      ...auth(provider),
+      ready: false,
+      oauthAvailable: true,
+    });
+    const interaction = {
+      status: "interaction",
+      display: { verification_uri: url, user_code: "ABCD-EFGH" },
+    };
+    let polls = 0;
+    host.oauth = (body) => {
+      expect(body.provider).toBe(provider);
+      if (body.action === "begin") {
+        expect(body.input).toEqual(remote ? { mode: "device" } : {});
+        return interaction;
+      }
+      expect(body.action).toBe("exchange");
+      expect(body.input).toEqual({ mode: "device", value: "ABCD-EFGH" });
+      if (++polls === 1) return interaction;
+      host.providers = host.providers.map((entry) =>
+        entry.provider === provider
+          ? { ...entry, ready: true, oauth: true, source: "oauth" }
+          : entry,
+      );
+      return { status: "authenticated" };
+    };
+    await start(page, "en", remote);
+    await openManager(page);
+    await card(page, provider)
+      .getByRole("button", { name: "Sign in with OAuth" })
+      .click();
+    const signIn = page.getByRole("dialog", { name: "Sign in with OAuth" });
+    await expect(signIn.getByLabel(`${name} device code`)).toHaveValue(
+      "ABCD-EFGH",
+    );
+    await expect(
+      signIn.getByRole("link", { name: `Open ${name} authorization` }),
+    ).toHaveAttribute("href", url);
+    await page.clock.runFor(2100);
+    await expect.poll(() => polls).toBe(1);
+    await expect(signIn).toBeVisible();
+    await page.clock.runFor(2100);
+    await expect(signIn).toBeHidden();
+    expect(polls).toBe(2);
+    await expect(
+      card(page, provider).getByRole("button", { name: "Sign in with OAuth" }),
+    ).toBeHidden();
   });
 }
