@@ -2,6 +2,7 @@
 """Compare the built-in and extension terminal paths on the same Unix host build."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import json
@@ -12,12 +13,15 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -134,7 +138,7 @@ class Terminal:
         assert termios.tcgetattr(self.slave) == self.original, "terminal mode was not restored"
 
     def finish(self, expected):
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 40
         while self.process.poll() is None and time.monotonic() < deadline:
             self.receive(0.1)
         self.receive(0.1)
@@ -197,11 +201,168 @@ def trace(argv, root, env, mode, finish_response):
         terminal.quit()
 
 
+def send_json(connection, value):
+    connection.sendall(json.dumps(value).encode() + b"\n")
+
+
+def remote_peer(listener):
+    connection, _ = listener.accept()
+    prompts = []
+    with connection, connection.makefile("rb") as lines:
+        connection.settimeout(40)
+        for line in lines:
+            request = json.loads(line)
+            method = request["method"]
+            if method in ("start_session", "subscribe"):
+                result = {"sessionId": "parity"} if method == "start_session" else {"subscriptionId": 1}
+                send_json(connection, {"jsonrpc": "2.0", "id": request["id"], "result": result})
+            elif method == "send":
+                command = request["params"]["command"]
+                if command["type"] == "prompt":
+                    prompts.append(command)
+            elif method == "stop_session":
+                assert request["params"]["sessionId"] == "parity"
+                break
+        else:
+            raise AssertionError("remote client did not stop its session")
+    assert len(prompts) == 1 and "Remote fixture" in str(prompts[0]), prompts
+
+
+def host_peer(listener):
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rb") as lines:
+        connection.settimeout(20)
+        session = json.loads(lines.readline())
+        assert session["terminal"]["geometry"]["columns"] == 116, session
+        send_json(connection, {"type": "terminal_opened"})
+        send_json(connection, {"RawMode": True})
+        send_json(connection, {"Write": "Shared Host fixture"})
+        for line in lines:
+            frame = json.loads(line)
+            if frame == {"Event": {"Paste": "Host 输入"}}:
+                send_json(connection, {"Finished": 0})
+                break
+        else:
+            raise AssertionError("Host client did not forward its input")
+
+
+def verify_attachment_entries(host, extension, directory, port, version):
+    frontend = f"--tui={extension}"
+    root = directory / "remote"
+    env = configure(root, port, version)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(90)
+        peer = pool.submit(remote_peer, listener)
+        addr = f"127.0.0.1:{listener.getsockname()[1]}"
+        with Terminal([host, "--connect", addr, frontend], root / "project", env) as terminal:
+            terminal.wait_for(PASTE_ON, visible=False, timeout=90)
+            terminal.wait_for(addr.encode())
+            terminal.send(b"Remote fixture\r")
+            terminal.wait_for(b"Remote fixture")
+            terminal.quit()
+        peer.result(timeout=10)
+    print("PASS --connect uses the frontend driver for rendering, prompt input and cleanup", flush=True)
+
+    root = directory / "shared"
+    env = configure(root, port, version)
+    host_dir = root / "agent/local-host-v1"
+    host_dir.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(str(host_dir / "rpc.sock"))
+        listener.listen(1)
+        listener.settimeout(90)
+        peer = pool.submit(host_peer, listener)
+        with Terminal([host, "--host", frontend], root / "project", env) as terminal:
+            terminal.wait_for(b"Shared Host fixture", timeout=90)
+            terminal.send(b"\x1b[200~" + "Host 输入".encode() + b"\x1b[201~")
+            terminal.finish(0)
+            assert PASTE_OFF in terminal.output
+            assert termios.tcgetattr(terminal.slave) == terminal.original
+        peer.result(timeout=10)
+    print("PASS --host uses the frontend driver for geometry, rendering, paste and cleanup", flush=True)
+
+
+def read_area_frame(stream):
+    header = stream.read(4)
+    if not header:
+        return None
+    size, = struct.unpack("!I", header)
+    assert 0 < size < 64 * 1024, size
+    return json.loads(stream.read(size))
+
+
+def send_area_frame(connection, value):
+    data = json.dumps(value).encode()
+    connection.sendall(struct.pack("!I", len(data)) + data)
+
+
+def native_area_peer(listener, host_id, agent_id):
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rb") as stream:
+        connection.settimeout(40)
+        hello = read_area_frame(stream)
+        assert hello["host_id"] == host_id
+        send_area_frame(connection, {
+            "protocol": hello["protocol"], "version": hello["version"], "host_id": host_id,
+            "epoch": str(uuid.uuid4()), "capabilities": [],
+            "limits": {"max_frame_bytes": 4096, "max_in_flight": 1, "max_page_size": 1},
+        })
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rb") as stream:
+        connection.settimeout(40)
+        hello = read_area_frame(stream)
+        assert hello["agent_id"] == agent_id
+        send_area_frame(connection, {"type": "ready", "hostId": host_id, "agentId": agent_id,
+                                    "sessionId": "parity", "state": {}})
+        history = read_area_frame(stream)
+        assert history["id"] == "history", history
+        while (frame := read_area_frame(stream)) is not None:
+            if frame["type"] == "prompt":
+                assert "Area fixture" in str(frame), frame
+                return
+        raise AssertionError("native Host client did not forward its input")
+
+
+def verify_native_area(host, extension, root, port, version):
+    env = configure(root, port, version)
+    directory = root / "agent/hosts/parity"
+    directory.parent.mkdir(mode=0o700)
+    directory.mkdir(mode=0o700)
+    host_id, agent_id = str(uuid.uuid4()), str(uuid.uuid4())
+    socket_path = directory / "control.sock"
+    for path, data in (
+        (directory / "host.json", {"directory": str(directory), "socket_path": str(socket_path),
+                                  "host_id": host_id, "token": uuid.uuid4().hex,
+                                  "mode": "daemon"}),
+        (directory / "agent.json", {"agent": {"id": agent_id, "cwd": str(root / "project"),
+                                  "session": {"id": "parity", "path": str(directory / "parity.jsonl")}}}),
+    ):
+        path.write_text(json.dumps(data))
+        path.chmod(0o600)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(str(socket_path))
+        socket_path.chmod(0o600)
+        listener.listen(2)
+        listener.settimeout(90)
+        peer = pool.submit(native_area_peer, listener, host_id, agent_id)
+        with Terminal([host, "--native-host=parity", f"--tui={extension}"], root / "project", env) as terminal:
+            terminal.wait_for(PASTE_ON, visible=False, timeout=90)
+            terminal.send(b"Area fixture\r")
+            terminal.finish(0)
+            assert PASTE_OFF in terminal.output
+            assert termios.tcgetattr(terminal.slave) == terminal.original
+        peer.result(timeout=10)
+    print("PASS --native-host uses the frontend driver for rendering, input and cleanup", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--extension", type=Path, required=True)
     parser.add_argument("--ask-user", type=Path, required=True)
+    parser.add_argument("--legacy-host", type=Path)
     args = parser.parse_args()
     host, extension, ask_user = (path.resolve(strict=True) for path in
                                  (args.host, args.extension, args.ask_user))
@@ -231,21 +392,46 @@ def main():
             assert len(server.answers) == 4, server.answers
             assert all("Second fixture" in str(answer) for answer in server.answers), server.answers
 
+            with Terminal([*base, "--resume", f"--tui={extension}"], root / "project", env) as terminal:
+                terminal.wait_for(b"Tab: all projects", timeout=90)
+                terminal.send(b"\r")
+                terminal.wait_for(REPLY.encode(), timeout=90)
+                terminal.quit()
+            print("PASS --resume uses the frontend driver before and after session selection", flush=True)
+
             duplicate = root / f"duplicate{extension.suffix}"
             shutil.copyfile(extension, duplicate)
             for flags, error in (
                 ([], b"--tui requires a loaded process-terminal extension"),
                 (["--extension", extension, "--extension", duplicate],
                  b"--tui found multiple process-terminal extensions"),
+                (["--resume"], b"does not export a process-terminal v1 driver"),
             ):
                 with Terminal([*base, "--tui", *flags], root / "project", env) as terminal:
                     terminal.wait_for(error)
                     terminal.finish(2)
                     assert PASTE_ON not in terminal.output
+            with Terminal([host, "--local-only", "--tui", "--resume"], root / "project", env) as terminal:
+                terminal.wait_for(b"--tui entry requires an explicit frontend library")
+                terminal.finish(2)
+                assert PASTE_ON not in terminal.output
             result = subprocess.run([*base, "--tui", "--extension", extension], cwd=root / "project",
                                     env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
             assert result.returncode == 2 and b"local interactive terminal" in result.stderr, result
-            print("PASS explicit activation rejects missing or duplicate drivers and redirected streams")
+            print("PASS explicit activation rejects missing or duplicate drivers and redirected streams", flush=True)
+            directory = Path(tmp).resolve()
+            verify_attachment_entries(host, extension, directory, server.server_port, version)
+            if sys.platform == "darwin":
+                verify_native_area(host, extension, directory / "area", server.server_port, version)
+
+            if args.legacy_host:
+                legacy = args.legacy_host.resolve(strict=True)
+                with Terminal([legacy, *base[1:], "--extension", extension, "--tui", "legacy prompt"],
+                              root / "project", env) as terminal:
+                    terminal.wait_for(b"requires an rpi host with the process-terminal v1 ABI", timeout=90)
+                    terminal.finish(3)
+                    assert PASTE_ON not in terminal.output
+                print("PASS loaded extension refuses --tui on the legacy host before drawing", flush=True)
         finally:
             server.finish_response.set()
             server.shutdown()

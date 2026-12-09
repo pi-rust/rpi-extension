@@ -3275,6 +3275,7 @@ name = "rpi-tui-extension"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "libc",
  "rpi-plugin-sdk",
  "rpi-tui",
  "serde",

@@ -105,8 +105,32 @@ fn json(value: impl serde::Serialize) -> io::Result<String> {
     serde_json::to_string(&value).map_err(io::Error::other)
 }
 
+#[cfg(unix)]
+fn retain_signal_handler_image() -> bool {
+    static RETAINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RETAINED.get_or_init(|| {
+        let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+        // SAFETY: the address is from this loaded image. This call initializes
+        // `info` on success, and the library name lives through the next call.
+        unsafe {
+            if libc::dladdr(create as *const c_void, info.as_mut_ptr()) == 0 {
+                return false;
+            }
+            let name = info.assume_init().dli_fname;
+            // Crossterm's Unix event reader registers a process-global
+            // SIGWINCH handler. Keep one OS reference to its code for the
+            // process lifetime. Driver state and raw mode still have owners.
+            !name.is_null() && !libc::dlopen(name, libc::RTLD_NOW | libc::RTLD_NOLOAD).is_null()
+        }
+    })
+}
+
 extern "C" fn create() -> *mut c_void {
     guard_or(ptr::null_mut(), || {
+        #[cfg(unix)]
+        if !retain_signal_handler_image() {
+            return ptr::null_mut();
+        }
         Box::into_raw(Box::new(Driver::new())).cast()
     })
 }

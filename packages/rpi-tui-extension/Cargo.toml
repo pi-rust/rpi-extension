@@ -24,5 +24,8 @@ rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints.rust]
 unsafe_code = "deny"
