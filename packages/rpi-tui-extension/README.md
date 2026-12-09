@@ -10,10 +10,11 @@ from `pi-rust` commit `27e29002`.
 
 Build the extension from this workspace. In the `feat/native-tui-extension`
 host worktree, run `cargo build --locked -p rpi-cli --bin rpi` to build the
-companion binary. The companion host adds the
-`rpi_plugin_process_terminal_v1` ABI. An installed host must support this ABI
-before it can select the driver. A loaded extension vetoes the interactive
-startup when an older host exposes `--tui` as an unknown flag.
+companion binary. The host calls `rpi_plugin_process_terminal(version)` to
+select an ABI table. The extension returns a pointer to the requested table
+or null for an unsupported version. Both currently support version 1. A loaded
+extension vetoes interactive startup when an older host exposes `--tui` as an
+unknown flag.
 
 ```bash
 cargo build --locked -p rpi-tui-extension
@@ -44,8 +45,9 @@ extension for dialogs and separate temporary session stores. It checks
 `--resume`, a loopback `--connect` peer, and a Unix-socket `--host` peer.
 On macOS it also checks the `--native-host` session protocol using a local
 fixture. Pass `--legacy-host /path/to/rpi-1.0.0` to exercise the startup veto.
-The separate Unix ABI test checks mouse, focus, key release, Unicode paste,
-resize, and safe `SIGWINCH` delivery after closing the driver's loader handle.
+The separate Unix ABI test checks version negotiation, mouse, focus, key
+release, Unicode paste, resize, and safe `SIGWINCH` delivery after closing
+the driver's loader handle.
 Both suites passed on macOS arm64 and Linux arm64. On Windows x64, the
 extension, plugin SDK and companion loader passed cross-compilation checks.
 Windows console behavior still requires a native ConPTY run. Use `.so` library

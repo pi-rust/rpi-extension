@@ -3,9 +3,10 @@
 use rpi_plugin_sdk::{FreeStringFn, StbString, StbStringRef};
 use std::ffi::c_void;
 
-/// The export returns this table by value. Version 1 has a fixed layout;
-/// incompatible changes require a new symbol. The host retains the library
-/// until the handle and all in-flight calls have been released.
+pub const ABI_V1: u32 = 1;
+
+/// With `ABI_V1`, the export returns a pointer to this fixed-layout table.
+/// The host retains the library until the handle and in-flight calls are released.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DriverV1 {

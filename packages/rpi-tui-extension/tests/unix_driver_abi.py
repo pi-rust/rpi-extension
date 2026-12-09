@@ -46,9 +46,13 @@ def read_event(driver, handle, timeout_ms):
 
 def exercise_driver(library_path):
     library = ffi.CDLL(str(library_path))
-    export = library.rpi_plugin_process_terminal_v1
-    export.restype = Driver
-    driver = export()
+    export = library.rpi_plugin_process_terminal
+    export.argtypes = [ffi.c_uint32]
+    export.restype = ffi.c_void_p
+    assert export(0) is None and export(0xFFFFFFFF) is None, "unsupported ABI accepted"
+    table = export(1)
+    assert table, "terminal ABI version 1 is unavailable"
+    driver = ffi.cast(table, ffi.POINTER(Driver)).contents
     handle = driver.create()
     assert handle, "could not create the process terminal"
     original = termios.tcgetattr(0)
@@ -70,7 +74,7 @@ def exercise_driver(library_path):
     dlclose(library._handle)
     # The driver's reference must keep the process-wide resize callback valid.
     os.kill(os.getpid(), signal.SIGWINCH)
-    print("PASS driver input, resize and signal delivery after external dlclose", file=sys.stderr)
+    print("PASS version negotiation, driver input, resize and signal delivery after external dlclose", file=sys.stderr)
 
 
 def expect(stream, marker):

@@ -1,4 +1,4 @@
-//! Plugin registration and the versioned process-terminal export.
+//! Plugin registration and the process-terminal negotiation entry point.
 
 mod abi;
 mod terminal;
@@ -10,7 +10,7 @@ use std::ffi::c_void;
 
 extern "C" fn require_companion_host(_: StablePluginEvent, _: *mut c_void) -> i32 {
     rpi_plugin_sdk::guard_or(EVENT_HANDLER_ABORT, || {
-        eprintln!("error: --tui requires an rpi host with the process-terminal v1 ABI");
+        eprintln!("error: --tui requires an rpi host with process-terminal driver support");
         EVENT_HANDLER_ABORT
     })
 }
@@ -49,9 +49,12 @@ fn register(api: &PluginApi) -> i32 {
 
 rpi_plugin_sdk::export_shared_plugin!(register);
 
-// SAFETY: this unique symbol implements the host SDK's v1 process-terminal ABI.
+// SAFETY: this symbol implements the host SDK's process-terminal entry point.
 #[allow(unsafe_code)]
 #[no_mangle]
-extern "C" fn rpi_plugin_process_terminal_v1() -> abi::DriverV1 {
-    terminal::DRIVER
+extern "C" fn rpi_plugin_process_terminal(version: u32) -> *const c_void {
+    match version {
+        abi::ABI_V1 => std::ptr::from_ref(&terminal::DRIVER_V1).cast(),
+        _ => std::ptr::null(),
+    }
 }

@@ -454,7 +454,7 @@ def main():
                 legacy = args.legacy_host.resolve(strict=True)
                 with Terminal([legacy, *base[1:], "--extension", extension, "--tui", "legacy prompt"],
                               root / "project", env) as terminal:
-                    terminal.wait_for(b"requires an rpi host with the process-terminal v1 ABI", timeout=90)
+                    terminal.wait_for(b"requires an rpi host with process-terminal driver support", timeout=90)
                     terminal.finish(3)
                     assert PASTE_ON not in terminal.output
                 print("PASS loaded extension refuses --tui on the legacy host before drawing", flush=True)

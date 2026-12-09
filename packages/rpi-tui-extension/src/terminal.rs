@@ -15,7 +15,7 @@ use rpi_tui::{ProcessTerminal, Terminal};
 
 use crate::abi::{self as op, DriverV1};
 
-pub(crate) const DRIVER: DriverV1 = DriverV1 {
+pub(crate) static DRIVER_V1: DriverV1 = DriverV1 {
     create,
     destroy,
     call,
