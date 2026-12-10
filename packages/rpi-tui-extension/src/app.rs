@@ -1242,7 +1242,28 @@ impl ViewState {
         screen: &mut Screen,
         event: &Value,
     ) -> Result<(), String> {
-        if event["type"] == "session_tree_changed" {
+        if event["type"] == "extension_panels" && self.share_editor && event["nextOffset"].is_u64()
+        {
+            let mut frame = event.clone();
+            let mut rows = frame["panels"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            while let Some(offset) = frame["nextOffset"].as_u64() {
+                if offset != rows.len() as u64 {
+                    return Err("invalid panel continuation".into());
+                }
+                let Ok(mut next)=session.command(json!({"type":"read_extension_panels","revision":event["revision"],"offset":offset})).await else { return Ok(()); }; // a newer revision will publish its own first page
+                let page = next["panels"]
+                    .as_array_mut()
+                    .filter(|p| !p.is_empty())
+                    .ok_or("empty panel continuation")?;
+                rows.append(page);
+                frame = next;
+            }
+            frame["panels"] = Value::Array(rows);
+            self.on_event(screen, &frame);
+        } else if event["type"] == "session_tree_changed" {
             self.refresh_snapshot(session, screen).await?;
             self.update_model(session).await?;
             self.render_status(screen);

@@ -115,6 +115,9 @@ impl Panels {
             "BTW · {}",
             view["status"].as_str().unwrap_or("idle")
         )];
+        if view["historyTruncated"] == true {
+            rows.push("Recent side history".to_owned());
+        }
         for turn in view["turns"].as_array().into_iter().flatten() {
             rows.push(format!(
                 "You: {}",
