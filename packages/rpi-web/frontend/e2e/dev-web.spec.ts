@@ -13666,6 +13666,60 @@ test.describe("run timing regressions", () => {
     expect(queries[3].entryIds).toEqual(["batch-400"]);
     expect(queries).toHaveLength(4);
   });
+
+  test("session work totals finished runs as one all-session query and stops scanning once hidden", async ({
+    page,
+  }) => {
+    await mockHost(page);
+    await history(page, [finalMessage()]);
+    const queries: TimingQuery[] = [];
+    await page.route(timingRoute, (route) => {
+      const query = route.request().postDataJSON() as TimingQuery;
+      queries.push(query);
+      return route.fulfill({
+        json: timingPage(
+          query.all
+            ? [
+                // A round the loaded window no longer contains still counts.
+                nativeTiming("dropped-final", "older-run", "completed", 60_000),
+                nativeTiming(
+                  "elapsed-final",
+                  "elapsed-run",
+                  "completed",
+                  138_000,
+                ),
+              ]
+            : [],
+        ),
+      });
+    });
+    await page.goto("/");
+    // The default row includes the work readout and sums both native rounds.
+    const work = page.locator('.composer-metric[aria-label^="Session work:"]');
+    await expect(work).toHaveAttribute("aria-label", "Session work: 3m 18s");
+    // The session total is its own `all` request and never reuses entry IDs.
+    const allQueries = queries.filter((query) => query.all === true);
+    expect(allQueries).toHaveLength(1);
+    expect(allQueries[0].entryIds).toBeUndefined();
+
+    // Hiding the readout must stop the whole-session scan instead of leaving it
+    // running invisibly.
+    await page.keyboard.press("Control+,");
+    const settings = page.getByRole("dialog");
+    await expect(settings).toBeVisible();
+    await settings.locator(".footer-metric-summary").click();
+    const workToggle = settings.getByRole("checkbox", {
+      name: "Session work",
+      exact: true,
+    });
+    await expect(workToggle).toBeChecked();
+    await workToggle.uncheck();
+    await page.keyboard.press("Escape");
+    await expect(work).toHaveCount(0);
+    const afterHide = queries.length;
+    await page.waitForTimeout(600);
+    expect(queries.length).toBe(afterHide);
+  });
 });
 
 // Command previews must never truncate the native command used for display/copy.

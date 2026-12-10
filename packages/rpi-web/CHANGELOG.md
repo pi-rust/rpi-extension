@@ -7,6 +7,12 @@
 - *(web)* end the phone shell at the soft keyboard instead of leaving a blank band under the composer
 - *(web)* start a live conversation under the toolbar instead of pushing the opening message onto the composer
 - *(web)* remove the execution trace panel and its toolbar entry from the workspace
+- *(web)* keep the phone composer, footer metrics and attachments visible while a soft keyboard is open
+- *(web)* bound the slash palette by the toolbar-to-composer gap so its first command is no longer clipped
+
+### Added
+
+- *(web)* Session work footer readout, opt-in under Settings → Footer readouts
 
 ## [0.1.117](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.116...rpi-web-v0.1.117) - 2026-12-08
 

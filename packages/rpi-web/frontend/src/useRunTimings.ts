@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type RunTiming, type RunTimingsPage } from "./api";
 import type { Row } from "./transcript";
 
@@ -17,7 +17,12 @@ function isUnsupportedTimingError(error: unknown) {
   return error instanceof ApiError && [404, 405, 501].includes(error.status);
 }
 
-/** Supplemental native timing lookups never change transcript/SSE cursors. */
+/**
+ * Supplemental native timing lookups never change transcript/SSE cursors.
+ *
+ * Row selection is batched because the host accepts at most 400 entry IDs per
+ * request; a single selector still owns one request body per batch.
+ */
 export function useRunTimings(
   sessionId: string,
   rows: Row[],
@@ -29,113 +34,25 @@ export function useRunTimings(
     ...new Set(rows.flatMap((row) => (row.entryId ? [row.entryId] : []))),
   ];
   const entryKey = JSON.stringify(entries);
-  const hasEntries = entries.length > 0;
-  const binding = `${sessionId}:${revision}:rows:${entryKey}`;
-  const support = useRef({
-    binding: `${sessionId}:${revision}`,
-    unsupported: false,
-  });
-  if (support.current.binding !== `${sessionId}:${revision}`)
-    support.current = {
-      binding: `${sessionId}:${revision}`,
-      unsupported: false,
-    };
-  const cache = useRef<TimingState>({ binding, values: new Map() });
-  const [result, setResult] = useState<TimingResult>({ binding, values: [] });
-  const run = useCallback(
-    async (state: TimingState, controller: AbortController) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const delay = (ms: number) =>
-        new Promise<void>((resolve) => {
-          const done = () => {
-            clearTimeout(timer);
-            controller.signal.removeEventListener("abort", done);
-            resolve();
-          };
-          timer = setTimeout(done, ms);
-          controller.signal.addEventListener("abort", done, { once: true });
-        });
-      const publish = () => {
-        if (!controller.signal.aborted && cache.current === state)
-          setResult({ binding, values: [...state.values.values()] });
-      };
-      let resets = 0;
-      const ids: string[] = JSON.parse(entryKey);
-      const entryIds = new Set(ids);
-      const requests = Array.from(
-        { length: Math.ceil(ids.length / 400) },
-        (_, index) => ({ entryIds: ids.slice(index * 400, index * 400 + 400) }),
-      );
-      for (
-        let start = 0;
-        start < requests.length && !controller.signal.aborted;
-      ) {
-        const batch = requests[start];
-        let previousBytes = -1;
-        let slices = 0;
-        let failures = 0;
-        let restart = false;
-        while (!controller.signal.aborted) {
-          try {
-            const page = await api.runTimings(
-              sessionId,
-              batch,
-              state.cursor,
-              controller.signal,
-            );
-            if (controller.signal.aborted || cache.current !== state) return;
-            state.cursor = page.cursor ?? undefined;
-            for (const timing of page.timings) {
-              if (
-                timing &&
-                entryIds.has(timing.finalEntryId) &&
-                validTiming(timing)
-              )
-                state.values.set(timing.runId, timing);
-            }
-            publish();
-            if (page.complete) break;
-            const stalled = page.scannedBytes === previousBytes;
-            previousBytes = page.scannedBytes;
-            if (stalled && ++failures > 3) return;
-            await delay(stalled ? 1000 : ++slices % 8 === 0 ? 150 : 20);
-          } catch (error) {
-            if (controller.signal.aborted || cache.current !== state) return;
-            if (error instanceof ApiError && error.status === 409) {
-              state.values.clear();
-              state.cursor = undefined;
-              publish();
-              if (resets++ >= 2) return;
-              start = 0;
-              restart = true;
-              break;
-            }
-            if (isUnsupportedTimingError(error))
-              support.current.unsupported = true;
-            return;
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        }
-        if (restart) continue;
-        start += 1;
-      }
-    },
-    [binding, entryKey, sessionId],
+  const entryIds = useMemo(() => new Set(entries), [entryKey]);
+  const body = useMemo<{ entryIds?: string[] }>(
+    () => ({ entryIds: JSON.parse(entryKey) as string[] }),
+    [entryKey],
   );
-  useEffect(() => {
-    if (cache.current.binding !== binding)
-      cache.current = { binding, values: new Map() };
-    const state = cache.current;
-    if (!sessionId || !ready || !hasEntries || support.current.unsupported)
-      return;
-    const controller = new AbortController();
-    void run(state, controller);
-    return () => {
-      controller.abort();
-    };
-  }, [binding, hasEntries, sessionId, ready, settled, run]);
-  return result.binding === binding ? result.values : [];
+  const accept = useCallback(
+    (timing: RunTiming) => entryIds.has(timing.finalEntryId),
+    [entryIds],
+  );
+  return useTimingQuery(
+    sessionId,
+    revision,
+    ready,
+    settled,
+    `rows:${entryKey}`,
+    body,
+    accept,
+    entries.length > 0,
+  );
 }
 
 /**
