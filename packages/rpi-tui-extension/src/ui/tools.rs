@@ -39,6 +39,7 @@ impl ToolRow {
         &mut self,
         content: &Value,
         finished: bool,
+        markdown: bool,
         error: bool,
         show_images: bool,
     ) {
@@ -46,19 +47,16 @@ impl ToolRow {
         let mut rows = Vec::new();
         let mut images = ImageBudget::default();
         if let Some(plain) = content.as_str() {
-            text = safe_excerpt(plain, 8 * 1024);
+            text = safe_text(plain);
         }
         for block in content.as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text") => {
                     if let Some(part) = block["text"].as_str() {
-                        let remaining = (8 * 1024_usize).saturating_sub(text.len());
-                        if remaining > 0 {
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(&safe_excerpt(part, remaining));
+                        if !text.is_empty() {
+                            text.push('\n');
                         }
+                        text.push_str(&safe_text(part));
                     }
                 }
                 Some("image") => rows.push(images.component(block, show_images)),
@@ -66,6 +64,7 @@ impl ToolRow {
             }
         }
         if finished {
+            self.card.set_result_markdown(markdown);
             self.card.set_result(&text, error);
             self.finished = true;
         } else if !text.is_empty() {

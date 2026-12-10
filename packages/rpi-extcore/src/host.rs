@@ -374,11 +374,37 @@ pub struct SessionOptions {
     pub resources: Option<crate::resources::ResourceStartup>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct StartupCredential(String);
+impl std::fmt::Debug for StartupCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+impl StartupCredential {
+    pub fn new(value: String) -> Result<Self, String> {
+        if !(1..=65536).contains(&value.len()) {
+            return Err("invalid API key length".into());
+        }
+        Ok(Self(value))
+    }
+}
+
 /// Explicit native CLI settings for RPC children owned by the caller.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeStartupOptions {
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub models: Option<String>,
+    pub api_key: Option<StartupCredential>,
+    pub no_session: bool,
+    pub mini: bool,
+    pub base_url: Option<String>,
+    pub thinking: Option<String>,
+    pub system_prompt: Option<String>,
+    pub append_system_prompts: Vec<String>,
+    /// Require this exact declaration for every session opened by the owner.
+    pub required_resources: Option<crate::resources::ResourceSelection>,
     pub project_approved: Option<bool>,
     pub permission_gate: bool,
     pub bypass: bool,
@@ -403,6 +429,50 @@ pub struct NativeStartupOptions {
 }
 
 impl NativeStartupOptions {
+    pub(crate) fn validate_exact_flags(&self) -> Result<(), String> {
+        if self.system_prompt.is_some()
+            || !self.append_system_prompts.is_empty()
+            || self.project_approved == Some(false)
+            || self.permission_gate
+            || self.bypass
+            || self.local_only
+            || self.project_only
+            || self.no_extensions
+            || self.no_skills
+            || self.no_prompt_templates
+            || self.no_context_files
+            || self.no_tools
+            || self.no_builtin_tools
+            || self.tools.is_some()
+            || self.exclude_tools.is_some()
+            || !self.extensions.is_empty()
+            || !self.extension_dirs.is_empty()
+            || !self.skills.is_empty()
+            || !self.prompt_templates.is_empty()
+        {
+            return Err("exact native resources conflict with explicit discovery, tool, prompt or trust flags".into());
+        }
+        Ok(())
+    }
+
+    fn validate_resources(
+        &self,
+        resources: Option<&crate::resources::ResourceStartup>,
+    ) -> Result<(), String> {
+        if let Some(required) = &self.required_resources {
+            if !matches!(resources, Some(crate::resources::ResourceStartup::Exact(actual)) if actual == required)
+            {
+                return Err(
+                    "session does not have the required exact resource configuration".into(),
+                );
+            }
+        }
+        if resources.is_some() {
+            self.validate_exact_flags()?;
+        }
+        Ok(())
+    }
+
     fn apply(&self, options: &mut SessionOptions) {
         if self.model.is_some() || self.provider.is_some() {
             // Native resolves missing halves of an explicit model choice.
@@ -436,12 +506,19 @@ impl NativeStartupOptions {
             }
         }
         for (flag, value) in [
+            ("--models", &self.models),
+            ("--base-url", &self.base_url),
+            ("--thinking", &self.thinking),
+            ("--system-prompt", &self.system_prompt),
             ("--tools", &self.tools),
             ("--exclude-tools", &self.exclude_tools),
         ] {
             if let Some(value) = value {
                 native_value(command, flag, value);
             }
+        }
+        for prompt in &self.append_system_prompts {
+            native_value(command, "--append-system-prompt", prompt);
         }
         for (flag, paths) in [
             ("--extension", &self.extensions),
@@ -1065,6 +1142,7 @@ impl HostSession {
         fork_cut: Option<&str>,
         reopening: bool,
     ) -> Result<Arc<Self>, String> {
+        startup.validate_resources(options.resources.as_ref())?;
         startup.apply(&mut options);
         Self::spawn_transport(options, startup, fork_cut, None, reopening)
             .await
@@ -1155,6 +1233,9 @@ impl HostSession {
         // new native emits correlated autonomous settlements only on opt-in.
         command.env("RPI_RPC_EXECUTION_LIFECYCLE", "correlated-v1");
         command.env_remove("RPI_RPC_LOCAL_USER_SHELL");
+        if startup.api_key.is_some() {
+            command.arg("--rpc-startup-credential");
+        }
         if area.is_none() && options.resources.is_none() && startup.local_user_shell {
             command.env("RPI_RPC_LOCAL_USER_SHELL", "1");
         }
@@ -1163,6 +1244,12 @@ impl HostSession {
         }
         if area.is_some() {
             // The area owns Session selection and all execution settings.
+        } else if startup.no_session || startup.mini {
+            command.arg(if startup.mini {
+                "--mini"
+            } else {
+                "--no-session"
+            });
         } else if let Some(path) = &options.saved_session {
             command.arg("--session").arg(path);
         } else if let Some(source) = &options.fork_source {
@@ -1209,7 +1296,7 @@ impl HostSession {
         };
         let mut child = rpi_mcp_core::ProcessTree::spawn(&mut command.into_std())
             .map_err(|error| format!("failed to start {}: {error}", rpi_bin.display()))?;
-        let stdin = tokio::process::ChildStdin::from_std(
+        let mut stdin = tokio::process::ChildStdin::from_std(
             child
                 .child_mut()
                 .stdin
@@ -1246,6 +1333,39 @@ impl HostSession {
         } else {
             Duration::from_secs(15)
         };
+        if let Some(secret) = &startup.api_key {
+            let result = async {
+                let frame = read_startup_frame(
+                    &mut reader,
+                    tokio::time::Instant::now() + timeout,
+                    "startup credential timed out",
+                )
+                .await?;
+                if frame
+                    != json!({"type":"startup_credential_request","protocol":"rpi","version":1})
+                {
+                    return Err("native host does not support private API key handoff".into());
+                }
+                stdin
+                    .write_all(&(secret.0.len() as u32).to_be_bytes())
+                    .await
+                    .map_err(|_| "credential pipe closed")?;
+                stdin
+                    .write_all(secret.0.as_bytes())
+                    .await
+                    .map_err(|_| "credential pipe closed")?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|_| "credential pipe closed".to_string())
+            };
+            if !matches!(tokio::time::timeout(timeout, result).await, Ok(Ok(()))) {
+                return Err(diagnostics
+                    .failure("private RPC credential handoff failed".into(), &child_owner)
+                    .await
+                    .into());
+            }
+        }
         let mut ready = match read_ready(&mut reader, timeout).await {
             Ok(ready) => ready,
             Err(error) => return Err(diagnostics.failure(error, &child_owner).await.into()),

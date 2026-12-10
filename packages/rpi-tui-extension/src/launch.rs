@@ -1,14 +1,19 @@
 //! The native startup options shared by both terminal entry points.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use rpi_extcore::host::NativeStartupOptions;
 
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
+    pub(crate) footer: crate::footer::Mode,
     pub(crate) session_dir: Option<PathBuf>,
     pub(crate) native: NativeStartupOptions,
+    pub(crate) resource_config: Option<PathBuf>,
+    pub(crate) transition: Option<PathBuf>,
+    pub(crate) selection: Option<crate::Open>,
 }
 
 impl LaunchOptions {
@@ -75,6 +80,19 @@ impl LaunchOptions {
         };
         let native = &mut self.native;
         match flag {
+            "--continue" | "-c" | "--session" | "--session-id" | "--fork" | "--resume" | "-r" => {
+                if self.selection.is_some() {
+                    return Err("choose one startup session selection".into());
+                }
+                self.selection = Some(match flag {
+                    "--continue" | "-c" => crate::Open::Latest,
+                    "--session" => crate::Open::Selector(text()?),
+                    "--session-id" => crate::Open::Saved(text()?),
+                    "--fork" => crate::Open::Fork(text()?),
+                    _ => crate::Open::Picker,
+                });
+            }
+            "--tui-footer" => self.footer = crate::footer::Mode::parse(&text()?)?,
             "--session-dir" => {
                 let path = value()?;
                 if path.is_empty() {
@@ -84,6 +102,11 @@ impl LaunchOptions {
             }
             "--model" => native.model = Some(text()?),
             "--provider" => native.provider = Some(text()?),
+            "--models" => native.models = Some(text()?),
+            "--base-url" => native.base_url = Some(text()?),
+            "--thinking" => native.thinking = Some(text()?),
+            "--system-prompt" => native.system_prompt = Some(text()?),
+            "--append-system-prompt" => native.append_system_prompts.push(text()?),
             "--local-only" => native.local_only = true,
             "--project-only" | "--package-only" => native.project_only = true,
             "--offline" => native.offline = true,
@@ -103,20 +126,48 @@ impl LaunchOptions {
             "--extensions-dir" | "-ed" => native.extension_dirs.push(value()?.into()),
             "--skill" => native.skills.push(value()?.into()),
             "--prompt-template" => native.prompt_templates.push(value()?.into()),
-            "--resource-config"
-            | "--resource-transition"
-            | "--no-session"
-            | "--mini"
-            | "--base-url"
-            | "--api-key" => {
-                return Err(format!(
-                    "{flag} is unsupported by the RPC terminal frontend"
-                ));
+            "--resource-config" => self.resource_config = Some(value()?.into()),
+            "--resource-transition" => self.transition = Some(value()?.into()),
+            "--no-session" => native.no_session = true,
+            "--mini" => {
+                native.mini = true;
+                native.no_session = true;
+            }
+            "--api-key" => {
+                native.api_key = Some(rpi_extcore::host::StartupCredential::new(text()?)?)
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
+}
+
+pub(crate) fn read_resource_config(
+    path: &Path,
+) -> Result<rpi_extcore::resources::ResourceSelection, String> {
+    let selection: rpi_extcore::resources::ResourceSelection = read_resource_file(path)?;
+    selection.validate().map_err(|error| error.to_string())?;
+    Ok(selection)
+}
+
+pub(crate) fn read_resource_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    use rpi_extcore::resources::MAX_CONFIG_BYTES;
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not open --resource-config: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read --resource-config: {error}"))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err("--resource-config exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "invalid --resource-config at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
 }
 
 fn is_flag_shaped(arg: &OsStr) -> bool {
@@ -190,7 +241,7 @@ mod tests {
         for args in [
             ["--provider", "--offline"],
             ["--", "--no-approve"],
-            ["--resource-config", "config.json"],
+            ["--continue", "--resume"],
         ] {
             assert!(LaunchOptions::from_host_args(args.map(OsString::from)).is_err());
         }

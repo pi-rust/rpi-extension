@@ -28,7 +28,7 @@ use crate::{Open, Options};
 const TICK: Duration = Duration::from_millis(16);
 
 pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
-    let mut screen = Screen::open(options.fullscreen)?;
+    let mut screen = Screen::open(options.fullscreen, options.launch.footer)?;
     tokio::pin!(stop);
     if let Open::Remote(address) = &options.open {
         let token = options
@@ -76,6 +76,7 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
     {
         return Err("configure native startup options on the shared Host".into());
     }
+    let ephemeral = options.launch.native.no_session || options.launch.native.mini;
     let service = match options.host_socket {
         Some(socket) => Service::with_local_host_socket(config, socket).await,
         None => {
@@ -86,7 +87,7 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
     }
     .map_err(|error| error.to_string())?;
     let result = tokio::select! {
-        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref()) => result,
+        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), ephemeral) => result,
         _ = &mut stop => Ok(()),
     };
     drop(screen);
@@ -99,8 +100,9 @@ async fn run_local(
     screen: &mut Screen,
     open: Open,
     launcher: Option<&str>,
+    ephemeral: bool,
 ) -> Result<(), String> {
-    let can_switch = !matches!(open, Open::Area(_));
+    let can_switch = !ephemeral && !matches!(open, Open::Area(_));
     let Some(mut id) = open_session(&service, screen, open, launcher).await? else {
         return Ok(());
     };
@@ -163,29 +165,40 @@ async fn open_next(
     action: SessionAction,
     launcher: Option<&str>,
 ) -> Result<Option<String>, String> {
+    let project = service::session_project(service, current).await?;
     match action {
-        SessionAction::New => open_session(service, screen, Open::New, launcher).await,
+        SessionAction::New => {
+            let (kind, reply) = service::create_session(
+                service,
+                service::CreateSessionRequest {
+                    project_id: Some(project.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            Ok(Some(required_id(&checked(kind, reply)?)?))
+        }
         SessionAction::Resume(Some(id)) if id == current => Ok(None),
-        SessionAction::Resume(Some(id)) => reopen(service, id).await.map(Some),
+        SessionAction::Resume(Some(id)) => {
+            reopen_in(service, id, Some(&project.id)).await.map(Some)
+        }
         SessionAction::Resume(None) => {
             let mut excluded = vec![current];
             excluded.extend(launcher);
-            match picker(service, screen, &excluded).await? {
-                Some(id) => reopen(service, id).await.map(Some),
-                None => Ok(None),
-            }
+            picker(service, screen, &excluded, Some(&project.id)).await
         }
         SessionAction::Import(path) => {
             screen.status("Importing native session…");
-            let id = service::import_saved_session(service, std::path::Path::new(&path))
-                .await
-                .map_err(|(_, error)| {
-                    error["error"]
-                        .as_str()
-                        .unwrap_or("Native session import failed")
-                        .to_owned()
-                })?;
-            reopen(service, id).await.map(Some)
+            let id =
+                service::import_into_project(service, &project.root.join(&path), Some(&project.id))
+                    .await
+                    .map_err(|(_, error)| {
+                        error["error"]
+                            .as_str()
+                            .unwrap_or("Native session import failed")
+                            .to_owned()
+                    })?;
+            reopen_in(service, id, Some(&project.id)).await.map(Some)
         }
         SessionAction::Fork(entry_id) => {
             screen.status("Forking native session…");
@@ -239,7 +252,10 @@ async fn run_session(
     screen.set_tool_outputs_expanded(display["toolOutputsExpanded"] == true);
     state.refresh_snapshot(session, screen).await?;
     state.update_model(session).await?;
-    state.configure_extension_ui(session).await;
+    screen.document(&Value::Null);
+    screen.set_side_view(&Value::Null);
+    screen.set_panels(Value::Null);
+    state.configure_extension_ui(session, screen).await;
     state.render_status(screen);
     state.show_startup(session, screen).await;
     if let Some(notice) = notice {
@@ -249,8 +265,15 @@ async fn run_session(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut editor_tick = tokio::time::interval(Duration::from_millis(100));
     editor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut git_tick = tokio::time::interval(Duration::from_secs(2));
+    git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
         tokio::select! {
+            _=git_tick.tick(), if can_switch && matches!(session,Session::Local{..}) => {
+                let cwd=std::path::PathBuf::from(&state.cwd);
+                let branch=tokio::task::spawn_blocking(move ||crate::footer::git_branch(&cwd)).await.unwrap_or_default();
+                if state.git_branch!=branch {state.git_branch=branch;state.render_status(screen);}
+            }
             _ = tick.tick() => {
                 let input = screen.poll()?.or_else(|| state.editor_auto_submit(screen));
                 if let Some(input) = input {
@@ -276,6 +299,7 @@ async fn run_session(
                         }
                         if result["hadErrors"] != true {
                             state.update_model(session).await?;
+                            state.configure_extension_ui(session,screen).await;
                             state.render_status(screen);
                         }
                     }
@@ -299,9 +323,34 @@ async fn run_session(
                 }
             }
         }
+        let selector = state.options.is_some()
+            || state.resources.is_some()
+            || state.tree.is_some()
+            || state
+                .command_dialog
+                .as_ref()
+                .is_some_and(|d| d.value["kind"] == "selector");
+        if state.share_editor && selector != state.extension_prompt_open {
+            state.extension_prompt_open = selector;
+            if session.supports("extension_prompt") {
+                let _ = session
+                    .command(json!({"type":"extension_prompt","open":selector}))
+                    .await;
+            }
+        }
     };
     commands.shutdown().await;
+    screen.document(&Value::Null);
+    screen.set_side_view(&Value::Null);
+    screen.set_panels(Value::Null);
     screen.clear_user_shell();
+    screen.clear_completion();
+    screen.configure_shortcuts(&Value::Null);
+    if state.extension_prompt_open && session.supports("extension_prompt") {
+        let _ = session
+            .command(json!({"type":"extension_prompt","open":false}))
+            .await;
+    }
     outcome
 }
 
@@ -318,10 +367,100 @@ async fn open_session(
             Ok(Some(required_id(&checked(kind, reply)?)?))
         }
         Open::Saved(id) => reopen(service, id).await.map(Some),
-        Open::Picker => match picker(service, screen, launcher.as_slice()).await? {
-            Some(id) => reopen(service, id).await.map(Some),
-            None => Ok(None),
-        },
+        Open::Latest | Open::Selector(_) | Open::Fork(_) => {
+            let fork = matches!(open, Open::Fork(_));
+            let selector = match &open {
+                Open::Selector(s) | Open::Fork(s) => Some(s.as_str()),
+                _ => None,
+            };
+            let projects = service::list_projects(service).await;
+            let project = projects["defaultProjectId"]
+                .as_str()
+                .ok_or("No startup project")?;
+            let rows = service::list_local_catalog(service, project)
+                .await
+                .map_err(|(_, e)| {
+                    e["error"]
+                        .as_str()
+                        .unwrap_or("session discovery failed")
+                        .to_owned()
+                })?;
+            let selected = match selector {
+                Some(name) => {
+                    let path = std::path::Path::new(name);
+                    let file_id = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.rsplit_once('_'))
+                        .map(|(_, id)| id);
+                    let key = if path.is_file() {
+                        file_id.ok_or("Invalid native session filename")?
+                    } else {
+                        name
+                    };
+                    let mut candidates = rows
+                        .iter()
+                        .filter(|r| !key.is_empty() && r.id.starts_with(key));
+                    let row = candidates
+                        .next()
+                        .ok_or("No matching session in the native journal root")?;
+                    if candidates.next().is_some() {
+                        return Err("Ambiguous session selector".into());
+                    }
+                    if path.is_file() {
+                        let meta = rpi_extcore::history::saved_session_metadata(path, &row.id)?;
+                        if meta.cwd != row.cwd {
+                            return Err("session path and catalog workspace differ".into());
+                        }
+                    }
+                    row
+                }
+                None => rows
+                    .iter()
+                    .filter(|r| Some(r.id.as_str()) != launcher)
+                    .max_by_key(|r| r.modified_at_ms.unwrap_or(r.created_at_ms))
+                    .ok_or("No saved session to continue")?,
+            };
+            let id = service::open_local_catalog_entry(
+                service,
+                selected.id.clone(),
+                &selected.cwd,
+                selector.map(std::path::Path::new).filter(|p| p.is_file()),
+            )
+            .await
+            .map_err(|(_, e)| {
+                e["error"]
+                    .as_str()
+                    .unwrap_or("session open failed")
+                    .to_owned()
+            })?;
+            if fork {
+                let reply = service::fork_session(service, id.clone(), Default::default()).await;
+                let _ = service::close_idle_session(service, id).await;
+                Ok(Some(required_id(&checked(reply.kind, reply.value)?)?))
+            } else {
+                Ok(Some(id))
+            }
+        }
+        Open::Transition(id, transition) => {
+            let operation = service
+                .apply_native_transition(id.clone(), transition)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !matches!(
+                operation.status,
+                rpi_extcore::resources::ResourceOperationStatus::Applied
+            ) {
+                return Err(operation
+                    .error
+                    .unwrap_or_else(|| "Resource transition was not applied".into()));
+            }
+            if service.live_session(&id).await.is_none() {
+                reopen(service, id.clone()).await?;
+            }
+            Ok(Some(id))
+        }
+        Open::Picker => picker(service, screen, launcher.as_slice(), None).await,
         Open::Area(area) => {
             screen.status("Attaching to native Host area…");
             service.attach_host_area(&area).await?;
@@ -338,7 +477,11 @@ async fn open_session(
 }
 
 async fn reopen(service: &Service, id: String) -> Result<String, String> {
-    let (kind, reply) = service::open_saved_session(service, id.clone(), None).await;
+    reopen_in(service, id, None).await
+}
+
+async fn reopen_in(service: &Service, id: String, project: Option<&str>) -> Result<String, String> {
+    let (kind, reply) = service::open_saved_session(service, id.clone(), project).await;
     checked(kind, reply)?;
     Ok(id)
 }
@@ -364,62 +507,138 @@ async fn picker(
     service: &Service,
     screen: &Screen,
     excluded: &[&str],
+    project_id: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let mut sessions = default_project_sessions(service).await;
-    match service::list_saved_sessions(service, None, 32_768).await {
-        Ok(saved) => sessions.extend(saved.into_iter().map(|entry| json!({"sessionId":entry.id,
-            "title":"Native session","updatedAt":entry.modified_at_ms.unwrap_or(entry.created_at_ms)}))),
-        Err((kind, error)) if sessions.is_empty() => { checked(kind, error)?; }
-        Err((_, error)) => screen.status(error["error"].as_str().unwrap_or("Native session listing unavailable")),
-    }
-    let mut seen = HashSet::new();
-    sessions.retain(|session| {
-        session["sessionId"]
-            .as_str()
-            .is_some_and(|id| !excluded.contains(&id) && seen.insert(id.to_owned()))
-    });
-    if sessions.is_empty() {
-        return Err("no saved sessions for this project".into());
-    }
-    sessions.sort_by_key(|s| {
-        (
-            s["status"].is_null(),
-            std::cmp::Reverse(s["updatedAt"].as_i64().unwrap_or_default()),
-        )
-    });
+    let projects = service::list_projects(service).await;
+    let project = project_id
+        .or(projects["defaultProjectId"].as_str())
+        .ok_or("Missing session project")?;
+    let mut all = false;
+    let mut query = String::new();
     const PAGE: usize = 12;
-    let mut offset = 0;
-    let mut tick = tokio::time::interval(TICK);
-    loop {
-        let newest = (offset + PAGE).min(sessions.len());
-        screen.show_sessions(&sessions[offset..newest], offset, sessions.len());
+    'scope: loop {
+        let mut registered = service::list_sessions(
+            service,
+            service::SessionListQuery {
+                project_id: (!all).then(|| project.to_owned()),
+                archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut rows = registered["sessions"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        // Registry entries outside the admitted project list require a native
+        // header and an explicit cwd selection to establish a workspace.
+        rows.retain(|row| {
+            projects["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["id"] == row["projectId"])
+        });
+        let saved = if all {
+            service::list_local_catalog(service, project).await
+        } else {
+            service::list_saved_sessions(service, Some(project), 32_768).await
+        };
+        match saved {
+            Ok(saved) => rows.extend(saved.into_iter().map(|entry|json!({"sessionId":entry.id,"title":"Native session","cwd":entry.cwd,"updatedAt":entry.modified_at_ms.unwrap_or(entry.created_at_ms)}))),
+            Err((kind,error)) if rows.is_empty() => {checked(kind,error)?;},
+            Err((_,error)) => screen.notice(error["error"].as_str().unwrap_or("Session discovery unavailable")),
+        }
+        let mut seen = HashSet::new();
+        rows.retain(|row| {
+            row["sessionId"]
+                .as_str()
+                .is_some_and(|id| !excluded.contains(&id) && seen.insert(id.to_owned()))
+        });
+        rows.sort_by_key(|row| {
+            (
+                row["status"].is_null(),
+                std::cmp::Reverse(row["updatedAt"].as_i64().unwrap_or_default()),
+            )
+        });
+        let mut offset = 0;
+        let mut tick = tokio::time::interval(TICK);
         loop {
-            tick.tick().await;
-            match screen.poll()? {
-                Some(Input::Escape | Input::Interrupt) => return Ok(None),
-                Some(Input::Older) if offset >= PAGE => {
-                    offset -= PAGE;
-                    break;
-                }
-                Some(Input::Submit { text, .. }) => match text.trim() {
-                    "n" if newest < sessions.len() => {
-                        offset = newest;
-                        break;
+            let filtered: Vec<_> = rows
+                .iter()
+                .filter(|r| {
+                    ["title", "cwd", "sessionId"].iter().any(|k| {
+                        r[*k]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_lowercase()
+                            .contains(&query)
+                    })
+                })
+                .collect();
+            let end = (offset + PAGE).min(filtered.len());
+            screen.show_sessions(&filtered[offset..end], offset, filtered.len(), all, &query);
+            loop {
+                tick.tick().await;
+                match screen.poll_picker()? {
+                    Some(Input::Escape | Input::Interrupt) => return Ok(None),
+                    Some(Input::Shortcut(Shortcut::CompleteCommand)) => {
+                        all = !all;
+                        continue 'scope;
                     }
-                    "p" if offset >= PAGE => {
+                    Some(Input::Older) if offset >= PAGE => {
                         offset -= PAGE;
                         break;
                     }
-                    text => {
-                        if let Some(session) = index(text)
-                            .filter(|index| (offset..newest).contains(index))
-                            .and_then(|index| sessions.get(index))
-                        {
-                            return Ok(Some(required_id(session)?));
+                    Some(Input::Submit { text, .. }) => match text.trim() {
+                        "n" if end < filtered.len() => {
+                            offset = end;
+                            break;
                         }
-                    }
-                },
-                _ => {}
+                        "p" if offset >= PAGE => {
+                            offset -= PAGE;
+                            break;
+                        }
+                        text => {
+                            if let Some(index) = index(text) {
+                                if (offset..end).contains(&index) {
+                                    let row = filtered[index];
+                                    let id = required_id(row)?;
+                                    if all {
+                                        if let Some(cwd) = row["cwd"].as_str() {
+                                            return service::open_local_catalog_entry(
+                                                service,
+                                                id,
+                                                std::path::Path::new(cwd),
+                                                None,
+                                            )
+                                            .await
+                                            .map(Some)
+                                            .map_err(|(_, e)| {
+                                                e["error"]
+                                                    .as_str()
+                                                    .unwrap_or("Cannot open session")
+                                                    .to_owned()
+                                            });
+                                        }
+                                    }
+                                    return reopen_in(
+                                        service,
+                                        id,
+                                        row["projectId"].as_str().or(Some(project)),
+                                    )
+                                    .await
+                                    .map(Some);
+                                }
+                            } else {
+                                query = text.to_lowercase();
+                                offset = 0;
+                                break;
+                            }
+                        }
+                    },
+                    _ => {}
+                }
             }
         }
     }
@@ -564,14 +783,27 @@ struct ViewState {
     previous_interrupt: Option<tokio::time::Instant>,
     next_session: Option<SessionAction>,
     running: bool,
+    ephemeral: bool,
     pending_resume: bool,
     user_shell: Option<String>,
     model: String,
     session_name: String,
     extension_status: String,
     native_version: Option<String>,
+    footer_metrics: crate::footer::Metrics,
+    cwd: String,
+    git_branch: Option<String>,
+    footer_visibility: crate::footer::AutoVisibility,
     cache_miss_notices: bool,
     share_editor: bool,
+    markdown_transform: bool,
+    side_thread: Value,
+    side_focused: bool,
+    document_active: bool,
+    document_refresh: Option<tokio::time::Instant>,
+    side_draft: String,
+    extension_prompt_open: bool,
+    completion_retries: u8,
     last_editor: Option<(String, usize)>,
     auto_submit: Option<(tokio::time::Instant, String)>,
     thinking: Option<String>,
@@ -592,31 +824,99 @@ struct ViewState {
 }
 
 impl ViewState {
-    async fn configure_extension_ui(&mut self, session: &Session) {
+    async fn configure_extension_ui(&mut self, session: &Session, screen: &Screen) {
+        self.last_editor = None;
+        screen.configure_shortcuts(&Value::Null);
+        screen.clear_completion();
         if session.supports("configure_extension_ui") {
             let editor = self.can_switch && matches!(session, Session::Local { .. });
             if let Ok(reply) = session
-                .command(json!({"type":"configure_extension_ui","status":true,"draft":editor}))
+                .command(json!({"type":"configure_extension_ui","status":true,"draft":editor,"workspace":editor}))
                 .await
             {
                 self.share_editor = editor && reply["draft"] == true;
+                self.markdown_transform = self.share_editor && reply["markdown"] == true && session.supports("render_markdown");
+                if self.share_editor && session.supports("extension_key") {
+                    screen.configure_shortcuts(&reply["shortcuts"]);
+                }
             }
         }
     }
 
     async fn publish_editor(&mut self, session: &Session, screen: &Screen) {
-        let draft = screen.editor_draft();
-        if draft.0.len() > 65_536 || self.last_editor.as_ref() == Some(&draft) {
+        if self.document_active
+            && self
+                .document_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
+        {
+            self.document_refresh = Some(tokio::time::Instant::now());
+            let (width, height) = screen.document_size();
+            if let Ok(frame) = session
+                .command(json!({"type":"extension_document_frame","width":width,"height":height}))
+                .await
+            {
+                screen.document(&frame);
+            }
+        }
+        if screen.dialog_open() {
+            screen.clear_completion();
             return;
         }
-        if session
-            .command(json!({"type":"publish_editor_draft","text":draft.0,"cursor":draft.1}))
-            .await
-            .is_ok()
-        {
-            self.last_editor = Some(draft);
-        } else {
-            self.share_editor = false;
+        let draft = screen.editor_draft();
+        if draft.0.len() > 65_536 {
+            screen.clear_completion();
+            return;
+        }
+        let changed = self.last_editor.as_ref() != Some(&draft);
+        if changed {
+            self.completion_retries = 4;
+            if session
+                .command(json!({"type":"publish_editor_draft","text":draft.0,"cursor":draft.1}))
+                .await
+                .is_err()
+            {
+                self.share_editor = false;
+                screen.clear_completion();
+                return;
+            }
+            self.last_editor = Some(draft.clone());
+        }
+        if draft.0.is_empty() || !session.supports("complete_editor") {
+            screen.clear_completion();
+            return;
+        }
+        if changed || self.completion_retries > 0 {
+            self.completion_retries = self.completion_retries.saturating_sub(1);
+            let mut frame = session
+                .command(json!({"type":"complete_editor","text":draft.0,"cursor":draft.1}))
+                .await
+                .unwrap_or_default();
+            if frame["items"].is_null() {
+                if draft
+                    .0
+                    .get(..draft.1)
+                    .is_some_and(|p| p.starts_with('/') && !p.contains(char::is_whitespace))
+                {
+                    let end = draft.0.find(char::is_whitespace).unwrap_or(draft.0.len());
+                    let names =
+                        Self::command_matches(session, draft.0.get(..end).unwrap_or_default())
+                            .await;
+                    let items = names
+                        .into_iter()
+                        .take(40)
+                        .map(|name| json!({"text":name,"space":true}))
+                        .collect::<Vec<_>>();
+                    frame = json!({"start":0,"end":end,"items":items});
+                }
+            }
+            if frame["retry"] != true
+                || frame["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                self.completion_retries = 0;
+            }
+            screen.show_completion(draft, &frame);
         }
     }
 
@@ -690,6 +990,25 @@ impl ViewState {
             (_, Some(model)) => model.to_owned(),
             _ => "no model".into(),
         };
+        let overview = if session.supports("get_branch_overview") {
+            session
+                .command(json!({"type":"get_branch_overview"}))
+                .await
+                .unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        self.footer_metrics = crate::footer::Metrics::read(&native, &overview);
+        if let (Session::Local { service, id, .. }, true) = (session, self.can_switch) {
+            let project = service::session_project(service, id).await?;
+            self.cwd = project.path;
+            self.git_branch = crate::footer::git_branch(&project.root);
+        } else {
+            self.cwd = native["cwd"].as_str().unwrap_or_default().to_owned();
+            self.git_branch = native["gitBranch"].as_str().map(str::to_owned);
+        }
+        self.ephemeral = matches!(session,Session::Local{host,..} if host.ready()["sharedHostArea"].is_null())
+            && native["sessionId"] == "ephemeral";
         self.session_name = display_name(&native["sessionName"]);
         self.native_version = native["rpiVersion"].as_str().map(str::to_owned);
         self.thinking = native["thinkingLevel"].as_str().map(str::to_owned);
@@ -770,14 +1089,13 @@ impl ViewState {
         };
         let mut attempts = 3;
         let snapshot = loop {
-            let reply =
-                service::snapshot_with_options(service, id.to_owned(), options.clone()).await;
+            let reply = service::display_snapshot(service, id.to_owned(), options.clone()).await;
             attempts -= 1;
             if reply.value["code"] != "snapshot_events_evicted" || attempts == 0 {
                 break checked(reply.kind, reply.value)?;
             }
         };
-        self.seq = snapshot["lastSeq"]
+        self.seq = snapshot["replayAfter"]
             .as_u64()
             .ok_or("snapshot has no event boundary")?;
         self.running = matches!(
@@ -791,9 +1109,6 @@ impl ViewState {
             .cloned()
             .collect();
         self.live_assistant = None;
-        for event in snapshot["events"].as_array().into_iter().flatten() {
-            self.update_lifecycle(&event["event"]);
-        }
         if self.running {
             let tail = host.history(None).await;
             self.live_assistant = tail
@@ -841,16 +1156,20 @@ impl ViewState {
         } else {
             ""
         };
-        let mut status = format!("rpi-tui · {} · {label}{history}", self.model);
+        let mut status = format!("{} · {label}{history}", self.model);
         if !self.session_name.is_empty() {
             status.push_str(" · ");
             status.push_str(&self.session_name);
         }
-        if !self.extension_status.is_empty() {
-            status.push_str(" · ");
-            status.push_str(&self.extension_status);
-        }
-        screen.status(&status);
+        screen.session_footer(
+            &self.footer_metrics,
+            (&self.cwd, self.git_branch.as_deref()),
+            &self.session_name,
+            &status,
+            self.thinking.as_deref(),
+            &self.extension_status,
+            self.footer_visibility,
+        );
         let program_state = if let Some(dialog) = self.dialogs.front() {
             ProgramState::Blocked(if dialog["ui"]["purpose"] == "permission" {
                 BlockedKind::Permission
@@ -892,6 +1211,11 @@ impl ViewState {
             screen.dialog(Some("loaded-resources"), &resources.text(), None);
         } else if let Some(tree) = &self.tree {
             screen.dialog(Some("session-tree"), &tree.text(), None);
+        } else if let Some(thread) = self.side_thread["threadId"]
+            .as_str()
+            .filter(|_| self.side_focused)
+        {
+            screen.dialog(Some(&format!("side:{thread}")), &format!("BTW · {} queued · Enter asks · Esc hides · Ctrl+C cancels · Tab switches editor",self.side_thread["queued"].as_u64().unwrap_or(0)),Some(&self.side_draft));
         } else {
             screen.dialog(None, "", None);
         }
@@ -923,6 +1247,25 @@ impl ViewState {
             self.update_model(session).await?;
             self.render_status(screen);
         } else if event["type"] == "session_entry_committed"
+            && event["lane"] == "main"
+            && matches!(session, Session::Local{host,..} if host.supports_command("get_display_history"))
+            && matches!(
+                event["entryType"].as_str(),
+                Some("compaction" | "branch_summary" | "custom")
+            )
+        {
+            if let Some(id) = event["entryId"]
+                .as_str()
+                .filter(|id| !self.committed.contains(*id))
+            {
+                let mut page = session
+                    .command(json!({"type":"get_display_history","entryId":id}))
+                    .await?;
+                if page["message"]["entryId"] == id {
+                    self.commit_message(screen, Some(id), page["message"].take());
+                }
+            }
+        } else if event["type"] == "session_entry_committed"
             && event["messageRole"] == "user"
             && event["lane"] == "main"
         {
@@ -944,9 +1287,52 @@ impl ViewState {
                 }
             }
         } else {
-            self.on_event(screen, event);
+            let display_event =
+                if self.markdown_transform && event["message"]["role"] == "assistant" {
+                    self.transform_event(session, event).await
+                } else {
+                    None
+                };
+            self.on_event(screen, display_event.as_ref().unwrap_or(event));
+            if event["type"] == "agent_settled" && self.update_model(session).await.is_ok() {
+                self.render_status(screen);
+            }
         }
         Ok(())
+    }
+
+    async fn transform_event(&self, session: &Session, event: &Value) -> Option<Value> {
+        let blocks = event["message"]["content"].as_array()?;
+        let texts: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let key = b["type"].as_str()?;
+                if matches!(key, "text" | "thinking") {
+                    Some((i, b[key].as_str()?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if texts.is_empty()
+            || texts.len() > 256
+            || texts.iter().map(|(_, s)| s.len()).sum::<usize>() > 1024 * 1024
+        {
+            return None;
+        }
+        let reply=session.command(json!({"type":"render_markdown","blocks":texts.iter().map(|(_,s)|s).collect::<Vec<_>>()})).await.ok()?;
+        let transformed = reply["blocks"].as_array()?;
+        if transformed.len() != texts.len() || transformed.iter().all(Value::is_null) {
+            return None;
+        }
+        let mut output = event.clone();
+        for ((i, _), rendered) in texts.into_iter().zip(transformed) {
+            if rendered.is_string() {
+                output["message"]["content"][i]["displayText"] = rendered.clone();
+            }
+        }
+        Some(output)
     }
 
     fn commit_message(&mut self, screen: &mut Screen, id: Option<&str>, mut message: Value) {
@@ -965,6 +1351,23 @@ impl ViewState {
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
         match event["type"].as_str() {
+            Some("extension_panels") if self.share_editor => {
+                self.footer_visibility =
+                    crate::footer::AutoVisibility::read(&event["footerVisibility"]);
+                screen.set_panels(event["panels"].clone());
+            }
+            Some("side_question_view") if self.share_editor => {
+                let view = &event["view"];
+                if self.side_thread["threadId"] != view["threadId"] {
+                    self.side_draft.clear();
+                    self.side_focused = view.is_object();
+                }
+                if self.side_thread["focusRevision"] != view["focusRevision"] && view.is_object() {
+                    self.side_focused = true;
+                }
+                self.side_thread = view.clone();
+                screen.set_side_view(view);
+            }
             Some("cache_miss") if self.cache_miss_notices => {
                 if let Some(tokens) = event["missedTokens"].as_u64() {
                     let cost = event["missedCost"]
@@ -976,6 +1379,12 @@ impl ViewState {
                 }
             }
             Some("extension_status") => {
+                self.document_active = self.share_editor && event["document"] == true;
+                if !self.document_active && self.document_refresh.take().is_some() {
+                    screen.document(&Value::Null);
+                }
+                self.footer_visibility =
+                    crate::footer::AutoVisibility::read(&event["footerVisibility"]);
                 self.extension_status = event["text"].as_str().unwrap_or_default().to_owned();
             }
             Some("extension_editor_edit") if self.share_editor => {
@@ -1120,6 +1529,21 @@ impl ViewState {
         if let Input::Shortcut(shortcut) = input {
             match shortcut {
                 Shortcut::CompleteCommand => self.complete_command(session, screen).await?,
+                Shortcut::SideFocus => {
+                    if let Some(draft) = screen.side_draft() {
+                        self.side_draft = draft;
+                    }
+                    self.side_focused = !self.side_focused;
+                    self.render_status(screen);
+                }
+                Shortcut::ExtensionKey(key) => {
+                    let claimed = self.share_editor
+                        && session
+                            .command(Screen::extension_key_payload(key))
+                            .await
+                            .is_ok_and(|reply| reply["claimed"] == true);
+                    screen.finish_extension_key(key, claimed);
+                }
                 Shortcut::ExternalEditor => {
                     if self.running || !commands.is_empty() {
                         return Err(
@@ -1257,6 +1681,10 @@ impl ViewState {
                         tree.newer(session).await?;
                         screen.clear_dialog_input();
                     }
+                    query if query.starts_with('/') || index(query).is_none() => {
+                        tree.filter(session, query.trim_start_matches('/')).await?;
+                        screen.clear_dialog_input();
+                    }
                     text => {
                         let target = index(text)
                             .and_then(|row| tree.entry(row))
@@ -1281,6 +1709,26 @@ impl ViewState {
             self.render_status(screen);
             return Ok(false);
         }
+        if let Some(thread) = self.side_thread["threadId"]
+            .as_str()
+            .filter(|_| self.side_focused)
+        {
+            let (op, question) = match input {
+                Input::Escape => ("hide", String::new()),
+                Input::Interrupt => ("cancel", String::new()),
+                Input::Submit { text, .. } if !text.trim().is_empty() => ("start", text),
+                _ => return Ok(false),
+            };
+            session.command(json!({"type":"side_question_action","owner":self.side_thread["owner"],"threadId":thread,"op":op,"question":question})).await?;
+            if op == "start" {
+                screen.clear_dialog_input();
+            }
+            if op == "hide" {
+                self.side_thread = Value::Null;
+                self.render_status(screen);
+            }
+            return Ok(false);
+        }
         if !matches!(input, Input::Escape) {
             self.previous_escape = None;
         }
@@ -1298,6 +1746,12 @@ impl ViewState {
                 return Ok(false);
             }
             Input::Escape => {
+                if self.document_active {
+                    spawn_command(commands, session, "/pet", "quiet");
+                    if !self.running {
+                        return Ok(false);
+                    }
+                }
                 if self.running || self.user_shell.is_some() {
                     self.abort(session, screen).await?;
                     return Ok(false);
@@ -1353,12 +1807,14 @@ impl ViewState {
             _ => word,
         };
         match word {
-            "" if !screen.has_attachments() => {},
+            "" if !screen.has_attachments() => {}
             "/q" | "/quit" | "/exit" => return Ok(true),
             "/abort" => self.abort(session, screen).await?,
             "/compact" | "/resume-pending" => {
                 if self.running || !commands.is_empty() {
-                    return Err("Wait for active operations before starting another operation".into());
+                    return Err(
+                        "Wait for active operations before starting another operation".into(),
+                    );
                 }
                 let request = if word == "/compact" {
                     json!({"type":"compact","customInstructions":(!args.is_empty()).then_some(args)})
@@ -1383,7 +1839,12 @@ impl ViewState {
                 }
                 let mut lines = Vec::new();
                 for (key, label) in [("steering", "Steering"), ("followUp", "Follow-up")] {
-                    for text in queue[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    for text in queue[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
                         lines.push(format!("{label} · {text}"));
                     }
                 }
@@ -1410,7 +1871,7 @@ impl ViewState {
                 }
             }
             "/new" | "/clear" | "/session" | "/resume" | "/clone" | "/fork" | "/import" => {
-                if !self.can_switch {
+                if !self.can_switch && !(self.ephemeral && matches!(word, "/new" | "/clear")) {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
                 }
                 if self.running || !commands.is_empty() {
@@ -1432,13 +1893,20 @@ impl ViewState {
                 }
                 let native = session.supports("set_session_name");
                 if native {
-                    let reply = session.command(json!({"type":"set_session_name","name":args})).await?;
+                    let reply = session
+                        .command(json!({"type":"set_session_name","name":args}))
+                        .await?;
                     self.session_name = display_name(&reply["sessionName"]);
                 }
                 if let Session::Local { service, id, .. } = session {
-                    let reply = service::rename_session(service, id.clone(), service::RenameRequest {
-                        title: args.to_owned(),
-                    }).await;
+                    let reply = service::rename_session(
+                        service,
+                        id.clone(),
+                        service::RenameRequest {
+                            title: args.to_owned(),
+                        },
+                    )
+                    .await;
                     if let Err(error) = checked(reply.kind, reply.value) {
                         if !native {
                             return Err(error);
@@ -1449,11 +1917,34 @@ impl ViewState {
                 screen.notice(&format!("Session named {args}"));
                 self.render_status(screen);
             }
-            "/help" => screen.notice("Enter sends a message. !cmd runs a shell command locally, !!cmd excludes its output from model context. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /hotkeys shows shortcuts. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /export writes the transcript, /share copies it, /import opens a native session file. /usage shows token use. /context, /skills and /prompts browse loaded resources. /compact, /thinking LEVEL, /abort, /quit."),
+            "/help" | "/commands" => {
+                screen.notice("Enter sends a message. Type / to complete a command, or use /hotkeys for shortcuts.");
+                let inventory = session
+                    .command(json!({"type":"get_commands","includeBuiltins":true}))
+                    .await?;
+                let mut listed = BTreeSet::new();
+                for group in ["builtins", "commands"] {
+                    for row in inventory[group].as_array().into_iter().flatten() {
+                        if let Some(name) = row["name"].as_str() {
+                            if listed.insert(name.trim_start_matches('/')) {
+                                screen.notice(&format!(
+                                    "/{}  {}",
+                                    name.trim_start_matches('/'),
+                                    row["description"].as_str().unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                }
+                screen.notice("/history [older|newer|latest] · /session · /tree · /find · /skills · /prompts · /usage · /settings · /share [gist|clipboard] · /quit");
+            }
             "/version" | "/v" => {
                 let native = session.command(json!({"type":"get_state"})).await?;
                 let version = native["rpiVersion"].as_str().unwrap_or("unavailable");
-                screen.notice(&format!("rpi-tui {} · native rpi {version}", env!("CARGO_PKG_VERSION")));
+                screen.notice(&format!(
+                    "rpi-tui {} · native rpi {version}",
+                    env!("CARGO_PKG_VERSION")
+                ));
             }
             "/changelog" => {
                 if !matches!(args, "" | "all") {
@@ -1478,7 +1969,10 @@ impl ViewState {
                     label(keys::TOOLS_EXPAND), label(keys::THINKING_TOGGLE), label(keys::MESSAGE_COPY),
                     label(keys::CLEAR), label(keys::EXIT), label(keys::INTERRUPT));
                 if cfg!(unix) {
-                    help.push_str(&format!("\n{} suspends the terminal job", label(keys::SUSPEND)));
+                    help.push_str(&format!(
+                        "\n{} suspends the terminal job",
+                        label(keys::SUSPEND)
+                    ));
                 }
                 screen.notice(&help);
             }
@@ -1513,64 +2007,125 @@ impl ViewState {
                     return Err("Use /share [clipboard|gist]".into());
                 }
                 let export = Export::download(session, "md", false).await?;
-                if args == "gist" {
-                    let url = export.gist().await?;
-                    screen.notice(&format!("Shared session: {url}"));
-                } else {
-                    screen.copy_text(&export.markdown()?)?;
-                    screen.notice("Session transcript copied to the clipboard");
+                if args != "clipboard" {
+                    match export.gist().await {
+                        Ok(url) => {
+                            screen.notice(&format!("Shared session: {url}"));
+                            return Ok(false);
+                        }
+                        Err(error) if args == "gist" => return Err(error),
+                        Err(error) => {
+                            screen.notice(&format!("{error}. Falling back to the clipboard."))
+                        }
+                    }
                 }
+                screen.copy_text(&export.markdown()?)?;
+                screen.notice("Session transcript copied to the clipboard");
             }
             "/usage" => screen.notice(&usage_text(session).await?),
             "/context" => {
-                let group = if args.is_empty() { Group::Files } else {
+                let group = if args.is_empty() {
+                    Group::Files
+                } else {
                     Group::parse(args).ok_or("Use /context [files|skills|templates]")?
                 };
                 self.browse_resources(session, screen, group).await?;
             }
-            "/skills" if args.is_empty() => self.browse_resources(session, screen, Group::Skills).await?,
-            "/prompts" if args.is_empty() => self.browse_resources(session, screen, Group::Templates).await?,
+            "/skills" if args.is_empty() => {
+                self.browse_resources(session, screen, Group::Skills)
+                    .await?
+            }
+            "/prompts" if args.is_empty() => {
+                self.browse_resources(session, screen, Group::Templates)
+                    .await?
+            }
             "/skills" => {
-                let name = args.split_whitespace().next().ok_or("Choose a skill name")?;
-                self.submit_resource(session, screen, Group::Skills, name,
-                    &format!("/skills {args}"), follow_up).await?;
+                let name = args
+                    .split_whitespace()
+                    .next()
+                    .ok_or("Choose a skill name")?;
+                self.submit_resource(
+                    session,
+                    screen,
+                    Group::Skills,
+                    name,
+                    &format!("/skills {args}"),
+                    follow_up,
+                )
+                .await?;
             }
             word if word.starts_with("/skill:") || word.starts_with("/template:") => {
                 let (prefix, name) = word.split_once(':').expect("resource command prefix");
-                let group = if prefix == "/skill" { Group::Skills } else { Group::Templates };
-                self.submit_resource(session, screen, group, name,
-                    &format!("{word} {args}"), follow_up).await?;
+                let group = if prefix == "/skill" {
+                    Group::Skills
+                } else {
+                    Group::Templates
+                };
+                self.submit_resource(
+                    session,
+                    screen,
+                    group,
+                    name,
+                    &format!("{word} {args}"),
+                    follow_up,
+                )
+                .await?;
             }
             "/login" | "/logout" => {
                 if !self.can_switch || !matches!(session, Session::Local { .. }) {
                     return Err("Provider credentials are managed by the session owner".into());
                 }
                 if self.running || !commands.is_empty() {
-                    return Err("Wait for active operations before changing provider credentials".into());
+                    return Err(
+                        "Wait for active operations before changing provider credentials".into(),
+                    );
                 }
                 let logout = word == "/logout";
                 let data = session.command(json!({"type":"get_auth_status"})).await?;
-                let mut rows: Vec<_> = data["providers"].as_array().into_iter().flatten()
+                let mut rows: Vec<_> = data["providers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .filter(|item| !logout || item["saved"] == true)
                     .filter_map(|item| {
                         let provider = item["provider"].as_str()?.to_owned();
                         let oauth = item["oauthAvailable"] == true;
-                        let pick = if logout { Pick::Logout(provider.clone()) } else {
-                            Pick::Login { provider: provider.clone(), oauth }
+                        let pick = if logout {
+                            Pick::Logout(provider.clone())
+                        } else {
+                            Pick::Login {
+                                provider: provider.clone(),
+                                oauth,
+                            }
                         };
-                        Some(OptionRow { label: provider, pick })
-                    }).collect();
+                        Some(OptionRow {
+                            label: provider,
+                            pick,
+                        })
+                    })
+                    .collect();
                 if args.is_empty() {
-                    self.options = Some(OptionsPicker::new(if logout { "Saved providers" } else { "Sign in to provider" }, rows)?);
+                    self.options = Some(OptionsPicker::new(
+                        if logout {
+                            "Saved providers"
+                        } else {
+                            "Sign in to provider"
+                        },
+                        rows,
+                    )?);
                 } else {
-                    let pick = rows.drain(..).find(|row| row.label.eq_ignore_ascii_case(args))
-                        .ok_or("Choose a provider from the credential selector")?.pick;
-                    self.select_provider_auth(session, screen, commands, pick).await?;
+                    let pick = rows
+                        .drain(..)
+                        .find(|row| row.label.eq_ignore_ascii_case(args))
+                        .ok_or("Choose a provider from the credential selector")?
+                        .pick;
+                    self.select_provider_auth(session, screen, commands, pick)
+                        .await?;
                 }
                 self.render_status(screen);
             }
             "/trust" => {
-                let Session::Local { service, .. } = session else {
+                let Session::Local { service, id, .. } = session else {
                     return Err("Project trust is set by the local workspace owner".into());
                 };
                 if !self.can_switch {
@@ -1582,8 +2137,18 @@ impl ViewState {
                     "clear" | "reset" | "none" => None,
                     _ => return Err("Use /trust [yes|no|clear]".into()),
                 };
-                service::set_workspace_trust(service, value).await.map_err(|(_, error)|
-                    error["error"].as_str().unwrap_or("Could not save project trust").to_owned())?;
+                service::set_project_trust(
+                    service,
+                    value,
+                    Some(&service::session_project(service, id).await?.id),
+                )
+                .await
+                .map_err(|(_, error)| {
+                    error["error"]
+                        .as_str()
+                        .unwrap_or("Could not save project trust")
+                        .to_owned()
+                })?;
                 screen.notice(match value {
                     Some(true) => "Current project marked trusted",
                     Some(false) => "Current project marked untrusted",
@@ -1602,7 +2167,12 @@ impl ViewState {
                     return Err("Wait for active operations before reloading resources".into());
                 }
                 screen.notice("Reloading extensions and resources…");
-                spawn_request(commands, session, "/reload", json!({"type":"reload_resources"}));
+                spawn_request(
+                    commands,
+                    session,
+                    "/reload",
+                    json!({"type":"reload_resources"}),
+                );
             }
             "/settings" => {
                 let mut pages = vec![
@@ -1621,25 +2191,45 @@ impl ViewState {
                     ("Cache miss notices", SettingsPage::CacheMissNotices),
                     ("Autocomplete items", SettingsPage::AutocompleteItems),
                 ];
-                if self.can_switch && matches!(session, Session::Local { .. }) && session.supports("set_model_defaults") {
-                    pages.extend([( "Default model", SettingsPage::DefaultModel), ("Default thinking", SettingsPage::DefaultThinking)]);
+                if self.can_switch
+                    && matches!(session, Session::Local { .. })
+                    && session.supports("set_model_defaults")
+                {
+                    pages.extend([
+                        ("Default model", SettingsPage::DefaultModel),
+                        ("Default thinking", SettingsPage::DefaultThinking),
+                    ]);
                 }
-                if self.can_switch && matches!(session, Session::Local { .. }) && session.supports("set_http_idle_timeout") {
+                if self.can_switch
+                    && matches!(session, Session::Local { .. })
+                    && session.supports("set_http_idle_timeout")
+                {
                     pages.push(("HTTP idle timeout", SettingsPage::HttpIdleTimeout));
                 }
-                let rows = pages.into_iter().map(|(label, page)| OptionRow { label: label.into(), pick: Pick::Settings(page) }).collect();
+                let rows = pages
+                    .into_iter()
+                    .map(|(label, page)| OptionRow {
+                        label: label.into(),
+                        pick: Pick::Settings(page),
+                    })
+                    .collect();
                 self.options = Some(OptionsPicker::new("Settings", rows)?);
                 self.render_status(screen);
             }
-            "/scoped-models" => self.open_settings_page(session, screen, SettingsPage::Scope).await?,
+            "/scoped-models" => {
+                self.open_settings_page(session, screen, SettingsPage::Scope)
+                    .await?
+            }
             "/theme" if args.is_empty() => {
-                self.open_settings_page(session, screen, SettingsPage::Theme).await?;
+                self.open_settings_page(session, screen, SettingsPage::Theme)
+                    .await?;
             }
             "/theme" => {
                 apply_theme(screen, &appearance::resolve_theme(args)?)?;
             }
             "/images" if args.is_empty() => {
-                self.open_settings_page(session, screen, SettingsPage::Images).await?;
+                self.open_settings_page(session, screen, SettingsPage::Images)
+                    .await?;
             }
             "/images" => {
                 let visible = match args.to_ascii_lowercase().as_str() {
@@ -1656,20 +2246,34 @@ impl ViewState {
             "/provider" if args.starts_with("remove ") => {
                 self.check_provider_configuration(session, commands, "delete_provider_config")?;
                 let provider = args["remove ".len()..].trim();
-                session.command(json!({"type":"delete_provider_config","provider":provider})).await?;
+                session
+                    .command(json!({"type":"delete_provider_config","provider":provider}))
+                    .await?;
                 screen.notice(&format!("Removed provider {provider}"));
                 reload_provider_catalog(commands, session, screen);
             }
             "/provider" if args.is_empty() => {
-                let data = session.command(json!({"type":"get_available_models"})).await?;
-                let providers = data["models"].as_array().into_iter().flatten()
+                let data = session
+                    .command(json!({"type":"get_available_models"}))
+                    .await?;
+                let providers = data["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .filter_map(|model| model["provider"].as_str())
                     .collect::<std::collections::BTreeSet<_>>();
-                let mut rows: Vec<_> = providers.into_iter().map(|provider| OptionRow {
-                    label: provider.to_owned(), pick: Pick::Provider(provider.to_owned()),
-                }).collect();
+                let mut rows: Vec<_> = providers
+                    .into_iter()
+                    .map(|provider| OptionRow {
+                        label: provider.to_owned(),
+                        pick: Pick::Provider(provider.to_owned()),
+                    })
+                    .collect();
                 if self.can_edit_providers(session) && session.supports("set_provider_config") {
-                    rows.push(OptionRow { label: "Add provider".into(), pick: Pick::AddProvider });
+                    rows.push(OptionRow {
+                        label: "Add provider".into(),
+                        pick: Pick::AddProvider,
+                    });
                 }
                 self.options = Some(OptionsPicker::new("Providers", rows)?);
                 self.render_status(screen);
@@ -1679,61 +2283,94 @@ impl ViewState {
                 self.render_status(screen);
             }
             "/model" if args.is_empty() => {
-                self.open_settings_page(session, screen, SettingsPage::Model).await?;
+                self.open_settings_page(session, screen, SettingsPage::Model)
+                    .await?;
             }
             "/models" => {
-                let data = session.command(json!({"type":"get_available_models"})).await?;
-                let models = data["models"].as_array().into_iter().flatten().filter_map(|model| Some(format!("{}/{}", model["provider"].as_str()?, model["id"].as_str()?))).collect::<Vec<_>>();
+                let data = session
+                    .command(json!({"type":"get_available_models"}))
+                    .await?;
+                let models = data["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|model| {
+                        Some(format!(
+                            "{}/{}",
+                            model["provider"].as_str()?,
+                            model["id"].as_str()?
+                        ))
+                    })
+                    .collect::<Vec<_>>();
                 screen.notice(&models.join(" · "));
             }
             "/model" => {
-                let data = session.command(json!({"type":"get_available_models"})).await?;
+                let data = session
+                    .command(json!({"type":"get_available_models"}))
+                    .await?;
                 if let Some((provider, id)) = exact_model(&data, args) {
-                    session.command(json!({"type":"set_model","modelId":id,"provider":provider})).await?;
+                    session
+                        .command(json!({"type":"set_model","modelId":id,"provider":provider}))
+                        .await?;
                     self.update_model(session).await?;
                 } else {
-                    self.options = Some(model_picker(&data, &self.model, None, false)?.with_filter(args));
+                    self.options =
+                        Some(model_picker(&data, &self.model, None, false)?.with_filter(args));
                 }
                 self.render_status(screen);
             }
             "/thinking" if args.is_empty() => {
-                self.open_settings_page(session, screen, SettingsPage::Thinking).await?;
+                self.open_settings_page(session, screen, SettingsPage::Thinking)
+                    .await?;
             }
             "/thinking" => {
-                let reply = session.command(json!({"type":"set_thinking_level","level":args})).await?;
+                let reply = session
+                    .command(json!({"type":"set_thinking_level","level":args}))
+                    .await?;
                 self.thinking = reply["thinkingLevel"].as_str().map(str::to_owned);
                 screen.notice(&format!("Thinking · {args}"));
             }
             "/tools" => {
                 if session.supports("get_available_tools") {
-                    let data = session.command(json!({"type":"get_available_tools"})).await?;
+                    let data = session
+                        .command(json!({"type":"get_available_tools"}))
+                        .await?;
                     self.show_tool_picker(&data)?;
                     self.render_status(screen);
                 } else {
                     let state = session.command(json!({"type":"get_state"})).await?;
-                    let tools = state["activeTools"].as_array().ok_or("This host does not report active tools")?;
-                    screen.notice(&tools.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" · "));
-                }
-            }
-            "/commands" => {
-                let commands = session.command(json!({"type":"get_commands"})).await?;
-                for command in commands["commands"].as_array().into_iter().flatten() {
-                    if let Some(name) = command["name"].as_str() {
-                        screen.notice(&format!("/{}  {}", name.trim_start_matches('/'), command["description"].as_str().unwrap_or("")));
-                    }
+                    let tools = state["activeTools"]
+                        .as_array()
+                        .ok_or("This host does not report active tools")?;
+                    screen.notice(
+                        &tools
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    );
                 }
             }
             word if word.starts_with('/') => {
-                if !commands.is_empty() { return Err("An extension command is already running".into()); }
+                if !commands.is_empty() {
+                    return Err("An extension command is already running".into());
+                }
                 let name = word.trim_start_matches('/');
                 if self.is_template_command(session, name).await? {
-                    self.submit_prompt_or_restore(session, screen, &format!("/template:{name} {args}"), follow_up).await?;
+                    self.submit_prompt_or_restore(
+                        session,
+                        screen,
+                        &format!("/template:{name} {args}"),
+                        follow_up,
+                    )
+                    .await?;
                 } else {
                     spawn_command(commands, session, word, args);
                 }
             }
             _ => {
-                self.submit_prompt_or_restore(session, screen, &text, follow_up).await?;
+                self.submit_prompt_or_restore(session, screen, &text, follow_up)
+                    .await?;
             }
         }
         Ok(false)
@@ -2096,7 +2733,7 @@ impl ViewState {
         Ok(())
     }
 
-    async fn complete_command(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+    async fn command_matches(session: &Session, draft: &str) -> BTreeSet<String> {
         const COMMANDS: &[&str] = &[
             "/abort",
             "/changelog",
@@ -2144,13 +2781,9 @@ impl ViewState {
             "/usage",
             "/version",
         ];
-        let (draft, cursor) = screen.editor_draft();
-        if cursor != draft.len() {
-            return Ok(());
-        }
         let mut names: BTreeSet<String> = COMMANDS
             .iter()
-            .filter(|name| name.starts_with(&draft))
+            .filter(|name| name.starts_with(draft))
             .map(|name| (*name).to_owned())
             .collect();
         if session.supports("get_commands") {
@@ -2162,7 +2795,7 @@ impl ViewState {
                         .flatten()
                         .filter_map(|row| row["name"].as_str())
                         .map(|name| format!("/{}", name.trim_start_matches('/')))
-                        .filter(|name| name.starts_with(&draft)),
+                        .filter(|name| name.starts_with(draft)),
                 );
             }
         }
@@ -2187,10 +2820,28 @@ impl ViewState {
                         .flatten()
                         .filter_map(|row| row["name"].as_str())
                         .map(|name| format!("{prefix}{name}"))
-                        .filter(|name| name.starts_with(&draft)),
+                        .filter(|name| name.starts_with(draft)),
                 );
             }
         }
+        names
+    }
+
+    async fn complete_command(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+        let (draft, cursor) = screen.editor_draft();
+        if self.share_editor && draft.len() <= 65_536 && session.supports("complete_editor") {
+            let frame = session
+                .command(json!({"type":"complete_editor","text":draft,"cursor":cursor}))
+                .await?;
+            screen.show_completion((draft.clone(), cursor), &frame);
+            if screen.accept_completion() {
+                return Ok(());
+            }
+        }
+        if cursor != draft.len() || !draft.starts_with('/') || draft.contains(char::is_whitespace) {
+            return Ok(());
+        }
+        let names = Self::command_matches(session, &draft).await;
         match names.len() {
             0 => {}
             1 => screen.prepare_prompt(&format!("{} ", names.first().unwrap())),
@@ -2249,7 +2900,12 @@ impl ViewState {
                     .into_iter()
                     .flatten()
                     .filter_map(model_identity)
-                    .filter(|(_, _, name)| scope.is_empty() || scope.contains(name))
+                    .filter(|(_, id, name)| {
+                        scope.is_empty()
+                            || scope
+                                .iter()
+                                .any(|pattern| pattern == name || pattern == *id)
+                    })
                     .collect::<Vec<_>>();
                 let current = models.iter().position(|(_, _, name)| *name == self.model);
                 let (provider, id, _) = models

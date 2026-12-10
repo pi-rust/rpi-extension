@@ -2,6 +2,7 @@
 
 mod app;
 mod appearance;
+mod footer;
 mod launch;
 mod options_picker;
 mod plugin;
@@ -20,8 +21,12 @@ use std::path::PathBuf;
 use launch::LaunchOptions;
 
 const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir PATH]\n\
-    \x20              [--resume | --session-id ID | --host-area NAME | --connect ADDRESS]\n\
+    \x20              [--resume | --continue | --session ID_OR_FILE | --session-id ID | --fork ID_OR_FILE]\n\
+    \x20              [--host-area NAME | --connect ADDRESS] [--mini | --no-session]\n\
     \x20              [--host-socket PATH] [--token TOKEN] [--tui-mode regular|fullscreen]\n\
+    \x20              [--provider NAME] [--model MODEL] [--models PATTERNS] [--base-url URL] [--api-key KEY]\n\
+    \x20              [--thinking LEVEL] [--system-prompt TEXT] [--append-system-prompt TEXT]...\n\
+    \x20              [--resource-config FILE | --resource-transition FILE] [--tui-footer full|context|hidden|auto]\n\
     Run in the project directory. Use /help inside the terminal.";
 
 #[derive(Default)]
@@ -30,6 +35,10 @@ enum Open {
     New,
     Picker,
     Saved(String),
+    Selector(String),
+    Latest,
+    Fork(String),
+    Transition(String, rpi_extcore::resources::ResourceTransition),
     Area(String),
     Remote(String),
 }
@@ -115,11 +124,10 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             }
         }
     }
-    if options.host_socket.is_some() && matches!(options.open, Open::Area(_)) {
-        return Err("choose one of --host-area and --host-socket".into());
-    }
+    options.finish_launch()?;
     if matches!(options.open, Open::Remote(_)) {
         if options.host_socket.is_some()
+            || options.launch.resource_config.is_some()
             || options.launch.session_dir.is_some()
             || options.launch.native != Default::default()
         {
@@ -134,6 +142,60 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
 }
 
 impl Options {
+    fn finish_launch(&mut self) -> Result<(), String> {
+        if let Some(selected) = self.launch.selection.take() {
+            self.set_open(selected)?;
+        }
+        if let Some(directory) = self.launch.session_dir.as_mut() {
+            if directory.is_relative() {
+                *directory = std::env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .join(&*directory);
+            }
+        } else if let Open::Selector(selector) | Open::Fork(selector) = &self.open {
+            let path = std::path::Path::new(selector);
+            if path.is_file() {
+                let path = path.canonicalize().map_err(|e| e.to_string())?;
+                self.launch.session_dir = Some(
+                    path.parent()
+                        .and_then(|p| p.parent())
+                        .ok_or("Invalid native session path")?
+                        .to_owned(),
+                );
+            }
+        }
+        let shared =
+            self.host_socket.is_some() || matches!(self.open, Open::Area(_) | Open::Remote(_));
+        if shared && (self.launch.resource_config.is_some() || self.launch.transition.is_some()) {
+            return Err("resource startup is managed on the shared Host".into());
+        }
+        if self.host_socket.is_some() && matches!(self.open, Open::Area(_)) {
+            return Err("choose one local Host transport".into());
+        }
+        if let Some(path) = self.launch.transition.take() {
+            let id = match &self.open {
+                Open::Saved(id) | Open::Selector(id) => id.clone(),
+                _ => {
+                    return Err(
+                        "resource transition requires an explicit existing session ID".into(),
+                    )
+                }
+            };
+            if self.launch.resource_config.is_some() || self.launch.native.no_session {
+                return Err(
+                    "resource transition conflicts with exact config or ephemeral mode".into(),
+                );
+            }
+            self.open = Open::Transition(id, launch::read_resource_file(&path)?);
+        }
+        if let Some(path) = self.launch.resource_config.take() {
+            if self.host_socket.is_some() || matches!(self.open, Open::Area(_)) {
+                return Err("configure exact resources on the shared Host".into());
+            }
+            self.launch.native.required_resources = Some(launch::read_resource_config(&path)?);
+        }
+        Ok(())
+    }
     fn set_open(&mut self, open: Open) -> Result<(), String> {
         if !matches!(self.open, Open::New) {
             return Err("choose one of --resume, --session-id, --host-area and --connect".into());

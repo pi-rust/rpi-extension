@@ -1,0 +1,179 @@
+use std::any::Any;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Mutex;
+
+use rpi_tui::{footer::UsageTotals, Component, FooterComponent};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Full,
+    Context,
+    Hidden,
+    Auto,
+}
+
+impl Mode {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "full" => Ok(Self::Full),
+            "context" => Ok(Self::Context),
+            "hidden" => Ok(Self::Hidden),
+            "auto" => Ok(Self::Auto),
+            _ => Err("--tui-footer expects full, context, hidden or auto".into()),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct AutoVisibility {
+    context: Option<u64>,
+    hidden: Option<u64>,
+}
+impl AutoVisibility {
+    pub fn read(value: &Value) -> Self {
+        Self {
+            context: value["context"].as_u64(),
+            hidden: value["hidden"].as_u64(),
+        }
+    }
+    fn resolve(self, width: usize) -> Mode {
+        if self.hidden.is_some_and(|min| min <= width as u64) {
+            Mode::Hidden
+        } else if self.context.is_some_and(|min| min <= width as u64) {
+            Mode::Context
+        } else {
+            Mode::Full
+        }
+    }
+}
+
+pub(crate) struct Footer {
+    pub component: FooterComponent,
+    pub automatic: Mutex<AutoVisibility>,
+    pub mode: Mode,
+    pub active: std::sync::atomic::AtomicBool,
+}
+
+impl Footer {
+    pub fn new(mode: Mode) -> Self {
+        let component = FooterComponent::new();
+        component.set_hints("");
+        Self {
+            component,
+            automatic: Mutex::default(),
+            mode,
+            active: false.into(),
+        }
+    }
+}
+
+impl Component for Footer {
+    fn render(&self, width: usize) -> Vec<String> {
+        if !self.active.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mode = if self.mode == Mode::Auto {
+            self.automatic.lock().unwrap().resolve(width)
+        } else {
+            self.mode
+        };
+        match mode {
+            Mode::Hidden => Vec::new(),
+            Mode::Context => self.component.render_context(width),
+            _ => self.component.render(width),
+        }
+    }
+    fn invalidate(&self) {
+        self.component.invalidate()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Metrics {
+    pub usage: UsageTotals,
+    pub hit_rate: Option<f64>,
+    pub window: i64,
+    pub percent: Option<f64>,
+    pub auto_compact: bool,
+}
+
+impl Metrics {
+    pub fn read(state: &Value, overview: &Value) -> Self {
+        let stats = &state["stats"];
+        let context = &state["context"];
+        let count = |value: &Value| value.as_i64().unwrap_or_default().max(0);
+        let cached = count(&stats["cachedTokens"]);
+        let uncached = count(&stats["uncachedTokens"]);
+        let (usage, hit_rate) = if overview["input"].is_i64() {
+            (
+                UsageTotals {
+                    input: count(&overview["input"]),
+                    output: count(&overview["output"]),
+                    cache_read: count(&overview["cacheRead"]),
+                    cache_write: count(&overview["cacheWrite"]),
+                    cost: overview["costTotal"].as_f64().unwrap_or_default(),
+                },
+                overview["cacheHitRate"].as_f64(),
+            )
+        } else {
+            (
+                UsageTotals {
+                    input: uncached,
+                    output: count(&stats["totalTokens"])
+                        .saturating_sub(cached)
+                        .saturating_sub(uncached)
+                        .max(0),
+                    cache_read: cached,
+                    cache_write: 0,
+                    cost: stats["costTotal"].as_f64().unwrap_or_default(),
+                },
+                stats["cacheHitRatio"].as_f64().map(|r| r * 100.0),
+            )
+        };
+        let window = count(&context["window"]);
+        Self {
+            usage,
+            hit_rate,
+            window,
+            percent: context["percent"].as_f64().filter(|_| window > 0),
+            auto_compact: context["compactionEnabled"] == true,
+        }
+    }
+}
+
+fn git_line(path: &Path) -> Option<String> {
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_string(&mut text)
+        .ok()?;
+    let line = text.trim_end_matches(['\r', '\n']);
+    (text.len() <= 4096 && !line.contains(char::is_control)).then(|| line.to_owned())
+}
+
+pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
+    let root = cwd.ancestors().find(|p| p.join(".git").exists())?;
+    let dotgit = root.join(".git");
+    let dir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        root.join(git_line(&dotgit)?.strip_prefix("gitdir: ")?)
+    };
+    let head = git_line(&dir.join("HEAD"))?;
+    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+        return (!branch.is_empty()).then(|| branch.to_owned());
+    }
+    (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| head[..7].to_owned())
+}

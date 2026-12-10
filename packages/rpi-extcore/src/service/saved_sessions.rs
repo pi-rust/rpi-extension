@@ -46,10 +46,82 @@ pub async fn list_saved_sessions(
     Ok(sessions)
 }
 
+/// Local terminal discovery in the configured native journal root. A recorded
+/// cwd is display metadata until the user selects that session explicitly.
+pub async fn list_local_catalog(
+    state: &Service,
+    current_project: &str,
+) -> ServiceResult<Vec<SessionSummary>> {
+    let project = history_project(state, current_project).await?;
+    let configured = state.config.session_dir.clone();
+    let permit = reader_permit(state)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let root = crate::run_timing::session_root(&project.root, configured)?;
+        history::saved_sessions_in_root(&root)
+    })
+    .await
+    .map_err(|_| failure(ReplyKind::Unavailable, "catalog worker stopped"))?
+}
+
+/// Admit only a directory explicitly selected by a local terminal user. The
+/// file and recorded cwd are checked again under normal saved-session admission.
+pub async fn open_local_catalog_entry(
+    state: &Service,
+    id: String,
+    cwd: &Path,
+    expected_path: Option<&Path>,
+) -> ServiceResult<String> {
+    let project =
+        Project::new(cwd).map_err(|e| failure(ReplyKind::InvalidInput, &e.to_string()))?;
+    if project.id != state.default_project_id && state.local_host_socket.is_some() {
+        return Err(failure(
+            ReplyKind::AccessDenied,
+            "shared Host controls workspace admission",
+        ));
+    }
+    state
+        .check_startup_project(&project)
+        .map_err(|e| failure(ReplyKind::AccessDenied, &e))?;
+    let (actual, _) = resolve(state, &project, &id).await?;
+    if let Some(path) = expected_path {
+        if path
+            .canonicalize()
+            .map_err(|e| failure(ReplyKind::InvalidInput, &e.to_string()))?
+            != actual
+        {
+            return Err(failure(
+                ReplyKind::Conflict,
+                "requested file and resolved native transcript differ",
+            ));
+        }
+    }
+    {
+        let mut projects = state.projects.write().await;
+        if !projects.entries.iter().any(|p| p.id == project.id) {
+            projects.entries.push(project.clone());
+        }
+    }
+    let (kind, reply) = open_saved_session(state, id.clone(), Some(&project.id)).await;
+    if kind == ReplyKind::Success || kind == ReplyKind::Created {
+        Ok(id)
+    } else {
+        Err((kind, reply))
+    }
+}
+
 /// Ask the local native executable to validate and publish a user-selected
 /// file. It returns the ID for `open_saved_session` to admit and restore.
 /// The caller must have local filesystem authority over the specified path.
 pub async fn import_saved_session(state: &Service, path: &Path) -> ServiceResult<String> {
+    import_into_project(state, path, None).await
+}
+
+pub async fn import_into_project(
+    state: &Service,
+    path: &Path,
+    project: Option<&str>,
+) -> ServiceResult<String> {
     let mut args = vec![
         OsStr::new("session"),
         OsStr::new("import"),
@@ -58,7 +130,7 @@ pub async fn import_saved_session(state: &Service, path: &Path) -> ServiceResult
     if let Some(dir) = &state.config.session_dir {
         args.extend([OsStr::new("--session-dir"), dir.as_os_str()]);
     }
-    let response = native_workspace_command(state, &args).await?;
+    let response = native_workspace_command(state, &args, project).await?;
     let id = response["sessionId"]
         .as_str()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
@@ -74,13 +146,22 @@ pub async fn import_saved_session(state: &Service, path: &Path) -> ServiceResult
 /// Update the local agent's native trust store for this workspace. Network
 /// adapters must only use this with the authority of the local workspace owner.
 pub async fn set_workspace_trust(state: &Service, value: Option<bool>) -> ServiceResult<()> {
+    set_project_trust(state, value, None).await
+}
+
+pub async fn set_project_trust(
+    state: &Service,
+    value: Option<bool>,
+    project: Option<&str>,
+) -> ServiceResult<()> {
     let decision = match value {
         Some(true) => "yes",
         Some(false) => "no",
         None => "clear",
     };
     let result =
-        native_workspace_command(state, &[OsStr::new("trust"), OsStr::new(decision)]).await?;
+        native_workspace_command(state, &[OsStr::new("trust"), OsStr::new(decision)], project)
+            .await?;
     if result.get("trusted") != Some(&json!(value)) {
         return Err(failure(
             ReplyKind::Unavailable,
@@ -90,8 +171,12 @@ pub async fn set_workspace_trust(state: &Service, value: Option<bool>) -> Servic
     Ok(())
 }
 
-async fn native_workspace_command(state: &Service, args: &[&OsStr]) -> ServiceResult<Value> {
-    let project = history_project(state, &state.default_project_id).await?;
+async fn native_workspace_command(
+    state: &Service,
+    args: &[&OsStr],
+    project: Option<&str>,
+) -> ServiceResult<Value> {
+    let project = history_project(state, project.unwrap_or(&state.default_project_id)).await?;
     let permit = reader_permit(state)?;
     let mut command = tokio::process::Command::new(&state.config.rpi_bin);
     command

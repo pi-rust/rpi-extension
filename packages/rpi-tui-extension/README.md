@@ -14,7 +14,7 @@ cargo build --locked -p rpi-tui-extension
 
 Run from the project directory with a model configured in rpi. `--rpi` defaults
 to `rpi` on `PATH`. Use `--resume` to choose a saved session in the current
-project. Enter `n` or `p` to page. `--session-id ID` opens a native transcript
+project. Tab switches between this project and all workspaces in the native session directory. Enter a title or ID fragment to filter, and `n` or `p` to page. `--session-id ID` opens a native transcript
 in the current project, including one created outside the TUI index. `--session-dir`
 overrides the native transcript directory. `--registry` overrides the TUI index at
 `~/.rpi-tui/sessions.json`. The default index has one writer. Another local window
@@ -22,6 +22,21 @@ can run with a private temporary index, and its transcripts remain discoverable
 in native storage. Explicitly configured index paths require one writer each.
 Use `--tui-mode regular` for terminal scrollback or `fullscreen` for the default
 scrollable viewport.
+
+`--continue` opens the latest saved session. `--session` and `--fork` accept a
+native ID, unambiguous ID prefix or native transcript path. `--no-session`
+and `--mini` use an in-memory native session and a temporary frontend index.
+Use `--thinking`, `--system-prompt`, repeated `--append-system-prompt` and
+`--base-url` to configure the local RPC child. When `--api-key` is supplied,
+the frontend hands the override to a supporting child through its stdin pipe.
+
+For standalone exact selection, pass `--resource-config FILE`. A transition
+uses `--session-id ID --resource-transition FILE` with the native operation ID
+and expected binding. The owning service fences the session and verifies the
+native result before allowing further work. Native exact startup requires a
+trusted project. Use standalone `rpi-tui` for exact declarations. Native policy
+reserves exact startup for RPC children and rejects stdio-owning plugins in an
+exact resource profile. `--tui-footer` accepts `full`, `context`, `hidden` or `auto`.
 
 In a locally owned session, `/session` opens the saved-session picker and
 `/resume ID` opens a known session directly. `/new` starts a session and keeps
@@ -104,12 +119,12 @@ shows the notes bundled with the native host. `/hotkeys` lists terminal shortcut
 `/theme` selects a preset or a theme installed in the local agent `themes`
 directory. `/theme NAME` applies one directly. `/images [on|off]` controls inline
 image rendering, including images already in the transcript. The frontend saves
-these choices in the local agent's `tui-settings.json`.
+these choices in the native agent’s `settings.json`. Existing `tui-settings.json` preferences supply defaults for unset fields.
 
 `/name NAME` saves a display name in the native transcript. `/export [md|html|jsonl]`
-writes the native export into the frontend's working directory. `/share` copies
-Markdown to the clipboard. `/share gist` invokes the local `gh` CLI to publish
-the transcript as a gist. `/import PATH` validates and copies a native session
+writes the native export into the frontend's working directory. `/share` attempts to publish a Gist with the local `gh` CLI and falls back
+to the clipboard on failure. `/share clipboard` always copies locally.
+`/share gist` reports publication failures directly. `/import PATH` validates and copies a native session
 file into the current project's session directory, then opens it. It is
 available on local connections that can switch sessions.
 
@@ -129,11 +144,14 @@ these choices on reopen. Ctrl+X copies selected text or the last assistant reply
 
 Supporting local RPC sessions expose extension footer text, notifications and
 editor edits through an explicit UI subscription. The main editor publishes its
-draft to that local session. Remote TCP sessions can display extension status
+draft to that local session. Owned sessions support registered shortcuts,
+file and extension completions, editor and sidebar panels, and separate side
+questions. Tab changes editor focus while a side thread is open. Esc hides
+that thread and Ctrl+C cancels its active question. Remote TCP sessions can display extension status
 without transmitting unsent text. Named Host owns its UI dialog mailbox.
 
 With a host that advertises tree RPC, `/tree` opens the current session tree.
-Use `n` and `p` to page through entries across branches. Enter a row number to
+Use `n` and `p` to page through entries across branches. Enter `/query` to filter by type, sequence, ID or preview and `/` to clear the filter. Enter a row number to
 move to that entry, or press Esc to close the chooser. Continuing from an older
 entry creates a new branch. `/reload` asks a supporting native RPC session to
 reload extensions, skills, prompts and settings in place. Frozen named Host
@@ -187,7 +205,7 @@ On Linux, use `.so` library paths and pass `--server-extension` in place of
 
 On Windows, run the ConPTY smoke fixture with an installed `pywinpty` and native
 Windows builds. It runs both entry points against a loopback model and checks
-Unicode input, resizing, alternate-screen restoration and RPC child exit.
+Unicode input, unbracketed multiline paste, resizing, alternate-screen restoration and RPC child exit.
 
 ```powershell
 python packages/rpi-tui-extension/tests/conpty_rpc.py `

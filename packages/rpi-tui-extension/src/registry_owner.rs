@@ -5,7 +5,23 @@ use rpi_extcore::registry::RegistryOwner;
 use crate::{app, runtime, Options};
 
 pub(crate) fn run(mut options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
+    let ephemeral = options.launch.native.no_session || options.launch.native.mini;
     let mut private = None;
+    if ephemeral {
+        if !matches!(options.open, crate::Open::New)
+            || options.host_socket.is_some()
+            || options.launch.native.required_resources.is_some()
+            || (options.launch.native.mini && options.launch.session_dir.is_some())
+        {
+            return Err("an ephemeral launch cannot attach to a host, restore a session or bind exact resources".into());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("rpi-tui-ephemeral-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        options.registry = dir.path().join("sessions.json");
+        private = Some(dir);
+    }
     let owner = match RegistryOwner::acquire(&options.registry) {
         Err(error) if !options.custom_registry && error.contains(" is already in use.") => {
             // This window still writes a normal native transcript. Other TUI

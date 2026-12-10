@@ -1,8 +1,12 @@
 //! Terminal presentation and input. Native session state lives in extcore.
 
+mod completion;
 mod images;
 mod keybindings;
+mod panels;
 mod tools;
+#[cfg(any(windows, test))]
+mod windows_paste;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal};
@@ -49,6 +53,8 @@ pub(crate) enum Shortcut {
     },
     Thinking,
     CompleteCommand,
+    ExtensionKey(KeyEvent),
+    SideFocus,
     ChooseModel,
     ExternalEditor,
     ToggleToolOutputs,
@@ -95,8 +101,14 @@ pub struct Screen {
     input: Option<TerminalInput>,
     rows: Arc<Container>,
     search: AltScreenSearch,
+    completion: completion::Completion,
+    panels: Mutex<panels::Panels>,
+    shortcut_names: Mutex<std::collections::HashSet<String>>,
+    claimed_keys: Mutex<std::collections::HashSet<KeyCode>>,
+    replay_key: Mutex<Option<KeyEvent>>,
     search_bar: Arc<SearchBar>,
     status: Arc<Text>,
+    footer: Arc<crate::footer::Footer>,
     dialog: Arc<Text>,
     editor_slot: Arc<Container>,
     question: Mutex<Option<Question>>,
@@ -108,6 +120,7 @@ pub struct Screen {
     assistant: Option<usize>,
     assistants: Vec<AssistantRow>,
     tools: HashMap<String, ToolRow>,
+    state_cards: HashMap<&'static str, Arc<rpi_tui::ToolExecutionComponent>>,
     tool_args: HashMap<String, String>,
 }
 
@@ -274,12 +287,13 @@ impl AssistantRow {
 }
 
 impl Screen {
-    pub fn open(fullscreen: bool) -> Result<Self, String> {
+    pub fn open(fullscreen: bool, footer_mode: crate::footer::Mode) -> Result<Self, String> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("rpi-tui requires a terminal on stdin and stdout".into());
         }
         let rows = Arc::new(Container::new());
         let status = Arc::new(Text::new("rpi-tui", 1, 0));
+        let footer = Arc::new(crate::footer::Footer::new(footer_mode));
         let dialog = Arc::new(Text::new("", 1, 0));
         let preferences = Preferences::load();
         let terminal_progress = preferences
@@ -287,7 +301,7 @@ impl Screen {
             .map_or(true, |value| value.terminal_progress);
         let editor_padding = preferences
             .as_ref()
-            .map(|value| value.editor_padding.min(3))
+            .map(|value| value.editor_padding.min(16))
             .unwrap_or_default();
         let bindings = Arc::new(keybindings::load());
         let editor = Arc::new(Editor::new(
@@ -298,14 +312,27 @@ impl Screen {
             EditorStyle::default(),
             bindings.clone(),
         ));
+        let weak_editor = Arc::downgrade(&editor);
+        editor.on_change(Arc::new(move |text| {
+            if let Some(editor) = weak_editor.upgrade() {
+                editor.set_border_color(
+                    text.trim_start()
+                        .starts_with('!')
+                        .then(|| rpi_tui::theme().colors.bash_mode),
+                );
+            }
+        }));
         let editor_slot = Arc::new(Container::new());
         editor_slot.add_child(editor.clone());
         let attachment_status = Arc::new(Container::new());
         let scroll = Arc::new(ScrollView::primary(rows.clone()));
+        let panels = panels::Panels::new(scroll);
         let search_bar = Arc::new(SearchBar::new());
+        let completion =
+            completion::Completion::new(preferences.as_ref().map_or(5, |p| p.autocomplete_items));
         let root = Arc::new(VStack::from_children(vec![
             StackChild::Entry(
-                StackEntry::new(scroll)
+                StackEntry::new(panels.transcript.clone())
                     .basis(0)
                     .grow(1)
                     .shrink(1)
@@ -315,7 +342,12 @@ impl Screen {
             StackChild::Entry(StackEntry::new(status.clone())),
             StackChild::Entry(StackEntry::new(dialog.clone())),
             StackChild::Entry(StackEntry::new(attachment_status.clone())),
+            StackChild::Entry(StackEntry::new(completion.slot.clone())),
+            StackChild::Entry(StackEntry::new(panels.above.clone())),
             StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
+            StackChild::Entry(StackEntry::new(panels.below.clone())),
+            StackChild::Entry(StackEntry::new(footer.clone())),
+            StackChild::Entry(StackEntry::new(panels.footer.clone())),
         ]));
         let display = Arc::new(DisplayContext::new(rpi_tui::get_capabilities()));
         let terminal = display_context::with(Some(&display), || {
@@ -349,7 +381,13 @@ impl Screen {
             input: None,
             rows,
             search: AltScreenSearch::new(),
+            completion,
+            panels: Mutex::new(panels),
+            shortcut_names: Mutex::default(),
+            claimed_keys: Mutex::default(),
+            replay_key: Mutex::default(),
             search_bar,
+            footer,
             status,
             dialog,
             editor_slot,
@@ -362,6 +400,7 @@ impl Screen {
             assistant: None,
             assistants: Vec::new(),
             tools: HashMap::new(),
+            state_cards: HashMap::new(),
             tool_args: HashMap::new(),
         };
         screen.terminal.start_render_scheduler();
@@ -386,7 +425,45 @@ impl Screen {
         Ok(screen)
     }
 
+    fn footer_label(text: &str) -> String {
+        safe_text(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(1024)
+            .collect()
+    }
+
+    pub(crate) fn session_footer(
+        &self,
+        state: &crate::footer::Metrics,
+        location: (&str, Option<&str>),
+        name: &str,
+        label: &str,
+        thinking: Option<&str>,
+        extension: &str,
+        visibility: crate::footer::AutoVisibility,
+    ) {
+        let footer = &self.footer.component;
+        footer.set_cwd(&Self::footer_label(location.0));
+        footer.set_git_branch(location.1.map(Self::footer_label).as_deref());
+        footer.set_session_name(Some(&Self::footer_label(name)));
+        footer.set_model(&Self::footer_label(label));
+        footer.set_thinking_level(thinking.map(Self::footer_label).as_deref());
+        footer.set_extension_status(&Self::footer_label(extension));
+        footer.set_usage(state.usage);
+        footer.set_cache_hit_rate(state.hit_rate);
+        footer.set_context_usage(state.percent, state.window);
+        footer.set_auto_compact(state.auto_compact);
+        *self.footer.automatic.lock().unwrap() = visibility;
+        self.status.set_text("");
+        self.footer.active.store(true, Ordering::Relaxed);
+        self.terminal.request_render(false);
+    }
+
     pub fn status(&self, text: &str) {
+        self.footer.active.store(false, Ordering::Relaxed);
         self.status.set_text(safe_text(text));
         self.terminal.request_render(false);
     }
@@ -658,6 +735,9 @@ impl Screen {
         for row in self.tools.values() {
             row.set_expanded(expanded);
         }
+        for card in self.state_cards.values() {
+            card.set_expanded(expanded);
+        }
         for child in self.rows.get_children() {
             if let Some(panel) = child.as_any().downcast_ref::<BashExecutionComponent>() {
                 panel.set_expanded(expanded);
@@ -706,19 +786,32 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    pub fn show_sessions(&self, sessions: &[Value], offset: usize, total: usize) {
+    pub fn show_sessions(
+        &self,
+        sessions: &[&Value],
+        offset: usize,
+        total: usize,
+        all: bool,
+        query: &str,
+    ) {
         self.rows.clear();
         for (index, session) in sessions.iter().enumerate() {
             self.notice(&format!(
-                "{}. {} ({})",
+                "{}. {} ({}) {}",
                 offset + index + 1,
                 session["title"].as_str().unwrap_or("Untitled session"),
-                session["sessionId"].as_str().unwrap_or_default()
+                session["sessionId"].as_str().unwrap_or_default(),
+                if all {
+                    session["cwd"].as_str().unwrap_or_default()
+                } else {
+                    ""
+                }
             ));
         }
         self.status(&format!(
-            "Resume a session · {}–{} of {total} · number to open, n/p to page, Esc to exit",
-            offset + 1,
+            "Resume a session · {} · {}–{} of {total} · Tab changes scope · filter: {query} · number to open, n/p to page, Esc to exit",
+            if all {"all projects"} else {"this project"},
+            if total == 0 {0} else {offset+1},
             offset + sessions.len()
         ));
         self.terminal.request_render(true);
@@ -731,11 +824,13 @@ impl Screen {
         // The terminal controls regular-mode scrollback. Previously printed
         // lines cannot be prepended, so print the fetched page at the cursor.
         let active_assistant = self.assistant.take();
+        let current_cards = std::mem::take(&mut self.state_cards);
         self.notice("Earlier messages");
         for message in messages {
             self.message(message, true);
         }
         self.assistant = active_assistant;
+        self.state_cards = current_cards;
         self.terminal.request_render(false);
         true
     }
@@ -841,6 +936,7 @@ impl Screen {
         self.assistant = None;
         self.assistants.clear();
         self.tools.clear();
+        self.state_cards.clear();
         self.tool_args.clear();
         for message in messages {
             self.message(message, true);
@@ -901,9 +997,15 @@ impl Screen {
                     .into_iter()
                     .flatten()
                     .filter_map(|block| match block["type"].as_str()? {
-                        "text" => Some(AssistantBlock::Text(safe_text(block["text"].as_str()?))),
+                        "text" => Some(AssistantBlock::Text(safe_text(
+                            block["displayText"]
+                                .as_str()
+                                .or_else(|| block["text"].as_str())?,
+                        ))),
                         "thinking" => Some(AssistantBlock::Thinking(safe_text(
-                            block["thinking"].as_str()?,
+                            block["displayText"]
+                                .as_str()
+                                .or_else(|| block["thinking"].as_str())?,
                         ))),
                         "image" => images.decode(block).map(AssistantBlock::Image),
                         "toolCall" => {
@@ -977,6 +1079,7 @@ impl Screen {
                         row.result(
                             &message["content"],
                             true,
+                            message["details"]["markdown"] == true,
                             message["isError"] == true,
                             show_images,
                         );
@@ -988,6 +1091,69 @@ impl Screen {
                         text_content(&message["content"])
                     ));
                 }
+            }
+            Some(role @ ("plan-mode" | "todo" | "todo-state")) if finished => {
+                let data = &message["data"];
+                let key = if role == "plan-mode" {
+                    "plan-mode"
+                } else {
+                    "todo"
+                };
+                let card = self.state_cards.entry(key).or_insert_with(|| {
+                    let card = Arc::new(rpi_tui::ToolExecutionComponent::new(key, ""));
+                    self.rows.add_child(card.clone());
+                    card
+                });
+                if role == "plan-mode" {
+                    card.set_plan_state(
+                        safe_text(data["plan"].as_str().unwrap_or_default()),
+                        data["active"] == true,
+                    );
+                } else {
+                    let items = data["todos"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| {
+                            let text = safe_text(item["text"].as_str()?);
+                            let status = if item["done"] == true {
+                                "completed"
+                            } else {
+                                item["status"].as_str().unwrap_or("pending")
+                            };
+                            Some((text, safe_text(status)))
+                        })
+                        .collect();
+                    card.set_todo_state(items);
+                }
+                card.set_expanded(
+                    data["expanded"]
+                        .as_bool()
+                        .unwrap_or(self.tool_outputs_expanded),
+                );
+                card.set_result("", false);
+            }
+            Some("entry") if finished => {
+                let text = message["content"].as_str().unwrap_or_default();
+                if message["markdown"] == true {
+                    self.markdown(text);
+                } else {
+                    self.notice(text);
+                }
+            }
+            Some(role) if finished => {
+                let text = text_content(&message["content"]);
+                let details = &message["data"];
+                let body = if !text.is_empty() {
+                    text
+                } else if let Some(summary) = details["summary"].as_str() {
+                    summary.to_owned()
+                } else if details.is_null() {
+                    String::new()
+                } else {
+                    details.to_string()
+                };
+                self.notice(&format!("{role}: {body}"));
             }
             _ => return,
         }
@@ -1017,6 +1183,7 @@ impl Screen {
             row.result(
                 output.get("content").unwrap_or(output),
                 finished,
+                output["details"]["markdown"] == true,
                 event["isError"] == true,
                 show_images,
             );
@@ -1181,6 +1348,22 @@ impl Screen {
         }
     }
 
+    pub(crate) fn show_completion(&self, draft: (String, usize), reply: &Value) {
+        self.completion.show(draft, reply);
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn accept_completion(&self) -> bool {
+        self.completion.key(
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &self.editor,
+        )
+    }
+
+    pub(crate) fn clear_completion(&self) {
+        self.completion.clear();
+    }
+
     fn app_key(&self, key: &KeyEvent) -> Option<Input> {
         if self.bound(key, keys::PAGE_UP) {
             return Some(Input::Older);
@@ -1193,7 +1376,7 @@ impl Screen {
         }
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
             let draft = self.editor.get_text();
-            if draft.starts_with('/') && !draft.chars().any(char::is_whitespace) {
+            if !draft.is_empty() {
                 return Some(Input::Shortcut(Shortcut::CompleteCommand));
             }
         }
@@ -1253,20 +1436,153 @@ impl Screen {
         true
     }
 
+    pub(crate) fn document_size(&self) -> (usize, usize) {
+        (
+            self.terminal.width(),
+            self.terminal
+                .get_primary_scroll_view()
+                .map_or(22, |s| s.viewport_height()),
+        )
+    }
+    pub(crate) fn document(&self, frame: &Value) {
+        self.panels
+            .lock()
+            .unwrap()
+            .document(frame, &self.terminal, self.fullscreen);
+    }
+    pub(crate) fn set_side_view(&self, view: &Value) {
+        self.panels
+            .lock()
+            .unwrap()
+            .side(view, &self.terminal, self.fullscreen);
+    }
+    pub(crate) fn side_draft(&self) -> Option<String> {
+        self.question
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|q| q.id.starts_with("side:"))
+            .map(|q| q.editor.value())
+    }
+    pub(crate) fn set_panels(&self, panels: Value) {
+        self.panels
+            .lock()
+            .unwrap()
+            .replace(panels, &self.terminal, self.fullscreen);
+    }
+
+    pub(crate) fn configure_shortcuts(&self, names: &Value) {
+        *self.shortcut_names.lock().unwrap() = names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        self.claimed_keys.lock().unwrap().clear();
+    }
+
+    pub(crate) fn extension_key_payload(key: KeyEvent) -> Value {
+        let name = match key.code {
+            KeyCode::Char(' ') => "space".into(),
+            KeyCode::Esc => "escape".into(),
+            KeyCode::Char(ch) => ch.to_ascii_lowercase().to_string(),
+            KeyCode::F(n) => format!("f{n}"),
+            code => format!("{code:?}").to_ascii_lowercase(),
+        };
+        serde_json::json!({"type":"extension_key","key":name,
+            "kind":match key.kind { KeyEventKind::Press => "press", KeyEventKind::Release => "release", KeyEventKind::Repeat => "repeat" },
+            "ctrl":key.modifiers.contains(KeyModifiers::CONTROL),"shift":key.modifiers.contains(KeyModifiers::SHIFT),"alt":key.modifiers.contains(KeyModifiers::ALT)})
+    }
+
+    pub(crate) fn finish_extension_key(&self, key: KeyEvent, claimed: bool) {
+        if !claimed {
+            *self.replay_key.lock().unwrap() = Some(key);
+        }
+        if claimed && key.kind == KeyEventKind::Press {
+            self.claimed_keys.lock().unwrap().insert(key.code);
+        }
+    }
+
     pub fn poll(&self) -> Result<Option<Input>, String> {
+        self.poll_input(false)
+    }
+    pub fn poll_picker(&self) -> Result<Option<Input>, String> {
+        self.poll_input(true)
+    }
+    fn poll_input(&self, picker: bool) -> Result<Option<Input>, String> {
         self.terminal.ensure_size();
+        let replay = self.replay_key.lock().unwrap().take();
         let input = self.input.as_ref().ok_or("terminal input is unavailable")?;
-        let event = match input.events.as_ref().expect("live input reader").try_recv() {
-            Ok(event) => event.map_err(|error| error.to_string())?,
-            Err(mpsc::TryRecvError::Empty) => return Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err("terminal input reader closed".into())
+        let event = if let Some(key) = replay {
+            Event::Key(key)
+        } else {
+            match input.events.as_ref().expect("live input reader").try_recv() {
+                Ok(event) => event.map_err(|error| error.to_string())?,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("terminal input reader closed".into())
+                }
             }
         };
+        if let Event::Key(key) = &event {
+            if replay.is_none() && !self.shortcut_names.lock().unwrap().is_empty() {
+                let release = key.kind == KeyEventKind::Release
+                    && self.claimed_keys.lock().unwrap().remove(&key.code);
+                if release
+                    || (!self.dialog_open()
+                        && !self.search.is_active()
+                        && (self.editor.get_text().is_empty() || matches!(key.code, KeyCode::F(_))))
+                {
+                    let payload = Self::extension_key_payload(*key);
+                    if self
+                        .shortcut_names
+                        .lock()
+                        .unwrap()
+                        .contains(payload["key"].as_str().unwrap_or_default())
+                    {
+                        return Ok(Some(Input::Shortcut(Shortcut::ExtensionKey(*key))));
+                    }
+                }
+            }
+        }
         match event {
+            Event::Key(key)
+                if picker
+                    && key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Tab
+                    && key.modifiers.is_empty() =>
+            {
+                return Ok(Some(Input::Shortcut(Shortcut::CompleteCommand)))
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
+                let side_editor = question.as_ref().is_some_and(|q| q.id.starts_with("side:"));
+                if self.panels.lock().unwrap().has_side
+                    && (side_editor || question.is_none())
+                    && key.modifiers.is_empty()
+                    && key.code == KeyCode::Tab
+                {
+                    return Ok(Some(Input::Shortcut(Shortcut::SideFocus)));
+                }
+                if side_editor && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    let panels = self.panels.lock().unwrap();
+                    let page = panels.side_scroll.viewport_height().max(1) as i32;
+                    panels
+                        .side_scroll
+                        .scroll_by(if key.code == KeyCode::PageUp {
+                            -page
+                        } else {
+                            page
+                        });
+                    self.terminal.request_render(false);
+                    return Ok(None);
+                }
                 if question.is_none() {
+                    if self.completion.key(&key, &self.editor) {
+                        self.terminal.request_render(false);
+                        return Ok(None);
+                    }
                     if self.bound(&key, keys::SEARCH) {
                         self.open_search("");
                         return Ok(None);
@@ -1340,7 +1656,14 @@ impl Screen {
                 }
             }
 
-            Event::Resize(..) => self.terminal.note_resize(),
+            Event::Resize(..) => {
+                self.terminal.note_resize();
+                self.terminal.ensure_size();
+                self.panels
+                    .lock()
+                    .unwrap()
+                    .reflow(&self.terminal, self.fullscreen);
+            }
             Event::Mouse(mouse) => self.mouse(mouse),
             _ => return Ok(None),
         }
@@ -1390,22 +1713,19 @@ impl TerminalInput {
                         }
                     }
                 }
+                #[cfg(windows)]
+                if let Err(error) =
+                    windows_paste::read_loop(&terminal, &mut filter, &stopping, &sender)
+                {
+                    let _ = sender.send(Err(error));
+                }
+                #[cfg(not(windows))]
                 while !stopping.load(Ordering::Acquire) {
-                    if let Some(event) = filter.pop_ready(std::time::Instant::now()) {
-                        if sender.send(Ok(event)).is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    let event = match event::poll(Duration::from_millis(50)) {
-                        Ok(true) => event::read(),
-                        Ok(false) => continue,
-                        Err(error) => Err(error),
-                    };
-                    match event {
-                        Ok(event) => {
-                            if filter.feed(event, std::time::Instant::now()) {
-                                terminal.note_program_status_reply();
+                    match Self::read_filtered(&terminal, &mut filter, Duration::from_millis(50)) {
+                        Ok(None) => continue,
+                        Ok(Some(event)) => {
+                            if sender.send(Ok(event)).is_err() {
+                                return;
                             }
                         }
                         Err(error) => {
@@ -1420,6 +1740,21 @@ impl TerminalInput {
             events: Some(events),
             worker: Some(worker),
         })
+    }
+
+    fn read_filtered(
+        terminal: &TuiAltScreen,
+        filter: &mut ReplyFilter,
+        timeout: Duration,
+    ) -> io::Result<Option<Event>> {
+        use std::time::Instant;
+        if let Some(event) = filter.pop_ready(Instant::now()) {
+            return Ok(Some(event));
+        }
+        if event::poll(timeout)? && filter.feed(event::read()?, Instant::now()) {
+            terminal.note_program_status_reply();
+        }
+        Ok(filter.pop_ready(Instant::now()))
     }
 }
 

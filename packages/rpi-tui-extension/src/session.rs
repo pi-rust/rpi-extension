@@ -94,6 +94,20 @@ impl Session {
     }
 
     pub async fn older(&self, before: String) -> Result<(Vec<Value>, Option<String>), String> {
+        if matches!(self, Self::Local { host, .. } if host.supports_command("get_display_history"))
+        {
+            let mut page = self
+                .command(json!({"type":"get_display_history","limit":80,"beforeId":before}))
+                .await?;
+            let next = (page["hasMore"] == true)
+                .then(|| page["firstId"].as_str().map(str::to_owned))
+                .flatten();
+            let rows = page["messages"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .ok_or("invalid display history page")?;
+            return Ok((rows, next));
+        }
         if let Self::Local { service, id, .. } = self {
             let result = service::message_page(
                 service,

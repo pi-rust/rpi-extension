@@ -25,7 +25,8 @@ pub use related_files::{RelatedFilesPage, RelatedFilesQuery};
 mod retirement;
 mod saved_sessions;
 pub use saved_sessions::{
-    import_saved_session, list_saved_sessions, open_saved_session, set_workspace_trust,
+    import_into_project, import_saved_session, list_local_catalog, list_saved_sessions,
+    open_local_catalog_entry, open_saved_session, set_project_trust, set_workspace_trust,
 };
 #[cfg(test)]
 #[path = "service_retirement_tests.rs"]
@@ -388,6 +389,10 @@ impl Service {
         client_tools: Option<crate::external_tools::ClientTools>,
         native_startup: crate::host::NativeStartupOptions,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(selection) = &native_startup.required_resources {
+            selection.validate()?;
+            native_startup.validate_exact_flags()?;
+        }
         let mut projects = vec![Project::new(&config.project)?];
         for path in &config.projects {
             let project = Project::new(path)?;
@@ -445,6 +450,23 @@ impl Service {
         let _ = service.owner.set(Arc::downgrade(&service));
         Ok(service)
     }
+    fn check_startup_project(&self, project: &Project) -> Result<(), String> {
+        let startup = &self.native_startup;
+        if project.id != self.default_project_id
+            && (startup.project_approved == Some(true)
+                || startup.bypass
+                || startup.required_resources.is_some()
+                || startup.api_key.is_some()
+                || startup.base_url.is_some()
+                || !startup.extensions.is_empty()
+                || !startup.extension_dirs.is_empty()
+                || !startup.skills.is_empty()
+                || !startup.prompt_templates.is_empty())
+        {
+            return Err("This startup profile is scoped to the original project".into());
+        }
+        Ok(())
+    }
     async fn start_native_session(
         &self,
         options: crate::host::SessionOptions,
@@ -452,6 +474,7 @@ impl Service {
         fork_cut: Option<&str>,
         reopening: bool,
     ) -> Result<Arc<HostSession>, String> {
+        self.check_startup_project(project)?;
         // Exact selections own the complete native tool set.
         let client_tools = self.client_tools.filter(|_| options.resources.is_none());
         let mut startup = self.native_startup.clone();
@@ -467,9 +490,6 @@ impl Service {
                 return Err("local Host socket requires Unix-domain sockets".into());
             }
         } else if startup != Default::default() {
-            if options.resources.is_some() {
-                return Err("explicit startup options conflict with exact native resources".into());
-            }
             HostSession::spawn_options_with_startup(options, &startup, fork_cut, reopening).await?
         } else if reopening {
             HostSession::reopen_options(options).await?
@@ -539,6 +559,12 @@ impl Service {
         let unavailable = || (ReplyKind::Unavailable, SERVICE_SHUTTING_DOWN.into());
         if self.is_closing() {
             return Err(unavailable());
+        }
+        if self.native_startup != Default::default() {
+            return Err((
+                ReplyKind::Conflict,
+                "configure startup options on the shared Host".into(),
+            ));
         }
         let session = HostSession::attach_area(
             self.config.rpi_bin.clone(),
@@ -977,7 +1003,7 @@ pub struct ProjectMetadataRequest {
     pub archived: Option<bool>,
 }
 
-async fn session_project(state: &Service, id: &str) -> Result<Project, String> {
+pub async fn session_project(state: &Service, id: &str) -> Result<Project, String> {
     let registry = state.registry.read().await;
     let project_id = registry
         .get(id)
@@ -1170,7 +1196,15 @@ async fn create_session_owned(
         Err(error) => return error,
     };
     let id = uuid::Uuid::new_v4().to_string();
-    if let Some(selection) = requested.resources {
+    let required = state.native_startup.required_resources.as_ref();
+    if matches!((&requested.resources, required), (Some(request), Some(required)) if request != required)
+    {
+        return (
+            ReplyKind::Conflict,
+            json!({"error":"requested resources differ from the required startup configuration"}),
+        );
+    }
+    if let Some(selection) = requested.resources.or_else(|| required.cloned()) {
         if let Err(error) = resources::prepare_create(state, &id, &project, selection).await {
             return resources::reply_error(error);
         }
@@ -1231,6 +1265,19 @@ async fn spawn_host(
     let mut options = resources::host_options(state, id, project)
         .await
         .map_err(|e| e.to_string())?;
+    if options.resources.is_none() && reopening {
+        if let Some(selection) = &state.native_startup.required_resources {
+            crate::resources::local::capabilities(
+                state.config.rpi_bin.clone(),
+                project.root.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .require_exact(false)
+            .map_err(|e| e.to_string())?;
+            options.resources = Some(crate::resources::ResourceStartup::Exact(selection.clone()));
+        }
+    }
     options.saved_session = saved_session;
     let session = state
         .start_native_session(options, project, None, reopening)
@@ -2182,6 +2229,25 @@ pub async fn snapshot_with_options(
     id: String,
     options: SnapshotOptions,
 ) -> ServiceReply {
+    snapshot_page(state, id, options, false).await
+}
+
+/// A terminal can request displayable branch entries under the same replay
+/// boundary as the ordinary message snapshot. Older children use messages.
+pub async fn display_snapshot(
+    state: &Service,
+    id: String,
+    options: SnapshotOptions,
+) -> ServiceReply {
+    snapshot_page(state, id, options, true).await
+}
+
+async fn snapshot_page(
+    state: &Service,
+    id: String,
+    options: SnapshotOptions,
+    display: bool,
+) -> ServiceReply {
     let session = state.sessions.read().await.get(&id).cloned();
     let Some(session) = session else {
         return (ReplyKind::NotFound, json!({"error":"session not found"})).into_reply();
@@ -2193,7 +2259,7 @@ pub async fn snapshot_with_options(
     // sequence boundary so snapshot latency is bounded by the slower request,
     // rather than the sum of both native RPC round trips.
     let mut messages_request = json!({
-        "type": "get_messages",
+        "type": if display && session.supports_command("get_display_history") {"get_display_history"} else {"get_messages"},
         "id": uuid::Uuid::new_v4().to_string(),
         "limit": options.limit.unwrap_or(80).clamp(1, 400),
     });
@@ -2275,6 +2341,11 @@ pub async fn snapshot_with_options(
         last_seq,
         events,
     );
+    if display {
+        // The terminal has already subscribed. Replay commits that arrived
+        // while the page was read; entry IDs deduplicate the overlap.
+        snapshot["replayAfter"] = start.into();
+    }
     snapshot["eventEpoch"] = session.event_epoch().to_string().into();
     snapshot.into_reply()
 }

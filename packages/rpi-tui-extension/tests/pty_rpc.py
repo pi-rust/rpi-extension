@@ -91,7 +91,12 @@ class Model(BaseHTTPRequestHandler):
                 return
             deltas = [{"content": f"Native answer for {content}"}]
             reason = "stop"
+        elif "tree fixture independent side turn" in content:
+            deltas = [{"content": "Independent side reply from loopback model"}]
+            reason = "stop"
         elif content.startswith("tree fixture "):
+            if content.startswith("tree fixture scoped workspace"):
+                self.server.private_key_seen = self.headers.get("Authorization") == "Bearer loopback-credential-fixture"
             self.server.tree_requests.append(messages)
             if content == "tree fixture tools changed":
                 self.server.selected_controls = (request["model"], [tool["function"]["name"] for tool in request.get("tools", [])])
@@ -200,6 +205,14 @@ class Terminal:
             self.receive(0.1)
         output = CONTROL.sub(b"", self.output).decode(errors="replace")
         raise AssertionError(f"missing {marker!r} (exit {self.process.poll()}): {output[-1800:]!r}")
+
+    def verify_current_model(self, model, *, shortcut=False):
+        # A model switch may repaint only a few cells in the footer. Reopen
+        # the model picker and assert its authoritative current selection.
+        offset = len(self.output)
+        self.send(b"\x0c" if shortcut else b"/model\r")
+        self.wait_for(f"fixture/{model} (current)".encode(), offset=offset, timeout=30)
+        self.send(b"\x03")
 
     def quit(self):
         self.send(b"/quit\r")
@@ -347,7 +360,7 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
                 terminal.wait_for(b"Placeholders")
                 terminal.send(b"2\r")
                 terminal.wait_for(b"Image placeholders enabled")
-                preferences = root / "agent/tui-settings.json"
+                preferences = root / "agent/settings.json"
                 assert json.loads(preferences.read_text())["showImages"] is False
             terminal.send(b"/resume-pending\r")
             terminal.wait_for(b"No interrupted run to resume")
@@ -577,11 +590,11 @@ def verify_session_switch(host, tui, root, env, server):
         markdown = (project / "rpi-Original fixture session.md").read_bytes()
         assert (project / "rpi-Original fixture session-2.md").read_bytes() == markdown
         offset = len(terminal.output)
-        terminal.send(b"/share\r")
+        terminal.send(b"/share clipboard\r")
         terminal.wait_for(b"Session transcript copied to the clipboard", offset=offset, timeout=30)
         assert b"\x1b]52;c;" + base64.b64encode(markdown) + b"\x07" in terminal.output[offset:]
         assert not gist.exists()
-        terminal.send(b"/share gist\r")
+        terminal.send(b"/share\r")
         terminal.wait_for(b"https://gist.example.test/fixture", timeout=30)
         assert gist.read_bytes() == markdown
         terminal.quit()
@@ -619,15 +632,11 @@ def verify_prompt_recall(host, tui, root, env, server):
     with Terminal(command, root / "project", env) as terminal:
         terminal.wait_for(b"fixture/parity-model", timeout=60)
         terminal.send(b"/?\r")
-        terminal.wait_for(b"Enter sends a message")
+        terminal.wait_for(b"/share [gist|")
         terminal.send(b"/m alternate-mod\r")
         terminal.wait_for(b"1. fixture/alternate-model")
         terminal.send(b"1\r")
-        terminal.wait_for("alternate-model · ready".encode())
-        start = len(terminal.output)
-        terminal.send(b"\x0c")
-        terminal.wait_for(b"Models", offset=start)
-        terminal.send(b"\x03")
+        terminal.verify_current_model("alternate-model", shortcut=True)
         terminal.send(b"/think\r")
         terminal.wait_for(b"Thinking levels")
         terminal.send(b"\x03")
@@ -790,7 +799,7 @@ def verify_user_shell(host, tui, root, env, server):
         terminal.resize(55, 116)
         terminal.wait_for(b"rpc-private-shell", timeout=60)
         terminal.send(b"\x14")
-        terminal.wait_for(b"Thinking shown")
+        terminal.wait_for(b"hinking shown")
         terminal.send(b"\x04")
         terminal.finish(0)
         terminal.assert_restored()
@@ -865,7 +874,7 @@ def verify_control_options(host, tui, root, env, server):
         terminal.send(b"alternate-model\r")
         terminal.wait_for(b"fixture/alternate-model", offset=model_at)
         terminal.send(b"1\r")
-        terminal.wait_for("alternate-model · ready".encode())
+        terminal.verify_current_model("alternate-model")
         terminal.send(b"/settings\r")
         terminal.wait_for(b"Model cycle scope")
         terminal.send(b"3\r")
@@ -874,14 +883,14 @@ def verify_control_options(host, tui, root, env, server):
         terminal.wait_for(b"[off] fixture/alternate-model")
         terminal.send(b"1\r")
         terminal.wait_for(b"[on] fixture/alternate-model")
-        assert json.loads((root / "agent/tui-settings.json").read_text())["scopedModels"] == ["fixture/alternate-model"]
+        assert json.loads((root / "agent/settings.json").read_text())["scopedModels"] == ["fixture/alternate-model"]
         terminal.send(b"\x03")
         offset = len(terminal.output)
         terminal.send(b"/model parity-model\r")
-        terminal.wait_for("parity-model · ready".encode(), offset=offset)
+        terminal.verify_current_model("parity-model")
         offset = len(terminal.output)
         terminal.send(b"\x10")
-        terminal.wait_for("alternate-model · ready".encode(), offset=offset)
+        terminal.verify_current_model("alternate-model")
         offset = len(terminal.output)
         terminal.send(b"\x1b[Z")
         terminal.wait_for("Thinking ·".encode(), offset=offset)
@@ -975,7 +984,7 @@ def verify_loaded_resources(host, tui, root, env, server):
         terminal.wait_for(b"Theme set to light", timeout=30)
         terminal.send(b"/theme Fixture\r")
         terminal.wait_for(b"Theme set to Fixture", timeout=30)
-        prefs = json.loads((root / "agent/tui-settings.json").read_text())
+        prefs = json.loads((root / "agent/settings.json").read_text())
         assert Path(prefs["theme"]).resolve() == custom_theme.resolve()
 
         def submit(data):
@@ -1163,7 +1172,7 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
         with Terminal([tui, "--rpi", host, "--host-area", area], root / "project", env) as terminal:
             terminal.wait_for(b"fixture/parity-model", timeout=60)
             terminal.send(b"/model alternate-model\r")
-            terminal.wait_for("alternate-model · ready".encode(), timeout=30)
+            terminal.verify_current_model("alternate-model")
             terminal.send(b"/name Named Host fixture session\r")
             terminal.wait_for(b"Session named Named Host fixture session", timeout=30)
             terminal.send(b"/export html\r")
@@ -1224,12 +1233,138 @@ def verify_extension_ui(host, tui, extension, root, env, server):
             terminal.wait_for(b"Fixture input", timeout=30)
             terminal.send(b"standalone input fixture\r")
             terminal.wait_for(b"Fixture accepted standalone input fixture", timeout=30)
+            end_of_dialog=len(terminal.output)
+            terminal.send(b"\x1b[18~")  # F7 is claimed by the SDK fixture.
+            terminal.send(b"/models\r")
+            terminal.send(b"/model\r")
+            terminal.wait_for(b"Models",offset=end_of_dialog,timeout=30)
+            terminal.send(b"\x03")
+            terminal.send(b"/rpc_ui_fixture count")
+            terminal.wait_for(b"Native fixture candidate",offset=end_of_dialog,timeout=30)
+            terminal.send(b"\t\r")
+            terminal.wait_for(b"Fixture input claimed 1 selector opened",offset=end_of_dialog,timeout=30)
+            counts=CONTROL.sub(b"",terminal.output[end_of_dialog:])
+            match=re.search(rb"selector opened (\d+) closed (\d+)", counts)
+            assert match and int(match[1]) == int(match[2]) > 0, counts[-800:]
+            terminal.send(b"tree fixture transform\r")
+            terminal.wait_for(b"Display-only fixture transformation",timeout=40)
+            terminal.send(b"/rpc_ui_fixture history\r")
+            terminal.wait_for(b"Rendered native entry fixture",timeout=30)
+            (root / "project" / "completion-fixture-document.txt").write_text("fixture")
+            terminal.send(b"tree fixture path @completion-fixture-doc")
+            terminal.wait_for(b"completion-fixture-document.txt",timeout=30)
+            terminal.send(b"\t\r")
+            terminal.wait_for(b"Native branch response tree fixture path @completion-fixture-document.txt",timeout=35)
+            terminal.send(b"/rpc_ui_fixture panels\r")
+            terminal.wait_for(b"Native passive panel contents", timeout=30)
+            terminal.send(b"/rpc_ui_fixture pet\r")
+            terminal.wait_for(b"Pet-Acceptance",timeout=30)
+            terminal.send(b"/rpc_ui_fixture pet-off\r")
+            terminal.wait_for(b"Restored transcript",timeout=30)
+            terminal.send(b"/rpc_ui_fixture side\r")
+            terminal.wait_for(b"Enter asks", timeout=30)
+            offset = len(terminal.output)
+            terminal.send(b"tree fixture independent side turn\r")
+            terminal.wait_for(b"Independent side reply from loopback model", offset=offset, timeout=40)
+            terminal.send(b"\x1b")
+            # The side conversation must not end up in the main session.
+            time.sleep(.2)
+            terminal.send(b"/export md\r")
+            terminal.wait_for(b"Exported session to", offset=offset)
+            exports = sorted((root / "project").glob("rpi-*.md"), key=lambda path: path.stat().st_mtime_ns)
+            saved = exports[-1].read_bytes()
+            assert b"independent side turn" not in saved
+            assert b"Native branch response tree fixture transform" in saved and b"Display-only fixture transformation" not in saved
             terminal.send(b"/rpc_ui_fixture status-clear\r")
             terminal.wait_for(b"Fixture footer cleared", timeout=30)
+            terminal.quit()
+        with Terminal([tui,"--rpi",host,"--registry",root / "extension-ui-index.json","--continue"],root / "project",env) as terminal:
+            terminal.wait_for(b"Rendered native entry fixture",timeout=60)
+            terminal.wait_for(b"Display-only fixture transformation",timeout=30)
             terminal.quit()
     finally:
         server.prompt_reply_release.set()
         installed.unlink()
+
+
+def verify_launch_and_scope(host, tui, root, env, server, extension=None):
+    shared = root / "parity-shared-history"
+    registry = root / "parity-scope-index.json"
+    projects = [root / "project", root / "catalog project two"]
+    projects[1].mkdir(exist_ok=True)
+    server.prompt_reply_release.set()
+    server.finish_response.set()
+    command = [tui, "--rpi", host, "--registry", registry, "--session-dir", shared]
+    ids = []
+    for index, project in enumerate(projects):
+        args = [*command, "--thinking", "low", "--system-prompt", "Scoped startup marker",
+                "--append-system-prompt", "Appended startup marker", "--api-key", "loopback-credential-fixture"]
+        with Terminal(args, project, env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            text = f"tree fixture scoped workspace {index}"
+            terminal.send(text.encode() + b"\r")
+            terminal.wait_for(f"Native branch response {text}".encode(), timeout=45)
+            assert server.private_key_seen, "native provider did not receive the per-child credential"
+            assert any("Scoped startup marker" in str(m["content"]) and "Appended startup marker" in str(m["content"]) for m in server.tree_requests[-1] if m["role"] == "system")
+            terminal.quit()
+        paths = [p for p in shared.rglob("*.jsonl") if p.name.endswith(tuple(f"_{r['sessionId']}.jsonl" for r in json.loads(registry.read_text())["sessions"]))]
+        ids.append(next(json.loads(p.read_text().splitlines()[0])["id"] for p in paths if Path(json.loads(p.read_text().splitlines()[0])["cwd"]).resolve() == project.resolve()))
+    with Terminal([*command, "--resume"], projects[0], env) as terminal:
+        terminal.wait_for(b"this project")
+        terminal.send(b"\t")
+        terminal.wait_for(b"all projects")
+        terminal.send(ids[1].encode() + b"\r")
+        terminal.wait_for(b"of 1")
+        terminal.send(b"1\r")
+        terminal.wait_for(b"Native branch response tree fixture scoped workspace 1", timeout=60)
+        terminal.send(b"/trust no\r")
+        terminal.wait_for(b"Current project marked untrusted")
+        assert json.loads((root / "agent/trust.json").read_text())[str(projects[1].resolve())] is False
+        terminal.quit()
+    if extension is not None:
+        # The stdio launcher must release the target writer before its RPC
+        # child restores that very transcript.
+        with Terminal([host,"--local-only","--extension",extension,"--tui","--session-dir",shared,"--session-id",ids[0]],projects[0],env) as terminal:
+            terminal.wait_for(b"Native branch response tree fixture scoped workspace 0",timeout=60)
+            terminal.quit()
+    registry_bytes = registry.read_bytes()
+    assert b"loopback-credential-fixture" not in registry_bytes
+    for selector in (["--continue"], ["--session", ids[1]], ["--fork", ids[1]]):
+        with Terminal([*command,*selector], projects[0],env) as terminal:
+            terminal.wait_for(b"Native branch response tree fixture scoped workspace 1", timeout=60)
+            terminal.quit()
+    # Exact resource startup performs the native project's trust check.
+    subprocess.run([host,"trust","yes"],cwd=projects[0],env=env,check=True,capture_output=True)
+    exact = root / "exact-terminal-resources.json"
+    exact.write_text(json.dumps({"version":1,"tools":{"mode":"none"}}))
+    with Terminal([*command,"--resource-config",exact],projects[0],env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"!echo unintended\r")
+        terminal.wait_for(b"require an owned local session with shell support")
+        terminal.send(b"\x03/quit\r")
+        terminal.finish(0)
+    transition = root / "terminal-transition.json"
+    request = {"version":1,"operation_id":"terminal-cas","expected":{"revision":0,"fingerprint":None},"target":json.loads(exact.read_text())}
+    transition.write_text(json.dumps(request))
+    transitioned = [tui,"--rpi",host,"--registry",root/"independent-transition-index.json","--session-dir",shared,"--session-id",ids[0],"--resource-transition",transition]
+    for _ in range(2):
+        with Terminal(transitioned,projects[0],env) as terminal:
+            terminal.wait_for(b"Native branch response tree fixture scoped workspace 0", timeout=60)
+            terminal.quit()
+    request["operation_id"] = "terminal-stale"
+    transition.write_text(json.dumps(request))
+    with Terminal(transitioned,projects[0],env) as terminal:
+        terminal.finish(1)
+        assert b"CAS expectation" in terminal.output or b"stale" in terminal.output
+    for flag in ("--mini", "--no-session"):
+        marker = root / (flag + "-registry.json")
+        before = set((projects[0] / ".rpi/sessions").rglob("*.jsonl"))
+        with Terminal([tui,"--rpi",host,flag,"--registry",marker],projects[0],env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            terminal.send(b"tree fixture ephemeral\r")
+            terminal.wait_for(b"Native branch response tree fixture ephemeral",timeout=40)
+            terminal.quit()
+        assert not marker.exists() and set((projects[0] / ".rpi/sessions").rglob("*.jsonl")) == before
 
 
 def verify_long_history(tui, root, env):
@@ -1455,6 +1590,8 @@ def main():
                     print("PASS Linux shared Host RPC attach and detach", flush=True)
                 if args.session_switch:
                     verify_session_switch(host, tui, root, env, server)
+                    verify_launch_and_scope(host,tui,root,env,server,extension)
+                    print("PASS scoped startup, private credential, cross-project restore and ephemeral sessions",flush=True)
                     print("PASS native session switching, naming, cloning, import, export and sharing", flush=True)
                 if args.queue:
                     verify_queue(host, tui, root, env, server)

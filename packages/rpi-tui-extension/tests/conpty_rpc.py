@@ -452,8 +452,17 @@ def verify(label, command, host, root, server, process_class, windows, ask_user)
         offset = len(terminal.output)
         terminal.resize(*WIDE_SIZE)
         terminal.wait_text(REPLY, offset, strip=SGR)
+        # A single console write supplies unbracketed key records, including
+        # interior Returns. A later, separately typed Return submits the draft.
+        lines = [f"pasted row {row} 输入" for row in range(8)]
+        terminal.send("\r".join(lines))
+        time.sleep(0.35)
+        assert server.prompts[start:] == [PROMPT], "multiline paste submitted before Enter"
+        terminal.send("\r")
+        terminal.wait_for("one multiline model request", lambda: len(server.prompts) >= start + 2, 30)
+        assert server.prompts[start:] == [PROMPT, "\n".join(lines)], server.prompts[start:]
         terminal.quit()
-    print(f"PASS {label}: Unicode prompt, model reply, resize reflow, screen restore and RPC child exit", flush=True)
+    print(f"PASS {label}: Unicode and multiline input, model reply, resize reflow, screen restore and RPC child exit", flush=True)
 
 
 def main():

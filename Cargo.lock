@@ -3510,6 +3510,7 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "crossterm",
+ "fs2",
  "libc",
  "png",
  "rpi-extcore",

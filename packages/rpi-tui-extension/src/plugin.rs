@@ -112,7 +112,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
     launch.native.bypass = enabled(&flag(api, "bypass"));
     #[cfg(unix)]
     retain_signal_handler_image()?;
-    let options = Options {
+    let mut options = Options {
         native: std::env::current_exe().map_err(|error| error.to_string())?,
         fullscreen: flag(api, "tui-screen")
             .as_str()
@@ -129,6 +129,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         .and_then(|data| data["sessionId"].as_str().map(str::to_owned)),
         ..Default::default()
     };
+    options.finish_launch()?;
     registry_owner::run(options, async {
         let host_shutdown = shutdown.wait_for(|stopping| *stopping);
         #[cfg(unix)]
@@ -249,7 +250,11 @@ fn register(api: &PluginApi) -> i32 {
         return 1;
     }
     let mut slot = OWNER.lock().unwrap_or_else(|error| error.into_inner());
-    if slot.is_some() || declare(StbStringRef::from_str("{\"ownsStdio\":true}")) != 0 {
+    if slot.is_some()
+        || declare(StbStringRef::from_str(
+            "{\"ownsStdio\":true,\"stdioSession\":\"ephemeral\"}",
+        )) != 0
+    {
         return 1;
     }
     *slot = Some(Arc::new(Owner {

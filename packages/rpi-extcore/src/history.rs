@@ -145,48 +145,95 @@ pub(crate) fn workspace_saved_sessions(
             "invalid native workspace directory",
         ));
     }
+    list_saved_directories(
+        &[directory],
+        Some(workspace),
+        &mut saved::DiscoveryBudget::new(),
+    )
+}
+
+pub(crate) fn saved_sessions_in_root(
+    root: &Path,
+) -> crate::reply::ServiceResult<Vec<crate::session_catalog::SessionSummary>> {
+    use crate::reply::{failure, ReplyKind};
     let mut budget = saved::DiscoveryBudget::new();
+    let mut directories = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failure(ReplyKind::Unavailable, &e.to_string())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| failure(ReplyKind::Unavailable, &e.to_string()))?;
+        let directory = entry
+            .file_type()
+            .map_err(|e| failure(ReplyKind::Unavailable, &e.to_string()))?
+            .is_dir();
+        budget
+            .record(directory)
+            .map_err(|e| failure(ReplyKind::LimitExceeded, &e.message))?;
+        if directory
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("--") && n.ends_with("--"))
+        {
+            directories.push(entry.path());
+        }
+    }
+    list_saved_directories(&directories, None, &mut budget)
+}
+
+fn list_saved_directories(
+    directories: &[PathBuf],
+    workspace: Option<&Path>,
+    budget: &mut saved::DiscoveryBudget,
+) -> crate::reply::ServiceResult<Vec<crate::session_catalog::SessionSummary>> {
+    use crate::reply::{failure, ReplyKind};
     let mut sessions = Vec::new();
     let mut ids = HashSet::new();
-    for entry in std::fs::read_dir(directory)
-        .map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?
-    {
-        budget
-            .record(false)
-            .map_err(|error| failure(ReplyKind::LimitExceeded, &error.message))?;
-        let entry = entry.map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?;
-        let name = entry.file_name();
-        let Some((_, id)) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".jsonl")?.rsplit_once('_'))
-        else {
-            continue;
-        };
-        if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
-            continue;
-        }
-        if !entry
-            .file_type()
+    for directory in directories {
+        for entry in std::fs::read_dir(directory)
             .map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?
-            .is_file()
         {
-            continue;
-        }
-        let path = entry.path();
-        if let Some(mut session) = saved_workspace_summary(&path, id, workspace)? {
-            if !ids.insert(session.id.clone()) {
-                return Err(failure(
-                    ReplyKind::Conflict,
-                    "multiple saved files for sessionId",
-                ));
+            budget
+                .record(false)
+                .map_err(|error| failure(ReplyKind::LimitExceeded, &error.message))?;
+            let entry =
+                entry.map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?;
+            let name = entry.file_name();
+            let Some((_, id)) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".jsonl")?.rsplit_once('_'))
+            else {
+                continue;
+            };
+            if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+                continue;
             }
-            session.modified_at_ms = entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
-                .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-            sessions.push(session);
+            if !entry
+                .file_type()
+                .map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?
+                .is_file()
+            {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(mut session) = saved_workspace_summary_for_scope(&path, id, workspace)? {
+                if !ids.insert(session.id.clone()) {
+                    return Err(failure(
+                        ReplyKind::Conflict,
+                        "multiple saved files for sessionId",
+                    ));
+                }
+                session.modified_at_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
+                sessions.push(session);
+            }
         }
     }
     budget
@@ -203,6 +250,14 @@ pub(crate) fn saved_workspace_summary(
     id: &str,
     workspace: &Path,
 ) -> crate::reply::ServiceResult<Option<crate::session_catalog::SessionSummary>> {
+    saved_workspace_summary_for_scope(path, id, Some(workspace))
+}
+
+fn saved_workspace_summary_for_scope(
+    path: &Path,
+    id: &str,
+    workspace: Option<&Path>,
+) -> crate::reply::ServiceResult<Option<crate::session_catalog::SessionSummary>> {
     use crate::reply::{failure, ReplyKind};
     let header = read_saved_header(path, id, MAX_METADATA_HEADER_BYTES)
         .map_err(|error| failure(ReplyKind::Unavailable, &error))?;
@@ -212,7 +267,7 @@ pub(crate) fn saved_workspace_summary(
         .filter(|cwd| cwd.is_absolute())
         .ok_or_else(|| failure(ReplyKind::Unavailable, "invalid saved session cwd metadata"))?;
     match std::fs::canonicalize(&cwd) {
-        Ok(canonical) if canonical == workspace => {}
+        Ok(canonical) if workspace.is_none_or(|p| canonical == p) => {}
         Ok(_) => return Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failure(ReplyKind::Unavailable, &error.to_string())),
