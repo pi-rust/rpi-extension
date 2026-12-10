@@ -1,14 +1,30 @@
-# rpi-tui-extension
+# rpi-tui
 
 A terminal frontend for `rpi --mode rpc`. The frontend owns the editor, input
 loop and rendering. It uses the same `rpi-extcore` session, event and transcript
 services as Web and ACP. The native RPC host owns the agent, tools and saved
 transcripts. The standalone binary uses pipes to its local RPC child.
 
+## Install and run
+
+On a supporting rpi release, run `rpi install rpi-tui` and start with `rpi` as
+usual. The installer uses the official prebuilt `rpi-tui` package.
+Ordinary interactive launches use the installed frontend and the native
+platform screen default. Same-project continue and resume use the existing
+native session files. Use `rpi --native-tui` to choose the built-in interface
+for one launch. `rpi uninstall rpi-tui` removes the installed frontend.
+
+The standard shell, PowerShell and global npm installers attempt this package
+installation after installing a supporting rpi binary. An unavailable package
+or a plugin that cannot register leaves the built-in interface available.
+Headless modes, existing Host entry points and launch arguments outside the
+automatic frontend's supported set retain their native handling. The `rpi`
+process still owns execution, permissions and native transcripts.
+
 ## Run from source
 
 ```sh
-cargo build --locked -p rpi-tui-extension
+cargo build --locked -p rpi-tui@0.1.0
 ./target/debug/rpi-tui --rpi /path/to/rpi
 ```
 
@@ -189,9 +205,9 @@ built `rpc_ui_fixture` example to verify native SDK status, notification,
 editor edits, delayed submission and command inputs.
 
 ```sh
-cargo build --locked -p rpi-tui-extension -p rpi-ask-user
-cargo build --locked -p rpi-tui-extension --example rpc_ui_fixture
-python3 packages/rpi-tui-extension/tests/pty_rpc.py \
+cargo build --locked -p rpi-tui@0.1.0 -p rpi-ask-user
+cargo build --locked -p rpi-tui@0.1.0 --example rpc_ui_fixture
+python3 packages/rpi-tui/tests/pty_rpc.py \
   --host /path/to/rpi \
   --tui target/debug/rpi-tui \
   --extension target/debug/librpi_tui_extension.dylib \
@@ -208,7 +224,7 @@ Windows builds. It runs both entry points against a loopback model and checks
 Unicode input, unbracketed multiline paste, resizing, alternate-screen restoration and RPC child exit.
 
 ```powershell
-python packages/rpi-tui-extension/tests/conpty_rpc.py `
+python packages/rpi-tui/tests/conpty_rpc.py `
   --host C:\path\to\rpi.exe --tui target\debug\rpi-tui.exe `
   --extension target\debug\rpi_tui_extension.dll
 ```

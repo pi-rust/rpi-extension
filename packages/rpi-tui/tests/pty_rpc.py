@@ -1473,6 +1473,57 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 daemon.wait(timeout=10)
 
 
+def verify_installed_default(host, extension, root, server, version):
+    env = configure(root, server.server_port, version)
+    agent, project, sessions = (root / name for name in ("agent", "project", "sessions"))
+    extensions = agent / "extensions"
+    extensions.mkdir()
+    library = extensions / extension.name
+    shutil.copyfile(extension, library)
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "--force", "--sign", "-", library], check=True,
+                       capture_output=True)
+    registry = agent / "native-packages.json"
+    registry.write_text(json.dumps([{"name": "rpi-tui", "version": "0.1.0",
+                                     "artifacts": [library.name]}]))
+    settings = agent / "settings.json"
+    settings.write_text(json.dumps(dict(json.loads(settings.read_text()), sessionDir=str(sessions))))
+
+    with Terminal([host], project, env) as terminal:
+        terminal.wait_for("ready · /help".encode(), timeout=45)
+        assert (ALT_ENTER in terminal.output) == (sys.platform != "darwin")
+        server.finish_response.set()
+        terminal.send(b"tree fixture installed default\r")
+        terminal.wait_for(b"Native branch response tree fixture installed default", timeout=40)
+        terminal.wait_for("ready · /help".encode(), offset=terminal.output.find(b"Native branch response"), timeout=30)
+        terminal.quit()
+    saved = set(sessions.rglob("*.jsonl"))
+    histories = {path for path in saved if not path.name.endswith(".progress.jsonl")}
+    assert len(histories) == 1, histories
+    with Terminal([host, "--continue", "--tui-mode=regular"], project, env) as terminal:
+        terminal.wait_for(b"Native branch response tree fixture installed default", timeout=45)
+        terminal.wait_for("ready · /help".encode())
+        assert ALT_ENTER not in terminal.output
+        terminal.quit()
+    assert set(sessions.rglob("*.jsonl")) == saved
+
+    # Check the explicit rollback, loader rejection, and stale registry entries.
+    for fallback in ("explicit", "unloadable", "missing"):
+        args = ["--native-tui"] if fallback == "explicit" else []
+        if fallback == "unloadable":
+            library.unlink()
+            library.write_bytes(b"not a native extension")
+        elif fallback == "missing":
+            library.unlink()
+        with Terminal([host, *args, "--no-session"], project, env) as terminal:
+            terminal.wait_for(b"interactive TUI", timeout=45)
+            assert "ready · /help".encode() not in terminal.output
+            terminal.send(b"/quit\r")
+            terminal.finish(0)
+            terminal.assert_restored()
+    print("PASS installed TUI is the default, restores one journal and falls back to the native TUI", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True, type=Path)
@@ -1481,6 +1532,7 @@ def main():
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
     parser.add_argument("--ui-extension", type=Path, help="exercise the native SDK UI fixture")
+    parser.add_argument("--installed-default-only", action="store_true", help="verify the installed default and native fallback")
     parser.add_argument("--session-switch", action="store_true", help="exercise saved session switching and cloning")
     parser.add_argument("--queue", action="store_true", help="exercise live steering and follow-ups")
     parser.add_argument("--tree-reload", action="store_true", help="exercise native tree and live reload RPC")
@@ -1512,6 +1564,9 @@ def main():
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
+                if args.installed_default_only:
+                    verify_installed_default(host, extension, root, server, version)
+                    return
                 env = configure(root, server.server_port, version)
                 extensions = root / "agent" / "extensions"
                 extensions.mkdir()

@@ -98,6 +98,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         return Ok(());
     }
     let mode = flag(api, "tui");
+    let automatic = automatic_startup(api);
     let open = match mode.as_str() {
         None | Some("true") => Open::New,
         Some("help") => {
@@ -108,17 +109,27 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         _ => return Err("use --tui, --tui=resume or --tui=help".into()),
     };
     let mut launch = LaunchOptions::from_host_args(std::env::args_os().skip(1))?;
+    if let Some(startup) = &automatic {
+        launch.selection = startup["session"]
+            .as_str()
+            .map(|path| Open::Selector(path.into()));
+        launch.session_dir = startup["sessionDir"].as_str().map(Into::into);
+    }
     launch.native.permission_gate = enabled(&flag(api, "permission-gate"));
     launch.native.bypass = enabled(&flag(api, "bypass"));
     #[cfg(unix)]
     retain_signal_handler_image()?;
     let mut options = Options {
         native: std::env::current_exe().map_err(|error| error.to_string())?,
-        fullscreen: flag(api, "tui-screen")
-            .as_str()
-            .map(crate::fullscreen)
-            .transpose()?
-            .unwrap_or(true),
+        fullscreen: if let Some(startup) = automatic {
+            startup["screen"] == "fullscreen"
+        } else {
+            flag(api, "tui-screen")
+                .as_str()
+                .map(crate::fullscreen)
+                .transpose()?
+                .unwrap_or(true)
+        },
         open,
         launch,
         launcher_session: action(
@@ -202,6 +213,17 @@ extern "C" fn stop(_: StablePluginEvent, token: *mut c_void) -> i32 {
     end_shutdown(token)
 }
 
+fn automatic_startup(api: &PluginApi) -> Option<Value> {
+    if !flag(api, "tui").is_null() {
+        return None;
+    }
+    let startup = flag(api, "rpi-auto-tui-v1");
+    (matches!(startup["screen"].as_str(), Some("regular" | "fullscreen"))
+        && startup["sessionDir"].is_string()
+        && (startup["session"].is_null() || startup["session"].is_string()))
+    .then_some(startup)
+}
+
 fn register(api: &PluginApi) -> i32 {
     let Some(register_flag) = api.register_flag else {
         return 1;
@@ -221,7 +243,7 @@ fn register(api: &PluginApi) -> i32 {
             return 1;
         }
     }
-    if !enabled(&flag(api, "tui")) {
+    if !enabled(&flag(api, "tui")) && automatic_startup(api).is_none() {
         return 0;
     }
     if ["webserver", "web", "acp", "http", "mcp", "webui", "server"]

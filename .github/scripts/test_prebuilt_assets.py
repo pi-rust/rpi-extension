@@ -91,13 +91,17 @@ class PrebuiltAssetsTests(unittest.TestCase):
     def test_workspace_declarations_keep_voice_off_musl(self):
         metadata = assets.workspace_metadata()
         by_name = {package["name"]: assets.package_supported_targets(package)
-                    for package in metadata["packages"]}
+                   for package in metadata["packages"]
+                   if package["id"] in metadata["workspace_members"]}
         self.assertNotIn("x86_64-unknown-linux-musl", by_name["rpi-voice"])
         self.assertIn("x86_64-unknown-linux-musl", by_name["rpi-goal"])
         self.assertEqual(by_name["rpi-web"], assets.WEB_TARGETS)
         for package in metadata["packages"]:
             if package["id"] in metadata["workspace_members"] and any("cdylib" in target["crate_types"] for target in package["targets"]):
-                if package.get("publish") == []:
+                if package["name"] == "rpi-tui":
+                    self.assertEqual(by_name[package["name"]], assets.GNU_TARGETS)
+                    self.assertEqual(assets.package_targets_by_name(metadata, "rpi-tui"), assets.GNU_TARGETS)
+                elif package.get("publish") == []:
                     # Source-only experimental DLLs must opt out of every
                     # automatic prebuilt target, not invent musl support.
                     self.assertEqual(by_name[package["name"]], set(), package["name"])
@@ -105,7 +109,7 @@ class PrebuiltAssetsTests(unittest.TestCase):
                     self.assertIn("x86_64-unknown-linux-musl", by_name[package["name"]], package["name"])
 
     def test_crate_metadata_controls_musl_support(self):
-        gnu_only = {"name": "rpi-voice", "metadata": {"rpi": {"prebuilt": {
+        gnu_only = {"id": "rpi-voice", "name": "rpi-voice", "metadata": {"rpi": {"prebuilt": {
             "supported-targets": sorted(assets.GNU_TARGETS),
         }}}}
         musl = {"name": "rpi-goal", "metadata": {"rpi": {"prebuilt": {
@@ -115,7 +119,7 @@ class PrebuiltAssetsTests(unittest.TestCase):
         self.assertEqual(assets.package_supported_targets(gnu_only), assets.GNU_TARGETS)
         self.assertEqual(assets.package_supported_targets(musl), assets.TARGETS)
         self.assertEqual(assets.package_supported_targets(undeclared), assets.GNU_TARGETS)
-        self.assertEqual(assets.package_targets_by_name({"packages": [gnu_only]}, "rpi-voice"), assets.GNU_TARGETS)
+        self.assertEqual(assets.package_targets_by_name({"packages": [gnu_only], "workspace_members": ["rpi-voice"]}, "rpi-voice"), assets.GNU_TARGETS)
 
     def test_complete_manifest_is_uploaded_after_all_archives(self):
         with mock.patch.object(assets, "release_exists", return_value=True), \

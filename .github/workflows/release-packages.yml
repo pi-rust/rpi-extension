@@ -126,7 +126,7 @@ jobs:
               package = packages[tag]
               if not any('cdylib' in t['crate_types'] for t in package['targets']):
                   raise ValueError(f'Not an extension: {tag}')
-              args.extend(['-p', package['name']])
+              args.extend(['-p', f"{package['name']}@{package['version']}"])
               if package['name'] == 'rpi-node' and os.environ.get('RPI_NODE_BUILTIN_EASYTIER'):
                   args.extend(['--features', 'rpi-node/easy-tier'])
           subprocess.run(args, check=True)

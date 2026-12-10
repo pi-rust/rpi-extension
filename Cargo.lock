@@ -3486,6 +3486,25 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "crossterm",
+ "fs2",
+ "libc",
+ "png",
+ "rpi-extcore",
+ "rpi-plugin-sdk",
+ "rpi-tui 2.0.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "rpi-tui"
 version = "2.0.0"
 source = "git+https://github.com/bigfish1913/pi-rust.git?rev=27e29002a9646c4fdfa65c9ed457f1ed9b635825#27e29002a9646c4fdfa65c9ed457f1ed9b635825"
 dependencies = [
@@ -3501,25 +3520,6 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.1.14",
  "winapi",
-]
-
-[[package]]
-name = "rpi-tui-extension"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "crossterm",
- "fs2",
- "libc",
- "png",
- "rpi-extcore",
- "rpi-plugin-sdk",
- "rpi-tui",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
