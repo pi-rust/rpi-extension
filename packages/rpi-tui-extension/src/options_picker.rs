@@ -27,6 +27,7 @@ pub(crate) enum SettingsPage {
 pub(crate) enum Pick {
     Set(Value),
     Provider(String),
+    AddProvider,
     ToggleTool(String),
     Theme(crate::appearance::ThemeChoice),
     InlineImages(bool),
@@ -75,6 +76,11 @@ impl OptionsPicker {
 
     pub fn with_page_size(mut self, size: usize) -> Self {
         self.page_size = size.clamp(3, 20);
+        self
+    }
+
+    pub fn with_filter(mut self, filter: &str) -> Self {
+        self.filter = filter.to_lowercase();
         self
     }
 

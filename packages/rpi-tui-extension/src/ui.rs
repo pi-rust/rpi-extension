@@ -3,7 +3,7 @@
 mod images;
 mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -19,9 +19,9 @@ use rpi_tui::{
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme,
     theme_json::ThemeJson,
-    AssistantBlock, AssistantMessageComponent, Component, Container, Editor, EditorOptions,
-    EditorStyle, Focusable, Markdown, ProcessTerminal, ScrollView, StackChild, StackEntry, Text,
-    TuiAltScreen, VStack, TUI,
+    AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container, Editor,
+    EditorOptions, EditorStyle, Focusable, Markdown, ProcessTerminal, ScrollView, SearchBar,
+    StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
@@ -43,6 +43,8 @@ pub(crate) enum Shortcut {
     Model { backwards: bool },
     Thinking,
     CompleteCommand,
+    ChooseModel,
+    ExternalEditor,
 }
 
 pub(crate) struct Draft {
@@ -74,9 +76,12 @@ pub struct Screen {
     terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
     editor: Arc<Editor>,
+    prompt_recall: Mutex<PromptRecall>,
     submissions: mpsc::Receiver<String>,
     input: Option<TerminalInput>,
     rows: Arc<Container>,
+    search: AltScreenSearch,
+    search_bar: Arc<SearchBar>,
     status: Arc<Text>,
     dialog: Arc<Text>,
     editor_slot: Arc<Container>,
@@ -89,6 +94,89 @@ pub struct Screen {
     assistants: Vec<AssistantRow>,
     tools: HashMap<String, ToolRow>,
     tool_args: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct PromptRecall {
+    entries: VecDeque<String>,
+    position: Option<usize>,
+    draft: Option<(String, usize, usize)>,
+}
+
+impl PromptRecall {
+    fn stop_browsing(&mut self) {
+        self.position = None;
+        self.draft = None;
+    }
+
+    fn remember(&mut self, text: &str) {
+        self.stop_browsing();
+        let text = text.trim();
+        if !text.is_empty()
+            && !text.starts_with('/')
+            && self.entries.front().is_none_or(|last| last != text)
+        {
+            self.entries.push_front(text.to_owned());
+            self.entries.truncate(100);
+        }
+    }
+
+    fn navigate(&mut self, editor: &Editor, older: bool) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let (row, column) = editor.cursor_position();
+        let line_count = editor.line_count();
+        if line_count > 1 && (if older { row > 0 } else { row + 1 < line_count }) {
+            return false;
+        }
+        if older {
+            let next = if let Some(position) = self.position {
+                position + 1
+            } else {
+                let text = editor.get_expanded_text();
+                if line_count == 1 && !text.is_empty() {
+                    return false;
+                }
+                self.draft = Some((text, row, column));
+                0
+            };
+            if let Some(text) = self.entries.get(next) {
+                self.position = Some(next);
+                set_editor_text_at_end(editor, text);
+            }
+        } else {
+            match self.position {
+                Some(0) => {
+                    if let Some((text, row, column)) = self.draft.take() {
+                        editor.set_text(&text);
+                        editor.set_cursor(row, column);
+                    }
+                    self.position = None;
+                }
+                Some(position) => {
+                    self.position = Some(position - 1);
+                    set_editor_text_at_end(editor, &self.entries[position - 1]);
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+fn set_editor_text_at_end(editor: &Editor, text: &str) {
+    editor.set_text(text);
+    let row = editor.line_count() - 1;
+    let column = text.rsplit('\n').next().unwrap_or_default().len();
+    editor.set_cursor(row, column);
+}
+
+fn editor_draft(editor: &Editor) -> (String, usize) {
+    let text = editor.get_text();
+    let (row, column) = editor.cursor_position();
+    let line_offset: usize = text.split_inclusive('\n').take(row).map(str::len).sum();
+    (text, line_offset + column)
 }
 
 struct Question {
@@ -198,6 +286,7 @@ impl Screen {
         editor_slot.add_child(editor.clone());
         let attachment_status = Arc::new(Container::new());
         let scroll = Arc::new(ScrollView::primary(rows.clone()));
+        let search_bar = Arc::new(SearchBar::new());
         let root = Arc::new(VStack::from_children(vec![
             StackChild::Entry(
                 StackEntry::new(scroll)
@@ -206,6 +295,7 @@ impl Screen {
                     .shrink(1)
                     .min_size(1),
             ),
+            StackChild::Entry(StackEntry::new(search_bar.clone())),
             StackChild::Entry(StackEntry::new(status.clone())),
             StackChild::Entry(StackEntry::new(dialog.clone())),
             StackChild::Entry(StackEntry::new(attachment_status.clone())),
@@ -236,9 +326,12 @@ impl Screen {
             terminal_progress,
             terminal,
             editor,
+            prompt_recall: Mutex::default(),
             submissions,
             input: None,
             rows,
+            search: AltScreenSearch::new(),
+            search_bar,
             status,
             dialog,
             editor_slot,
@@ -358,25 +451,63 @@ impl Screen {
     }
 
     pub(crate) fn prepare_prompt(&self, text: &str) {
-        self.editor.set_text(text);
-        let mut lines = text.split('\n');
-        let row = lines.clone().count().saturating_sub(1);
-        self.editor
-            .set_cursor(row, lines.next_back().map(str::len).unwrap_or(0));
+        self.prompt_recall
+            .lock()
+            .expect("prompt history")
+            .stop_browsing();
+        set_editor_text_at_end(&self.editor, text);
         self.terminal.request_render(false);
     }
 
     pub(crate) fn editor_draft(&self) -> (String, usize) {
-        let text = self.editor.get_text();
-        let (row, column) = self.editor.cursor_position();
-        let mut lines = text.split_inclusive('\n');
-        let line_offset: usize = lines.by_ref().take(row).map(str::len).sum();
-        let line = lines.next().unwrap_or_default().trim_end_matches('\n');
-        let column_offset = line
-            .char_indices()
-            .nth(column)
-            .map_or(line.len(), |(offset, _)| offset);
-        (text, line_offset + column_offset)
+        editor_draft(&self.editor)
+    }
+
+    pub(crate) async fn edit_prompt_externally(&mut self) -> Result<(), String> {
+        let file = tempfile::Builder::new()
+            .prefix("rpi-draft-")
+            .suffix(".md")
+            .tempfile()
+            .map_err(|error| format!("Could not create editor file: {error}"))?;
+        std::fs::write(file.path(), self.editor.get_expanded_text())
+            .map_err(|error| format!("Could not write editor file: {error}"))?;
+        let editor = ["RPI_EXTERNAL_EDITOR", "VISUAL", "EDITOR"]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key))
+            .find(|value| !value.is_empty())
+            .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "nano" }.into());
+        drop(self.input.take());
+        self.terminal.suspend();
+        let result = tokio::process::Command::new(&editor)
+            .arg(file.path())
+            .kill_on_drop(true)
+            .status()
+            .await;
+        self.terminal.resume();
+        self.input = Some(
+            TerminalInput::start(self.terminal.clone(), self.terminal_progress)
+                .map_err(|error| format!("Could not restart terminal input: {error}"))?,
+        );
+        let status =
+            result.map_err(|error| format!("Could not launch external editor: {error}"))?;
+        if !status.success() {
+            return Err(format!("External editor exited with {status}"));
+        }
+        let text = std::fs::read_to_string(file.path())
+            .map_err(|error| format!("Could not read editor file: {error}"))?;
+        self.prepare_prompt(&text);
+        Ok(())
+    }
+
+    pub(crate) fn remember_prompt(&self, text: &str) {
+        self.prompt_recall
+            .lock()
+            .expect("prompt history")
+            .remember(text);
+    }
+
+    pub(crate) fn reset_prompt_history(&self) {
+        *self.prompt_recall.lock().expect("prompt history") = PromptRecall::default();
     }
 
     pub(crate) fn apply_editor_edit(&self, mode: &str, text: &str) -> Option<String> {
@@ -533,6 +664,72 @@ impl Screen {
     pub fn scroll_to_oldest(&self) {
         self.terminal.scroll_to_top();
         self.terminal.request_render(true);
+    }
+
+    pub(crate) fn open_search(&self, query: &str) {
+        self.search.activate();
+        self.search_bar.set_visible(true);
+        self.set_search_query(query);
+    }
+
+    fn close_search(&self) {
+        self.search.deactivate();
+        self.search_bar.set_visible(false);
+        self.terminal.request_render(false);
+    }
+
+    fn set_search_query(&self, query: &str) {
+        const MAX_QUERY_BYTES: usize = 4096;
+        let query = safe_text(query);
+        let query = &query[..query.floor_char_boundary(query.len().min(MAX_QUERY_BYTES))];
+        self.search.set_query(query);
+        self.search_bar.set_query(query);
+        self.refresh_search(None);
+    }
+
+    fn refresh_search(&self, backwards: Option<bool>) {
+        if let Some(scroll) = self.terminal.get_primary_scroll_view() {
+            if let Some(document) = scroll.rendered_document() {
+                self.search
+                    .update_matches((0..document.len()).filter_map(|row| document.line(row)));
+            } else {
+                let rows = self.rows.render(self.terminal.width());
+                self.search.update_matches(rows.iter().map(String::as_str));
+            }
+            if let Some(backwards) = backwards {
+                let found = if backwards {
+                    self.search.previous_match()
+                } else {
+                    self.search.next_match()
+                };
+                if let Some(found) = found {
+                    scroll.scroll_to(found.line.saturating_sub(scroll.viewport_height() / 2));
+                }
+            }
+        }
+        self.search_bar
+            .set_match_info(self.search.get_match_index(), self.search.get_match_count());
+        self.terminal.request_render(false);
+    }
+
+    fn search_key(&self, key: crossterm::event::KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.close_search(),
+            (KeyCode::Enter, _) => {
+                self.refresh_search(Some(key.modifiers.contains(KeyModifiers::SHIFT)))
+            }
+            (KeyCode::Backspace, _) => {
+                let mut query = self.search.get_query();
+                query.pop();
+                self.set_search_query(&query);
+            }
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                let mut query = self.search.get_query();
+                query.push(character);
+                self.set_search_query(&query);
+            }
+            _ => {}
+        }
     }
 
     pub fn scroll_up(&self) {
@@ -854,11 +1051,42 @@ impl Screen {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
+                if question.is_none() {
+                    if matches!(key.code, KeyCode::Char('f' | 'F'))
+                        && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                    {
+                        self.open_search("");
+                        return Ok(None);
+                    }
+                    if self.search.is_active() {
+                        self.search_key(key);
+                        return Ok(None);
+                    }
+                }
                 if key.code == KeyCode::PageUp && question.is_none() {
                     return Ok(Some(Input::Older));
                 }
                 if question.is_none() {
                     match (key.code, key.modifiers) {
+                        (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
+                            return Ok(Some(Input::Shortcut(Shortcut::ExternalEditor)));
+                        }
+                        (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+                            return Ok(Some(Input::Shortcut(Shortcut::ChooseModel)));
+                        }
+                        (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE)
+                            if !self.has_attachments() =>
+                        {
+                            if self
+                                .prompt_recall
+                                .lock()
+                                .expect("prompt history")
+                                .navigate(&self.editor, key.code == KeyCode::Up)
+                            {
+                                self.terminal.request_render(false);
+                                return Ok(None);
+                            }
+                        }
                         (KeyCode::Char('p' | 'P'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL)
                                 && !modifiers
@@ -933,9 +1161,11 @@ impl Screen {
                         && key.code == KeyCode::Char('q')
                         && key.modifiers == KeyModifiers::CONTROL)
                 {
-                    let text = self.editor.get_expanded_text();
-                    self.editor.clear();
-                    self.terminal.request_render(false);
+                    let text = self.take_editor_text();
+                    self.prompt_recall
+                        .lock()
+                        .expect("prompt history")
+                        .stop_browsing();
                     return Ok(Some(Input::Submit {
                         text,
                         follow_up: true,
@@ -948,6 +1178,10 @@ impl Screen {
                 let question = self.question.lock().expect("question editor");
                 if let Some(question) = question.as_ref() {
                     question.editor.paste(&text);
+                } else if self.search.is_active() {
+                    let mut query = self.search.get_query();
+                    query.push_str(&text);
+                    self.set_search_query(&query);
                 } else {
                     self.paste(&text);
                 }
@@ -958,9 +1192,15 @@ impl Screen {
             _ => return Ok(None),
         }
         self.terminal.request_render(false);
-        Ok(self.submissions.try_recv().ok().map(|text| Input::Submit {
-            text,
-            follow_up: false,
+        Ok(self.submissions.try_recv().ok().map(|text| {
+            self.prompt_recall
+                .lock()
+                .expect("prompt history")
+                .stop_browsing();
+            Input::Submit {
+                text,
+                follow_up: false,
+            }
         }))
     }
 }
@@ -1059,4 +1299,35 @@ fn safe_text(value: &str) -> String {
         .chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
         .collect()
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn recall_preserves_a_multiline_draft_and_cursor() {
+        let mut history = PromptRecall::default();
+        let editor = Editor::simple();
+        history.remember("older");
+        history.remember("newest");
+        editor.set_text("你好\ndraft");
+        editor.set_cursor(0, 3);
+        assert!(history.navigate(&editor, true));
+        assert_eq!(editor.get_text(), "newest");
+        assert!(history.navigate(&editor, true));
+        assert_eq!(editor.get_text(), "older");
+        assert!(history.navigate(&editor, false));
+        assert!(history.navigate(&editor, false));
+        assert_eq!(editor.get_text(), "你好\ndraft");
+        assert_eq!(editor.cursor_position(), (0, 3));
+    }
+
+    #[test]
+    fn extension_draft_reports_the_utf8_byte_cursor() {
+        let editor = Editor::simple();
+        editor.set_text("first\n甲乙 xyz");
+        editor.set_cursor(1, 3);
+        assert_eq!(editor_draft(&editor), ("first\n甲乙 xyz".into(), 9));
+    }
 }

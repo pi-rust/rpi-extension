@@ -612,6 +612,95 @@ def verify_session_switch(host, tui, root, env, server):
         terminal.quit()
 
 
+def verify_prompt_recall(host, tui, root, env, server):
+    server.finish_response.set()
+    command = [tui, "--rpi", host, "--registry", root / "recall-index.json"]
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"/?\r")
+        terminal.wait_for(b"Enter sends a message")
+        terminal.send(b"/m alternate-mod\r")
+        terminal.wait_for(b"1. fixture/alternate-model")
+        terminal.send(b"1\r")
+        terminal.wait_for("alternate-model · ready".encode())
+        start = len(terminal.output)
+        terminal.send(b"\x0c")
+        terminal.wait_for(b"Models", offset=start)
+        terminal.send(b"\x03")
+        terminal.send(b"/think\r")
+        terminal.wait_for(b"Thinking levels")
+        terminal.send(b"\x03")
+        prompt = "tree fixture recall 输入"
+        answer = f"Native branch response {prompt}".encode()
+        for keys in (prompt.encode() + b"\r", b"\x1b[A\r"):
+            offset = submit_running_prompt(terminal, server, keys)
+            terminal.wait_for(answer, offset=offset, timeout=45)
+            terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(answer, offset), timeout=30)
+        assert server.prompts[-2:] == [prompt, prompt], server.prompts[-2:]
+        start = len(terminal.output)
+        terminal.send("/find recall 输入\r".encode())
+        terminal.wait_for("Search: recall 输入".encode(), offset=start)
+        terminal.wait_for(b"/4", offset=start)
+        start = len(terminal.output)
+        terminal.send(b"\r\r")
+        # The incremental renderer may retain the existing slash and total.
+        terminal.wait_for(b"2", offset=start)
+        terminal.send(b"\x03")
+        terminal.quit()
+
+
+def verify_editor_and_provider_management(host, tui, root, env, server):
+    server.finish_response.set()
+    editor = root / "external-fixture"
+    original = root / "editor-original"
+    editor.write_text('#!/bin/sh\ncat "$1" > "$RPI_FIXTURE_DRAFT"\nprintf "tree fixture external editor saved" > "$1"\n')
+    editor.chmod(0o700)
+    command = [tui, "--rpi", host, "--registry", root / "editor-provider-index.json"]
+    env = dict(env, RPI_EXTERNAL_EDITOR=str(editor), RPI_FIXTURE_DRAFT=str(original))
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"\x1b[200~tree fixture original draft\x1b[201~")
+        terminal.wait_for(b"tree fixture original draft")
+        start = len(terminal.output)
+        terminal.send(b"\x07")
+        terminal.wait_for(ALT_EXIT, offset=start, visible=False, timeout=25)
+        terminal.wait_for(ALT_ENTER, offset=start, visible=False, timeout=25)
+        terminal.wait_for(b"external editor saved", offset=start, timeout=25)
+        assert original.read_bytes() == b"tree fixture original draft"
+        offset = submit_running_prompt(terminal, server, b"\r")
+        answer = b"Native branch response tree fixture external editor saved"
+        terminal.wait_for(answer, offset=offset, timeout=30)
+        terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(answer, offset), timeout=30)
+
+        mark = len(terminal.output)
+        terminal.send(b"/provider add\r")
+        terminal.wait_for(b"Provider ID", offset=mark)
+        fields = [
+            (b"1. OpenAI Completions", b"extra-fixture"),
+            (b"Base URL", b"1"),
+            (b"API key or", f"http://127.0.0.1:{server.server_port}/v1".encode()),
+            (b"Model ID", b"masked-provider-fixture-key"),
+            (b"name (optional)", b"extra-model"),
+        ]
+        for next_field, value in fields:
+            terminal.send(value + b"\r")
+            terminal.wait_for(next_field, offset=mark)
+        terminal.send(b"Extra fixture model\r")
+        terminal.wait_for(b"Added provider extra-fixture", offset=mark)
+        terminal.wait_for(b"loaded ", offset=mark, timeout=45)
+        models = root / "agent/models.json"
+        added = json.loads(models.read_text())["providers"]["extra-fixture"]
+        assert added["models"][0]["id"] == "extra-model"
+        assert added["apiKey"] == "masked-provider-fixture-key"
+        assert b"masked-provider-fixture-key" not in terminal.output[mark:]
+        offset = len(terminal.output)
+        terminal.send(b"/provider remove extra-fixture\r")
+        terminal.wait_for(b"moved provider extra-fixture", offset=offset)
+        terminal.wait_for(b"loaded ", offset=offset, timeout=45)
+        assert "extra-fixture" not in json.loads(models.read_text())["providers"]
+        terminal.quit()
+
+
 def verify_control_options(host, tui, root, env, server):
     server.finish_response.set()
     server.selected_controls = None
@@ -1213,6 +1302,10 @@ def main():
                     verify_pending_resume(host, tui, root, env, server)
                     print("PASS resumes an interrupted native run after a real child crash", flush=True)
                 if args.tree_reload:
+                    verify_prompt_recall(host, tui, root, env, server)
+                    print("PASS prompt recall, native aliases, and model shortcuts", flush=True)
+                    verify_editor_and_provider_management(host, tui, root, env, server)
+                    print("PASS external editor terminal handoff and masked provider management", flush=True)
                     verify_loaded_resources(host, tui, root, env, server)
                     print("PASS loaded skill and quoted template invocation through native prompts", flush=True)
                     verify_control_options(host, tui, root, env, server)

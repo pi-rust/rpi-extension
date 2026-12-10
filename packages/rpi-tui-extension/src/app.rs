@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 
 use crate::appearance::{self, DoubleEscape, Preferences, ThemeChoice};
 use crate::options_picker::{OptionRow, OptionsPicker, Pick, SettingsPage};
-use crate::provider_auth::Login;
+use crate::provider_auth::{Login, ProviderForm};
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
@@ -214,6 +214,7 @@ async fn run_session(
         can_switch,
         ..Default::default()
     };
+    screen.reset_prompt_history();
     state.refresh_snapshot(session, screen).await?;
     state.update_model(session).await?;
     state.configure_extension_ui(session).await;
@@ -417,6 +418,53 @@ fn model_identity(model: &Value) -> Option<(&str, &str, String)> {
     Some((provider, id, format!("{provider}/{id}")))
 }
 
+fn exact_model<'a>(data: &'a Value, term: &str) -> Option<(&'a str, &'a str)> {
+    let models = || {
+        data["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(model_identity)
+    };
+    let mut qualified = models().filter(|(_, _, name)| name.eq_ignore_ascii_case(term));
+    if let Some((provider, id, _)) = qualified.next() {
+        return qualified.next().is_none().then_some((provider, id));
+    }
+    let mut bare = models().filter(|(_, id, _)| id.eq_ignore_ascii_case(term));
+    let (provider, id, _) = bare.next()?;
+    bare.next().is_none().then_some((provider, id))
+}
+
+fn model_picker(
+    data: &Value,
+    current: &str,
+    provider: Option<&str>,
+    save_default: bool,
+) -> Result<OptionsPicker, String> {
+    let rows = data["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(model_identity)
+        .filter(|(id, _, _)| provider.is_none_or(|provider| id.eq_ignore_ascii_case(provider)))
+        .map(|(provider, id, name)| OptionRow {
+            label: option_label(&name, name == current),
+            pick: Pick::Set(
+                json!({"type":if save_default { "set_model_defaults" } else { "set_model" },
+                "modelId":id,"provider":provider}),
+            ),
+        })
+        .collect();
+    OptionsPicker::new(
+        if save_default {
+            "Default model"
+        } else {
+            "Models"
+        },
+        rows,
+    )
+}
+
 fn cycle_index(len: usize, current: Option<usize>, backwards: bool) -> usize {
     if backwards {
         current
@@ -504,6 +552,7 @@ struct ViewState {
     thinking: Option<String>,
     options: Option<OptionsPicker>,
     login: Option<Login>,
+    provider_form: Option<ProviderForm>,
     resources: Option<ResourceBrowser>,
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
@@ -747,7 +796,12 @@ impl ViewState {
             } else {
                 BlockedKind::Question
             })
-        } else if self.login.is_some() {
+        } else if self.login.is_some()
+            || self
+                .provider_form
+                .as_ref()
+                .is_some_and(ProviderForm::masked)
+        {
             ProgramState::Blocked(BlockedKind::Auth)
         } else if self.running {
             ProgramState::Working
@@ -765,6 +819,12 @@ impl ViewState {
             );
         } else if let Some(login) = &self.login {
             screen.secret_dialog(&login.text());
+        } else if let Some(form) = &self.provider_form {
+            if form.masked() {
+                screen.secret_dialog(&form.text());
+            } else {
+                screen.dialog(Some("provider-form"), &form.text(), None);
+            }
         } else if let Some(options) = &self.options {
             screen.dialog(Some("native-options"), &options.text(), None);
         } else if let Some(resources) = &self.resources {
@@ -980,10 +1040,23 @@ impl ViewState {
         commands: &mut JoinSet<(String, Result<Value, String>)>,
     ) -> Result<bool, String> {
         if let Input::Shortcut(shortcut) = input {
-            if matches!(shortcut, Shortcut::CompleteCommand) {
-                self.complete_command(session, screen).await?;
-            } else {
-                self.cycle_setting(session, screen, shortcut).await?;
+            match shortcut {
+                Shortcut::CompleteCommand => self.complete_command(session, screen).await?,
+                Shortcut::ExternalEditor => {
+                    if self.running || !commands.is_empty() {
+                        return Err(
+                            "Wait for active operations before opening the external editor".into(),
+                        );
+                    }
+                    self.auto_submit = None;
+                    screen.edit_prompt_externally().await?;
+                }
+
+                Shortcut::ChooseModel => {
+                    self.open_settings_page(session, screen, SettingsPage::Model)
+                        .await?
+                }
+                _ => self.cycle_setting(session, screen, shortcut).await?,
             }
             return Ok(false);
         }
@@ -1018,6 +1091,26 @@ impl ViewState {
                     if login.submit(session, &text).await? {
                         screen.notice(&format!("Saved credentials for {}", login.provider));
                         self.login = None;
+                        reload_provider_catalog(commands, session, screen);
+                    }
+                }
+                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+            }
+            self.render_status(screen);
+            return Ok(false);
+        }
+        if let Some(form) = &mut self.provider_form {
+            match input {
+                Input::Escape | Input::Interrupt => self.provider_form = None,
+                Input::Submit { text, .. } => {
+                    screen.clear_dialog_input();
+                    if text.trim().is_empty() && form.required() {
+                        self.provider_form = None;
+                    } else if let Some(request) = form.submit(&text)? {
+                        let result = session.command(request).await?;
+                        let provider = result["provider"].as_str().unwrap_or("provider");
+                        screen.notice(&format!("Added provider {provider}"));
+                        self.provider_form = None;
                         reload_provider_catalog(commands, session, screen);
                     }
                 }
@@ -1125,6 +1218,12 @@ impl ViewState {
             .split_once(char::is_whitespace)
             .unwrap_or((trimmed, ""));
         let args = args.trim();
+        let word = match word {
+            "/?" => "/help",
+            "/m" => "/model",
+            "/think" => "/thinking",
+            _ => word,
+        };
         match word {
             "" if !screen.has_attachments() => {},
             "/q" | "/quit" | "/exit" => return Ok(true),
@@ -1237,8 +1336,9 @@ impl ViewState {
             }
             "/hotkeys" => {
                 let (follow_up, dequeue) = if cfg!(windows) { ("Ctrl+Q", "Alt+Q") } else { ("Alt+Enter", "Alt+Up") };
-                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nCtrl+P and Ctrl+Shift+P cycle models · Shift+Tab cycles thinking\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+C copies a selection, cancels a run, or exits · Esc closes a dialog or cancels a run"));
+                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nCtrl+L opens models · Ctrl+P and Ctrl+Shift+P cycle models · Shift+Tab cycles thinking\nUp and Down recall sent prompts · Ctrl+G opens the external editor\nCtrl+Shift+F or /find searches the visible transcript\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+C copies a selection, cancels a run, or exits · Esc closes a dialog or cancels a run"));
             }
+            "/find" => screen.open_search(args),
             "/older" => self.older(session, screen).await?,
             "/history" => match args {
                 "" | "older" => self.older(session, screen).await?,
@@ -1406,14 +1506,27 @@ impl ViewState {
                 apply_images(screen, visible);
             }
             "/detach-images" => screen.clear_attachments(),
+            "/provider" if matches!(args, "add" | "new") => {
+                self.open_provider_form(session, screen, commands)?;
+            }
+            "/provider" if args.starts_with("remove ") => {
+                self.check_provider_configuration(session, commands, "delete_provider_config")?;
+                let provider = args["remove ".len()..].trim();
+                session.command(json!({"type":"delete_provider_config","provider":provider})).await?;
+                screen.notice(&format!("Removed provider {provider}"));
+                reload_provider_catalog(commands, session, screen);
+            }
             "/provider" if args.is_empty() => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
                 let providers = data["models"].as_array().into_iter().flatten()
                     .filter_map(|model| model["provider"].as_str())
                     .collect::<std::collections::BTreeSet<_>>();
-                let rows = providers.into_iter().map(|provider| OptionRow {
+                let mut rows: Vec<_> = providers.into_iter().map(|provider| OptionRow {
                     label: provider.to_owned(), pick: Pick::Provider(provider.to_owned()),
                 }).collect();
+                if self.can_edit_providers(session) && session.supports("set_provider_config") {
+                    rows.push(OptionRow { label: "Add provider".into(), pick: Pick::AddProvider });
+                }
                 self.options = Some(OptionsPicker::new("Providers", rows)?);
                 self.render_status(screen);
             }
@@ -1431,10 +1544,12 @@ impl ViewState {
             }
             "/model" => {
                 let data = session.command(json!({"type":"get_available_models"})).await?;
-                let exact = data["models"].as_array().into_iter().flatten().any(|model| model["id"] == args);
-                let (provider, model) = if exact { (None, args) } else { args.split_once('/').map_or((None, args), |(p, m)| (Some(p), m)) };
-                session.command(json!({"type":"set_model","modelId":model,"provider":provider})).await?;
-                self.update_model(session).await?;
+                if let Some((provider, id)) = exact_model(&data, args) {
+                    session.command(json!({"type":"set_model","modelId":id,"provider":provider})).await?;
+                    self.update_model(session).await?;
+                } else {
+                    self.options = Some(model_picker(&data, &self.model, None, false)?.with_filter(args));
+                }
                 self.render_status(screen);
             }
             "/thinking" if args.is_empty() => {
@@ -1564,34 +1679,7 @@ impl ViewState {
         let data = session
             .command(json!({"type":"get_available_models"}))
             .await?;
-        let rows = data["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|model| {
-                let provider_id = model["provider"].as_str()?;
-                let id = model["id"].as_str()?;
-                if provider.is_some_and(|provider| !provider.eq_ignore_ascii_case(provider_id)) {
-                    return None;
-                }
-                let name = format!("{provider_id}/{id}");
-                Some(OptionRow {
-                    label: option_label(&name, self.model == name),
-                    pick: Pick::Set(
-                        json!({"type":if save_default { "set_model_defaults" } else { "set_model" },
-                        "modelId":id,"provider":provider_id}),
-                    ),
-                })
-            })
-            .collect();
-        self.options = Some(OptionsPicker::new(
-            if save_default {
-                "Default model"
-            } else {
-                "Models"
-            },
-            rows,
-        )?);
+        self.options = Some(model_picker(&data, &self.model, provider, save_default)?);
         Ok(())
     }
 
@@ -1878,6 +1966,7 @@ impl ViewState {
             "/detach-images",
             "/draft-next",
             "/export",
+            "/find",
             "/fork",
             "/help",
             "/history",
@@ -1988,7 +2077,9 @@ impl ViewState {
             return Err("Wait for the current run before cycling model settings".into());
         }
         let request = match shortcut {
-            Shortcut::CompleteCommand => unreachable!("autocomplete does not change models"),
+            Shortcut::CompleteCommand | Shortcut::ChooseModel | Shortcut::ExternalEditor => {
+                unreachable!("handled by the input dispatcher")
+            }
             Shortcut::Model { backwards } => {
                 let scope = Preferences::load()?.scoped_models;
                 let data = session
@@ -2031,6 +2122,38 @@ impl ViewState {
                 screen.notice(&format!("Thinking · {level}"));
             }
         }
+        Ok(())
+    }
+
+    fn can_edit_providers(&self, session: &Session) -> bool {
+        self.can_switch && matches!(session, Session::Local { .. })
+    }
+
+    fn check_provider_configuration(
+        &self,
+        session: &Session,
+        commands: &JoinSet<(String, Result<Value, String>)>,
+        kind: &str,
+    ) -> Result<(), String> {
+        if !self.can_edit_providers(session) || !session.supports(kind) {
+            return Err("Provider configuration is managed by the session owner".into());
+        }
+        if self.running || !commands.is_empty() {
+            return Err("Wait for active operations before changing providers".into());
+        }
+        Ok(())
+    }
+
+    fn open_provider_form(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        commands: &JoinSet<(String, Result<Value, String>)>,
+    ) -> Result<(), String> {
+        self.check_provider_configuration(session, commands, "set_provider_config")?;
+        self.options = None;
+        self.provider_form = Some(ProviderForm::default());
+        self.render_status(screen);
         Ok(())
     }
 
@@ -2087,6 +2210,7 @@ impl ViewState {
             Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
         match pick {
+            Some(Pick::AddProvider) => self.open_provider_form(session, screen, commands)?,
             Some(Pick::Provider(provider)) => {
                 self.open_model_picker(session, Some(&provider), false)
                     .await?
@@ -2318,6 +2442,7 @@ impl ViewState {
         let result = session
             .submit_prompt(screen.prompt(text)?, delivery)
             .await?;
+        screen.remember_prompt(text);
         screen.clear_attachments();
         self.load_reclaimed(screen);
         if result["disposition"] == "queued" {

@@ -85,3 +85,69 @@ impl Login {
         }
     }
 }
+
+#[derive(Default)]
+pub(crate) struct ProviderForm {
+    step: usize,
+    fields: serde_json::Map<String, Value>,
+}
+
+impl ProviderForm {
+    const FIELDS: [(&str, &str); 6] = [
+        ("provider", "Provider ID"),
+        (
+            "api",
+            "1. OpenAI Completions · 2. Anthropic Messages · 3. OpenAI Responses",
+        ),
+        ("baseUrl", "Base URL (http:// or https://)"),
+        ("apiKey", "API key or $ENV reference"),
+        ("modelId", "Model ID"),
+        ("modelName", "Model name (optional)"),
+    ];
+
+    pub(crate) fn text(&self) -> String {
+        format!(
+            "Add provider · {}/{}\n{} · Esc cancels",
+            self.step + 1,
+            Self::FIELDS.len(),
+            Self::FIELDS[self.step].1
+        )
+    }
+
+    pub(crate) fn masked(&self) -> bool {
+        Self::FIELDS[self.step].0 == "apiKey"
+    }
+
+    pub(crate) fn required(&self) -> bool {
+        self.step + 1 < Self::FIELDS.len()
+    }
+
+    pub(crate) fn submit(&mut self, input: &str) -> Result<Option<Value>, String> {
+        let input = input.trim();
+        if input.len() > 4096 || input.chars().any(char::is_control) {
+            return Err("Enter a single line of at most 4096 bytes".into());
+        }
+        let (field, _) = Self::FIELDS[self.step];
+        let value = match field {
+            "api" => match input {
+                "1" => "openai-completions",
+                "2" => "anthropic-messages",
+                "3" => "openai-responses",
+                _ => return Err("Choose a provider protocol by number".into()),
+            },
+            "baseUrl" if !(input.starts_with("http://") || input.starts_with("https://")) => {
+                return Err("Base URL must start with http:// or https://".into());
+            }
+            _ => input,
+        };
+        self.fields.insert(field.into(), json!(value));
+        if self.required() {
+            self.step += 1;
+            Ok(None)
+        } else {
+            let mut request = self.fields.clone();
+            request.insert("type".into(), json!("set_provider_config"));
+            Ok(Some(Value::Object(request)))
+        }
+    }
+}

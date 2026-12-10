@@ -54,7 +54,12 @@ select regular mode. It needs a terminal on stdin and stdout. The launcher
 forwards native model, provider, session directory and resource discovery flags
 including `--local-only` and `--project-only` to its RPC child.
 
-Enter submits. During a run, Enter queues steering and Alt+Enter queues a
+Enter submits. Up and Down recall previously sent prompts at the editor boundary.
+Ctrl+L opens model selection, and `/m` and `/think` alias `/model` and `/thinking`.
+Ctrl+G edits the draft with `RPI_EXTERNAL_EDITOR`, `VISUAL` or `EDITOR` when the
+session is idle. Ctrl+Shift+F or `/find QUERY` searches loaded transcript rows.
+Enter and Shift+Enter move through matches. Esc closes search.
+During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
 `/queue` lists pending messages. With a host that advertises draft recovery,
 `/dequeue` recalls them without interrupting the current run. Ctrl+C, Esc and
@@ -104,8 +109,9 @@ the transcript as a gist. `/import PATH` validates and copies a native session
 file into the current project's session directory, then opens it. It is
 available on local connections that can switch sessions.
 
-On local sessions, `/trust [yes|no|clear]` updates the native project's trust
-record. `/login [provider]` prompts for a masked API key or OAuth response.
+On local sessions, `/provider add` opens the provider form and `/provider remove ID`
+removes a saved provider configuration. `/trust [yes|no|clear]` updates the native
+project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
 The terminal asks the native host to refresh providers after a credential change.
 TCP and named Host sessions use credentials and trust managed by their owners.
