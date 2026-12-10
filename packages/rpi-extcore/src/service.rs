@@ -454,6 +454,8 @@ impl Service {
     ) -> Result<Arc<HostSession>, String> {
         // Exact selections own the complete native tool set.
         let client_tools = self.client_tools.filter(|_| options.resources.is_none());
+        let mut startup = self.native_startup.clone();
+        startup.local_user_shell &= options.resources.is_none();
         let session = if let Some(socket) = &self.local_host_socket {
             #[cfg(unix)]
             {
@@ -464,17 +466,11 @@ impl Service {
                 let _ = socket;
                 return Err("local Host socket requires Unix-domain sockets".into());
             }
-        } else if self.native_startup != Default::default() {
+        } else if startup != Default::default() {
             if options.resources.is_some() {
                 return Err("explicit startup options conflict with exact native resources".into());
             }
-            HostSession::spawn_options_with_startup(
-                options,
-                &self.native_startup,
-                fork_cut,
-                reopening,
-            )
-            .await?
+            HostSession::spawn_options_with_startup(options, &startup, fork_cut, reopening).await?
         } else if reopening {
             HostSession::reopen_options(options).await?
         } else {

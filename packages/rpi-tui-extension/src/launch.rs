@@ -95,6 +95,8 @@ impl LaunchOptions {
             "--no-context-files" | "-nc" => native.no_context_files = true,
             "--no-tools" | "-nt" => native.no_tools = true,
             "--no-builtin-tools" | "-nbt" => native.no_builtin_tools = true,
+            "--native-durable" => native.native_durable = Some(true),
+            "--no-native-durable" => native.native_durable = Some(false),
             "--tools" | "-t" => native.tools = Some(text()?),
             "--exclude-tools" | "-xt" => native.exclude_tools = Some(text()?),
             "--extension" | "-e" => native.extensions.push(value()?.into()),

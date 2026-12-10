@@ -391,6 +391,9 @@ pub struct NativeStartupOptions {
     pub no_context_files: bool,
     pub no_tools: bool,
     pub no_builtin_tools: bool,
+    pub native_durable: Option<bool>,
+    /// Enable direct user shell requests on the owned stdio child.
+    pub local_user_shell: bool,
     pub tools: Option<String>,
     pub exclude_tools: Option<String>,
     pub extensions: Vec<PathBuf>,
@@ -425,6 +428,8 @@ impl NativeStartupOptions {
             (self.no_context_files, "--no-context-files"),
             (self.no_tools, "--no-tools"),
             (self.no_builtin_tools, "--no-builtin-tools"),
+            (self.native_durable == Some(true), "--native-durable"),
+            (self.native_durable == Some(false), "--no-native-durable"),
         ] {
             if enabled {
                 command.arg(flag);
@@ -1149,6 +1154,10 @@ impl HostSession {
         // mutation. Old native ignores this and advertises legacy semantics;
         // new native emits correlated autonomous settlements only on opt-in.
         command.env("RPI_RPC_EXECUTION_LIFECYCLE", "correlated-v1");
+        command.env_remove("RPI_RPC_LOCAL_USER_SHELL");
+        if area.is_none() && options.resources.is_none() && startup.local_user_shell {
+            command.env("RPI_RPC_LOCAL_USER_SHELL", "1");
+        }
         if let Some(file) = &resource_file {
             command.arg(file.flag).arg(&file.path);
         }

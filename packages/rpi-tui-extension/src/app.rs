@@ -75,7 +75,11 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
     }
     let service = match options.host_socket {
         Some(socket) => Service::with_local_host_socket(config, socket).await,
-        None => Service::with_native_startup(config, options.launch.native),
+        None => {
+            let mut startup = options.launch.native;
+            startup.local_user_shell = !matches!(options.open, Open::Area(_));
+            Service::with_native_startup(config, startup)
+        }
     }
     .map_err(|error| error.to_string())?;
     let result = tokio::select! {
@@ -215,6 +219,21 @@ async fn run_session(
         ..Default::default()
     };
     screen.reset_prompt_history();
+    let display = if matches!(session, Session::Local { host, .. } if host.supports_command("get_session_display"))
+    {
+        session
+            .command(json!({"type":"get_session_display"}))
+            .await
+            .unwrap_or_default()
+    } else {
+        Value::Null
+    };
+    screen.set_hide_thinking(
+        display["hideThinking"]
+            .as_bool()
+            .unwrap_or_else(|| Preferences::load().unwrap_or_default().hide_thinking),
+    );
+    screen.set_tool_outputs_expanded(display["toolOutputsExpanded"] == true);
     state.refresh_snapshot(session, screen).await?;
     state.update_model(session).await?;
     state.configure_extension_ui(session).await;
@@ -279,6 +298,7 @@ async fn run_session(
         }
     };
     commands.shutdown().await;
+    screen.clear_user_shell();
     outcome
 }
 
@@ -538,9 +558,11 @@ struct ViewState {
     seq: u64,
     can_switch: bool,
     previous_escape: Option<tokio::time::Instant>,
+    previous_interrupt: Option<tokio::time::Instant>,
     next_session: Option<SessionAction>,
     running: bool,
     pending_resume: bool,
+    user_shell: Option<String>,
     model: String,
     session_name: String,
     extension_status: String,
@@ -678,6 +700,16 @@ impl ViewState {
         session: &Session,
         screen: &mut Screen,
     ) -> Result<(), String> {
+        let shell_settled = if let Some(id) = &self.user_shell {
+            session
+                .command(json!({"type":"get_state"}))
+                .await
+                .is_ok_and(|state| {
+                    state.get("userShellId").is_some() && state["userShellId"] != id.as_str()
+                })
+        } else {
+            false
+        };
         let mut snapshot = match session {
             Session::Local { service, host, id } => self.local_snapshot(service, host, id).await?,
             Session::Remote(_) => {
@@ -701,6 +733,24 @@ impl ViewState {
             .filter_map(|m| m["entryId"].as_str().map(str::to_owned))
             .collect();
         self.repaint(screen);
+        if let (Some(id), Session::Local { host, .. }) = (&self.user_shell, session) {
+            // A snapshot advances the replay cursor past pending display events.
+            let tail = host.history(None).await;
+            let event = tail
+                .iter()
+                .rev()
+                .find(|event| event.seq <= self.seq && event.value["shellId"] == id.as_str());
+            match event {
+                Some(event) if !shell_settled || event.value["type"] == "user_shell_finished" => {
+                    self.on_event(screen, &event.value);
+                }
+                _ if shell_settled => {
+                    self.user_shell = None;
+                    screen.clear_user_shell();
+                }
+                _ => {}
+            }
+        }
         self.render_status(screen);
         Ok(())
     }
@@ -768,8 +818,10 @@ impl ViewState {
     }
 
     fn render_status(&self, screen: &Screen) {
-        let label = if self.running {
-            "running · Ctrl+C cancels"
+        let label = if self.user_shell.is_some() {
+            "shell running · Esc cancels"
+        } else if self.running {
+            "running · Esc cancels"
         } else if self.pending_resume {
             "interrupted · /resume-pending"
         } else {
@@ -803,7 +855,7 @@ impl ViewState {
                 .is_some_and(ProviderForm::masked)
         {
             ProgramState::Blocked(BlockedKind::Auth)
-        } else if self.running {
+        } else if self.running || self.user_shell.is_some() {
             ProgramState::Working
         } else {
             ProgramState::Idle
@@ -946,6 +998,23 @@ impl ViewState {
                 screen.message(&message, false);
                 self.live_assistant = Some(message);
             }
+            Some("user_shell_progress")
+                if event["shellId"].as_str() == self.user_shell.as_deref()
+                    && self.user_shell.is_some() =>
+            {
+                screen.user_shell_progress(event["output"].as_str().unwrap_or_default());
+            }
+            Some("user_shell_finished")
+                if event["shellId"].as_str() == self.user_shell.as_deref()
+                    && self.user_shell.is_some() =>
+            {
+                self.user_shell = None;
+                screen.clear_user_shell();
+                if let Some(error) = event["error"].as_str() {
+                    screen.notice(error);
+                }
+                self.commit_message(screen, event["entryId"].as_str(), event["message"].clone());
+            }
             Some("message_end") if event["message"].is_object() => {
                 self.commit_message(
                     screen,
@@ -1056,7 +1125,32 @@ impl ViewState {
                     self.open_settings_page(session, screen, SettingsPage::Model)
                         .await?
                 }
-                _ => self.cycle_setting(session, screen, shortcut).await?,
+                Shortcut::ToggleToolOutputs => {
+                    let expanded = !screen.tool_outputs_expanded();
+                    self.save_display(session, "toolOutputsExpanded", expanded)
+                        .await?;
+                    screen.set_tool_outputs_expanded(expanded);
+                }
+                Shortcut::ToggleThinkingVisibility => {
+                    let hidden = !screen.thinking_hidden();
+                    self.save_display(session, "hideThinking", hidden).await?;
+                    screen.set_hide_thinking(hidden);
+                    screen.notice(if hidden {
+                        "Thinking hidden"
+                    } else {
+                        "Thinking shown"
+                    });
+                }
+                Shortcut::Copy => {
+                    if !screen.copy_selected_text() {
+                        screen.copy_last_reply(&self.messages)?;
+                        screen.notice("Copied the last assistant reply");
+                    }
+                }
+                Shortcut::Model { .. } | Shortcut::Thinking => {
+                    self.cycle_setting(session, screen, shortcut).await?;
+                }
+                Shortcut::Exit => return Ok(true),
             }
             return Ok(false);
         }
@@ -1180,15 +1274,24 @@ impl ViewState {
             self.previous_escape = None;
         }
         let (text, follow_up) = match input {
-            Input::Interrupt | Input::Escape => {
-                if self.running {
+            Input::Interrupt => {
+                let now = tokio::time::Instant::now();
+                let previous = self.previous_interrupt.replace(now);
+                if previous.is_some_and(|previous| {
+                    now.duration_since(previous) <= Duration::from_millis(500)
+                }) {
+                    return Ok(true);
+                }
+                screen.prepare_prompt("");
+                screen.clear_attachments();
+                return Ok(false);
+            }
+            Input::Escape => {
+                if self.running || self.user_shell.is_some() {
                     self.abort(session, screen).await?;
                     return Ok(false);
                 }
-                if matches!(input, Input::Escape)
-                    && !screen.has_prompt_draft()
-                    && commands.is_empty()
-                {
+                if !screen.has_prompt_draft() && commands.is_empty() {
                     let now = tokio::time::Instant::now();
                     let previous = self.previous_escape.replace(now);
                     if previous.is_some_and(|previous| {
@@ -1208,12 +1311,26 @@ impl ViewState {
                         }
                     }
                 }
-                return Ok(matches!(input, Input::Interrupt));
+                return Ok(false);
             }
             Input::Submit { text, follow_up } => (text, follow_up),
             Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
         let trimmed = text.trim();
+        if let Some(command) = trimmed.strip_prefix('!') {
+            let excluded = command.starts_with('!');
+            let command = command.strip_prefix('!').unwrap_or(command).trim();
+            if !command.is_empty() {
+                if let Err(error) = self
+                    .start_user_shell(session, screen, command, excluded)
+                    .await
+                {
+                    screen.restore_prompt_text(&text);
+                    return Err(error);
+                }
+                return Ok(false);
+            }
+        }
         let (word, args) = trimmed
             .split_once(char::is_whitespace)
             .unwrap_or((trimmed, ""));
@@ -1321,7 +1438,7 @@ impl ViewState {
                 screen.notice(&format!("Session named {args}"));
                 self.render_status(screen);
             }
-            "/help" => screen.notice("Enter sends a message. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /hotkeys shows shortcuts. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /export writes the transcript, /share copies it, /import opens a native session file. /usage shows token use. /context, /skills and /prompts browse loaded resources. /compact, /thinking LEVEL, /abort, /quit."),
+            "/help" => screen.notice("Enter sends a message. !cmd runs a shell command locally, !!cmd excludes its output from model context. /session opens saved chats, /new starts one, /fork duplicates it. /history [older|newer|latest] browses the transcript. /tree changes branch, /reload reloads resources. /models lists models, /model [provider/]id selects one. /commands lists RPC commands. /hotkeys shows shortcuts. Enter steers an active run, Alt+Enter queues a follow-up. /queue lists queued messages. /copy copies the last reply. /export writes the transcript, /share copies it, /import opens a native session file. /usage shows token use. /context, /skills and /prompts browse loaded resources. /compact, /thinking LEVEL, /abort, /quit."),
             "/version" | "/v" => {
                 let native = session.command(json!({"type":"get_state"})).await?;
                 let version = native["rpiVersion"].as_str().unwrap_or("unavailable");
@@ -1336,7 +1453,7 @@ impl ViewState {
             }
             "/hotkeys" => {
                 let (follow_up, dequeue) = if cfg!(windows) { ("Ctrl+Q", "Alt+Q") } else { ("Alt+Enter", "Alt+Up") };
-                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nCtrl+L opens models · Ctrl+P and Ctrl+Shift+P cycle models · Shift+Tab cycles thinking\nUp and Down recall sent prompts · Ctrl+G opens the external editor\nCtrl+Shift+F or /find searches the visible transcript\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+C copies a selection, cancels a run, or exits · Esc closes a dialog or cancels a run"));
+                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nCtrl+L opens models · Ctrl+P and Ctrl+Shift+P cycle models · Shift+Tab cycles thinking\nUp and Down recall sent prompts · Ctrl+G opens the external editor\nCtrl+Shift+F or /find searches the visible transcript\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+O toggles tool output · Ctrl+T toggles thinking visibility · Ctrl+X copies\nCtrl+C clears the draft, twice exits · Ctrl+D exits with an empty draft · Esc closes or cancels"));
             }
             "/find" => screen.open_search(args),
             "/older" => self.older(session, screen).await?,
@@ -2067,6 +2184,24 @@ impl ViewState {
         Ok(())
     }
 
+    async fn save_display(
+        &self,
+        session: &Session,
+        preference: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        if self.can_switch
+            && matches!(session, Session::Local { host, .. } if host.supports_command("set_session_display"))
+        {
+            session
+                .command(
+                    json!({"type":"set_session_display","preference":preference,"enabled":enabled}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn cycle_setting(
         &mut self,
         session: &Session,
@@ -2077,9 +2212,6 @@ impl ViewState {
             return Err("Wait for the current run before cycling model settings".into());
         }
         let request = match shortcut {
-            Shortcut::CompleteCommand | Shortcut::ChooseModel | Shortcut::ExternalEditor => {
-                unreachable!("handled by the input dispatcher")
-            }
             Shortcut::Model { backwards } => {
                 let scope = Preferences::load()?.scoped_models;
                 let data = session
@@ -2113,6 +2245,7 @@ impl ViewState {
                     .ok_or("No thinking levels are available")?;
                 json!({"type":"set_thinking_level","level":level})
             }
+            _ => unreachable!("handled by the input dispatcher"),
         };
         session.command(request).await?;
         self.update_model(session).await?;
@@ -2328,7 +2461,43 @@ impl ViewState {
         Ok(())
     }
 
+    async fn start_user_shell(
+        &mut self,
+        session: &Session,
+        screen: &mut Screen,
+        command: &str,
+        excluded: bool,
+    ) -> Result<(), String> {
+        if self.user_shell.is_some() {
+            return Err("A shell command is already running. Press Esc to cancel it first.".into());
+        }
+        if !matches!(session, Session::Local { host, .. } if host.supports_command("run_user_shell"))
+        {
+            return Err(
+                "User shell commands require an owned local session with shell support".into(),
+            );
+        }
+        let receipt = session
+            .command(
+                json!({"type":"run_user_shell","command":command,"excludeFromContext":excluded}),
+            )
+            .await?;
+        let id = receipt["shellId"]
+            .as_str()
+            .ok_or("Native RPC omitted the shell execution ID")?;
+        self.user_shell = Some(id.to_owned());
+        screen.start_user_shell(command, excluded);
+        self.render_status(screen);
+        Ok(())
+    }
+
     async fn abort(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
+        if let Some(id) = self.user_shell.as_ref().filter(|_| !self.running) {
+            session
+                .command(json!({"type":"abort_user_shell","shellId":id}))
+                .await?;
+            return Ok(());
+        }
         if self.paged_reclaim {
             self.recover_paged(session, screen).await?;
             session.abort(true).await?;

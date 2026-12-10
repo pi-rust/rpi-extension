@@ -15,6 +15,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rpi_tui::{
+    bash_execution::{BashExecutionComponent, BashTruncation},
     display_context::{self, DisplayContext},
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme,
@@ -45,6 +46,10 @@ pub(crate) enum Shortcut {
     CompleteCommand,
     ChooseModel,
     ExternalEditor,
+    ToggleToolOutputs,
+    ToggleThinkingVisibility,
+    Copy,
+    Exit,
 }
 
 pub(crate) struct Draft {
@@ -72,6 +77,7 @@ pub struct Screen {
     display: Arc<DisplayContext>,
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
+    tool_outputs_expanded: bool,
     auto_copy: AtomicBool,
     terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
@@ -90,6 +96,7 @@ pub struct Screen {
     attachment_status: Arc<Container>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     clipboard: Mutex<Option<arboard::Clipboard>>,
+    user_shell: Option<Arc<BashExecutionComponent>>,
     assistant: Option<usize>,
     assistants: Vec<AssistantRow>,
     tools: HashMap<String, ToolRow>,
@@ -322,6 +329,7 @@ impl Screen {
             display,
             show_images: AtomicBool::new(true),
             hide_thinking: AtomicBool::new(false),
+            tool_outputs_expanded: false,
             auto_copy: AtomicBool::new(true),
             terminal_progress,
             terminal,
@@ -340,6 +348,7 @@ impl Screen {
             attachment_status,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             clipboard: Mutex::default(),
+            user_shell: None,
             assistant: None,
             assistants: Vec::new(),
             tools: HashMap::new(),
@@ -587,6 +596,27 @@ impl Screen {
         Ok(())
     }
 
+    pub(crate) fn thinking_hidden(&self) -> bool {
+        self.hide_thinking.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn tool_outputs_expanded(&self) -> bool {
+        self.tool_outputs_expanded
+    }
+
+    pub(crate) fn set_tool_outputs_expanded(&mut self, expanded: bool) {
+        self.tool_outputs_expanded = expanded;
+        for row in self.tools.values() {
+            row.set_expanded(expanded);
+        }
+        for child in self.rows.get_children() {
+            if let Some(panel) = child.as_any().downcast_ref::<BashExecutionComponent>() {
+                panel.set_expanded(expanded);
+            }
+        }
+        self.terminal.request_render(true);
+    }
+
     pub(crate) fn set_hide_thinking(&self, hide: bool) {
         self.hide_thinking.store(hide, Ordering::Relaxed);
         for assistant in &self.assistants {
@@ -758,7 +788,36 @@ impl Screen {
         for message in messages {
             self.message(message, true);
         }
+        if let Some(panel) = &self.user_shell {
+            self.rows.add_child(panel.clone());
+        }
         self.terminal.request_render(true);
+    }
+
+    pub fn start_user_shell(&mut self, command: &str, excluded: bool) {
+        let panel = Arc::new(BashExecutionComponent::new_with_context(
+            safe_text(command),
+            excluded,
+        ));
+        panel.set_expanded(self.tool_outputs_expanded);
+        self.rows.add_child(panel.clone());
+        self.user_shell = Some(panel);
+        self.terminal.request_render(false);
+    }
+
+    pub fn user_shell_progress(&self, output: &str) {
+        if let Some(panel) = &self.user_shell {
+            panel.append_output(output);
+            self.terminal.request_render(false);
+        }
+    }
+
+    pub fn clear_user_shell(&mut self) {
+        if let Some(panel) = self.user_shell.take() {
+            let row: Arc<dyn Component> = panel;
+            self.rows.remove_child(&row);
+            self.terminal.request_render(false);
+        }
     }
 
     pub fn message(&mut self, message: &Value, finished: bool) {
@@ -827,6 +886,26 @@ impl Screen {
                     self.rows.add_child(images.component(block, show_images));
                 }
             }
+            Some("bashExecution") if finished => {
+                let data = &message["data"];
+                let panel = BashExecutionComponent::new_with_context(
+                    safe_text(data["command"].as_str().unwrap_or_default()),
+                    data["excludeFromContext"] == true,
+                );
+                panel.append_output(data["output"].as_str().unwrap_or_default());
+                panel.set_complete(
+                    data["exitCode"]
+                        .as_i64()
+                        .and_then(|code| i32::try_from(code).ok()),
+                    data["cancelled"] == true,
+                    BashTruncation {
+                        truncated: data["truncated"] == true,
+                        full_output_path: data["fullOutputPath"].as_str().map(safe_text),
+                    },
+                );
+                panel.set_expanded(self.tool_outputs_expanded);
+                self.rows.add_child(Arc::new(panel));
+            }
             Some("toolResult") if finished => {
                 if let Some(id) = message["toolCallId"].as_str() {
                     let row = self.tools.entry(id.into()).or_insert_with(|| {
@@ -834,6 +913,7 @@ impl Screen {
                             &self.rows,
                             message["toolName"].as_str().unwrap_or("Tool"),
                             self.tool_args.get(id).map(String::as_str).unwrap_or(""),
+                            self.tool_outputs_expanded,
                         )
                     });
                     if !row.finished {
@@ -867,6 +947,7 @@ impl Screen {
                 &self.rows,
                 event["toolName"].as_str().unwrap_or("Tool"),
                 self.tool_args.get(id).map(String::as_str).unwrap_or(""),
+                self.tool_outputs_expanded,
             )
         });
         let finished = event["type"] == "tool_execution_end";
@@ -914,14 +995,19 @@ impl Screen {
         self.copy_text(&text)
     }
 
+    pub(crate) fn copy_selected_text(&self) -> bool {
+        self.copy_selection() || self.editor.copy_selection()
+    }
+
     fn copy_selection(&self) -> bool {
         let Some(text) = self.terminal.selection_text() else {
             return false;
         };
         if let Err(error) = self.copy_text(&text) {
             self.notice(&error);
+        } else {
+            self.terminal.clear_selection();
         }
-        self.terminal.clear_selection();
         self.terminal.request_render(false);
         true
     }
@@ -1068,6 +1154,18 @@ impl Screen {
                 }
                 if question.is_none() {
                     match (key.code, key.modifiers) {
+                        (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
+                            return Ok(Some(Input::Shortcut(Shortcut::ToggleToolOutputs)));
+                        }
+                        (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+                            return Ok(Some(Input::Shortcut(Shortcut::ToggleThinkingVisibility)));
+                        }
+                        (KeyCode::Char('x'), KeyModifiers::CONTROL) => {
+                            return Ok(Some(Input::Shortcut(Shortcut::Copy)));
+                        }
+                        (KeyCode::Char('d'), KeyModifiers::CONTROL) if !self.has_prompt_draft() => {
+                            return Ok(Some(Input::Shortcut(Shortcut::Exit)));
+                        }
                         (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
                             return Ok(Some(Input::Shortcut(Shortcut::ExternalEditor)));
                         }
@@ -1118,14 +1216,8 @@ impl Screen {
                         return Ok(Some(Input::Dequeue));
                     }
                 }
-                if key.code == KeyCode::Char('c')
-                    && key.modifiers == KeyModifiers::CONTROL
-                    && self.copy_selection()
-                {
-                    return Ok(None);
-                }
                 if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                    return Ok(Some(Input::Interrupt));
+                    return Ok((key.kind != KeyEventKind::Repeat).then_some(Input::Interrupt));
                 }
                 if key.code == KeyCode::Esc {
                     return Ok(Some(Input::Escape));

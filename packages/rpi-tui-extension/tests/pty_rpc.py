@@ -370,9 +370,9 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
             if dequeue:
                 terminal.send(b"/dequeue\r")
                 terminal.wait_for(b"Recovered 2 queued draft(s)", timeout=35)
-                terminal.send(b"\x03")
+                terminal.send(b"\x1b")
             else:
-                terminal.send(b"\x03")
+                terminal.send(b"\x1b")
                 terminal.wait_for(b"Recovered 2 queued draft(s)", timeout=35)
             terminal.wait_for("eady · /help".encode(), offset=abort_at, timeout=30)
             server.queue_release.set()
@@ -646,7 +646,74 @@ def verify_prompt_recall(host, tui, root, env, server):
         # The incremental renderer may retain the existing slash and total.
         terminal.wait_for(b"2", offset=start)
         terminal.send(b"\x03")
+        terminal.send(b"\x1b[200~discard this draft\x1b[201~")
+        terminal.wait_for(b"discard this draft", offset=start)
+        terminal.send(b"\x03/usage\r")
+        terminal.wait_for(b"Tokens", offset=start)
+        terminal.send(b"\x03\x03")
+        terminal.finish(0)
+        terminal.assert_restored()
+
+
+def verify_user_shell(host, tui, root, env, server):
+    command = [tui, "--rpi", host, "--registry", root / "shell-index.json",
+               "--session-dir", root / "shell-sessions"]
+    project = root / "project"
+    env = dict(env, SSH_CONNECTION="terminal-clipboard-fixture")
+    before = len(server.prompts)
+    server.finish_response.set()
+    with Terminal(command, project, env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        for keys, output in (
+            (b"!printf 'rpc-%s-shell\\n' visible; sleep 0.3\r", b"rpc-visible-shell"),
+            (b"!!printf 'rpc-%s-shell\\n' private; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; "
+             b"do printf 'rpc-hidden-%s\\n' \"$n\"; done; sleep 0.3\r", b"rpc-hidden-24"),
+        ):
+            mark = len(terminal.output)
+            terminal.send(keys)
+            terminal.wait_for(output, offset=mark)
+            terminal.wait_for(b"Esc cancels", offset=mark)
+            terminal.wait_for(b"eady", offset=mark)
+        terminal.wait_for(b"Ctrl+O to expand", offset=mark)
+        mark = len(terminal.output)
+        terminal.send(b"\x0f")
+        terminal.wait_for(b"rpc-private-shell", offset=mark)
+        terminal.send(b"\x14")
+        terminal.wait_for(b"Thinking hidden", offset=mark)
+        mark = len(terminal.output)
+        terminal.send(b"!printf 'rpc-%s-shell\\n' running; sleep 30\r")
+        terminal.wait_for(b"rpc-running-shell", offset=mark)
+        terminal.wait_for(b"Esc cancels", offset=mark)
+        terminal.send(b"\x1b")
+        terminal.wait_for(b"cancelled", offset=mark)
+        terminal.wait_for(b"ready", offset=mark)
+        assert len(server.prompts) == before, server.prompts[before:]
+        offset = submit_running_prompt(terminal, server, b"tree fixture shell context\r")
+        answer = b"Native branch response tree fixture shell context"
+        terminal.wait_for(answer, offset=offset)
+        terminal.wait_for(b"eady", offset=terminal.output.find(answer, offset))
+        terminal.send(b"\x18")
+        terminal.wait_for(b"\x1b]52;c;" + base64.b64encode(answer) + b"\x07", visible=False, offset=offset)
+        context = str(server.tree_requests[-1])
+        assert "rpc-visible-shell" in context and "rpc-private-shell" not in context, context
         terminal.quit()
+    session_id = json.loads((root / "shell-index.json").read_text())["sessions"][0]["sessionId"]
+    transcript, = (root / "shell-sessions").rglob(f"*_{session_id}.jsonl")
+    entries = [json.loads(line) for line in transcript.read_text().splitlines()]
+    shells = [entry["message"]["data"] for entry in entries
+              if entry.get("message", {}).get("role") == "bashExecution"]
+    assert len(shells) == 3, shells
+    assert shells[0]["exitCode"] == 0 and not shells[0]["excludeFromContext"], shells
+    assert shells[1]["exitCode"] == 0 and shells[1]["excludeFromContext"], shells
+    assert shells[2]["cancelled"], shells
+    with Terminal([*command, "--session-id", session_id], project, env) as terminal:
+        terminal.resize(55, 116)
+        terminal.wait_for(b"rpc-private-shell", timeout=60)
+        terminal.send(b"\x14")
+        terminal.wait_for(b"Thinking shown")
+        terminal.send(b"\x04")
+        terminal.finish(0)
+        terminal.assert_restored()
 
 
 def verify_editor_and_provider_management(host, tui, root, env, server):
@@ -1064,7 +1131,7 @@ def verify_extension_ui(host, tui, extension, root, env, server):
             terminal.send(b"/rpc_ui_fixture\r")
             terminal.wait_for(b"Fixture footer active", timeout=30)
             terminal.wait_for(b"Fixture native notification", timeout=30)
-            terminal.wait_for("unning · Ctrl+C cancels".encode(), timeout=30)
+            terminal.wait_for("unning · Esc cancels".encode(), timeout=30)
             server.prompt_reply_release.set()
             reply = b"Native branch response tree fixture editor bridge"
             terminal.wait_for(reply, timeout=35)
@@ -1132,7 +1199,8 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
     address = f"127.0.0.1:{port}"
     with log.open("wb") as output, subprocess.Popen(
         [host, "--extension", extension, "--server", f"--port={port}", f"--token={token}"],
-        stdin=subprocess.PIPE, stdout=output, stderr=output, cwd=root / "project", env=env,
+        stdin=subprocess.PIPE, stdout=output, stderr=output, cwd=root / "project",
+        env=dict(env, RPI_RPC_LOCAL_USER_SHELL="1"),
     ) as daemon:
         try:
             deadline = time.monotonic() + 40
@@ -1155,15 +1223,35 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 verify_abort_reclaims_images(host, tui, root, dict(env, RPI_SERVER_TOKEN=token), server,
                                              remote=address)
                 print("PASS authenticated TCP recovers image drafts exceeding the server event frame", flush=True)
-            with socket.create_connection(("127.0.0.1", port), timeout=4) as rpc, rpc.makefile("rb") as responses:
-                for request in [
-                    {"id": 1, "method": "authenticate", "params": {"token": token}},
-                    {"id": 2, "method": "list_sessions", "params": {}},
-                ]:
-                    rpc.sendall(json.dumps(dict(request, jsonrpc="2.0")).encode() + b"\n")
-                    reply = json.loads(responses.readline())
-                    assert reply["id"] == request["id"] and "error" not in reply, reply
-                assert reply["result"] == [] or reply["result"].get("sessions") == [], reply
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as rpc, rpc.makefile("rb") as responses:
+                def call(request_id, method, **params):
+                    request = dict(id=request_id, method=method, params=params, jsonrpc="2.0")
+                    rpc.sendall(json.dumps(request).encode() + b"\n")
+                    while True:
+                        reply = json.loads(responses.readline())
+                        if reply.get("method") == "event":
+                            events.append(reply["params"]["event"])
+                        if reply.get("id") == request_id:
+                            assert "error" not in reply, reply
+                            return reply["result"]
+
+                events = []
+                call(1, "authenticate", token=token)
+                sessions = call(2, "list_sessions")
+                assert sessions == [] or sessions.get("sessions") == [], sessions
+                session_id = call(3, "start_session")["sessionId"]
+                try:
+                    call(4, "subscribe", sessionId=session_id)
+                    request = {"type": "run_user_shell", "id": "shell-capability", "command": ":"}
+                    call(5, "send", sessionId=session_id, command=request)
+                    event = next((event for event in events if event.get("id") == request["id"]), None)
+                    while event is None:
+                        candidate = json.loads(responses.readline()).get("params", {}).get("event", {})
+                        if candidate.get("id") == request["id"]:
+                            event = candidate
+                    assert event["success"] is False and "unavailable" in event["error"], event
+                finally:
+                    call(6, "stop_session", sessionId=session_id)
         finally:
             if daemon.poll() is None:
                 daemon.terminate()
@@ -1304,6 +1392,8 @@ def main():
                 if args.tree_reload:
                     verify_prompt_recall(host, tui, root, env, server)
                     print("PASS prompt recall, native aliases, and model shortcuts", flush=True)
+                    verify_user_shell(host, tui, root, env, server)
+                    print("PASS native shell, persisted terminal display, copy and model context", flush=True)
                     verify_editor_and_provider_management(host, tui, root, env, server)
                     print("PASS external editor terminal handoff and masked provider management", flush=True)
                     verify_loaded_resources(host, tui, root, env, server)

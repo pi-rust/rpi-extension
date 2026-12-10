@@ -12,10 +12,10 @@ pub(super) struct ToolRow {
 }
 
 impl ToolRow {
-    pub(super) fn new(rows: &Container, name: &str, args: &str) -> Self {
+    pub(super) fn new(rows: &Container, name: &str, args: &str, expanded: bool) -> Self {
         let card = Arc::new(ToolExecutionComponent::new(&safe_text(name), args));
         card.set_running();
-        card.set_expanded(true);
+        card.set_expanded(expanded);
         let output = Arc::new(Container::new());
         let row = Arc::new(Container::new());
         row.replace_children(vec![card.clone(), output.clone()]);
@@ -25,6 +25,10 @@ impl ToolRow {
             output,
             finished: false,
         }
+    }
+
+    pub(super) fn set_expanded(&self, expanded: bool) {
+        self.card.set_expanded(expanded);
     }
 
     pub(super) fn set_args(&self, args: &str) {

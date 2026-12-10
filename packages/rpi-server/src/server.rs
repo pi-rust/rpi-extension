@@ -145,6 +145,7 @@ pub fn spawn_child(
     events_tx: broadcast::Sender<Value>,
 ) -> Result<(Child, ChildStdin), String> {
     let mut child = Command::new(executable)
+        .env_remove("RPI_RPC_LOCAL_USER_SHELL")
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

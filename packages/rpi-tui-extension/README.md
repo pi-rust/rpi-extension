@@ -62,16 +62,17 @@ Enter and Shift+Enter move through matches. Esc closes search.
 During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
 `/queue` lists pending messages. With a host that advertises draft recovery,
-`/dequeue` recalls them without interrupting the current run. Ctrl+C, Esc and
-`/abort` cancel an active run and recover unconsumed prompts. Recovered prompts
+`/dequeue` recalls them without interrupting the current run. Esc and `/abort`
+cancel an active run and recover unconsumed prompts. Recovered prompts
 retain their individual text and attachments. The next recovered draft loads
 when the current draft is sent, or use `/draft-next` when the editor is empty.
 `/compact` summarizes a conversation, with optional guidance after the command.
 `/resume-pending` continues an interrupted native run when one is available.
 `/model`, `/provider`, `/thinking`, and `/tools` open searchable native selectors.
 `/models` lists models and `/model [provider/]id` selects one directly.
-`/thinking LEVEL` sets the reasoning level directly. `/quit` exits. Ctrl+C cancels
-an active run or exits an idle session. Use Page Up or `/history older` for earlier messages. `/history newer` moves
+`/thinking LEVEL` sets the reasoning level directly. `/quit` and Ctrl+D with an
+empty draft exit. Ctrl+C clears the draft. Press it twice to exit. Use Page Up
+or `/history older` for earlier messages. `/history newer` moves
 toward the newest page and `/history latest` jumps to the latest view.
 `/usage` reads the native session's token totals. `/context` browses loaded
 context files, skills, and prompt templates. `/skills NAME` invokes a loaded
@@ -115,6 +116,13 @@ project's trust record. `/login [provider]` prompts for a masked API key or OAut
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
 The terminal asks the native host to refresh providers after a credential change.
 TCP and named Host sessions use credentials and trust managed by their owners.
+
+On frontend-owned local sessions with shell support, `!command` runs in the
+native session's working directory and records the output in context.
+`!!command` records the output in the transcript and excludes it from model
+context. Esc cancels a running shell command. Ctrl+O expands tool and shell
+output. Ctrl+T toggles thinking visibility. Local switchable sessions restore
+these choices on reopen. Ctrl+X copies selected text or the last assistant reply.
 
 Supporting local RPC sessions expose extension footer text, notifications and
 editor edits through an explicit UI subscription. The main editor publishes its
