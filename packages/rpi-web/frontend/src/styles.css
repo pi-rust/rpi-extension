@@ -3746,8 +3746,7 @@ details[open] > summary:before {
   .composer-footer {
     padding-top: 8px;
   }
-  .inspector:not(.execution-trace),
-  .inspector.execution-trace:not(.execution-trace--embedded) {
+  .inspector {
     position: absolute;
     right: 0;
     top: 60px;

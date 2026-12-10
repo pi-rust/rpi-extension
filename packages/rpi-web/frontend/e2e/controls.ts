@@ -29,8 +29,8 @@ export async function chooseMenuOption(
 
 /**
  * Open the right-hand session details panel (read-only: usage, injection,
- * tools & extensions, diagnostics, execution trace). It is reached from the
- * composer's "details" jump (always present).
+ * tools & extensions, diagnostics). It is reached from the composer's
+ * "details" jump (always present).
  */
 export async function openRuntimePanel(page: Page) {
   await page

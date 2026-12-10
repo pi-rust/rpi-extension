@@ -17,7 +17,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
@@ -189,14 +188,11 @@ import { restoreRowsWithNotes } from "./localNotes";
 import { useRunTimings, timingByRow } from "./useRunTimings";
 import { groupTodoUpdates, isTodoTool } from "./todoGroups";
 import { RunElapsed } from "./RunElapsed";
-import { ExecutionTrace } from "./ExecutionTracePanel";
 import {
   ToolProgramChildren,
   ToolProgramProvider,
 } from "./ToolProgramChildren";
 import { parentToolCallId } from "./toolProgram";
-import { useExecutionTrace } from "./useExecutionTrace";
-import { traceView } from "./executionTrace";
 import { AttachmentCard, UserMessageBody } from "./AttachmentCard";
 import {
   ToolDisclosure,
@@ -1441,9 +1437,9 @@ export default function App() {
   const [connectionError, setConnectionError] = useState("");
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
-  // The right-hand slot owns three mutually exclusive sheets: runtime settings,
-  // the session details sheet and the standalone execution trace pane.
-  type PanelView = false | "settings" | "details" | "trace";
+  // The right-hand slot owns two mutually exclusive sheets: runtime settings
+  // and the session details sheet.
+  type PanelView = false | "settings" | "details";
   const [panel, setPanel] = useState<PanelView>(false);
   // Deep link: open the provider manager from the details sheet (hosts without
   // set_model hide the composer model menu, so this is their only entry).
@@ -1545,10 +1541,10 @@ export default function App() {
   const failedEarlierCursor = useRef<string | null>(null);
   const continueEarlier = useRef<number | null>(null);
   const viewportFill = useRef({ navigation: -1, pages: 0 });
-  const traceBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
-  const historical = useHistoricalMessages(sessionId, traceBinding);
+  const streamBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
+  const historical = useHistoricalMessages(sessionId, streamBinding);
   const visibleBufferedAssistant =
-    !historical.active && bufferedAssistant?.binding === traceBinding
+    !historical.active && bufferedAssistant?.binding === streamBinding
       ? bufferedAssistant
       : null;
   const hasTranscriptRows = Boolean(
@@ -1699,16 +1695,6 @@ export default function App() {
         historical.open({ entryId: result.entryId, leafId: result.leafId });
     },
     [historical, messageSearchResults],
-  );
-  const {
-    state: traceState,
-    snapshot: traceSnapshot,
-    event: traceEvent,
-    clear: clearTrace,
-  } = useExecutionTrace(traceBinding);
-  const executionTrace = useMemo(
-    () => traceView(traceState, runTimings),
-    [traceState, runTimings],
   );
   const todoOwners = useRef<{
     sessionId: string;
@@ -2747,8 +2733,6 @@ export default function App() {
           event.type === "message_end")
       )
         return;
-      // Presentation only: observe the same deduplicated data, never the protocol cursor.
-      traceEvent(event, seq);
       // Dialog controls may already have been shown while transcript I/O was
       // pending. Replaying that history must not reopen a closed question or
       // reset the answer being edited.
@@ -3088,7 +3072,6 @@ export default function App() {
       patchCompacting,
       refreshRuntimeContext,
       showNextDialog,
-      traceEvent,
     ],
   );
 
@@ -3128,7 +3111,6 @@ export default function App() {
     diagnosticsAbort.current?.abort();
     rowsBySession.current.clear();
     setPreviewRows(null);
-    clearTrace();
     source.current?.close();
     setAuthenticated(false);
     setAuthRequired(true);
@@ -3155,7 +3137,7 @@ export default function App() {
     clearDrafts();
     // Signing out drops every other composer field; the ring must not survive.
     setComposerActionPending(null);
-  }, [clearDrafts, clearTrace, patchCompacting]);
+  }, [clearDrafts, patchCompacting]);
 
   const refreshSessions = useCallback(
     (
@@ -3989,7 +3971,6 @@ export default function App() {
           resyncStream();
           return;
         }
-        traceSnapshot(snapshot, "refresh");
         restoreSnapshotStatus(
           snapshot,
           dialogEventSeq.current !== dialogSeqBeforeRead,
@@ -4129,7 +4110,7 @@ export default function App() {
             return;
           }
           const view = projectBufferedAssistant(event);
-          if (view) setBufferedAssistant({ ...view, binding: traceBinding });
+          if (view) setBufferedAssistant({ ...view, binding: streamBinding });
           return;
         }
         handleEvent(event);
@@ -4281,7 +4262,6 @@ export default function App() {
         if (snapshot) {
           previewRequest.abort();
           setPreviewRows(null);
-          traceSnapshot(snapshot, "initial");
           const restored = installTranscriptWindow(snapshot, true);
           setRows((previous) => restoreRowsWithNotes(restored, previous));
           setLeafId(snapshot.leafId ?? "");
@@ -4418,7 +4398,6 @@ export default function App() {
     sessionId,
     connectionRevision,
     showNextDialog,
-    traceSnapshot,
     refreshSessions,
     sessionPush,
     sessionWebSocket,
@@ -5401,7 +5380,6 @@ export default function App() {
           return;
         if (failedEarlierCursor.current === cursor)
           failedEarlierCursor.current = null;
-        traceSnapshot(page, "older");
         const older = rowsFromMessages(page.messages);
         const nextId = page.firstId ?? "";
         const more = Boolean(
@@ -5454,7 +5432,6 @@ export default function App() {
       mutationPending,
       supported,
       rememberTranscriptPosition,
-      traceSnapshot,
     ],
   );
 
@@ -7443,21 +7420,6 @@ export default function App() {
             >
               <ListOrdered size={17} aria-hidden="true" />
             </button>
-            {!desktopAttached && sessionId && (
-              <button
-                type="button"
-                className={`icon-button ${panel === "trace" ? "selected" : ""}`}
-                aria-label={t("executionTrace")}
-                aria-pressed={panel === "trace"}
-                title={t("executionTrace")}
-                onClick={() => {
-                  setWorkbenchOpen(false);
-                  setPanel(panel === "trace" ? false : "trace");
-                }}
-              >
-                <Activity size={17} aria-hidden="true" />
-              </button>
-            )}
             {project && actions.has("files") && (
               <button
                 className={`icon-button ${workbenchOpen && !panel ? "selected" : ""}`}
@@ -7935,7 +7897,7 @@ export default function App() {
 
                   <ProjectImageContext.Provider value={desktopAttached ? undefined : project}>
                     <ToolProgramProvider
-                      key={`${traceBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
+                      key={`${streamBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
                       sessionId={sessionId}
                       enabled={!desktopAttached && !loadingSession && !connectionFailed}
                     >
@@ -8622,14 +8584,6 @@ export default function App() {
             </SessionDetailsPanel>
           )}
 
-          {panel === "trace" && sessionId && (
-            <ExecutionTrace
-              key={traceBinding}
-              view={executionTrace}
-              language={language}
-              onClose={() => setPanel(false)}
-            />
-          )}
         </main>
       </section>
     </div>
