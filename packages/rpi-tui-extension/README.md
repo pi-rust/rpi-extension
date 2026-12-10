@@ -59,6 +59,9 @@ Ctrl+L opens model selection, and `/m` and `/think` alias `/model` and `/thinkin
 Ctrl+G edits the draft with `RPI_EXTERNAL_EDITOR`, `VISUAL` or `EDITOR` when the
 session is idle. Ctrl+Shift+F or `/find QUERY` searches loaded transcript rows.
 Enter and Shift+Enter move through matches. Esc closes search.
+The terminal reads the native agent's `settings.json` keybindings. `/hotkeys`
+shows the active bindings. On Unix, Ctrl+Z hands the terminal back to the shell.
+Run `fg` to return to the same draft and session.
 During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
 `/queue` lists pending messages. With a host that advertises draft recovery,

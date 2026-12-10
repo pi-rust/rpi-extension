@@ -1,6 +1,7 @@
 //! Terminal presentation and input. Native session state lives in extcore.
 
 mod images;
+mod keybindings;
 mod tools;
 
 use std::collections::{HashMap, VecDeque};
@@ -12,17 +13,19 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use rpi_tui::{
     bash_execution::{BashExecutionComponent, BashTruncation},
     display_context::{self, DisplayContext},
+    keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme,
     theme_json::ThemeJson,
     AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container, Editor,
-    EditorOptions, EditorStyle, Focusable, Markdown, ProcessTerminal, ScrollView, SearchBar,
-    StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
+    EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown, ProcessTerminal,
+    ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
@@ -41,7 +44,9 @@ pub enum Input {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Shortcut {
-    Model { backwards: bool },
+    Model {
+        backwards: bool,
+    },
     Thinking,
     CompleteCommand,
     ChooseModel,
@@ -50,6 +55,8 @@ pub(crate) enum Shortcut {
     ToggleThinkingVisibility,
     Copy,
     Exit,
+    #[cfg(unix)]
+    Suspend,
 }
 
 pub(crate) struct Draft {
@@ -82,6 +89,7 @@ pub struct Screen {
     terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
     editor: Arc<Editor>,
+    bindings: Arc<Keybindings>,
     prompt_recall: Mutex<PromptRecall>,
     submissions: mpsc::Receiver<String>,
     input: Option<TerminalInput>,
@@ -281,13 +289,14 @@ impl Screen {
             .as_ref()
             .map(|value| value.editor_padding.min(3))
             .unwrap_or_default();
+        let bindings = Arc::new(keybindings::load());
         let editor = Arc::new(Editor::new(
             EditorOptions {
                 padding_x: editor_padding,
                 ..Default::default()
             },
             EditorStyle::default(),
-            Arc::new(rpi_tui::keybindings::Keybindings::new()),
+            bindings.clone(),
         ));
         let editor_slot = Arc::new(Container::new());
         editor_slot.add_child(editor.clone());
@@ -334,6 +343,7 @@ impl Screen {
             terminal_progress,
             terminal,
             editor,
+            bindings,
             prompt_recall: Mutex::default(),
             submissions,
             input: None,
@@ -492,11 +502,7 @@ impl Screen {
             .kill_on_drop(true)
             .status()
             .await;
-        self.terminal.resume();
-        self.input = Some(
-            TerminalInput::start(self.terminal.clone(), self.terminal_progress)
-                .map_err(|error| format!("Could not restart terminal input: {error}"))?,
-        );
+        self.resume_terminal_input()?;
         let status =
             result.map_err(|error| format!("Could not launch external editor: {error}"))?;
         if !status.success() {
@@ -506,6 +512,49 @@ impl Screen {
             .map_err(|error| format!("Could not read editor file: {error}"))?;
         self.prepare_prompt(&text);
         Ok(())
+    }
+
+    fn resume_terminal_input(&mut self) -> Result<(), String> {
+        self.terminal.resume();
+        self.input = Some(
+            TerminalInput::start(self.terminal.clone(), self.terminal_progress)
+                .map_err(|error| format!("Could not restart terminal input: {error}"))?,
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn suspend_job(&mut self) -> Result<(), String> {
+        drop(self.input.take());
+        self.terminal.suspend();
+        // SAFETY: SIGTSTP is a valid signal and raise targets this process.
+        #[allow(unsafe_code)]
+        let raised = unsafe { libc::raise(libc::SIGTSTP) };
+        self.resume_terminal_input()?;
+        if raised == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Could not suspend the terminal: {}",
+                io::Error::last_os_error()
+            ))
+        }
+    }
+
+    pub(crate) fn binding_label(&self, id: KeybindingId) -> String {
+        let labels = self.bindings.get_keys(id);
+        if labels.is_empty() {
+            return "Unbound".into();
+        }
+        labels
+            .iter()
+            .map(|key| key.display())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn bound(&self, key: &KeyEvent, id: KeybindingId) -> bool {
+        keybindings::matches(&self.bindings, key, id)
     }
 
     pub(crate) fn remember_prompt(&self, text: &str) {
@@ -743,11 +792,19 @@ impl Screen {
     }
 
     fn search_key(&self, key: crossterm::event::KeyEvent) {
+        if self.bound(&key, keys::SEARCH_CLOSE) || self.bound(&key, keys::CLEAR) {
+            self.close_search();
+            return;
+        }
+        if self.bound(&key, keys::SEARCH_PREVIOUS) {
+            self.refresh_search(Some(true));
+            return;
+        }
+        if self.bound(&key, keys::SEARCH_NEXT) {
+            self.refresh_search(Some(false));
+            return;
+        }
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.close_search(),
-            (KeyCode::Enter, _) => {
-                self.refresh_search(Some(key.modifiers.contains(KeyModifiers::SHIFT)))
-            }
             (KeyCode::Backspace, _) => {
                 let mut query = self.search.get_query();
                 query.pop();
@@ -1124,6 +1181,78 @@ impl Screen {
         }
     }
 
+    fn app_key(&self, key: &KeyEvent) -> Option<Input> {
+        if self.bound(key, keys::PAGE_UP) {
+            return Some(Input::Older);
+        }
+        if self.bound(key, keys::DEQUEUE) {
+            return Some(Input::Dequeue);
+        }
+        if self.bound(key, keys::EXIT) && !self.has_prompt_draft() {
+            return Some(Input::Shortcut(Shortcut::Exit));
+        }
+        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+            let draft = self.editor.get_text();
+            if draft.starts_with('/') && !draft.chars().any(char::is_whitespace) {
+                return Some(Input::Shortcut(Shortcut::CompleteCommand));
+            }
+        }
+        [
+            (keys::TOOLS_EXPAND, Shortcut::ToggleToolOutputs),
+            (keys::THINKING_TOGGLE, Shortcut::ToggleThinkingVisibility),
+            (keys::MESSAGE_COPY, Shortcut::Copy),
+            (keys::EXTERNAL_EDITOR, Shortcut::ExternalEditor),
+            (keys::MODEL_SELECT, Shortcut::ChooseModel),
+            (
+                keys::MODEL_CYCLE_FORWARD,
+                Shortcut::Model { backwards: false },
+            ),
+            (
+                keys::MODEL_CYCLE_BACKWARD,
+                Shortcut::Model { backwards: true },
+            ),
+            (keys::THINKING_CYCLE, Shortcut::Thinking),
+            #[cfg(unix)]
+            (keys::SUSPEND, Shortcut::Suspend),
+        ]
+        .into_iter()
+        .find(|(id, _)| self.bound(key, id))
+        .map(|(_, shortcut)| Input::Shortcut(shortcut))
+    }
+
+    fn navigate_key(&self, key: &KeyEvent) -> bool {
+        if matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && key.modifiers.is_empty()
+            && !self.has_attachments()
+            && self
+                .prompt_recall
+                .lock()
+                .expect("prompt history")
+                .navigate(&self.editor, key.code == KeyCode::Up)
+        {
+            self.terminal.request_render(false);
+            return true;
+        }
+        if !self.fullscreen || self.has_prompt_draft() {
+            return false;
+        }
+        if self.bound(key, keys::TOP) {
+            self.terminal.scroll_to_top();
+        } else if self.bound(key, keys::BOTTOM) {
+            self.terminal.scroll_to_bottom();
+        } else if self.bound(key, keys::PAGE_DOWN) {
+            let height = self
+                .terminal
+                .get_primary_scroll_view()
+                .map_or(1, |view| view.viewport_height());
+            let page = height.saturating_sub(4).clamp(1, i32::MAX as usize) as i32;
+            self.terminal.scroll_by(page);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn poll(&self) -> Result<Option<Input>, String> {
         self.terminal.ensure_size();
         let input = self.input.as_ref().ok_or("terminal input is unavailable")?;
@@ -1138,9 +1267,7 @@ impl Screen {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
                 if question.is_none() {
-                    if matches!(key.code, KeyCode::Char('f' | 'F'))
-                        && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-                    {
+                    if self.bound(&key, keys::SEARCH) {
                         self.open_search("");
                         return Ok(None);
                     }
@@ -1149,81 +1276,19 @@ impl Screen {
                         return Ok(None);
                     }
                 }
-                if key.code == KeyCode::PageUp && question.is_none() {
-                    return Ok(Some(Input::Older));
-                }
-                if question.is_none() {
-                    match (key.code, key.modifiers) {
-                        (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
-                            return Ok(Some(Input::Shortcut(Shortcut::ToggleToolOutputs)));
-                        }
-                        (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
-                            return Ok(Some(Input::Shortcut(Shortcut::ToggleThinkingVisibility)));
-                        }
-                        (KeyCode::Char('x'), KeyModifiers::CONTROL) => {
-                            return Ok(Some(Input::Shortcut(Shortcut::Copy)));
-                        }
-                        (KeyCode::Char('d'), KeyModifiers::CONTROL) if !self.has_prompt_draft() => {
-                            return Ok(Some(Input::Shortcut(Shortcut::Exit)));
-                        }
-                        (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
-                            return Ok(Some(Input::Shortcut(Shortcut::ExternalEditor)));
-                        }
-                        (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
-                            return Ok(Some(Input::Shortcut(Shortcut::ChooseModel)));
-                        }
-                        (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE)
-                            if !self.has_attachments() =>
-                        {
-                            if self
-                                .prompt_recall
-                                .lock()
-                                .expect("prompt history")
-                                .navigate(&self.editor, key.code == KeyCode::Up)
-                            {
-                                self.terminal.request_render(false);
-                                return Ok(None);
-                            }
-                        }
-                        (KeyCode::Char('p' | 'P'), modifiers)
-                            if modifiers.contains(KeyModifiers::CONTROL)
-                                && !modifiers
-                                    .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
-                        {
-                            let backwards = key.code == KeyCode::Char('P')
-                                || modifiers.contains(KeyModifiers::SHIFT);
-                            return Ok(Some(Input::Shortcut(Shortcut::Model { backwards })));
-                        }
-                        (KeyCode::Tab, KeyModifiers::NONE) => {
-                            let draft = self.editor.get_text();
-                            if draft.starts_with('/') && !draft.chars().any(char::is_whitespace) {
-                                return Ok(Some(Input::Shortcut(Shortcut::CompleteCommand)));
-                            }
-                        }
-                        (KeyCode::BackTab, _) | (KeyCode::Tab, KeyModifiers::SHIFT) => {
-                            return Ok(Some(Input::Shortcut(Shortcut::Thinking)));
-                        }
-                        _ => {}
-                    }
-                }
-                if question.is_none() && key.modifiers == KeyModifiers::ALT {
-                    let shortcut = if cfg!(windows) {
-                        KeyCode::Char('q')
-                    } else {
-                        KeyCode::Up
-                    };
-                    if key.code == shortcut {
-                        return Ok(Some(Input::Dequeue));
-                    }
-                }
-                if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                if self.bound(&key, keys::CLEAR) {
                     return Ok((key.kind != KeyEventKind::Repeat).then_some(Input::Interrupt));
                 }
-                if key.code == KeyCode::Esc {
+                if self.bound(&key, keys::INTERRUPT) {
                     return Ok(Some(Input::Escape));
                 }
+                if question.is_none() {
+                    if let Some(input) = self.app_key(&key) {
+                        return Ok(Some(input));
+                    }
+                }
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
+                if self.bound(&key, keys::PASTE_IMAGE) {
                     let pasted = match question.as_ref().map(|question| &question.editor) {
                         Some(DialogEditor::Secret(editor)) => self
                             .clipboard(|clipboard| clipboard.get_text().ok())
@@ -1248,11 +1313,7 @@ impl Screen {
                         }));
                     }
                     question.editor.key(key);
-                } else if (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::ALT)
-                    || (cfg!(windows)
-                        && key.code == KeyCode::Char('q')
-                        && key.modifiers == KeyModifiers::CONTROL)
-                {
+                } else if self.bound(&key, keys::MESSAGE_FOLLOW_UP) {
                     let text = self.take_editor_text();
                     self.prompt_recall
                         .lock()
@@ -1262,7 +1323,7 @@ impl Screen {
                         text,
                         follow_up: true,
                     }));
-                } else {
+                } else if !self.navigate_key(&key) {
                     self.editor.handle_key(key);
                 }
             }

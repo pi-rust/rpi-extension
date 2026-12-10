@@ -6,7 +6,10 @@ use std::time::Duration;
 use rpi_extcore::host::HostSession;
 use rpi_extcore::reply::ReplyKind;
 use rpi_extcore::service::{self, BackendConfig, Service};
-use rpi_tui::program_status::{BlockedKind, ProgramState};
+use rpi_tui::{
+    keybindings::keys,
+    program_status::{BlockedKind, ProgramState},
+};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
@@ -819,13 +822,19 @@ impl ViewState {
 
     fn render_status(&self, screen: &Screen) {
         let label = if self.user_shell.is_some() {
-            "shell running · Esc cancels"
+            format!(
+                "shell running · {} cancels",
+                screen.binding_label(keys::INTERRUPT)
+            )
         } else if self.running {
-            "running · Esc cancels"
+            format!(
+                "running · {} cancels",
+                screen.binding_label(keys::INTERRUPT)
+            )
         } else if self.pending_resume {
-            "interrupted · /resume-pending"
+            "interrupted · /resume-pending".to_owned()
         } else {
-            "ready · /help"
+            "ready · /help".to_owned()
         };
         let history = if self.before.is_some() {
             " · PgUp loads older messages"
@@ -1151,6 +1160,8 @@ impl ViewState {
                     self.cycle_setting(session, screen, shortcut).await?;
                 }
                 Shortcut::Exit => return Ok(true),
+                #[cfg(unix)]
+                Shortcut::Suspend => screen.suspend_job()?,
             }
             return Ok(false);
         }
@@ -1452,8 +1463,24 @@ impl ViewState {
                 screen.markdown(&markdown);
             }
             "/hotkeys" => {
-                let (follow_up, dequeue) = if cfg!(windows) { ("Ctrl+Q", "Alt+Q") } else { ("Alt+Enter", "Alt+Up") };
-                screen.notice(&format!("Enter sends or steers · {follow_up} queues a follow-up · {dequeue} recalls queued drafts\nCtrl+L opens models · Ctrl+P and Ctrl+Shift+P cycle models · Shift+Tab cycles thinking\nUp and Down recall sent prompts · Ctrl+G opens the external editor\nCtrl+Shift+F or /find searches the visible transcript\nPage Up loads earlier messages · Ctrl+V pastes a bitmap\nCtrl+O toggles tool output · Ctrl+T toggles thinking visibility · Ctrl+X copies\nCtrl+C clears the draft, twice exits · Ctrl+D exits with an empty draft · Esc closes or cancels"));
+                let label = |id| screen.binding_label(id);
+                let mut help = format!(concat!(
+                    "Enter sends or steers · {} queues a follow-up · {} recalls queued drafts\n",
+                    "{} opens models · {} and {} cycle models · {} cycles thinking\n",
+                    "Up and Down recall sent prompts · {} opens the external editor\n",
+                    "{} or /find searches the visible transcript\n",
+                    "{} loads earlier messages · {} pastes a bitmap\n",
+                    "{} toggles tool output · {} toggles thinking visibility · {} copies\n",
+                    "{} clears the draft, twice exits · {} exits with an empty draft · {} closes or cancels"
+                ), label(keys::MESSAGE_FOLLOW_UP), label(keys::DEQUEUE), label(keys::MODEL_SELECT),
+                    label(keys::MODEL_CYCLE_FORWARD), label(keys::MODEL_CYCLE_BACKWARD), label(keys::THINKING_CYCLE),
+                    label(keys::EXTERNAL_EDITOR), label(keys::SEARCH), label(keys::PAGE_UP), label(keys::PASTE_IMAGE),
+                    label(keys::TOOLS_EXPAND), label(keys::THINKING_TOGGLE), label(keys::MESSAGE_COPY),
+                    label(keys::CLEAR), label(keys::EXIT), label(keys::INTERRUPT));
+                if cfg!(unix) {
+                    help.push_str(&format!("\n{} suspends the terminal job", label(keys::SUSPEND)));
+                }
+                screen.notice(&help);
             }
             "/find" => screen.open_search(args),
             "/older" => self.older(session, screen).await?,

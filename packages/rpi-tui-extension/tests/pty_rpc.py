@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import random
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -653,6 +654,85 @@ def verify_prompt_recall(host, tui, root, env, server):
         terminal.send(b"\x03\x03")
         terminal.finish(0)
         terminal.assert_restored()
+
+
+def verify_configured_keys(host, tui, root, env):
+    settings = root / "agent/settings.json"
+    original = settings.read_text()
+    overrides = json.loads(original)
+    overrides["keybindings"] = {
+        "app.model.select": "f2",
+        "app.clear": "f3",
+        "app.exit": "f4",
+        "app.interrupt": ["f5", "escape"],
+    }
+    settings.write_text("// Native settings allow line comments.\n" + json.dumps(overrides))
+    project = root / "project"
+    try:
+        with Terminal([tui, "--rpi", host], project, env) as terminal:
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            terminal.send(b"/hotkeys\r")
+            terminal.wait_for(b"F(2) opens models")
+            terminal.wait_for(b"F(3) clears the draft")
+            mark = len(terminal.output)
+            terminal.send(b"\x1bOQ")
+            terminal.wait_for(b"Models", offset=mark)
+            terminal.send(b"\x1b[15~")
+            terminal.send(b"\x1b[200~clear this draft\x1b[201~")
+            terminal.wait_for(b"clear this draft", offset=mark)
+            terminal.send(b"\x1bOR/usage\r")
+            terminal.wait_for(b"Tokens", offset=mark)
+            terminal.send(b"\x1bOS")
+            terminal.finish(0)
+            terminal.assert_restored()
+    finally:
+        settings.write_text(original)
+
+
+def verify_job_control(host, tui, root, env):
+    # Give the interactive shell a controlling terminal. The TUI becomes a
+    # separate foreground process group, so SIGTSTP can really stop it.
+    launcher = (
+        "import fcntl, os, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+        "os.execv('/bin/bash', ['bash', '--noprofile', '--norc', '-i'])"
+    )
+    command = shlex.join([str(tui), "--rpi", str(host), "--registry", str(root / "suspend-index.json")])
+    prompt = b"rpi-job-control> "
+    with Terminal([sys.executable, "-c", launcher], root / "project", dict(env, PS1=prompt.decode())) as terminal:
+        def shell_terminal_mode():
+            path = root / "job-control-mode"
+            mark = len(terminal.output)
+            terminal.send(os.fsencode(f"stty -g > {shlex.quote(str(path))}") + b"\r")
+            terminal.wait_for(prompt, offset=mark)
+            return path.read_bytes()
+
+        try:
+            terminal.wait_for(prompt)
+            original_mode = shell_terminal_mode()
+            terminal.send(os.fsencode(command) + b"\r")
+            terminal.wait_for(b"fixture/parity-model", timeout=60)
+            terminal.send(b"\x1b[200~draft across suspend\x1b[201~")
+            terminal.wait_for(b"draft across suspend")
+            mark = len(terminal.output)
+            terminal.send(b"\x1a")
+            terminal.wait_for(ALT_EXIT, offset=mark, visible=False)
+            terminal.wait_for(b"Stopped", offset=mark)
+            terminal.wait_for(prompt, offset=mark)
+            assert shell_terminal_mode() == original_mode
+            mark = len(terminal.output)
+            terminal.send(b"fg\r")
+            terminal.wait_for(ALT_ENTER, offset=mark, visible=False)
+            terminal.wait_for(b"draft across suspend", offset=mark)
+            terminal.send(b"\x03/quit\r")
+            terminal.wait_for(prompt, offset=mark)
+            # macOS revokes the controlling PTY when its session leader exits.
+            assert shell_terminal_mode() == original_mode
+            terminal.send(b"exit\r")
+            terminal.finish(0)
+        except BaseException:
+            if terminal.process.poll() is None:
+                terminal.process.send_signal(signal.SIGHUP)
+            raise
 
 
 def verify_user_shell(host, tui, root, env, server):
@@ -1392,6 +1472,10 @@ def main():
                 if args.tree_reload:
                     verify_prompt_recall(host, tui, root, env, server)
                     print("PASS prompt recall, native aliases, and model shortcuts", flush=True)
+                    verify_configured_keys(host, tui, root, env)
+                    print("PASS native settings keybindings and editor actions", flush=True)
+                    verify_job_control(host, tui, root, env)
+                    print("PASS Unix job suspension, foreground resume and terminal restoration", flush=True)
                     verify_user_shell(host, tui, root, env, server)
                     print("PASS native shell, persisted terminal display, copy and model context", flush=True)
                     verify_editor_and_provider_management(host, tui, root, env, server)

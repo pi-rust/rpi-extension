@@ -37,7 +37,7 @@ impl ThemeChoice {
     }
 }
 
-fn agent_dir() -> Option<PathBuf> {
+pub(crate) fn agent_dir() -> Option<PathBuf> {
     std::env::var_os("RPI_CODING_AGENT_DIR")
         .map(PathBuf::from)
         .or_else(|| {
