@@ -861,7 +861,15 @@ export function rowsFromMessages(raw: unknown[]): Row[] {
     }
 
     if (role === "assistant") {
-      rows.push(...rowsFromAssistant(message, key));
+      const assistant = rowsFromAssistant(message, key);
+      rows.push(...assistant);
+      if (
+        !assistant.length &&
+        (message.stopReason === "error" || message.stopReason === "aborted")
+      ) {
+        // Keep the failed run between the wait notices on either side.
+        rows.push({ kind: "boundary", id: key });
+      }
       return;
     }
 
