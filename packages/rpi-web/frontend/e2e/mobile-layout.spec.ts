@@ -14,6 +14,10 @@ const capabilities = {
     "get_queue",
     "prompt",
     "abort",
+    "set_model",
+    "set_thinking_level",
+    "get_available_models",
+    "get_available_thinking_levels",
   ],
   supportedActions: ["projects", "queue", "queue_status"],
   parityComplete: false,
@@ -99,6 +103,26 @@ async function mockHost(page: Page, messages: unknown[]) {
     if (pathname === `/api/v1/sessions/${sessionId}/commands`) {
       const body = route.request().postDataJSON() as { type?: string } | null;
       const command = body?.type ?? "mock";
+      if (command === "get_available_models")
+        return route.fulfill({
+          json: response(
+            {
+              models: [
+                {
+                  id: "hy4-flash-free",
+                  provider: "workbuddy-cn",
+                  name: "Hy4 Flash Free",
+                  contextWindow: 960_000,
+                },
+              ],
+            },
+            command,
+          ),
+        });
+      if (command === "get_available_thinking_levels")
+        return route.fulfill({
+          json: response({ levels: ["minimal", "high"] }, command),
+        });
       if (command === "get_state")
         return route.fulfill({
           json: response(
@@ -246,6 +270,150 @@ test("a live opening message reads from the toolbar, not the composer", async ({
       return { content, list: list.getBoundingClientRect().height };
     });
     expect(fill.list).toBeGreaterThanOrEqual(fill.content - 1);
+  } finally {
+    await context.close();
+  }
+});
+
+async function shrinkViewport(page: Page, height = 500) {
+  await page.evaluate((visibleHeight) => {
+    const viewport = window.visualViewport!;
+    Object.defineProperty(viewport, "height", {
+      configurable: true,
+      get: () => visibleHeight,
+    });
+    Object.defineProperty(viewport, "offsetTop", {
+      configurable: true,
+      get: () => 0,
+    });
+    viewport.dispatchEvent(new Event("resize"));
+  }, height);
+}
+
+test("a long draft and attachments keep the send button and metrics visible", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    ...devices["Pixel 5"],
+    viewport: { width: 390, height: 844 },
+  });
+  const page = await context.newPage();
+  try {
+    await mockHost(page, []);
+    await page.route("**/api/v1/projects/*/upload", async (route) => {
+      const name = "screenshot.jpg";
+      await route.fulfill({
+        json: {
+          name,
+          path: `.rpi/uploads/${name}`,
+          size: 10,
+        },
+      });
+    });
+    await page.goto(`/?session=${sessionId}`);
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.querySelectorAll(".composer").length),
+      )
+      .toBe(1);
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "screenshot.jpg",
+      mimeType: "image/jpeg",
+      buffer: Buffer.from("x"),
+    });
+    await expect(page.locator(".composer-attachment")).toBeVisible();
+    await page
+      .locator(".composer textarea")
+      .fill(Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n"));
+    await shrinkViewport(page);
+
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          Math.round(
+            document.querySelector(".composer-metrics")!.getBoundingClientRect()
+              .bottom,
+          ),
+        ),
+      )
+      .toBeLessThanOrEqual(500);
+    const geometry = await page.evaluate(() => {
+      const box = (selector: string) =>
+        document.querySelector(selector)!.getBoundingClientRect();
+      const attachments = document.querySelector(
+        ".composer-attachments",
+      ) as HTMLElement;
+      return {
+        sendBottom: box(".send-button").bottom,
+        metricsBottom: box(".composer-metrics").bottom,
+        attachmentsBottom: attachments.getBoundingClientRect().bottom,
+        transcriptTop: box(".transcript").top,
+        attachmentsScrollable:
+          attachments.scrollHeight <= attachments.clientHeight + 1 ||
+          getComputedStyle(attachments).overflowY === "auto",
+      };
+    });
+    expect(geometry.sendBottom).toBeLessThanOrEqual(500);
+    expect(geometry.metricsBottom).toBeLessThanOrEqual(500);
+    // The attachment strip never paints over the conversation text.
+    expect(geometry.attachmentsBottom).toBeGreaterThan(geometry.transcriptTop);
+    expect(geometry.attachmentsScrollable).toBe(true);
+  } finally {
+    await context.close();
+  }
+});
+
+test("the slash palette starts at its first command on a keyboard-sized screen", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    ...devices["Pixel 5"],
+    viewport: { width: 390, height: 844 },
+  });
+  const page = await context.newPage();
+  try {
+    await mockHost(page, []);
+    await page.goto(`/?session=${sessionId}`);
+    await shrinkViewport(page);
+    await page.locator(".composer textarea").fill("/");
+    const menu = page.locator(".slash-menu");
+    await expect(menu).toBeVisible();
+    await expect(menu.locator(".slash-item").first()).toContainText("/model");
+    await expect(menu.locator(".slash-item").first()).toContainText(
+      "switch model",
+    );
+    await expect(menu.locator(".slash-item").first()).not.toContainText(
+      "当前为",
+    );
+    await expect(menu.locator(".slash-item").nth(1)).toContainText(
+      "set thinking level",
+    );
+    await expect(menu.locator(".slash-item").nth(1)).not.toContainText(
+      "当前为",
+    );
+
+    const geometry = await page.evaluate(() => {
+      const top = document
+        .querySelector(".toolbar")!
+        .getBoundingClientRect().bottom;
+      const first = document
+        .querySelector(".slash-item")!
+        .getBoundingClientRect();
+      const palette = document
+        .querySelector(".slash-menu")!
+        .getBoundingClientRect();
+      return {
+        toolbarBottom: top,
+        firstTop: first.top,
+        paletteTop: palette.top,
+      };
+    });
+    expect(geometry.firstTop).toBeGreaterThanOrEqual(
+      geometry.toolbarBottom - 1,
+    );
+    expect(geometry.paletteTop).toBeGreaterThanOrEqual(
+      geometry.toolbarBottom - 1,
+    );
   } finally {
     await context.close();
   }

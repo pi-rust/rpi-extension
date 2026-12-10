@@ -186,9 +186,14 @@ import {
 } from "./sessionPush";
 import { isHiddenCompletionNote, restoreRowsWithNotes } from "./localNotes";
 import { GoalWaitNotice } from "./GoalWaitNotice";
-import { useRunTimings, timingByRow } from "./useRunTimings";
+import {
+  useRunTimings,
+  useSessionRunTimings,
+  timingByRow,
+} from "./useRunTimings";
 import { groupTodoUpdates, isTodoTool } from "./todoGroups";
 import { RunElapsed } from "./RunElapsed";
+import { SessionWork } from "./SessionWork";
 import {
   ToolProgramChildren,
   ToolProgramProvider,
@@ -657,6 +662,7 @@ const FOOTER_METRIC_ICONS: Partial<Record<FooterMetric, LucideIcon>> = {
   cached: DatabaseZap,
   cache: Database,
   context: Gauge,
+  work: Timer,
 };
 
 function formatFooterTokens(value: number | null) {
@@ -1225,25 +1231,31 @@ export default function App() {
       if (!root) return;
       const composer = root.querySelector<HTMLElement>(".composer");
       const toolbar = root.querySelector<HTMLElement>(".toolbar");
+      const viewport = window.visualViewport;
       const composerTop = composer?.getBoundingClientRect().top;
       const toolbarBottom = toolbar?.getBoundingClientRect().bottom ?? 0;
-      const visibleTop = Math.max(
-        toolbarBottom,
-        window.visualViewport?.offsetTop ?? 0,
+      const visibleTop = Math.max(toolbarBottom, viewport?.offsetTop ?? 0);
+      const visibleBottom = viewport?.height
+        ? Math.min(window.innerHeight, viewport.offsetTop + viewport.height)
+        : window.innerHeight;
+      const paletteBottom = Math.min(
+        visibleBottom,
+        composerTop ?? visibleBottom,
       );
-      const available =
-        composerTop === undefined
-          ? 340
-          : Math.floor(composerTop - visibleTop - 8);
-      // Some mobile browsers shrink the layout viewport without updating
-      // VisualViewport.offsetTop. Bound the palette by the live visual height
-      // as well: even if that offset is stale, the menu stays short enough to
-      // leave the toolbar and the first commands visible.
-      const visualHeight = window.visualViewport?.height;
-      const visualBound = visualHeight ? Math.floor(visualHeight * 0.45) : 340;
+      const available = Math.floor(paletteBottom - visibleTop - 8);
+      // Bound the palette by real DOM geometry instead of a percentage of the
+      // visible height. On a keyboard-sized phone that percentage can still be
+      // taller than the strip above the composer, so the palette grew upward
+      // behind the toolbar and its first row was clipped.
       root.style.setProperty(
         "--slash-keyboard-max-height",
-        `${Math.max(96, Math.min(340, available, visualBound))}px`,
+        `${Math.max(96, Math.min(340, available))}px`,
+      );
+      // The palette must also scroll from its top edge: `flex-end` would keep
+      // the bottom rows in view and hide the first command behind the toolbar.
+      root.style.setProperty(
+        "--slash-keyboard-align",
+        paletteBottom < visibleBottom ? "flex-start" : "flex-end",
       );
       // Phones: size the shell from the visible area so the composer's bottom
       // edge lands on the soft keyboard instead of behind it. `100dvh` follows
@@ -1255,7 +1267,6 @@ export default function App() {
       // a panned viewport reports `offsetTop`, and browsers that already resize
       // the layout viewport report the same height for both, so each of those
       // keeps the CSS viewport height.
-      const viewport = window.visualViewport;
       if (viewport) {
         const visible = Math.round(viewport.height);
         const keyboardTookBottom =
@@ -1557,6 +1568,38 @@ export default function App() {
     () => groupConsecutiveGoalWaits(transcriptRows),
     [transcriptRows],
   );
+  // The footer totals every finished native run in the session. Per-row timing
+  // queries are bounded by the visible transcript window and can exclude older
+  // rounds after pagination or a history jump.
+  const sessionWorkEnabled = footerMetrics.includes("work");
+  const sessionTimings = useSessionRunTimings(
+    sessionId,
+    `${connectionRevision}:${navigationRevision.current}`,
+    sessionWorkEnabled &&
+      !desktopAttached &&
+      !loadingSession &&
+      Boolean(capabilities),
+    settleTick,
+  );
+  const sessionWorkMs = useMemo(
+    () =>
+      sessionTimings.length
+        ? sessionTimings.reduce(
+            (total, timing) =>
+              total +
+              (Number.isFinite(timing.elapsedMs) ? timing.elapsedMs : 0),
+            0,
+          )
+        : null,
+    [sessionTimings],
+  );
+  // Fast transcript refreshes omit native history. Keep the live clock bound to
+  // the selected session and run boundary independently of the diagnostics page.
+  const runClockBinding = `${streamBinding}:${settleTick}`;
+  const [nativeRunStart, setNativeRunStart] = useState<{
+    binding: string;
+    timestamp: number;
+  }>();
   const showToolCallCount = footerMetrics.includes("tools");
   const loadedToolCallCount = useMemo(() => {
     if (!showToolCallCount || loadingSession) return null;
@@ -1846,6 +1889,7 @@ export default function App() {
     context: displayContext
       ? `${formatTokens(displayContext.tokens)} / ${formatTokens(displayContext.window)}`
       : "—",
+    work: "—",
     input: formatFooterTokens(inputTokenCount(displayStats)),
     output: formatFooterTokens(outputTokenCount(displayStats)),
     total: formatFooterTokens(totalTokenCount(displayStats)),
@@ -2608,25 +2652,17 @@ export default function App() {
     "awaiting_input",
   ].includes(activeSession?.status ?? "");
   const slashCommands = useMemo<SlashCommand[]>(() => {
-    const model = models.find(
-      (entry) =>
-        entry.id === runtime?.modelId && entry.provider === runtime?.provider,
-    );
     return [
       {
         name: "/model",
         usage: "/model <provider/model or name>",
-        hint: t("slashModel", {
-          value: model?.name ?? runtime?.modelId ?? t("unknownModel"),
-        }),
+        hint: t("slashModel"),
         enabled: supported.has("set_model"),
       },
       {
         name: "/thinking",
         usage: "/thinking <level>",
-        hint: t("slashThinking", {
-          value: valueLabel(language, runtime?.thinkingLevel ?? "—"),
-        }),
+        hint: t("slashThinking"),
         enabled: supported.has("set_thinking_level"),
       },
       {
@@ -2666,7 +2702,7 @@ export default function App() {
         enabled: true,
       },
     ];
-  }, [models, runtime, supported, language, t]);
+  }, [supported, t]);
 
   const slashMatches = useMemo(() => {
     const query = draft.trim().toLowerCase();
@@ -4555,6 +4591,27 @@ export default function App() {
             );
         });
       }
+      if (supported.has("get_history")) {
+        jobs.push(async () => {
+          const value = await api.history(id, {}, controller.signal);
+          if (!current()) return;
+          if (runActive) {
+            const timestamp = value.openOperations?.find((record) => {
+              const intent = record.intent as
+                | { kind?: unknown }
+                | null
+                | undefined;
+              return record.lane === "main" && intent?.kind === "run";
+            })?.timestamp;
+            if (
+              typeof timestamp === "number" &&
+              Number.isSafeInteger(timestamp) &&
+              timestamp > 0
+            )
+              setNativeRunStart({ binding: runClockBinding, timestamp });
+          }
+        });
+      }
       if (actions.has("provider_auth") && supported.has("get_auth_status")) {
         jobs.push(async () => {
           await api.authStatus(id, controller.signal);
@@ -4581,7 +4638,7 @@ export default function App() {
           diagnosticsAbort.current = null;
       }
     },
-    [supported, actions, clearAccess, refreshQueue],
+    [supported, actions, clearAccess, refreshQueue, runActive, runClockBinding],
   );
 
   // Older servers only expose the current queue as a read. Modern streams
@@ -8447,6 +8504,23 @@ export default function App() {
                 >
                   <div className="slim-metrics-readouts">
                     {footerMetrics.map((metric) => {
+                      if (metric === "work") {
+                        return (
+                          <SessionWork
+                            key={`${runClockBinding}:work`}
+                            completedMs={sessionWorkMs}
+                            running={
+                              runActive && !loadingSession && !connectionFailed
+                            }
+                            startedAt={
+                              nativeRunStart?.binding === runClockBinding
+                                ? nativeRunStart.timestamp
+                                : undefined
+                            }
+                            language={language}
+                          />
+                        );
+                      }
                       const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
                       const value = footerValues[metric];
                       const name = `${t(label)}: ${value}`;

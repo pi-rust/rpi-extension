@@ -11,7 +11,10 @@
   background: var(--surface);
 }
 .workspace .composer textarea {
+  /* Fix the resting height so long drafts grow the textarea's own scroll area
+     instead of pushing the send button and footer behind a soft keyboard. */
   min-height: 84px;
+  height: 84px;
   padding: 15px 16px 9px;
   font-size: 14px;
   line-height: 1.7;

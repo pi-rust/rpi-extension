@@ -1062,11 +1062,14 @@
 }
 .workspace .composer textarea {
   min-height: 88px;
-  max-height: 240px;
   padding: 17px 18px 8px;
   font-size: 13px;
   line-height: 1.7;
   background: transparent;
+  /* The attachment card and the input are one bounded stack. Without this
+     cap a long message pushed the send button and footer under the soft
+     keyboard, and the attachment card hid behind the transcript. */
+  max-height: min(240px, 16vh);
 }
 .workspace .composer-footer {
   padding: 4px 10px 5px 13px;
@@ -1797,6 +1800,41 @@
   .workspace .empty-conversation .composer {
     background: var(--surface);
   }
+  /* The composer stack owns the area below the transcript. Attachments scroll
+     inside their own strip, while the textarea, send button and footer stay in
+     view even when the soft keyboard shrinks the visible height. */
+  .workspace .composer-area {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+  .workspace .empty-conversation .composer-area {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+  }
+  .workspace .composer {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .workspace .composer-attachments {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: min(96px, 14vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .workspace .composer-attachment {
+    max-height: 88px;
+  }
+  .workspace .composer textarea {
+    flex: 0 0 auto;
+  }
+  .workspace .composer-footer {
+    flex: 0 0 auto;
+  }
+  .workspace .composer-metrics {
+    flex: 0 0 auto;
+  }
   .workspace .composer-area {
     padding: 10px 13px 18px;
     --composer-pad-x: 13px;
@@ -1807,6 +1845,7 @@
   .workspace .composer textarea {
     font-size: 16px;
     min-height: 100px;
+    max-height: min(240px, 18vh);
   }
   .workspace .composer-footer {
     padding: 4px 8px 4px 12px;

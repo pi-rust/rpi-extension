@@ -910,6 +910,8 @@ code {
 }
 .composer {
   position: relative;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--line);
   background: var(--bg);
   border-radius: 15px;
@@ -4294,12 +4296,13 @@ details[open] > summary:before {
     --composer-pad-x: 14px;
   }
   .slash-menu {
-    /* Soft keyboards report viewport geometry inconsistently across mobile
-       browsers. The workspace measures the live toolbar-to-composer gap and
-       publishes it here, so the palette always stays inside the visible area
-       and scrolls internally instead of hiding behind the toolbar. */
-    max-height: min(44dvh, 340px, var(--slash-keyboard-max-height, 340px));
+    /* The workspace measures the real gap between the toolbar and the visible
+       bottom edge while a keyboard is open. Keep the palette inside that strip
+       and start its scroll position at the first command. */
+    max-height: var(--slash-keyboard-max-height, 340px);
     overflow-y: auto;
+    overflow-anchor: none;
+    justify-content: var(--slash-keyboard-align, flex-start);
     overscroll-behavior: contain;
   }
   .slash-item {
