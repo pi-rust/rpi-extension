@@ -326,14 +326,14 @@
     "descriptionZh": "发现局域网节点、建立出站连接和托管本机节点服务。",
     "descriptionEn": "Discover nearby nodes, connect to remote nodes, and supervise a local node service.",
     "description": "Discover nearby nodes, connect to remote nodes, and supervise a local node service.",
-    "version": "0.1.5",
+    "version": "0.1.6",
     "type": "extension",
     "tool": "--node",
     "inspiredBy": null,
     "sourceDownloadsPerMonth": null,
     "install": "rpi install rpi-node --github pi-rust/rpi-extension",
     "repository": "https://github.com/pi-rust/rpi-extension",
-    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-node-v0.1.5/rpi-extension.json"
+    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-node-v0.1.6/rpi-extension.json"
   },
   {
     "name": "rpi-mess",

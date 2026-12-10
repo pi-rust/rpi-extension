@@ -151,12 +151,12 @@ jobs:
       - name: Test platform packaging
         run: cargo test --locked -p rpi-package-install
       - name: Prepare the EasyTier SDK build
-        if: ${{ vars.RPI_NODE_EASYTIER_RELAY != '' && hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
+        if: ${{ hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
         uses: arduino/setup-protoc@v3
         with:
           version: '34.0'
       - name: Build the EasyTier FFI library
-        if: ${{ vars.RPI_NODE_EASYTIER_RELAY != '' && hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
+        if: ${{ hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
         run: |
           library=$(bash .github/scripts/build-easytier-sdk.sh "$RUNNER_TEMP/rpi-node-easytier")
           printf 'RPI_NODE_BUILTIN_EASYTIER=%s\n' "$library" >> "$GITHUB_ENV"

@@ -91,12 +91,12 @@ jobs:
         working-directory: packages/rpi-web/frontend
         run: npm ci && npm run build
       - name: Prepare the EasyTier SDK build
-        if: ${{ contains(inputs.package_releases, 'rpi-node-v') && vars.RPI_NODE_EASYTIER_RELAY != '' && hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
+        if: ${{ contains(inputs.package_releases, 'rpi-node-v') && hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
         uses: arduino/setup-protoc@v3
         with:
           version: '34.0'
       - name: Build the EasyTier FFI library
-        if: ${{ contains(inputs.package_releases, 'rpi-node-v') && vars.RPI_NODE_EASYTIER_RELAY != '' && hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
+        if: ${{ contains(inputs.package_releases, 'rpi-node-v') && hashFiles('.github/scripts/build-easytier-sdk.sh') != '' }}
         run: |
           library=$(bash .github/scripts/build-easytier-sdk.sh "$RUNNER_TEMP/rpi-node-easytier")
           printf 'RPI_NODE_BUILTIN_EASYTIER=%s\n' "$library" >> "$GITHUB_ENV"
