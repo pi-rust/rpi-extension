@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -404,7 +405,6 @@ def configure(root, port):
         }}},
         "settings.json": {"defaultProvider": "fixture", "defaultModel": "conpty-model",
                           "defaultThinkingLevel": "off", "retry": {"enabled": False}},
-        "trust.json": {str(project): {"path": str(project), "decision": "nottrusted"}},
     }
     for name, data in files.items():
         (agent / name).write_text(json.dumps(data), encoding="utf-8")
@@ -417,8 +417,22 @@ def configure(root, port):
     return project, env
 
 
+def decline_project_trust(host, project, env):
+    # Let the native host write the decision under its canonical workspace key.
+    try:
+        receipt = subprocess.run([host, "trust", "no"], cwd=project, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True,
+                                 check=True, timeout=20)
+        trust = json.loads(receipt.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        raise RuntimeError(f"native trust setup failed: {error}") from error
+    if trust != {"trusted": False}:
+        raise RuntimeError(f"unexpected native trust receipt: {trust!r}")
+
+
 def verify(label, command, host, root, server, process_class, windows, ask_user):
     project, env = configure(root, server.server_port)
+    decline_project_trust(host, project, env)
     command += ["--local-only", "--offline", "--no-approve", "--no-context-files", "--no-skills",
                 "--no-prompt-templates", "--no-builtin-tools", "--session-dir", root / "sessions"]
     command += ["--extension", ask_user] if ask_user else ["--no-tools"]
