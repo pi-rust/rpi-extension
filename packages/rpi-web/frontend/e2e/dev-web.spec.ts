@@ -1211,6 +1211,119 @@ test("Goal notices and automatic turns stay out of composer queue and queue hist
   await expect(composerQueue).toHaveCount(0);
 });
 
+test("consecutive waits for the same Goal share one expandable card", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() =>
+    localStorage.setItem("rpi-web-language", "zh"),
+  );
+  const title = "验收桌面端 Token 用量仪表盘和插件能力";
+  function wait(entryId: string, goalId: string, reason: string, flat = false) {
+    const data = {
+      customType: "goal",
+      details: { goalId, title, status: "active" },
+    };
+    return {
+      entryId,
+      role: "custom",
+      content: [
+        {
+          type: "text",
+          text: `⏳ Goal waiting: ${title}. ${reason} Wakes on external input.`,
+        },
+      ],
+      ...(flat ? data : { data }),
+    };
+  }
+  const initial = [
+    ...Array.from({ length: 9 }, (_, index) =>
+      wait(`wait-${index + 1}`, "goal-a", "502: Access token expired."),
+    ),
+    wait("wait-10", "goal-a", "502: Saved account missing."),
+  ];
+  const settled = [
+    ...initial,
+    wait(
+      "wait-11",
+      "goal-a",
+      `http error 403: ${"routing-permission".repeat(16)}`,
+      true,
+    ),
+    { entryId: "failed", role: "assistant", stopReason: "error", content: [] },
+    wait("wait-after-error", "goal-a", "Waiting after a later failure."),
+    wait("wait-12", "goal-b", "A different goal is waiting."),
+    { entryId: "user", role: "user", content: "继续验证" },
+    wait("wait-13", "goal-b", "A later update after user input."),
+    {
+      entryId: "custom",
+      role: "custom",
+      content: "⏳ Goal waiting: ordinary custom notice",
+    },
+  ];
+  await mockHost(page, { snapshotMessages: initial });
+  let sent = false;
+  let settle!: () => void;
+  const settlement = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  await page.route(
+    `**/api/v1/sessions/${sessionId}/events**`,
+    async (route) => {
+      if (sent) return route.fallback();
+      await settlement;
+      sent = true;
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 60000\nid: 5\nevent: agent_settled\ndata: {"type":"agent_settled","outcome":"completed"}\n\n',
+      });
+    },
+  );
+  await page.route(snapshotRoute, (route) =>
+    sent
+      ? route.fulfill({
+          json: { sessionId, messages: settled, events: [], lastSeq: 5 },
+        })
+      : route.fallback(),
+  );
+  await page.goto("/");
+  const notices = page.locator(".goal-wait-notice");
+  const first = page.locator(
+    '[data-transcript-row="wait-1"] .goal-wait-notice',
+  );
+  const details = first.locator(".goal-wait-details");
+  await expect(notices).toHaveCount(1);
+  await expect(first.locator("summary")).toContainText("×10");
+  await first.locator("summary").click();
+  await expect(details).toBeVisible();
+  await expect(details.locator("li")).toHaveText([
+    "502: Access token expired. Wakes on external input.",
+    "502: Saved account missing. Wakes on external input.",
+  ]);
+  settle();
+  await expect(notices).toHaveCount(4);
+  await expect(first.locator("summary")).toContainText("×11");
+  await expect(details).toBeVisible();
+  await expect(details.locator("li")).toHaveCount(3);
+  await expect(details.locator("li").last()).toContainText("http error 403");
+  expect(await first.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await expect(notices.nth(1)).toContainText("Waiting after a later failure.");
+  await expect(notices.nth(2)).toContainText("A different goal is waiting.");
+  await expect(notices.nth(3)).toContainText(
+    "A later update after user input.",
+  );
+  await expect(page.getByText("继续验证", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("⏳ Goal waiting: ordinary custom notice"),
+  ).toBeVisible();
+  await page.reload();
+  await expect(notices).toHaveCount(4);
+  await expect(first.locator("summary")).toContainText("×11");
+  await expect(first).toHaveJSProperty("open", false);
+});
+
 test("automatic Goal continuations stay out of chat on restore and settlement", async ({
   page,
 }) => {

@@ -185,7 +185,8 @@ import {
   isRetryablePushRead,
   SESSION_PUSH_EVENTS,
 } from "./sessionPush";
-import { restoreRowsWithNotes } from "./localNotes";
+import { isHiddenCompletionNote, restoreRowsWithNotes } from "./localNotes";
+import { GoalWaitNotice } from "./GoalWaitNotice";
 import { useRunTimings, timingByRow } from "./useRunTimings";
 import { groupTodoUpdates, isTodoTool } from "./todoGroups";
 import { RunElapsed } from "./RunElapsed";
@@ -225,6 +226,7 @@ import {
   rowsFromAssistant,
   rowsFromMessages,
   rowsFromUser,
+  groupConsecutiveGoalWaits,
   prependRows,
   upsertTool,
   withoutPrefix,
@@ -1554,7 +1556,11 @@ export default function App() {
   const hasTranscriptRows = Boolean(
     rows.length || visibleBufferedAssistant?.rows.length,
   );
-  const displayedRows = historical.active ? historical.rows : rows;
+  const transcriptRows = historical.active ? historical.rows : rows;
+  const displayedRows = useMemo(
+    () => groupConsecutiveGoalWaits(transcriptRows),
+    [transcriptRows],
+  );
   const showToolCallCount = footerMetrics.includes("tools");
   const loadedToolCallCount = useMemo(() => {
     if (!showToolCallCount || loadingSession) return null;
@@ -9255,6 +9261,8 @@ const RowView = memo(function RowView({
   const t = (key: MessageKey) => translate(language, key);
   if (row.kind === "boundary") return null;
   if (row.kind === "note") {
+    if (row.goalWait)
+      return <GoalWaitNotice wait={row.goalWait} language={language} />;
     if (row.goalDispatch) {
       const { label, title } = row.goalDispatch;
       return (
@@ -9277,13 +9285,7 @@ const RowView = memo(function RowView({
     const isRunStatus =
       row.translation?.key === "liveRun" ||
       row.translation?.key === "restoredRun";
-    if (
-      isRunStatus &&
-      values?.outcome === "completed" &&
-      !values.aborted &&
-      !values.reason
-    )
-      return null;
+    if (isHiddenCompletionNote(row)) return null;
     return (
       <p className={`transcript-note muted${isRunStatus ? " run-status" : ""}`}>
         {row.translation

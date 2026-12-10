@@ -16,6 +16,8 @@ import {
   isNativeGoalMessage,
   type GoalDispatchNotice,
 } from "./goalDispatch";
+import { goalWaitOf, type GoalWait } from "./goalWait";
+import { isHiddenCompletionNote } from "./localNotes";
 import { isAutomaticGoalContinuation } from "./queueKind";
 
 function snapshotMessageKey(message: unknown): string | null {
@@ -687,6 +689,7 @@ type RowContent =
       id: string;
       text: string;
       goalDispatch?: GoalDispatchNotice;
+      goalWait?: GoalWait;
       translation?: {
         key: MessageKey;
         values?: Record<string, string | number>;
@@ -916,10 +919,10 @@ export function rowsFromMessages(raw: unknown[]): Row[] {
 
     const text = textOf(message);
     if (text) {
-      const goal = isNativeGoalMessage(message)
-        ? goalDispatchRow(text, { id: key })
-        : undefined;
-      rows.push(goal ?? { kind: "note", id: key, text });
+      const nativeGoal = isNativeGoalMessage(message);
+      const goal = nativeGoal ? goalDispatchRow(text, { id: key }) : undefined;
+      const goalWait = nativeGoal ? goalWaitOf(message, text) : undefined;
+      rows.push(goal ?? { kind: "note", id: key, text, goalWait });
     }
     } finally {
       // Multiple projected blocks share one native entry. The footer goes
@@ -933,6 +936,42 @@ export function rowsFromMessages(raw: unknown[]): Row[] {
     }
   });
   return rows;
+}
+
+/** Collapse adjacent wait notices for the same goal after history pages merge. */
+export function groupConsecutiveGoalWaits(rows: Row[]): Row[] {
+  let grouped: Row[] | undefined;
+  for (let index = 0; index < rows.length; index++) {
+    const first = rows[index];
+    if (first.kind !== "note" || !first.goalWait) continue;
+    const wait = first.goalWait;
+    const reasons = new Set([wait.reason]);
+    let count = 1;
+    let next = index + 1;
+    for (; next < rows.length; next++) {
+      const row = rows[next];
+      if (isHiddenCompletionNote(row)) continue;
+      const candidate = row.kind === "note" ? row.goalWait : undefined;
+      if (candidate?.goalId !== wait.goalId || candidate.title !== wait.title)
+        break;
+      reasons.add(candidate.reason);
+      count++;
+      grouped ??= rows.slice();
+      // Preserve native anchors, including a run footer on a folded row.
+      const { id, entryId, parentId } = row;
+      grouped[next] = { kind: "boundary", id, entryId, parentId };
+    }
+    if (grouped && count > 1) {
+      const uniqueReasons = [...reasons];
+      grouped[index] = {
+        ...first,
+        text: [first.text, ...uniqueReasons.slice(1)].join("\n"),
+        goalWait: { ...wait, group: { count, reasons: uniqueReasons } },
+      };
+      index = next - 1;
+    }
+  }
+  return grouped ?? rows;
 }
 
 export function prependRows(older: Row[], current: Row[]): Row[] {

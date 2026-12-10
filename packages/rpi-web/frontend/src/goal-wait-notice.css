@@ -1,0 +1,44 @@
+.goal-wait-notice > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 3px 2px;
+  cursor: pointer;
+  list-style: none;
+}
+.goal-wait-notice > summary::-webkit-details-marker {
+  display: none;
+}
+.goal-wait-notice > summary::before {
+  content: none;
+}
+.goal-wait-notice > summary > svg,
+.goal-wait-status,
+.goal-wait-count {
+  flex-shrink: 0;
+}
+.goal-wait-count {
+  font-variant-numeric: tabular-nums;
+}
+.goal-wait-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-wait-notice[open] > summary .tool-chevron {
+  transform: rotate(90deg);
+}
+.goal-wait-details {
+  padding-block: 2px 8px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.goal-wait-details p,
+.goal-wait-details ul {
+  margin: 0 0 5px;
+}
+.goal-wait-details ul {
+  padding-inline-start: 1.25em;
+}
