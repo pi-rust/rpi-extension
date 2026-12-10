@@ -24,6 +24,16 @@ export function queueDeliverAs(kind: string): string | null {
   return deliverAs[kind] ?? null;
 }
 
+const automaticGoalHeading =
+  /^Continue the active goal until it is complete\. This is automatic continuation #\d+; the full objective persists across turns\.$/;
+
+export function isAutomaticGoalContinuation(text: string): boolean {
+  return (
+    automaticGoalHeading.test(text.split("\n", 1)[0]) &&
+    hasGoalDispatchEnvelope(text)
+  );
+}
+
 /**
  * Goal dispatches through SendMessage, which can enqueue ordinary user text
  * while a run is active. Hosts without origin metadata expose the prompt
@@ -34,14 +44,15 @@ export function isGoalDispatchPrompt(text: string): boolean {
   const [heading] = text.split("\n", 1);
   const goalHeading =
     heading === "Work on the active goal until it is complete." ||
-    /^Continue the active goal until it is complete\. This is automatic continuation #\d+; the full objective persists across turns\.$/.test(
-      heading,
-    ) ||
+    automaticGoalHeading.test(heading) ||
     heading.startsWith(
       "The completion claim for the active goal was reviewed by an external verifier and rejected.",
     );
+  return goalHeading && hasGoalDispatchEnvelope(text);
+}
+
+export function hasGoalDispatchEnvelope(text: string): boolean {
   return (
-    goalHeading &&
     text.includes("\n<goal_objective>\n") &&
     text.includes("\n</goal_objective>\n\n<goal_id>\n") &&
     text.includes("\n</goal_id>\nThis goal_id is only the stale-turn guard") &&

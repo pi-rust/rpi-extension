@@ -1211,6 +1211,146 @@ test("Goal notices and automatic turns stay out of composer queue and queue hist
   await expect(composerQueue).toHaveCount(0);
 });
 
+test("automatic Goal continuations stay out of chat on restore and settlement", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 804 });
+  const heading =
+    "Continue the active goal until it is complete. This is automatic continuation #2; the full objective persists across turns.";
+  const prompt = (heading: string, notes: string) =>
+    [
+      heading,
+      "",
+      "<goal_objective>",
+      "Check width &lt; 390px &amp; screenshot layout",
+      "",
+      "Notes:",
+      notes,
+      "</goal_objective>",
+      "",
+      "<goal_id>",
+      "goal-a",
+      "</goal_id>",
+      "This goal_id is only the stale-turn guard for Goal tools.",
+      "",
+      "Goal-mode rules:",
+      "- Keep the objective across turns.",
+    ].join("\n");
+  const nativeDispatch = (
+    entryId: string,
+    text: string,
+    iteration: number,
+  ) => ({
+    entryId,
+    role: "custom",
+    customType: "goal",
+    display: true,
+    details: { goalId: "goal-a", iteration },
+    content: [{ type: "text", text }],
+  });
+  const kickoffNotes = "Initial Goal notes that can be expanded.";
+  const initial = [
+    nativeDispatch(
+      "goal-start",
+      prompt("Work on the active goal until it is complete.", kickoffNotes),
+      1,
+    ),
+    nativeDispatch(
+      "native-loop",
+      prompt(heading, "Internal notes from a native continuation."),
+      2,
+    ),
+    {
+      entryId: "legacy-loop",
+      role: "user",
+      content: prompt(heading, "Internal notes from an older host."),
+    },
+    {
+      entryId: "goal-resume",
+      role: "custom",
+      data: { customType: "goal", details: { goalId: "goal-a" } },
+      content: prompt(
+        "The user explicitly resumed the paused goal. Continue working toward it.",
+        "Resume details.",
+      ),
+    },
+    {
+      role: "custom",
+      customType: "goal",
+      content: "⏳ Goal waiting: Check the screenshots.",
+    },
+    { role: "user", content: heading },
+    { role: "user", content: "Are the screenshots ready?" },
+  ];
+  const assistantReply = "The screenshots are ready.";
+  const settled = [
+    ...initial,
+    nativeDispatch(
+      "next-loop",
+      prompt(heading.replace("#2;", "#3;"), "Internal notes after settlement."),
+      3,
+    ),
+    { role: "assistant", content: [{ type: "text", text: assistantReply }] },
+  ];
+  await mockHost(page, { snapshotMessages: initial });
+  let sent = false;
+  let settle!: () => void;
+  const settlement = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  await page.route(
+    `**/api/v1/sessions/${sessionId}/events**`,
+    async (route) => {
+      if (sent) return route.fallback();
+      await settlement;
+      sent = true;
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 60000\nid: 5\nevent: agent_settled\ndata: {"type":"agent_settled","outcome":"completed"}\n\n',
+      });
+    },
+  );
+  await page.route(snapshotRoute, (route) =>
+    sent
+      ? route.fulfill({
+          json: { sessionId, messages: settled, events: [], lastSeq: 5 },
+        })
+      : route.fallback(),
+  );
+
+  await page.goto("/");
+  const notices = page.locator(".goal-dispatch-notice");
+  const kickoff = notices.first();
+  const detail = kickoff.locator(".goal-dispatch-detail");
+  const transcript = page.locator(".transcript");
+  await expect(
+    transcript.getByText("Are the screenshots ready?"),
+  ).toBeVisible();
+  await expect(transcript.getByText(heading, { exact: true })).toBeVisible();
+  await expect(transcript).not.toContainText("Internal notes");
+  await expect(
+    transcript.getByText("⏳ Goal waiting: Check the screenshots."),
+  ).toBeVisible();
+  await expect(notices).toHaveCount(2);
+  await expect(kickoff.locator("summary")).toContainText("Goal started");
+  await expect(kickoff.locator(".goal-dispatch-title")).toHaveText(
+    "Check width < 390px & screenshot layout",
+  );
+  await expect(notices.last().locator("summary")).toContainText("Goal resumed");
+  await expect(detail).toBeHidden();
+  await kickoff.locator("summary").press("Enter");
+  await expect(detail).toBeVisible();
+  await expect(detail).toContainText(kickoffNotes);
+  settle();
+  await expect(transcript.getByText(assistantReply)).toBeVisible();
+  await expect(transcript).not.toContainText("Internal notes");
+  await page.reload();
+  await expect(transcript.getByText(assistantReply)).toBeVisible();
+  await expect(transcript).not.toContainText("Internal notes");
+  await expect(notices).toHaveCount(2);
+  await expect(detail).toBeHidden();
+});
+
 test("file previews, staged diffs and project switching use the selected root", async ({
   page,
 }) => {

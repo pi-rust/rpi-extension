@@ -4158,6 +4158,34 @@ details[open] > summary:before {
   line-height: 1.75;
   white-space: pre-wrap;
 }
+.goal-dispatch-notice > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  list-style: none;
+}
+.goal-dispatch-notice > summary::-webkit-details-marker {
+  display: none;
+}
+.goal-dispatch-notice > summary > svg {
+  flex-shrink: 0;
+}
+.goal-dispatch-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-dispatch-chevron {
+  margin-inline-start: auto;
+}
+.goal-dispatch-notice:not([open]) .goal-dispatch-chevron {
+  transform: rotate(-90deg);
+}
+.goal-dispatch-notice > .goal-dispatch-detail {
+  overflow-wrap: anywhere;
+}
 .thinking-row-streaming {
   background: var(--soft);
   padding: 6px 12px 10px;

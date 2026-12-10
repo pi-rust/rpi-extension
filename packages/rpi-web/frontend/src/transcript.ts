@@ -11,6 +11,12 @@ import type { MessageKey } from "./i18n";
 import type { SeqEvent } from "./api";
 import { isAskTool } from "./ask";
 import { extensionToolPresentation } from "./extensionToolPresentation";
+import {
+  goalDispatchNotice,
+  isNativeGoalMessage,
+  type GoalDispatchNotice,
+} from "./goalDispatch";
+import { isAutomaticGoalContinuation } from "./queueKind";
 
 function snapshotMessageKey(message: unknown): string | null {
   if (!message || typeof message !== "object") return null;
@@ -680,6 +686,7 @@ type RowContent =
       kind: "note";
       id: string;
       text: string;
+      goalDispatch?: GoalDispatchNotice;
       translation?: {
         key: MessageKey;
         values?: Record<string, string | number>;
@@ -793,18 +800,28 @@ export function rowsFromUser(
 ): Row[] {
   const rows: Row[] = [];
   const text = textOf(message);
-  if (text)
-    rows.push({
-      kind: "text",
-      id: prefix,
-      role: "user",
-      text,
-      ...(entryId ? { entryId } : {}),
-    });
-  imageBlocksOf(message).forEach((image, index) => {
+  const images = imageBlocksOf(message);
+  if (text) {
+    const identity = { id: prefix, ...(entryId ? { entryId } : {}) };
+    const goal = images.length ? undefined : goalDispatchRow(text, identity);
+    rows.push(goal ?? { kind: "text", ...identity, role: "user", text });
+  }
+  images.forEach((image, index) => {
     rows.push({ kind: "image", id: `${prefix}:image${index}`, role: "user", image });
   });
   return rows;
+}
+
+function goalDispatchRow(
+  text: string,
+  identity: { id: string; entryId?: string },
+): Row | undefined {
+  if (isAutomaticGoalContinuation(text)) {
+    // Keep the native entry as a boundary for rewind and run timing.
+    return { kind: "boundary", ...identity };
+  }
+  const goalDispatch = goalDispatchNotice(text);
+  if (goalDispatch) return { kind: "note", ...identity, text, goalDispatch };
 }
 
 /**
@@ -897,9 +914,13 @@ export function rowsFromMessages(raw: unknown[]): Row[] {
       return;
     }
 
-    // `custom` covers injected notices such as an automatic continue.
-    const text = textOf(value);
-    if (text) rows.push({ kind: "note", id: key, text });
+    const text = textOf(message);
+    if (text) {
+      const goal = isNativeGoalMessage(message)
+        ? goalDispatchRow(text, { id: key })
+        : undefined;
+      rows.push(goal ?? { kind: "note", id: key, text });
+    }
     } finally {
       // Multiple projected blocks share one native entry. The footer goes
       // after its last row, never after every text/tool/image block.

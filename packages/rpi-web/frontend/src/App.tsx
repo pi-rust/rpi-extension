@@ -53,6 +53,7 @@ import {
   Sparkles,
   SquarePen,
   Sun,
+  Target,
   Timer,
   Volume2,
   VolumeX,
@@ -9254,6 +9255,24 @@ const RowView = memo(function RowView({
   const t = (key: MessageKey) => translate(language, key);
   if (row.kind === "boundary") return null;
   if (row.kind === "note") {
+    if (row.goalDispatch) {
+      const { label, title } = row.goalDispatch;
+      return (
+        <details className="thinking-row goal-dispatch-notice">
+          <summary>
+            <Target size={13} aria-hidden="true" />
+            <span>{t(label)}</span>
+            {title && <span className="goal-dispatch-title">{title}</span>}
+            <ChevronDown
+              size={13}
+              className="goal-dispatch-chevron"
+              aria-hidden="true"
+            />
+          </summary>
+          <div className="prose goal-dispatch-detail">{row.text}</div>
+        </details>
+      );
+    }
     const values = row.translation?.values;
     const isRunStatus =
       row.translation?.key === "liveRun" ||
