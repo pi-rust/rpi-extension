@@ -53,7 +53,7 @@ def conpty_class():
             self.delayafterterminate = self.delayafterclose = 0.1
 
         def read(self):
-            value = self.pty.read(8192, blocking=False)
+            value = self.pty.read(blocking=False)
             if not value and self.pty.iseof():
                 raise EOFError
             return value
