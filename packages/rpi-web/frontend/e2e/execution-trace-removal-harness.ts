@@ -52,6 +52,16 @@ function gate() {
   });
   return { promise, release };
 }
+// Two animation frames let React commit and the browser lay the result out, so
+// geometry and row assertions read the settled DOM instead of a pending render.
+async function rendered(page: Page) {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+}
 function user(id: string, content = `Loaded question ${id}`): Json {
   return { role: "user", entryId: `${id}-user`, timestamp: epoch, content };
 }
@@ -431,10 +441,5 @@ export async function ready(page: Page, host: MockHost, id = A) {
       ),
     )
     .toBe(1);
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
+  await rendered(page);
 }
