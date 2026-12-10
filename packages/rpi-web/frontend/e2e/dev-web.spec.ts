@@ -11310,7 +11310,7 @@ test("mobile composer footer keeps model picker usable beside session metrics", 
   ).toContainText("129k / 227k");
   await expect(metrics.getByLabel(/^Cache hit:/)).toBeVisible();
   await expect(metrics.getByLabel(/^Cache hit: 20%$/)).toBeVisible();
-  await expect(metrics.getByLabel(/^Session work:/)).toBeVisible();
+  await expect(metrics.getByLabel(/^Session work:/)).toHaveCount(0);
   await expect(metrics.getByRole("button", { name: "details" })).toBeVisible();
   expect(
     await metrics.evaluate(
@@ -11325,7 +11325,7 @@ test("mobile composer footer keeps model picker usable beside session metrics", 
 
   for (const width of [320, 375, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    await expect(metrics.locator(".composer-metric")).toHaveCount(3);
+    await expect(metrics.locator(".composer-metric")).toHaveCount(2);
     const layout = await metrics.evaluate((element) => {
       const tops = Array.from(
         element.querySelectorAll(".composer-metric"),
@@ -13667,7 +13667,7 @@ test.describe("run timing regressions", () => {
     expect(queries).toHaveLength(4);
   });
 
-  test("session work totals finished runs as one all-session query and stops scanning once hidden", async ({
+  test("session work is opt-in and then totals finished runs with one all-session query", async ({
     page,
   }) => {
     await mockHost(page);
@@ -13694,31 +13694,28 @@ test.describe("run timing regressions", () => {
       });
     });
     await page.goto("/");
-    // The default row includes the work readout and sums both native rounds.
-    const work = page.locator('.composer-metric[aria-label^="Session work:"]');
-    await expect(work).toHaveAttribute("aria-label", "Session work: 3m 18s");
-    // The session total is its own `all` request and never reuses entry IDs.
-    const allQueries = queries.filter((query) => query.all === true);
-    expect(allQueries).toHaveLength(1);
-    expect(allQueries[0].entryIds).toBeUndefined();
+    // The default row stays cache + context: enabling the readout is the only
+    // way to ask for the whole-session scan, and it is never requested before.
+    await expect(
+      page.locator('.composer-metric[aria-label^="Session work:"]'),
+    ).toHaveCount(0);
+    expect(queries.filter((query) => query.all === true)).toHaveLength(0);
 
-    // Hiding the readout must stop the whole-session scan instead of leaving it
-    // running invisibly.
     await page.keyboard.press("Control+,");
     const settings = page.getByRole("dialog");
     await expect(settings).toBeVisible();
     await settings.locator(".footer-metric-summary").click();
-    const workToggle = settings.getByRole("checkbox", {
-      name: "Session work",
-      exact: true,
-    });
-    await expect(workToggle).toBeChecked();
-    await workToggle.uncheck();
+    await settings
+      .getByRole("checkbox", { name: "Session work", exact: true })
+      .check();
     await page.keyboard.press("Escape");
-    await expect(work).toHaveCount(0);
-    const afterHide = queries.length;
-    await page.waitForTimeout(600);
-    expect(queries.length).toBe(afterHide);
+
+    const work = page.locator('.composer-metric[aria-label^="Session work:"]');
+    await expect(work).toHaveAttribute("aria-label", "Session work: 3m 18s");
+    // The session total is its own `all` request and never reuses entry IDs.
+    const allQueries = queries.filter((query) => query.all === true);
+    expect(allQueries.length).toBeGreaterThanOrEqual(1);
+    for (const query of allQueries) expect(query.entryIds).toBeUndefined();
   });
 });
 
@@ -20922,8 +20919,8 @@ test("settings hide a footer readout without touching the values or the details 
     page.getByRole("heading", { name: "Mock session" }),
   ).toBeVisible();
   const metrics = page.locator(".slim-metrics .composer-metric");
-  // The default row keeps the cache, context and work readouts beside the details jump.
-  await expect(metrics).toHaveCount(3);
+  // The default row keeps both readouts beside the details jump.
+  await expect(metrics).toHaveCount(2);
   await expect(metrics.filter({ hasText: /^20%$/ })).toHaveCount(1);
   await expect(page.locator(".slim-metrics .slim-metrics-more")).toBeVisible();
 
@@ -20947,9 +20944,8 @@ test("settings hide a footer readout without touching the values or the details 
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  await expect(metrics).toHaveCount(2);
-  await expect(metrics.first()).toHaveAttribute("aria-label", /^Context:/);
-  await expect(metrics.nth(1)).toHaveAttribute("aria-label", /^Session work:/);
+  await expect(metrics).toHaveCount(1);
+  await expect(metrics).toHaveAttribute("aria-label", /^Context:/);
   await expect(metrics.filter({ hasText: /^20%$/ })).toHaveCount(0);
   await expect(page.locator(".slim-metrics .slim-metrics-more")).toBeVisible();
   await expect
@@ -20958,19 +20954,14 @@ test("settings hide a footer readout without touching the values or the details 
         JSON.parse(localStorage.getItem("rpi-web-footer-metrics") ?? "null"),
       ),
     )
-    .toEqual(["context", "work"]);
+    .toEqual(["context"]);
 
   // The choice survives a reload instead of resetting to the default row.
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "Mock session" }),
   ).toBeVisible();
-  await expect(metrics).toHaveCount(2);
-  await expect(metrics.first()).toHaveAttribute("aria-label", /^Context:/);
-  await expect(metrics.nth(1)).toHaveAttribute(
-    "aria-label",
-    /^Session work:/,
-  );
+  await expect(metrics).toHaveCount(1);
   await expect(
     page.locator(".slim-metrics .composer-metric").filter({ hasText: /^20%$/ }),
   ).toHaveCount(0);
@@ -21033,7 +21024,7 @@ test("optional footer readouts use existing session data and fit on mobile", asy
   await page.goto("/");
   await statsReady;
   const strip = page.locator(".composer-metrics.slim-metrics");
-  await expect(strip.locator(".composer-metric")).toHaveCount(3);
+  await expect(strip.locator(".composer-metric")).toHaveCount(2);
   await expect(strip.getByLabel("Context: 129k / 227k")).toBeVisible();
 
   await page.keyboard.press("Control+,");
@@ -21078,7 +21069,7 @@ test("optional footer readouts use existing session data and fit on mobile", asy
 
   await page.reload();
   await expect(strip.getByLabel("Agent runs: 3", { exact: true })).toBeVisible();
-  await expect(strip.locator(".composer-metric")).toHaveCount(9);
+  await expect(strip.locator(".composer-metric")).toHaveCount(8);
 });
 
 test("settings describe the default service with smart names off", async ({

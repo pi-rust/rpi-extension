@@ -30,7 +30,9 @@ export const FOOTER_METRIC_LABELS: Record<FooterMetric, FooterMetricLabels> = {
 export type FooterMetricPreference = FooterMetric[];
 
 const STORAGE_KEY = "rpi-web-footer-metrics";
-const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context", "work"];
+// `work` is selectable but not part of the default row: the whole-session
+// timing scan it needs is opt-in, matching the shipped footer default.
+const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context"];
 export const FOOTER_METRICS_STORAGE_KEY = STORAGE_KEY;
 
 let fallback: FooterMetricPreference | null = null;

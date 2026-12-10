@@ -12,7 +12,7 @@
 
 ### Added
 
-- *(web)* Session work footer readout, opt-in under Settings → Footer readouts
+- *(web)* Session work footer readout, opt-in under Settings → Footer readouts; it sums every recorded native run in the session, so a session that never enables it issues no whole-session timing request and no startup history read
 
 ## [0.1.117](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.116...rpi-web-v0.1.117) - 2026-12-08
 
