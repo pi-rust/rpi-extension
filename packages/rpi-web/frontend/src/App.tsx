@@ -1692,19 +1692,36 @@ export default function App() {
             document.querySelectorAll<HTMLElement>("[data-transcript-row]"),
           ).find((element) => element.dataset.transcriptRow === result.rowId)
         : null;
-      if (target && transcriptRef.current) {
+      const transcript = transcriptRef.current;
+      if (target && transcript) {
         followingRef.current = false;
         setFollowing(false);
-        transcriptRef.current.scrollTop +=
-          target.getBoundingClientRect().top -
-          transcriptRef.current.getBoundingClientRect().top -
+        let destination = target;
+        const notice = target.querySelector<HTMLDetailsElement>(
+          "details.goal-wait-notice",
+        );
+        if (notice) {
+          notice.open = true;
+          const needle = messageSearchQuery.trim().toLocaleLowerCase();
+          destination =
+            Array.from(
+              notice.querySelectorAll<HTMLElement>(
+                ".goal-wait-details p, .goal-wait-details li",
+              ),
+            ).find((item) =>
+              item.textContent?.toLocaleLowerCase().includes(needle),
+            ) ?? target;
+        }
+        transcript.scrollTop +=
+          destination.getBoundingClientRect().top -
+          transcript.getBoundingClientRect().top -
           12;
         return;
       }
       if (result.leafId)
         historical.open({ entryId: result.entryId, leafId: result.leafId });
     },
-    [historical, messageSearchResults],
+    [historical, messageSearchQuery, messageSearchResults],
   );
   const {
     state: traceState,

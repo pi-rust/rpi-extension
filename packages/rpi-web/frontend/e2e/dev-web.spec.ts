@@ -613,6 +613,40 @@ test("message search finds loaded conversation text", async ({ page }) => {
   await expect(page.locator('[data-transcript-row="message-1"]')).toBeVisible();
 });
 
+test("message search reveals the matching reason in a collapsed Goal wait group", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const title = "Finish review";
+  const reason = "Saved account missing";
+  await mockHost(page, {
+    snapshotMessages: [
+      ...Array.from({ length: 30 }, (_, index) => `Retry attempt ${index}`),
+      reason,
+      "Waiting for another account",
+    ].map((item, index) => ({
+      entryId: `wait-${index}`,
+      role: "custom",
+      customType: "goal",
+      details: { goalId: "goal-a", title },
+      content: `⏳ Goal waiting: ${title}. ${item}. Wakes on external input.`,
+    })),
+  });
+  await page.goto("/?session=session-1");
+  const notice = page.locator(".goal-wait-notice");
+  await expect(notice).toHaveJSProperty("open", false);
+  await page.getByRole("button", { name: "Search messages", exact: true }).click();
+  await page
+    .getByRole("textbox", { name: "Search this conversation…", exact: true })
+    .fill(reason.toLowerCase());
+  const result = page.locator(".message-search-result");
+  await expect(result).toHaveCount(1);
+  await expect(result).toContainText(reason);
+  await result.click();
+  await expect(notice).toHaveJSProperty("open", true);
+  await expect(notice.getByText(reason, { exact: false })).toBeInViewport();
+});
+
 test("message search pages older user messages", async ({ page }) => {
   await mockHost(page, {
     nativeMessageQueries: true,
