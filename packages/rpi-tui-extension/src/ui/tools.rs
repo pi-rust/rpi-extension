@@ -78,5 +78,9 @@ pub(super) fn safe_excerpt(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return safe_text(text);
     }
-    format!("{}…", safe_text(&text[..text.floor_char_boundary(limit)]))
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", safe_text(&text[..end]))
 }

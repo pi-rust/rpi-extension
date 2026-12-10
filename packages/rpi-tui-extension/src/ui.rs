@@ -855,7 +855,11 @@ impl Screen {
     fn set_search_query(&self, query: &str) {
         const MAX_QUERY_BYTES: usize = 4096;
         let query = safe_text(query);
-        let query = &query[..query.floor_char_boundary(query.len().min(MAX_QUERY_BYTES))];
+        let mut end = query.len().min(MAX_QUERY_BYTES);
+        while !query.is_char_boundary(end) {
+            end -= 1;
+        }
+        let query = &query[..end];
         self.search.set_query(query);
         self.search_bar.set_query(query);
         self.refresh_search(None);
