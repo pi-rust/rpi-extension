@@ -559,6 +559,8 @@ mod tests {
         save_json(&secure, &profile).unwrap();
         let first = read().unwrap();
         assert!(matches!(first.profile, Profile::Secure(_)));
+        // WorkrPi removes the previous request before publishing a new one.
+        fs::remove_file(&secure).unwrap();
         save_json(&secure, &profile).unwrap();
         assert!(read().unwrap() != first);
         fs::write(&secure, b"{}").unwrap();
