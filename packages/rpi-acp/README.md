@@ -213,9 +213,10 @@ mtime.
 
 The optional `title` comes from the session's supplemental `name.json` sidecar.
 ACP derives it with `rpi_extcore::naming::fallback_title` when native acknowledges
-that session's first meaningful prompt. ACP sends the `session_info_update`
-after that prompt's successful response. Sessions without a sidecar have no
-listed title.
+that session's first meaningful prompt. If the write fails, ACP retains that
+title in memory and retries on the next accepted prompt. Once the write
+succeeds, ACP sends `session_info_update` after the prompt's successful response.
+Sessions without a sidecar have no listed title.
 
 **Continue while `nextCursor` is present, including empty scan pages.**
 Cursors are opaque and connection-local; retain the same cwd filter. Scan tokens

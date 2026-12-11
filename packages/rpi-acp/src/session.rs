@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use tokio::io::AsyncWrite;
 #[cfg(test)]
@@ -81,6 +81,14 @@ fn forwarded_model_provider_from(args: &[String]) -> (Option<String>, Option<Str
     (model, provider)
 }
 
+#[derive(Default)]
+enum FirstPromptTitle {
+    #[default]
+    WaitingForPrompt,
+    Pending(String),
+    Recorded,
+}
+
 /// A live ACP session backed by one `rpi --mode rpc` child process.
 pub struct Session {
     rpc: Arc<HostSession>,
@@ -89,8 +97,7 @@ pub struct Session {
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
     pub(crate) pump: crate::external_run_pump::PumpSlot,
-    /// Set once the first-prompt title anchor has fired for this ACP session.
-    title_recorded: AtomicBool,
+    first_prompt_title: Mutex<FirstPromptTitle>,
     session_directory: Option<PathBuf>,
     preserve_transcript: AtomicBool,
     #[cfg(test)]
@@ -143,7 +150,7 @@ impl Session {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
-            title_recorded: AtomicBool::new(false),
+            first_prompt_title: Mutex::default(),
             session_directory,
             preserve_transcript: AtomicBool::new(preserve_transcript),
             #[cfg(test)]
@@ -336,22 +343,34 @@ impl Session {
         self.rpc.abort_run().await
     }
 
-    /// Called under the native run lease when a prompt is acknowledged. A blank
-    /// prompt leaves the anchor available, and a stored title survives reloads.
+    /// Called under the native run lease when a prompt is acknowledged. Keep
+    /// the first usable title for retry if the sidecar cannot yet be written.
     fn record_first_prompt_title(&self, blocks: &[ContentBlock]) -> Option<String> {
         let directory = self.session_directory.as_deref()?;
-        if self.title_recorded.load(Ordering::Relaxed) {
-            return None;
-        }
-        let title = rpi_extcore::naming::fallback_title(&prompt_text(blocks));
-        if title.is_empty() {
-            return None;
-        }
-        self.title_recorded.store(true, Ordering::Relaxed);
+        let mut state = self
+            .first_prompt_title
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let title = match &*state {
+            FirstPromptTitle::Recorded => return None,
+            FirstPromptTitle::Pending(title) => title.clone(),
+            FirstPromptTitle::WaitingForPrompt => {
+                let title = rpi_extcore::naming::fallback_title(&prompt_text(blocks));
+                if title.is_empty() {
+                    return None;
+                }
+                title
+            }
+        };
         if rpi_extcore::session_catalog::read_title_sidecar(directory).is_some() {
+            *state = FirstPromptTitle::Recorded;
             return None;
         }
-        crate::history::store_title(directory, &title);
+        if !crate::history::store_title(directory, &title) {
+            *state = FirstPromptTitle::Pending(title);
+            return None;
+        }
+        *state = FirstPromptTitle::Recorded;
         Some(title)
     }
 
@@ -1345,7 +1364,7 @@ mod tests {
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
             pump: Default::default(),
-            title_recorded: std::sync::atomic::AtomicBool::new(false),
+            first_prompt_title: Mutex::default(),
             session_directory: None,
             preserve_transcript: std::sync::atomic::AtomicBool::new(true),
             events: Some(events),

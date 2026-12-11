@@ -104,20 +104,23 @@ pub(crate) fn validate_restored_workspace(
 /// Supplemental display title for `session/list`, stored as `name.json`
 /// next to the transcript in the session directory. The native transcript
 /// stays the only conversation record; this is metadata like tool-timings.
-/// A title is written once, at the first-prompt anchor, and never blocks a
-/// prompt: every failure here is silent, leaving the session untitled.
-pub(crate) fn store_title(directory: &Path, title: &str) {
+/// Returns whether the title was written so callers can retry without publishing
+/// a title that is absent from disk.
+pub(crate) fn store_title(directory: &Path, title: &str) -> bool {
     let Ok(body) = serde_json::to_vec(&json!({"title": title.trim()})) else {
-        return;
+        return false;
     };
     if body.len() as u64 > rpi_extcore::session_catalog::TITLE_SIDECAR_BYTES {
-        return;
+        return false;
     }
     let temp = directory.join(".name.json.tmp");
-    if std::fs::write(&temp, &body).is_ok() {
-        let _ = std::fs::rename(&temp, directory.join("name.json"));
+    let written = std::fs::write(&temp, &body)
+        .and_then(|()| std::fs::rename(&temp, directory.join("name.json")))
+        .is_ok();
+    if !written {
+        let _ = std::fs::remove_file(&temp);
     }
-    let _ = std::fs::remove_file(&temp);
+    written
 }
 
 #[cfg(test)]
