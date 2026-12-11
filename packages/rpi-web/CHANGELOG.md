@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.125](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.118...rpi-web-v0.1.125) - 2026-12-11
+
 ### Fixed
 
 - *(web)* end the phone shell at the soft keyboard instead of leaving a blank band under the composer
