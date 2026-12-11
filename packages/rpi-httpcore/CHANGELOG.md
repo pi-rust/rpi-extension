@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.35](https://github.com/pi-rust/rpi-extension/compare/rpi-httpcore-v0.1.34...rpi-httpcore-v0.1.35) - 2026-12-11
+
+### Added
+
+- Forward opted-in browser prompts to WorkrPi's live-only desktop session endpoint. ([#447](https://github.com/pi-rust/rpi-extension/pull/447))
+
 ## [0.1.34] - 2026-12-11
 
 ### Other
