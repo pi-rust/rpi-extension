@@ -1,0 +1,187 @@
+use std::{sync::Arc, time::Duration};
+
+use rpi_extcore::{
+    host::HostSession,
+    service::{self, MessagePageQuery, Service},
+};
+use serde_json::{json, Value};
+
+use crate::remote::RemoteSession;
+
+pub(crate) const RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+pub enum Session {
+    Local {
+        service: Arc<Service>,
+        host: Arc<HostSession>,
+        id: String,
+    },
+    Remote(Arc<RemoteSession>),
+}
+
+impl Session {
+    pub fn supports(&self, kind: &str) -> bool {
+        match self {
+            Self::Local { host, .. } => {
+                let ready = host.ready();
+                ready["supportedCommands"].is_null() || host.supports_command(kind)
+            }
+            Self::Remote(_) => true,
+        }
+    }
+
+    pub async fn command(&self, mut request: Value) -> Result<Value, String> {
+        let kind = request["type"]
+            .as_str()
+            .ok_or("missing command name")?
+            .to_owned();
+        if !self.supports(&kind) {
+            return Err(format!("This RPC host does not support {kind}"));
+        }
+        match self {
+            Self::Local { service, host, id }
+                if rpi_extcore::protocol::SUPPORTED_COMMANDS.contains(&kind.as_str()) =>
+            {
+                let command = serde_json::from_value(request).map_err(|error| error.to_string())?;
+                let (kind, mut reply) = service::command(service, id.clone(), command).await;
+                if kind != rpi_extcore::reply::ReplyKind::Success || reply["success"] != true {
+                    return Err(reply["error"]
+                        .as_str()
+                        .unwrap_or("native RPC command failed")
+                        .to_owned());
+                }
+                Ok(reply.get_mut("data").map(Value::take).unwrap_or_default())
+            }
+            Self::Local { host, .. } => {
+                let params = request.as_object_mut().expect("command is an object");
+                params.remove("type");
+                let timeout = if kind == "reload_resources" {
+                    RELOAD_TIMEOUT
+                } else {
+                    Duration::from_secs(30)
+                };
+                host.command(&kind, request, timeout).await
+            }
+            Self::Remote(session) => session.command(request).await,
+        }
+    }
+
+    pub async fn submit_prompt(
+        &self,
+        mut request: Value,
+        delivery: Option<&str>,
+    ) -> Result<Value, String> {
+        if let Some(delivery) = delivery {
+            if let Self::Local { host, .. } = self {
+                if host.ready()["semantics"]["promptStreamingBehavior"] != "v1" {
+                    let text = request["message"]
+                        .as_str()
+                        .ok_or("This RPC host cannot queue images during a run")?;
+                    let mut reply = self
+                        .command(json!({"type":"queue_message",
+                        "message":text,"deliverAs":delivery}))
+                        .await?;
+                    if reply["accepted"] == true {
+                        reply["disposition"] = json!("queued");
+                    }
+                    return Ok(reply);
+                }
+            }
+            request["streamingBehavior"] = json!(delivery);
+        }
+        self.command(request).await
+    }
+
+    pub async fn older(&self, before: String) -> Result<(Vec<Value>, Option<String>), String> {
+        if matches!(self, Self::Local { host, .. } if host.supports_command("get_display_history"))
+        {
+            let mut page = self
+                .command(json!({"type":"get_display_history","limit":80,"beforeId":before}))
+                .await?;
+            let next = (page["hasMore"] == true)
+                .then(|| page["firstId"].as_str().map(str::to_owned))
+                .flatten();
+            let rows = page["messages"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .ok_or("invalid display history page")?;
+            return Ok((rows, next));
+        }
+        if let Self::Local { service, id, .. } = self {
+            let result = service::message_page(
+                service,
+                id,
+                MessagePageQuery {
+                    before_id: Some(before),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|(_, error)| {
+                error["error"]
+                    .as_str()
+                    .unwrap_or("history request failed")
+                    .to_owned()
+            })?;
+            let page = result.page;
+            return Ok((
+                page.messages,
+                page.has_more.then_some(page.first_id).flatten(),
+            ));
+        }
+        let data = self
+            .command(json!({"type":"get_messages","beforeId":before,"limit":80}))
+            .await?;
+        let page = rpi_extcore::history::page::validate_page(data, Some(&before), 80, None)?;
+        Ok((
+            page.messages,
+            page.has_more.then_some(page.first_id).flatten(),
+        ))
+    }
+
+    pub async fn abort(&self, reclaim_drafts: bool) -> Result<Value, String> {
+        match self {
+            Self::Local { host, .. } => host.abort_run_with_receipt(reclaim_drafts).await,
+            Self::Remote(_) => {
+                let request = if reclaim_drafts {
+                    json!({"type":"abort","reclaimDrafts":true})
+                } else {
+                    json!({"type":"abort"})
+                };
+                self.command(request).await
+            }
+        }
+    }
+
+    pub async fn read_reclaimed_draft(
+        &self,
+        batch_id: &str,
+        index: usize,
+    ) -> Result<Value, String> {
+        // A complete draft may be much larger than a frame over TCP. The
+        // offset is always the byte length received from the same batch.
+        const MAX_DRAFT_BYTES: usize = 4 * 1024 * 1024;
+        let mut draft = String::new();
+        loop {
+            let page = self
+                .command(json!({"type":"get_reclaimed_draft", "batchId":batch_id,
+                "index":index,"offset":draft.len()}))
+                .await?;
+            let chunk = page["chunk"]
+                .as_str()
+                .filter(|chunk| !chunk.is_empty())
+                .ok_or("missing recalled draft chunk")?;
+            if draft.len().saturating_add(chunk.len()) > MAX_DRAFT_BYTES {
+                return Err("Recalled draft exceeds the prompt byte limit".into());
+            }
+            draft.push_str(chunk);
+            if page["nextOffset"].is_null() {
+                return serde_json::from_str(&draft).map_err(|error| error.to_string());
+            }
+            if page["nextOffset"].as_u64() != Some(draft.len() as u64) {
+                return Err("Invalid recalled draft cursor".into());
+            }
+        }
+    }
+}

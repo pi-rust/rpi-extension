@@ -57,7 +57,7 @@ impl Default for AppConfig {
 
 #[derive(Clone)]
 struct FrontendState {
-    config: Arc<AppConfig>,
+    config: Option<Arc<AppConfig>>,
 }
 pub async fn run(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     run_with_host_area(config, None).await
@@ -97,29 +97,8 @@ pub(crate) async fn run_until(
         }
     };
     let socket = config.local_host_socket.clone();
-    let asset_root = asset_root(&config);
-    let files = ServeDir::new(asset_root.join("assets"));
-    let files = if config.assets.is_none() {
-        files.fallback(get(crate::assets::asset))
-    } else {
-        files.fallback(get(|| async { StatusCode::NOT_FOUND }))
-    };
     let update_routes = crate::updates::routes(Arc::new(config.clone()));
-    let frontend = Router::new()
-        .route("/", get(index))
-        .nest_service("/assets", files)
-        .route("/favicon.svg", get(favicon))
-        // `public/` files land in the bundle root, and the installed-app
-        // metadata is linked from `index.html` at `/`, so it needs its own
-        // route instead of the `/assets` mount.
-        .route("/manifest.webmanifest", get(manifest))
-        .route("/manifest-icon-192.png", get(manifest_icon_192))
-        .route("/manifest-icon-512.png", get(manifest_icon_512))
-        .route("/manifest-icon-maskable.png", get(manifest_icon_maskable))
-        .with_state(FrontendState {
-            config: Arc::new(config.clone()),
-        })
-        .merge(update_routes);
+    let frontend = frontend(Some(config.clone())).merge(update_routes);
     let http = rpi_httpcore::AppConfig {
         service_name: "rpi-web",
         service_version: Some(env!("CARGO_PKG_VERSION")),
@@ -154,6 +133,34 @@ pub(crate) async fn run_until(
     .await
     .map_err(|error| error as Box<dyn std::error::Error>)
 }
+pub(crate) fn frontend(config: Option<AppConfig>) -> Router {
+    let router = match &config {
+        Some(config) => {
+            let files = ServeDir::new(asset_root(config).join("assets"));
+            let files = if config.assets.is_none() {
+                files.fallback(get(crate::assets::asset))
+            } else {
+                files.fallback(get(|| async { StatusCode::NOT_FOUND }))
+            };
+            Router::new().nest_service("/assets", files)
+        }
+        None => Router::new().nest("/assets", Router::new().fallback(get(crate::assets::asset))),
+    };
+    router
+        .route("/", get(index))
+        .route("/favicon.svg", get(favicon))
+        // `public/` files land in the bundle root, and the installed-app
+        // metadata is linked from `index.html` at `/`, so it needs its own
+        // route instead of the `/assets` mount.
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/manifest-icon-192.png", get(manifest_icon_192))
+        .route("/manifest-icon-512.png", get(manifest_icon_512))
+        .route("/manifest-icon-maskable.png", get(manifest_icon_maskable))
+        .with_state(FrontendState {
+            config: config.map(Arc::new),
+        })
+}
+
 fn asset_root(config: &AppConfig) -> PathBuf {
     if let Some(path) = &config.assets {
         return path.clone();
@@ -177,10 +184,13 @@ async fn index(State(state): State<FrontendState>) -> axum::response::Response {
     // Read the bundle manifest on each request so a frontend rebuild does not
     // require recompiling the Rust server. The embedded copy is the fallback
     // for a binary shipped without its `assets/` directory.
-    let path = asset_root(&state.config).join("index.html");
-    let html = tokio::fs::read_to_string(path)
-        .await
-        .unwrap_or_else(|_| crate::assets::index_html().to_string());
+    let html = match &state.config {
+        Some(config) => tokio::fs::read_to_string(asset_root(config).join("index.html"))
+            .await
+            .ok(),
+        None => None,
+    }
+    .unwrap_or_else(|| crate::assets::index_html().to_owned());
     // The manifest names content-hashed bundles. A cached HTML from a previous
     // install points at old hash filenames, so a rebuilt/replaced extension
     // must never be served from cache.
@@ -198,11 +208,14 @@ async fn bundle_file(
     name: &str,
     mime: &'static str,
 ) -> axum::response::Response {
-    match tokio::fs::read(asset_root(&state.config).join(name)).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
-        Err(_) if state.config.assets.is_none() => crate::assets::named(name, mime),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    if let Some(config) = &state.config {
+        match tokio::fs::read(asset_root(config).join(name)).await {
+            Ok(bytes) => return ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+            Err(_) if config.assets.is_some() => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => {}
+        }
     }
+    crate::assets::named(name, mime)
 }
 
 async fn manifest(State(state): State<FrontendState>) -> axum::response::Response {
@@ -224,9 +237,12 @@ async fn manifest_icon_maskable(State(state): State<FrontendState>) -> axum::res
 }
 
 async fn favicon(State(state): State<FrontendState>) -> axum::response::Response {
-    match tokio::fs::read(asset_root(&state.config).join("favicon.svg")).await {
-        Ok(bytes) => ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], bytes).into_response(),
-        Err(_) if state.config.assets.is_none() => crate::assets::favicon().await,
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    if let Some(config) = &state.config {
+        match tokio::fs::read(asset_root(config).join("favicon.svg")).await {
+            Ok(bytes) => return ([(header::CONTENT_TYPE, "image/svg+xml")], bytes).into_response(),
+            Err(_) if config.assets.is_some() => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => {}
+        }
     }
+    crate::assets::favicon().await
 }

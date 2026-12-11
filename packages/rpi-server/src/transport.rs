@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock};
@@ -292,7 +292,7 @@ impl Transport for TcpTransport {
 }
 
 pub struct TcpConnection {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
     writer: tokio::net::tcp::OwnedWriteHalf,
     id: String,
 }
@@ -301,7 +301,7 @@ impl TcpConnection {
     pub fn new(stream: TcpStream, id: String) -> Self {
         let (reader, writer) = stream.into_split();
         Self {
-            reader: BufReader::new(reader),
+            reader: BufReader::new(reader).lines(),
             writer,
             id,
         }
@@ -323,17 +323,19 @@ impl Connection for TcpConnection {
     }
 
     async fn recv(&mut self) -> Result<Option<Value>, String> {
-        let mut line = String::new();
-
-        match self.reader.read_line(&mut line).await {
-            Ok(0) => Ok(None), // EOF
-            Ok(_) => {
-                let msg =
-                    serde_json::from_str(line.trim()).map_err(|e| format!("parse failed: {e}"))?;
-                Ok(Some(msg))
-            }
-            Err(e) => Err(format!("read failed: {e}")),
-        }
+        // The server polls subscriptions between timed reads. Keep partially
+        // received lines, including incomplete UTF-8, across cancellation.
+        let Some(line) = self
+            .reader
+            .next_line()
+            .await
+            .map_err(|e| format!("read failed: {e}"))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(line.trim())
+            .map(Some)
+            .map_err(|e| format!("parse failed: {e}"))
     }
 
     fn id(&self) -> &str {
@@ -684,6 +686,40 @@ impl Connection for WebSocketConnection {
             .close(None)
             .await
             .map_err(|e| format!("close failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_receive_retains_a_partial_json_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut connection = TcpConnection::new(peer, "fixture".into());
+
+        client.write_all(b"{\"text\":\"\xe8").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), connection.recv())
+                .await
+                .is_err()
+        );
+        client
+            .write_all(b"\xbe\x93\"}\n{\"text\":\"next\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            connection.recv().await.unwrap(),
+            Some(serde_json::json!({"text":"输"}))
+        );
+        assert_eq!(
+            connection.recv().await.unwrap(),
+            Some(serde_json::json!({"text":"next"}))
+        );
     }
 }
 

@@ -24,10 +24,9 @@ can read it. Language, appearance, tool names and manual chat refresh are in
 
 The sidebar keeps one entry point per action: **New session**, **Search chats / 搜索会话** (Ctrl / Cmd + K, matching session titles, project names and tags across projects) and **Recent chats / 最近会话**, an inline list capped at **ten** rows that the heading collapses and restores with one click (kept inline because a floating copy duplicated the tree row for row). Running, starting and answer-blocked sessions pin to the top of that list so live work is never pushed below finished chats by the completed-turn order. Archived sessions are a filter on the same project tree. Hidden row actions (`+`, `…`) keep `pointer-events: none` while invisible and reveal on hover or `:focus-visible`, so a click can no longer pin or trigger a control that is not visible. Every chat row also carries the same `…` session actions menu in the search window as in the project tree: an active chat offers its full management set, while an archived chat is limited to **Restore chat** and **Delete permanently**, since the other actions are rejected for archived chats.
 
-Open **Project files** or **Execution trace** from the chat toolbar. The files
-panel starts closed on desktop and mobile. **Message search / 搜索消息** is
-available with Ctrl / Cmd + F. Open runtime details from the composer or model
-menu.
+Open **Project files** from the chat toolbar. The files panel starts closed on
+desktop and mobile. **Message search / 搜索消息** is available with Ctrl / Cmd + F.
+Open runtime details from the composer or model menu.
 
 Session lists on desktop and mobile show **Interrupted / 异常中断** for reported errors or failed runs, and **Needs resume / 待恢复** when the latest settlement explicitly reports a pending resume. Running/starting/input-waiting sessions suppress older failure markers; normal stops and declined operations are not labeled as abnormal. Successful completion clears the marker when the refreshed summary clears the error. This uses existing session-list metadata only, with no per-session history scan or extra RPC requests. It does **not** detect every offline crash: if a host restart leaves only an offline registry entry without error/settlement evidence, the UI does not invent a persisted interruption status.
 
@@ -305,18 +304,6 @@ joined safely. Close or navigate away to cancel pending reads.
 
 Workspace/login branding and browser icons use a locally bundled light variant of the rpi three-column mark. The question timeline uses a 15px step on desktop and phones, retaining ten visible question nodes, keyboard navigation and existing rail widths.
 
-## Lightweight execution trace
-
-Use the toolbar's **Execution trace / 执行轨迹** icon to open the default-closed read-only workbench. Its Langfuse-style layout puts a compact **call tree and common-scale timeline** beside independent **Overview / Input / Output** details. Select a row to inspect loaded user excerpts, LLM output/model/provider/token/cache/cost metadata, tool arguments/results, native retries and execution outcomes. Tool children are linked only by exact observed assistant tool-call IDs; uncorrelated or evicted parents are never guessed. Fold groups or LLM children with their chevrons; **Compact trace / 收窄轨迹** restores the narrower conversation-side layout. Phones use a full-width panel with the tree above separately scrollable details. This is a local projection of snapshots, history pages and ordered events already received—not an external Langfuse connection, complete model prompt or provider API request log. Opening it makes no trace requests or automatic history scans and never runs, retries or changes a task.
-
-Timeline rows share a duration scale, **not a fabricated execution schedule or completion percentage**. Bars use a plain rounded track and solid fill. Positioned bars require validated native start/finish boundaries and a compatible known run origin. Duration-only bars compare recorded durations and explicitly label **Start unknown / 起点未知**; they do not imply simultaneous starts, order or parallelism. Each bounded execution uses its own origin, not a shared absolute session clock. Unknown time is not a zero-width measurement; message timestamps, replay order and browser clocks are never used to invent LLM/tool request boundaries. Run totals are inclusive and are not LLM API latency.
-
-Longest recorded LLM/tool steps are highlighted directly in the tree. The default-closed **Duration ranking / 耗时排行** auxiliary disclosure contains the five longest **recorded** steps; clicking a bar unfolds ancestors, selects and focuses the row, and scrolls only the trace outline. Coverage counts show unknown timings rather than treating them as zero. Ranking widths are relative to the longest recorded step, **not percentages of total execution time**: run/settlement totals and retry backoff are excluded, and parallel steps are never summed. Running values are the latest native timing observations, not a live browser stopwatch or final durations. Missing LLM request timings remain unknown and cannot compete for the longest-recorded badge. All-zero records remain visible without claiming a bottleneck.
-
-Observed native execution boundaries group live steps. Historical messages without reliable boundaries remain explicitly **partial loaded history**, not guessed runs. Recorded run elapsed time includes tools and waiting; tool elapsed time uses native timing metadata. Neither is presented as LLM latency. Missing model, usage, cost or timing is shown as unknown, without runtime-model backfills, estimated token totals, stopwatch durations or TTFT. The latest snapshot settlement remains visible separately when it cannot be linked to the loaded steps. Detailed live grouping/retries are only available while observed or retained in the existing bounded event replay; reload cannot recover unrecorded events.
-
-The trace retains at most **300 nodes / 50 groups**, with text excerpts limited to **2,000 characters**, and reports clipping. It updates in memory only for the current session/navigation; switching sessions, reconnecting/resyncing or navigating history clears that projection before reseeding it from available data. It does not persist/export raw messages, images, structured thinking blocks or full context. Details are inert plain text with bounded traversal and best-effort masking of common credential fields and token patterns. This masking is **not a security boundary**: ordinary message/tool excerpts can still contain sensitive project content. No telemetry, database or external service is added. The panel is mutually exclusive with files/runtime, supports English/Chinese and phones, and returns focus to its toolbar button when closed with Close or Escape inside the panel.
-
 ## Mermaid diagrams
 
 Fenced `mermaid` blocks render flowcharts (`flowchart` or `graph`), sequence diagrams and state machines (`stateDiagram-v2` or the legacy `stateDiagram` alias) locally:
@@ -368,6 +355,8 @@ and install once more; reinstalling over the old entry keeps the stale icon.
 Web shares one implementation between a native extension and a standalone executable. Install a compatible native rpi from the [host releases](https://github.com/bigfish1913/pi-rust/releases) before starting Web.
 
 ### Native extension
+
+WorkrPi can start the installed extension in desktop attachment mode. In WorkrPi, open **Settings → Collaboration → rpi-web** and choose **Open Current Session in rpi-web**. This mode shares the desktop session list, native transcript snapshots and live updates in a read-only workbench. WorkrPi supplies the private node connection and configures trusted domains and browser login. Closing Web leaves the desktop session running.
 
 ```bash
 rpi install rpi-web --github pi-rust/rpi-extension
@@ -541,6 +530,8 @@ Model API keys and the Web login password serve different purposes: API keys aut
 5. Open the file panel to inspect project files and Git changes. These panels provide read-only previews; the agent can modify project files through its tools when requested. The panel's three tabs are **项目文件 / Files** (the project tree), **变更 / Changes** (staged and working diffs), and **相关文件 / Related** — every file path the session passed to an explicit `read`, `write` or `edit` tool call, newest touch first (capped at 200, with an explicit truncation note). Project-contained paths open the shared read-only preview with download; a path outside the browsable project shows its absolute path with a copy button instead of advertising a download the server download boundary would refuse. The list comes from the session's own tool records rather than the model's reply text, so files the agent worked on stay findable even when its summary never mentioned them.
 6. Open settings to choose English / Simplified Chinese and light / dark appearance. Language selection is also available on the login screen.
 
+On phones the visible area, not the layout viewport, owns the shell height: while a soft keyboard is open (`interactive-widget=resizes-content` where the browser supports it, otherwise the reported `visualViewport` height) the workspace ends at the keyboard's top edge, so the composer and its footer sit directly above the keyboard instead of leaving a blank band between them. Pinch zoom and a panned viewport keep the CSS viewport height. The empty conversation does the same: the welcome copy keeps its size and the composer sits on the bottom edge of that visible area. A live conversation reads from the top, so an opening question appears under the toolbar rather than being pushed down onto the composer; shorter content still fills the pane so the working indicator stays anchored at the transcript's bottom edge.
+
 ### Create or add projects
 
 Click **Add project** in the sidebar:
@@ -559,10 +550,19 @@ Sessions are grouped by project. New sessions use the selected project as the to
 ### Composer footer and runtime details
 
 Expand **Settings → Footer readouts / 底部指标显示** to choose which metrics
-appear under the composer. Cache hit and context are visible by default. Input,
-output, total and cached tokens, tool calls and agent runs are optional. Tool
-calls count the messages currently loaded in the chat. The browser remembers
-the selection and keeps the **details / 明细** button available.
+appear under the composer. Cache hit, context and session work are visible by
+default. Input, output, total and cached tokens, tool calls and agent runs are
+optional. Tool calls count the messages currently loaded in the chat. The
+browser remembers the selection and keeps the **details / 明细** button
+available.
+
+Session work sums every recorded native run in the session, including rounds
+that scrolled out of the loaded transcript window, and adds the current run's
+elapsed time from the native start reported by `get_history`. The timing endpoint
+indexes the session incrementally under a fixed byte budget and keeps its cursor,
+so the total does not rescan the transcript on every refresh. Hiding the readout
+removes the query entirely. A missing or unsupported timing lookup stays **—**
+rather than showing zero work.
 
 Context shows estimated tokens used and the model window. Web refreshes the
 native estimate with a `get_state` read after each assistant `message_end`.
@@ -571,8 +571,8 @@ takes precedence over an in-flight message refresh. When the host omits the
 estimate, Web can use the latest assistant message's usage with a known model
 window.
 
-Open **details** for usage, model settings and the embedded execution trace.
-Expand the diagnostics sections to see resources, queue and operation counts.
+Open **details** for usage and model settings. Expand the diagnostics sections
+to see resources, queue and operation counts.
 Use the actions on eligible message rows to rewind or fork where the host
 supports the corresponding operation.
 

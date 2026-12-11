@@ -1,0 +1,37 @@
+--- a/easytier-contrib/easytier-ffi/src/lib.rs
++++ b/easytier-contrib/easytier-ffi/src/lib.rs
+@@ -2,7 +2,10 @@
+ 
+ use dashmap::DashMap;
+ use easytier::{
+-    common::config::{ConfigFileControl, ConfigLoader as _, TomlConfigLoader},
++    common::config::{
++        ConfigFileControl, ConfigLoader as _, NetworkIdentity, TomlConfigLoader,
++        process_secure_mode_cfg,
++    },
+     instance_manager::NetworkInstanceManager,
+ };
+ 
+@@ -120,6 +123,22 @@
+             return -1;
+         }
+     };
++
++    if let Some(mode) = cfg.get_secure_mode().filter(|mode| mode.enabled) {
++        let identity = cfg.get_network_identity();
++        // The TOML loader normalizes an omitted network secret to the empty
++        // string. A provisioned private key without a secret is a credential.
++        if mode.local_private_key.is_some()
++            && identity.network_secret.as_deref() == Some("")
++        {
++            cfg.set_network_identity(NetworkIdentity::new_credential(identity.network_name));
++        }
++        let Ok(mode) = process_secure_mode_cfg(mode) else {
++            set_error_msg("invalid secure mode configuration");
++            return -1;
++        };
++        cfg.set_secure_mode(Some(mode));
++    }
+ 
+     let inst_name = cfg.get_inst_name();
+ 

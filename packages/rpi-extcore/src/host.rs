@@ -11,6 +11,7 @@ use replay::ReplayHistory;
 pub(crate) use resources::{ExitConfirmation, ResourceFence};
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::{OsStr, OsString},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -371,6 +372,179 @@ pub struct SessionOptions {
     pub bypass: bool,
     /// None preserves legacy discovery; Some is an exact native startup.
     pub resources: Option<crate::resources::ResourceStartup>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StartupCredential(String);
+impl std::fmt::Debug for StartupCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+impl StartupCredential {
+    pub fn new(value: String) -> Result<Self, String> {
+        if !(1..=65536).contains(&value.len()) {
+            return Err("invalid API key length".into());
+        }
+        Ok(Self(value))
+    }
+}
+
+/// Explicit native CLI settings for RPC children owned by the caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeStartupOptions {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub models: Option<String>,
+    pub api_key: Option<StartupCredential>,
+    pub no_session: bool,
+    pub mini: bool,
+    pub base_url: Option<String>,
+    pub thinking: Option<String>,
+    pub system_prompt: Option<String>,
+    pub append_system_prompts: Vec<String>,
+    /// Require this exact declaration for every session opened by the owner.
+    pub required_resources: Option<crate::resources::ResourceSelection>,
+    pub project_approved: Option<bool>,
+    pub permission_gate: bool,
+    pub bypass: bool,
+    pub local_only: bool,
+    pub project_only: bool,
+    pub offline: bool,
+    pub no_extensions: bool,
+    pub no_skills: bool,
+    pub no_prompt_templates: bool,
+    pub no_context_files: bool,
+    pub no_tools: bool,
+    pub no_builtin_tools: bool,
+    pub native_durable: Option<bool>,
+    /// Enable direct user shell requests on the owned stdio child.
+    pub local_user_shell: bool,
+    pub tools: Option<String>,
+    pub exclude_tools: Option<String>,
+    pub extensions: Vec<PathBuf>,
+    pub extension_dirs: Vec<PathBuf>,
+    pub skills: Vec<PathBuf>,
+    pub prompt_templates: Vec<PathBuf>,
+}
+
+impl NativeStartupOptions {
+    pub(crate) fn validate_exact_flags(&self) -> Result<(), String> {
+        if self.system_prompt.is_some()
+            || !self.append_system_prompts.is_empty()
+            || self.project_approved == Some(false)
+            || self.permission_gate
+            || self.bypass
+            || self.local_only
+            || self.project_only
+            || self.no_extensions
+            || self.no_skills
+            || self.no_prompt_templates
+            || self.no_context_files
+            || self.no_tools
+            || self.no_builtin_tools
+            || self.tools.is_some()
+            || self.exclude_tools.is_some()
+            || !self.extensions.is_empty()
+            || !self.extension_dirs.is_empty()
+            || !self.skills.is_empty()
+            || !self.prompt_templates.is_empty()
+        {
+            return Err("exact native resources conflict with explicit discovery, tool, prompt or trust flags".into());
+        }
+        Ok(())
+    }
+
+    fn validate_resources(
+        &self,
+        resources: Option<&crate::resources::ResourceStartup>,
+    ) -> Result<(), String> {
+        if let Some(required) = &self.required_resources {
+            if !matches!(resources, Some(crate::resources::ResourceStartup::Exact(actual)) if actual == required)
+            {
+                return Err(
+                    "session does not have the required exact resource configuration".into(),
+                );
+            }
+        }
+        if resources.is_some() {
+            self.validate_exact_flags()?;
+        }
+        Ok(())
+    }
+
+    fn apply(&self, options: &mut SessionOptions) {
+        if self.model.is_some() || self.provider.is_some() {
+            // Native resolves missing halves of an explicit model choice.
+            options.model = self.model.clone();
+            options.provider = self.provider.clone();
+        }
+        if self.permission_gate || self.bypass {
+            options.permission_gate = self.permission_gate;
+            options.bypass = self.bypass;
+        }
+    }
+
+    fn append_to(&self, command: &mut tokio::process::Command) {
+        for (enabled, flag) in [
+            (self.project_approved == Some(true), "--approve"),
+            (self.project_approved == Some(false), "--no-approve"),
+            (self.local_only, "--local-only"),
+            (self.project_only, "--project-only"),
+            (self.offline, "--offline"),
+            (self.no_extensions, "--no-extensions"),
+            (self.no_skills, "--no-skills"),
+            (self.no_prompt_templates, "--no-prompt-templates"),
+            (self.no_context_files, "--no-context-files"),
+            (self.no_tools, "--no-tools"),
+            (self.no_builtin_tools, "--no-builtin-tools"),
+            (self.native_durable == Some(true), "--native-durable"),
+            (self.native_durable == Some(false), "--no-native-durable"),
+        ] {
+            if enabled {
+                command.arg(flag);
+            }
+        }
+        for (flag, value) in [
+            ("--models", &self.models),
+            ("--base-url", &self.base_url),
+            ("--thinking", &self.thinking),
+            ("--system-prompt", &self.system_prompt),
+            ("--tools", &self.tools),
+            ("--exclude-tools", &self.exclude_tools),
+        ] {
+            if let Some(value) = value {
+                native_value(command, flag, value);
+            }
+        }
+        for prompt in &self.append_system_prompts {
+            native_value(command, "--append-system-prompt", prompt);
+        }
+        for (flag, paths) in [
+            ("--extension", &self.extensions),
+            ("--extensions-dir", &self.extension_dirs),
+            ("--skill", &self.skills),
+            ("--prompt-template", &self.prompt_templates),
+        ] {
+            for path in paths {
+                native_value(command, flag, path);
+            }
+        }
+    }
+}
+
+fn native_value(command: &mut tokio::process::Command, flag: &str, value: impl AsRef<OsStr>) {
+    let value = value.as_ref();
+    // Native's parser treats flag-shaped argv entries as options. Keep such
+    // values attached to their own option, including on Windows.
+    if value.as_encoded_bytes().starts_with(b"-") && value != "-" {
+        let mut inline = OsString::from(flag);
+        inline.push("=");
+        inline.push(value);
+        command.arg(inline);
+    } else {
+        command.arg(flag).arg(value);
+    }
 }
 
 enum TransportStartError {
@@ -952,15 +1126,32 @@ impl HostSession {
         fork_cut: Option<&str>,
     ) -> Result<Arc<Self>, String> {
         let reopening = options.saved_session.is_some();
-        Self::spawn_transport(options, fork_cut, None, reopening)
+        Self::spawn_options_with_startup(
+            options,
+            &NativeStartupOptions::default(),
+            fork_cut,
+            reopening,
+        )
+        .await
+    }
+
+    /// Launch an owned RPC child with explicit native CLI settings.
+    pub async fn spawn_options_with_startup(
+        mut options: SessionOptions,
+        startup: &NativeStartupOptions,
+        fork_cut: Option<&str>,
+        reopening: bool,
+    ) -> Result<Arc<Self>, String> {
+        startup.validate_resources(options.resources.as_ref())?;
+        startup.apply(&mut options);
+        Self::spawn_transport(options, startup, fork_cut, None, reopening)
             .await
             .map_err(Into::into)
     }
 
     pub(crate) async fn reopen_options(options: SessionOptions) -> Result<Arc<Self>, String> {
-        Self::spawn_transport(options, None, None, true)
+        Self::spawn_options_with_startup(options, &NativeStartupOptions::default(), None, true)
             .await
-            .map_err(Into::into)
     }
 
     #[cfg(unix)]
@@ -996,11 +1187,18 @@ impl HostSession {
             bypass: false,
             resources: None,
         };
-        match Self::spawn_transport(options.clone(), None, Some((area, "--native-host")), false)
-            .await
+        let startup = NativeStartupOptions::default();
+        match Self::spawn_transport(
+            options.clone(),
+            &startup,
+            None,
+            Some((area, "--native-host")),
+            false,
+        )
+        .await
         {
             Err(TransportStartError::AreaFlagUnsupported(_)) => {
-                Self::spawn_transport(options, None, Some((area, "--host")), false)
+                Self::spawn_transport(options, &startup, None, Some((area, "--host")), false)
                     .await
                     .map_err(Into::into)
             }
@@ -1010,6 +1208,7 @@ impl HostSession {
 
     async fn spawn_transport(
         mut options: SessionOptions,
+        startup: &NativeStartupOptions,
         fork_cut: Option<&str>,
         area: Option<(&str, &str)>,
         reopening: bool,
@@ -1033,11 +1232,24 @@ impl HostSession {
         // mutation. Old native ignores this and advertises legacy semantics;
         // new native emits correlated autonomous settlements only on opt-in.
         command.env("RPI_RPC_EXECUTION_LIFECYCLE", "correlated-v1");
+        command.env_remove("RPI_RPC_LOCAL_USER_SHELL");
+        if startup.api_key.is_some() {
+            command.arg("--rpc-startup-credential");
+        }
+        if area.is_none() && options.resources.is_none() && startup.local_user_shell {
+            command.env("RPI_RPC_LOCAL_USER_SHELL", "1");
+        }
         if let Some(file) = &resource_file {
             command.arg(file.flag).arg(&file.path);
         }
         if area.is_some() {
             // The area owns Session selection and all execution settings.
+        } else if startup.no_session || startup.mini {
+            command.arg(if startup.mini {
+                "--mini"
+            } else {
+                "--no-session"
+            });
         } else if let Some(path) = &options.saved_session {
             command.arg("--session").arg(path);
         } else if let Some(source) = &options.fork_source {
@@ -1052,14 +1264,15 @@ impl HostSession {
             command.arg("--session-id").arg(&options.session_id);
         }
         if let Some(directory) = &options.session_dir {
-            command.arg("--session-dir").arg(directory);
+            native_value(&mut command, "--session-dir", directory);
         }
         if let Some(model) = &options.model {
-            command.arg("--model").arg(model);
+            native_value(&mut command, "--model", model);
         }
         if let Some(provider) = &options.provider {
-            command.arg("--provider").arg(provider);
+            native_value(&mut command, "--provider", provider);
         }
+        startup.append_to(&mut command);
         crate::process::configure_permission_gate(
             &mut command,
             options.bypass,
@@ -1083,7 +1296,7 @@ impl HostSession {
         };
         let mut child = rpi_mcp_core::ProcessTree::spawn(&mut command.into_std())
             .map_err(|error| format!("failed to start {}: {error}", rpi_bin.display()))?;
-        let stdin = tokio::process::ChildStdin::from_std(
+        let mut stdin = tokio::process::ChildStdin::from_std(
             child
                 .child_mut()
                 .stdin
@@ -1120,6 +1333,39 @@ impl HostSession {
         } else {
             Duration::from_secs(15)
         };
+        if let Some(secret) = &startup.api_key {
+            let result = async {
+                let frame = read_startup_frame(
+                    &mut reader,
+                    tokio::time::Instant::now() + timeout,
+                    "startup credential timed out",
+                )
+                .await?;
+                if frame
+                    != json!({"type":"startup_credential_request","protocol":"rpi","version":1})
+                {
+                    return Err("native host does not support private API key handoff".into());
+                }
+                stdin
+                    .write_all(&(secret.0.len() as u32).to_be_bytes())
+                    .await
+                    .map_err(|_| "credential pipe closed")?;
+                stdin
+                    .write_all(secret.0.as_bytes())
+                    .await
+                    .map_err(|_| "credential pipe closed")?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|_| "credential pipe closed".to_string())
+            };
+            if !matches!(tokio::time::timeout(timeout, result).await, Ok(Ok(()))) {
+                return Err(diagnostics
+                    .failure("private RPC credential handoff failed".into(), &child_owner)
+                    .await
+                    .into());
+            }
+        }
         let mut ready = match read_ready(&mut reader, timeout).await {
             Ok(ready) => ready,
             Err(error) => return Err(diagnostics.failure(error, &child_owner).await.into()),
@@ -1584,6 +1830,23 @@ impl HostSession {
         Ok(run)
     }
     pub async fn abort_run(&self) -> Result<(), String> {
+        self.signal_abort();
+        self.notify(json!({"type":"abort"})).await
+    }
+
+    /// Abort and return the native receipt, including any reclaimed queue entries.
+    pub async fn abort_run_with_receipt(&self, reclaim_drafts: bool) -> Result<Value, String> {
+        self.signal_abort();
+        let payload = if reclaim_drafts {
+            json!({"reclaimDrafts":true})
+        } else {
+            json!({})
+        };
+        self.command("abort", payload, Duration::from_secs(30))
+            .await
+    }
+
+    fn signal_abort(&self) {
         if let Some(service) = self.runtime.file_io() {
             service.cancel_calls();
         }
@@ -1592,7 +1855,6 @@ impl HostSession {
         }
         self.cancellation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
-        self.notify(json!({"type":"abort"})).await
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<Value> {

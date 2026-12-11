@@ -77,6 +77,7 @@ crates.io 发布并创建各包标签，入口是
 | [rpi-mess](packages/rpi-mess/README.zh-CN.md) | 通过持久化房间、消息和任务队列协调代理 |
 | [rpi-acp](packages/rpi-acp/README.md) | 接入 ACP 客户端，包括 Zed 与 Open WebUI Computer |
 | [rpi-http](packages/rpi-http/README.zh-CN.md) | 用 `rpi --http` 提供共享 HTTP/SSE 服务 |
+| [rpi-tui](packages/rpi-tui/README.md) | 运行 `rpi install rpi-tui` 安装终端前端，继续使用 `rpi` 启动。也可从源码构建独立程序。 |
 | [rpi-web](packages/rpi-web/README.zh-CN.md) | 用 `rpi --webserver` 启动浏览器工作台 |
 | [rpi-ui-adapter](packages/rpi-ui-adapter/README.md) | 通过 `--webui=openwebui` 直接对接 Open WebUI |
 | [rpi-node-core](packages/rpi-node-core/README.md) | 协议中立的节点身份、发现与能力契约 |

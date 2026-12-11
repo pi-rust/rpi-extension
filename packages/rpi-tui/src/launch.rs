@@ -1,0 +1,266 @@
+//! The native startup options shared by both terminal entry points.
+
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use rpi_extcore::host::NativeStartupOptions;
+
+#[derive(Default)]
+pub(crate) struct LaunchOptions {
+    pub(crate) footer: crate::footer::Mode,
+    pub(crate) session_dir: Option<PathBuf>,
+    pub(crate) native: NativeStartupOptions,
+    pub(crate) resource_config: Option<PathBuf>,
+    pub(crate) transition: Option<PathBuf>,
+    pub(crate) selection: Option<crate::Open>,
+}
+
+impl LaunchOptions {
+    /// Read only built-in startup flags from the host's argv. Extension flags
+    /// such as `--permission-gate` and `--bypass` come from the SDK instead.
+    pub(crate) fn from_host_args(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                // Native currently continues recognizing flags after `--`.
+                // Refuse an ambiguous tail instead of losing a host restriction
+                // or treating a flag-shaped prompt as a child option.
+                if args.any(|arg| is_flag_shaped(&arg)) {
+                    return Err("flags after -- are ambiguous with --tui".into());
+                }
+                break;
+            }
+            options.parse_builtin(&arg, &mut args)?;
+        }
+        Ok(options)
+    }
+
+    /// Consume a standalone startup option, leaving other TUI options for its parser.
+    pub(crate) fn parse_option(
+        &mut self,
+        arg: &OsStr,
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> Result<bool, String> {
+        let (flag, inline) = split_option(arg)?;
+        let slot = match flag.to_str() {
+            Some("--permission-gate") => &mut self.native.permission_gate,
+            Some("--bypass") => &mut self.native.bypass,
+            _ => return self.parse_builtin(arg, args),
+        };
+        *slot = match inline {
+            None => true,
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            _ => return Err(format!("{} expects true or false", flag.to_string_lossy())),
+        };
+        Ok(true)
+    }
+
+    fn parse_builtin(
+        &mut self,
+        arg: &OsStr,
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> Result<bool, String> {
+        let (flag, inline) = split_option(arg)?;
+        let Some(flag) = flag.to_str() else {
+            return Ok(false);
+        };
+        let mut value = || {
+            inline
+                .map(OsStr::to_os_string)
+                .or_else(|| args.next().filter(|next| !is_flag_shaped(next)))
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        let mut text = || {
+            value()?
+                .into_string()
+                .map_err(|_| format!("{flag} requires a UTF-8 value"))
+        };
+        let native = &mut self.native;
+        match flag {
+            "--continue" | "-c" | "--session" | "--session-id" | "--fork" | "--resume" | "-r" => {
+                if self.selection.is_some() {
+                    return Err("choose one startup session selection".into());
+                }
+                self.selection = Some(match flag {
+                    "--continue" | "-c" => crate::Open::Latest,
+                    "--session" => crate::Open::Selector(text()?),
+                    "--session-id" => crate::Open::Saved(text()?),
+                    "--fork" => crate::Open::Fork(text()?),
+                    _ => crate::Open::Picker,
+                });
+            }
+            "--tui-footer" => self.footer = crate::footer::Mode::parse(&text()?)?,
+            "--session-dir" => {
+                let path = value()?;
+                if path.is_empty() {
+                    return Err("--session-dir requires a nonempty path".into());
+                }
+                self.session_dir = Some(path.into());
+            }
+            "--model" => native.model = Some(text()?),
+            "--provider" => native.provider = Some(text()?),
+            "--models" => native.models = Some(text()?),
+            "--base-url" => native.base_url = Some(text()?),
+            "--thinking" => native.thinking = Some(text()?),
+            "--system-prompt" => native.system_prompt = Some(text()?),
+            "--append-system-prompt" => native.append_system_prompts.push(text()?),
+            "--local-only" => native.local_only = true,
+            "--project-only" | "--package-only" => native.project_only = true,
+            "--offline" => native.offline = true,
+            "--approve" | "-a" => native.project_approved = Some(true),
+            "--no-approve" | "-na" => native.project_approved = Some(false),
+            "--no-extensions" | "-ne" => native.no_extensions = true,
+            "--no-skills" | "-ns" => native.no_skills = true,
+            "--no-prompt-templates" | "-np" => native.no_prompt_templates = true,
+            "--no-context-files" | "-nc" => native.no_context_files = true,
+            "--no-tools" | "-nt" => native.no_tools = true,
+            "--no-builtin-tools" | "-nbt" => native.no_builtin_tools = true,
+            "--native-durable" => native.native_durable = Some(true),
+            "--no-native-durable" => native.native_durable = Some(false),
+            "--tools" | "-t" => native.tools = Some(text()?),
+            "--exclude-tools" | "-xt" => native.exclude_tools = Some(text()?),
+            "--extension" | "-e" => native.extensions.push(value()?.into()),
+            "--extensions-dir" | "-ed" => native.extension_dirs.push(value()?.into()),
+            "--skill" => native.skills.push(value()?.into()),
+            "--prompt-template" => native.prompt_templates.push(value()?.into()),
+            "--resource-config" => self.resource_config = Some(value()?.into()),
+            "--resource-transition" => self.transition = Some(value()?.into()),
+            "--no-session" => native.no_session = true,
+            "--mini" => {
+                native.mini = true;
+                native.no_session = true;
+            }
+            "--api-key" => {
+                native.api_key = Some(rpi_extcore::host::StartupCredential::new(text()?)?)
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) fn read_resource_config(
+    path: &Path,
+) -> Result<rpi_extcore::resources::ResourceSelection, String> {
+    let selection: rpi_extcore::resources::ResourceSelection = read_resource_file(path)?;
+    selection.validate().map_err(|error| error.to_string())?;
+    Ok(selection)
+}
+
+pub(crate) fn read_resource_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    use rpi_extcore::resources::MAX_CONFIG_BYTES;
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not open --resource-config: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read --resource-config: {error}"))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err("--resource-config exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "invalid --resource-config at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+fn is_flag_shaped(arg: &OsStr) -> bool {
+    arg.as_encoded_bytes().starts_with(b"-") && arg != "-"
+}
+
+fn split_option(arg: &OsStr) -> Result<(&OsStr, Option<&OsStr>), String> {
+    let bytes = arg.as_encoded_bytes();
+    if bytes.starts_with(b"--") && bytes.contains(&b'=') {
+        let text = arg
+            .to_str()
+            .ok_or("pass non-UTF-8 paths as separate arguments")?;
+        if let Some((flag, value)) = text.split_once('=') {
+            return Ok((OsStr::new(flag), Some(OsStr::new(value))));
+        }
+    }
+    Ok((arg, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_preserves_scope_and_explicit_resource_paths() {
+        let options = LaunchOptions::from_host_args(
+            [
+                "--tui=resume",
+                "--session-dir",
+                "journal path",
+                "--model=fixture/model",
+                "--provider",
+                "fixture",
+                "--local-only",
+                "--package-only",
+                "--offline",
+                "-a",
+                "-na",
+                "-nt",
+                "-e",
+                "tui.dylib",
+                "--extension=gate.dylib",
+                "--bypass",
+                "--permission-gate",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(options.session_dir, Some("journal path".into()));
+        assert_eq!(options.native.model.as_deref(), Some("fixture/model"));
+        assert_eq!(options.native.provider.as_deref(), Some("fixture"));
+        assert!(options.native.local_only && options.native.project_only && options.native.offline);
+        assert!(options.native.no_tools);
+        assert_eq!(options.native.project_approved, Some(false));
+        assert_eq!(
+            options.native.extensions,
+            [PathBuf::from("tui.dylib"), PathBuf::from("gate.dylib")]
+        );
+        assert!(!options.native.bypass && !options.native.permission_gate);
+    }
+
+    #[test]
+    fn flag_shaped_values_and_unsupported_constraints_do_not_change_scope() {
+        let options = LaunchOptions::from_host_args(
+            ["--unrelated=--approve", "--model=--no-tools"].map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(options.native.model.as_deref(), Some("--no-tools"));
+        assert_eq!(options.native.project_approved, None);
+        assert!(!options.native.no_tools);
+        for args in [
+            ["--provider", "--offline"],
+            ["--", "--no-approve"],
+            ["--continue", "--resume"],
+        ] {
+            assert!(LaunchOptions::from_host_args(args.map(OsString::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn standalone_permissions_are_explicit() {
+        let mut options = LaunchOptions::default();
+        let mut args = [
+            "--permission-gate",
+            "--bypass=false",
+            "--session-dir=storage",
+        ]
+        .map(OsString::from)
+        .into_iter();
+        while let Some(arg) = args.next() {
+            assert!(options.parse_option(&arg, &mut args).unwrap());
+        }
+        assert!(options.native.permission_gate && !options.native.bypass);
+        assert_eq!(options.session_dir, Some("storage".into()));
+    }
+}

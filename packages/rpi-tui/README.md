@@ -1,0 +1,234 @@
+# rpi-tui
+
+A terminal frontend for `rpi --mode rpc`. The frontend owns the editor, input
+loop and rendering. It uses the same `rpi-extcore` session, event and transcript
+services as Web and ACP. The native RPC host owns the agent, tools and saved
+transcripts. The standalone binary uses pipes to its local RPC child.
+
+## Install and run
+
+On a supporting rpi release, run `rpi install rpi-tui` and start with `rpi` as
+usual. The installer uses the official prebuilt `rpi-tui` package.
+Ordinary interactive launches use the installed frontend and the native
+platform screen default. Same-project continue and resume use the existing
+native session files, including exact paths in large session directories. On macOS,
+plain `rpi` also attaches to an initialized default Host area when configured
+for its current project. The Host selects the agent and session. Use `rpi --native-tui` to choose the built-in interface
+for one launch. `rpi uninstall rpi-tui` removes the installed frontend.
+
+The standard shell, PowerShell and global npm installers attempt this package
+installation after installing a supporting rpi binary. An unavailable package
+or a plugin that cannot register leaves the built-in interface available. If the
+frontend index cannot be opened, automatic startup preserves it and uses the
+built-in terminal before opening any session writer.
+Headless modes, existing Host entry points and launch arguments outside the
+automatic frontend's supported set retain their native handling. The `rpi`
+process still owns execution, permissions and native transcripts.
+
+## Run from source
+
+```sh
+cargo build --locked -p rpi-tui@0.23.0
+./target/debug/rpi-tui --rpi /path/to/rpi
+```
+
+Run from the project directory with a model configured in rpi. `--rpi` defaults
+to `rpi` on `PATH`. Use `--resume` to choose a saved session in the current
+project. Tab switches between this project and all workspaces in the native session directory. Enter a title or ID fragment to filter, and `n` or `p` to page. `--session-id ID` opens a native transcript
+in the current project, including one created outside the TUI index. `--session-dir`
+overrides the native transcript directory. `--registry` overrides the TUI index at
+`~/.rpi-tui/sessions.json`. The default index has one writer. Another local window
+can run with a private temporary index, and its transcripts remain discoverable
+in native storage. Explicitly configured index paths require one writer each.
+Use `--tui-mode regular` for terminal scrollback or `fullscreen` for the default
+scrollable viewport.
+
+`--continue` opens the latest saved session. `--session` and `--fork` accept a
+native ID, unambiguous ID prefix or native transcript path. `--no-session`
+and `--mini` use an in-memory native session and a temporary frontend index.
+Use `--thinking`, `--system-prompt`, repeated `--append-system-prompt` and
+`--base-url` to configure the local RPC child. When `--api-key` is supplied,
+the frontend hands the override to a supporting child through its stdin pipe.
+
+For standalone exact selection, pass `--resource-config FILE`. A transition
+uses `--session-id ID --resource-transition FILE` with the native operation ID
+and expected binding. The owning service fences the session and verifies the
+native result before allowing further work. Native exact startup requires a
+trusted project. Use standalone `rpi-tui` for exact declarations. Native policy
+reserves exact startup for RPC children and rejects stdio-owning plugins in an
+exact resource profile. `--tui-footer` accepts `full`, `context`, `hidden` or `auto`.
+
+In a locally owned session, `/session` opens the saved-session picker and
+`/resume ID` opens a known session directly. `/new` starts a session and keeps
+the previous transcript. `/clone` duplicates the current branch and `/fork ID`
+starts a new session at the specified entry. `/name TITLE` names the current
+session in the local index.
+
+On Unix, `--host-socket /absolute/path/to/rpc.sock --session-dir /absolute/path`
+uses a running local Host through the existing private socket transport. On
+macOS, `--host-area NAME` uses the detached native Host area RPC bridge. Grant
+`ask_user` in the named Host tool profile to use its question mailbox.
+For TCP clients, `rpi-tui --connect HOST:PORT` starts and owns one session on
+`rpi-server`. Supply `RPI_SERVER_TOKEN` or `--token` for authentication. Startup
+settings for remote sessions come from the server. The client requests session
+cleanup on exit. If the connection is lost, the server can retain the session.
+
+To start the same frontend as an extension, load its library with the standard
+plugin loader:
+
+```sh
+rpi --extension /path/to/librpi_tui_extension.dylib --tui
+rpi --extension /path/to/librpi_tui_extension.dylib --tui=resume
+```
+
+Use `.so` on Linux or `.dll` on Windows. The plugin uses the existing SDK CLI
+flag and stdio lifecycle. It runs the same frontend as the standalone command
+and starts RPC with the executable that loaded it. The plugin takes optional
+`--tui=resume` or `--tui=help` values and uses `--tui-screen=regular` to
+select regular mode. It needs a terminal on stdin and stdout. The launcher
+forwards native model, provider, session directory and resource discovery flags
+including `--local-only` and `--project-only` to its RPC child.
+
+Enter submits. Up and Down recall previously sent prompts at the editor boundary.
+Ctrl+L opens model selection, and `/m` and `/think` alias `/model` and `/thinking`.
+Ctrl+G edits the draft with `RPI_EXTERNAL_EDITOR`, `VISUAL` or `EDITOR` when the
+session is idle. Ctrl+Shift+F or `/find QUERY` searches loaded transcript rows.
+Enter and Shift+Enter move through matches. Esc closes search.
+The terminal reads the native agent's `settings.json` keybindings. `/hotkeys`
+shows the active bindings. On Unix, Ctrl+Z hands the terminal back to the shell.
+Run `fg` to return to the same draft and session.
+During a run, Enter queues steering and Alt+Enter queues a
+follow-up on hosts that support it. A rejected prompt keeps the draft available.
+`/queue` lists pending messages. With a host that advertises draft recovery,
+`/dequeue` recalls them without interrupting the current run. Esc and `/abort`
+cancel an active run and recover unconsumed prompts. Recovered prompts
+retain their individual text and attachments. The next recovered draft loads
+when the current draft is sent, or use `/draft-next` when the editor is empty.
+`/compact` summarizes a conversation, with optional guidance after the command.
+`/resume-pending` continues an interrupted native run when one is available.
+`/model`, `/provider`, `/thinking`, and `/tools` open searchable native selectors.
+`/models` lists models and `/model [provider/]id` selects one directly.
+`/thinking LEVEL` sets the reasoning level directly. `/quit` and Ctrl+D with an
+empty draft exit. Ctrl+C clears the draft. Press it twice to exit. Use Page Up
+or `/history older` for earlier messages. `/history newer` moves
+toward the newest page and `/history latest` jumps to the latest view.
+`/usage` reads the native session's token totals. `/context` browses loaded
+context files, skills, and prompt templates. `/skills NAME` invokes a loaded
+skill with optional instructions, while `/skill:NAME` uses native live-file
+behavior when the resource is not pinned. `/prompts` lists templates, and
+`/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
+selector or editor can continue through the TUI. User questions use a separate
+editor, preserving the current chat draft. Paste a PNG or JPEG path to stage an
+image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/detach-images` to remove staged images. Fullscreen selection
+can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
+support depend on the native model and transport capabilities.
+
+`/settings` opens the terminal selectors. `/scoped-models` chooses the local
+model cycle list. Ctrl+P and Ctrl+Shift+P cycle through that list, and Shift+Tab
+cycles the native model’s supported thinking levels. On editable local
+sessions, the Default model and Default thinking selectors save the host's
+native defaults. The same menu controls thinking visibility, copy on selection,
+and the chat editor's padding on the next launch. It also controls terminal
+progress, double-Escape actions, startup details, upgrade notes, cache miss
+notices and the suggestion count for Tab completion of slash commands. The
+local HTTP idle timeout setting applies to future native sessions.
+
+`/version` displays the frontend and native host versions. `/changelog [all]`
+shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
+
+`/theme` selects a preset or a theme installed in the local agent `themes`
+directory. `/theme NAME` applies one directly. `/images [on|off]` controls inline
+image rendering, including images already in the transcript. The frontend saves
+these choices in the native agent’s `settings.json`. Existing `tui-settings.json` preferences supply defaults for unset fields.
+
+`/name NAME` saves a display name in the native transcript. `/export [md|html|jsonl]`
+writes the native export into the frontend's working directory. `/share` attempts to publish a Gist with the local `gh` CLI and falls back
+to the clipboard on failure. `/share clipboard` always copies locally.
+`/share gist` reports publication failures directly. `/import PATH` validates and copies a native session
+file into the current project's session directory, then opens it. It is
+available on local connections that can switch sessions.
+
+On local sessions, `/provider add` opens the provider form and `/provider remove ID`
+removes a saved provider configuration. `/trust [yes|no|clear]` updates the native
+project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
+`/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
+The terminal asks the native host to refresh providers after a credential change.
+TCP and named Host sessions use credentials and trust managed by their owners.
+
+On frontend-owned local sessions with shell support, `!command` runs in the
+native session's working directory and records the output in context.
+`!!command` records the output in the transcript and excludes it from model
+context. Esc cancels a running shell command. Ctrl+O expands tool and shell
+output. Ctrl+T toggles thinking visibility. Local switchable sessions restore
+these choices on reopen. Ctrl+X copies selected text or the last assistant reply.
+
+Supporting local RPC sessions expose extension footer text, notifications and
+editor edits through an explicit UI subscription. The main editor publishes its
+draft to that local session. Owned sessions support registered shortcuts,
+file and extension completions, editor and sidebar panels, and separate side
+questions. Tab changes editor focus while a side thread is open. Esc hides
+that thread and Ctrl+C cancels its active question. Remote TCP sessions can display extension status
+without transmitting unsent text. Named Host owns its UI dialog mailbox.
+
+With a host that advertises tree RPC, `/tree` opens the current session tree.
+Use `n` and `p` to page through entries across branches. Enter `/query` to filter by type, sequence, ID or preview and `/` to clear the filter. Enter a row number to
+move to that entry, or press Esc to close the chooser. Continuing from an older
+entry creates a new branch. `/reload` asks a supporting native RPC session to
+reload extensions, skills, prompts and settings in place. Frozen named Host
+profiles and exact resource selections require a host-side restart or rebind.
+
+## Connection capabilities
+
+| Connection | Session control | Native editing and resources |
+| --- | --- | --- |
+| Standalone and `rpi --tui` | Create, resume, import, fork and close local sessions | Local credentials and trust, live reload, extension editor and status |
+| Unix `--host-socket` | Create and switch sessions through the shared Host | Host startup options govern resources. Active sessions can negotiate the same UI subscription. |
+| `--connect` to `rpi-server` | Start and close the connection's session | The server owns startup, trust and credentials. The terminal can render status and download exports. |
+| macOS `--host-area` | Attach and detach from the Host-owned session | The Host profile grants models and dialogs. Profile changes and resource replacement go through the Host owner. |
+
+Read and mutation commands depend on the native host version and resource profile.
+Exact resource profiles retain their pinned resources and owner-managed settings.
+
+## Verify with a pseudo-terminal
+
+The fixture runs against a native host and a loopback-only model.
+It covers Unicode paste, resize, a real `ask_user` dialog, streaming before
+settlement, saved-session discovery, command continuations, draft preservation,
+concurrent windows, plugin startup options and terminal restoration. The Linux
+run checks that closing an RPC session leaves a shared Host running. Pass
+`--server-extension` with a built `rpi-server` library for the TCP fixture.
+On macOS, pass `--macos-host-area` with a host built with the area RPC changes
+to exercise a detached Host, model switching, and an explicitly granted question.
+Pass `--tree-reload` with a host that supports session tree and resource reload RPC
+to verify branch navigation and an edited system prompt in the same session. Pass
+`--queue` to verify steering, follow-ups, rejected drafts, large-image queue
+recovery and manual compaction.
+Pass `--session-switch` to verify session switching, naming, cloning, import,
+export, sharing, trust and idle child reaping. Pass `--ui-extension` with the
+built `rpc_ui_fixture` example to verify native SDK status, notification,
+editor edits, delayed submission and command inputs.
+
+```sh
+cargo build --locked -p rpi-tui@0.23.0 -p rpi-ask-user
+cargo build --locked -p rpi-tui@0.23.0 --example rpc_ui_fixture
+python3 packages/rpi-tui/tests/pty_rpc.py \
+  --host /path/to/rpi \
+  --tui target/debug/rpi-tui \
+  --extension target/debug/librpi_tui_extension.dylib \
+  --ask-user target/debug/librpi_ask_user.dylib \
+  --ui-extension target/debug/examples/librpc_ui_fixture.dylib \
+  --queue --tree-reload --session-switch --macos-host-area
+```
+
+On Linux, use `.so` library paths and pass `--server-extension` in place of
+`--macos-host-area` to include the authenticated TCP fixture.
+
+On Windows, run the ConPTY smoke fixture with an installed `pywinpty` and native
+Windows builds. It runs both entry points against a loopback model and checks
+Unicode input, unbracketed multiline paste, resizing, alternate-screen restoration and RPC child exit.
+
+```powershell
+python packages/rpi-tui/tests/conpty_rpc.py `
+  --host C:\path\to\rpi.exe --tui target\debug\rpi-tui.exe `
+  --extension target\debug\rpi_tui_extension.dll
+```

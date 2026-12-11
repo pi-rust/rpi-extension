@@ -1,4 +1,5 @@
 import {
+  cloneElement,
   isValidElement,
   memo,
   useContext,
@@ -68,15 +69,56 @@ function codeText(value: ReactNode): string {
   return "";
 }
 
+/** Split highlighted tokens at newlines while preserving their inline style. */
+function sourceLines(value: ReactNode): ReactNode[][] {
+  const lines: ReactNode[][] = [[]];
+  for (const part of Array.isArray(value) ? value : [value]) {
+    if (typeof part === "string") {
+      part.split("\n").forEach((text, index) => {
+        if (index > 0) lines.push([]);
+        if (text) lines.at(-1)!.push(text);
+      });
+    } else if (isValidElement<{ children?: ReactNode }>(part)) {
+      sourceLines(part.props.children).forEach((tokens, index) => {
+        if (index > 0) lines.push([]);
+        if (tokens.length) lines.at(-1)!.push(cloneElement(part, { key: lines.at(-1)!.length }, tokens));
+      });
+    }
+  }
+  return lines;
+}
+
 function CodeBlock({
   children,
+  header,
   language,
+  allowWrap,
+  firstLine,
 }: {
   children?: ReactNode;
+  header?: ReactNode;
   language: Language;
+  allowWrap: boolean;
+  firstLine?: number;
 }) {
   const [copied, setCopied] = useState(false);
+  const [wrap, setWrap] = useState(false);
   const text = codeText(children).replace(/\n$/, "");
+  const numbered = useMemo(() => {
+    if (firstLine === undefined || !isValidElement<{ children?: ReactNode }>(children)) return children;
+    const lines = sourceLines(children.props.children);
+    if (lines.length > 1 && lines.at(-1)?.length === 0) lines.pop();
+    const gutter = String(firstLine + lines.length - 1).length;
+    return cloneElement(children, {}, lines.map((tokens, index) => (
+      <span
+        className="source-code-line"
+        data-line={String(firstLine + index).padStart(gutter, " ")}
+        key={index}
+      >
+        <span>{tokens}</span>
+      </span>
+    )));
+  }, [children, firstLine]);
 
   async function copyCode() {
     if (!text) return;
@@ -90,9 +132,19 @@ function CodeBlock({
   }
 
   return (
-    <div className="markdown-code-block">
+    <div className="markdown-code-block" data-wrap={wrap || undefined}>
       <div className="markdown-code-heading">
-        <span>{translate(language, "code")}</span>
+        {header ?? <span>{translate(language, "code")}</span>}
+        {allowWrap && (
+          <button
+            type="button"
+            className="markdown-copy markdown-wrap"
+            aria-pressed={wrap}
+            onClick={() => setWrap(!wrap)}
+          >
+            {translate(language, "wrapCode")}
+          </button>
+        )}
         <button
           type="button"
           className="markdown-copy"
@@ -105,12 +157,10 @@ function CodeBlock({
           }
         >
           {copied ? <Check size={12} /> : <Copy size={12} />}
-          {copied
-            ? translate(language, "copied")
-            : translate(language, "copyCode")}
+          {!header && translate(language, copied ? "copied" : "copyCode")}
         </button>
       </div>
-      <pre>{children}</pre>
+      <pre>{numbered}</pre>
     </div>
   );
 }
@@ -120,9 +170,15 @@ export const MarkdownBody = memo(function MarkdownBody({
   text,
   language,
   streaming = false,
+  codeHeader,
+  allowCodeWrap = false,
+  firstCodeLine,
 }: {
   text: string;
   language: Language;
+  codeHeader?: ReactNode;
+  allowCodeWrap?: boolean;
+  firstCodeLine?: number;
   /** Hold the rendered height while a streamed message keeps growing. */
   streaming?: boolean;
 }) {
@@ -263,11 +319,13 @@ export const MarkdownBody = memo(function MarkdownBody({
         ) ? (
           <MermaidBlock source={codeText(children)} language={language} />
         ) : (
-          <CodeBlock language={language}>{children}</CodeBlock>
+          <CodeBlock language={language} header={codeHeader} allowWrap={allowCodeWrap} firstLine={firstCodeLine}>
+            {children}
+          </CodeBlock>
         );
       },
     }),
-    [base, language, project, owner],
+    [allowCodeWrap, base, codeHeader, firstCodeLine, language, project, owner],
   );
 
   return (

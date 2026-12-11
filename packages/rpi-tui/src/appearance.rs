@@ -1,0 +1,322 @@
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use rpi_tui::theme::ThemePreset;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+const MAX_PREFERENCES_BYTES: u64 = 1024 * 1024;
+const PRESETS: [(&str, ThemePreset); 3] = [
+    ("dark", ThemePreset::Dark),
+    ("light", ThemePreset::Light),
+    ("monochrome", ThemePreset::Monochrome),
+];
+
+#[derive(Clone)]
+pub(crate) enum ThemeChoice {
+    Preset(&'static str, ThemePreset),
+    File(String, PathBuf),
+}
+
+impl ThemeChoice {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Preset(label, _) => label,
+            Self::File(label, _) => label,
+        }
+    }
+
+    pub(crate) fn setting(&self) -> String {
+        match self {
+            Self::Preset(label, _) => (*label).to_owned(),
+            Self::File(_, path) => path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+pub(crate) fn agent_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("RPI_CODING_AGENT_DIR") {
+        let dir = PathBuf::from(dir);
+        return dir.is_absolute().then_some(dir);
+    }
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|home| PathBuf::from(home).join(".rpi/agent"))
+    }
+}
+
+pub(crate) fn themes() -> Vec<ThemeChoice> {
+    let mut choices: Vec<_> = PRESETS
+        .into_iter()
+        .map(|(name, preset)| ThemeChoice::Preset(name, preset))
+        .collect();
+    let Some(dir) = agent_dir() else {
+        return choices;
+    };
+    let Ok(entries) = fs::read_dir(dir.join("themes")) else {
+        return choices;
+    };
+    let mut files = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_stem()?.to_str()?.to_owned();
+            (path.extension().is_some_and(|ext| ext == "json") && path.is_file())
+                .then_some((name, path))
+        })
+        .collect::<Vec<_>>();
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    choices.extend(
+        files
+            .into_iter()
+            .map(|(name, path)| ThemeChoice::File(name, path)),
+    );
+    choices
+}
+
+pub(crate) fn resolve_theme(name: &str) -> Result<ThemeChoice, String> {
+    if let Some(choice) = themes().into_iter().find(|choice| match choice {
+        ThemeChoice::Preset(label, _) => label.eq_ignore_ascii_case(name),
+        ThemeChoice::File(label, _) => label == name,
+    }) {
+        return Ok(choice);
+    }
+    let path = Path::new(name);
+    if path.extension().is_some_and(|ext| ext == "json") && path.is_file() {
+        let path = path.canonicalize().map_err(|error| error.to_string())?;
+        let label = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("custom")
+            .to_owned();
+        return Ok(ThemeChoice::File(label, path));
+    }
+    Err("Unknown theme. Use /theme to list presets and installed themes".into())
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DoubleEscape {
+    #[default]
+    Tree,
+    Fork,
+    None,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Preferences {
+    pub theme: String,
+    pub show_images: bool,
+    pub hide_thinking: bool,
+    pub copy_on_select: bool,
+    pub terminal_progress: bool,
+    pub quiet_startup: bool,
+    pub collapse_changelog: bool,
+    pub cache_miss_notices: bool,
+    pub last_host_version: Option<String>,
+    pub double_escape: DoubleEscape,
+    pub editor_padding: usize,
+    pub autocomplete_items: usize,
+    pub scoped_models: Vec<String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            show_images: true,
+            hide_thinking: false,
+            copy_on_select: true,
+            terminal_progress: true,
+            quiet_startup: false,
+            collapse_changelog: false,
+            cache_miss_notices: false,
+            last_host_version: None,
+            double_escape: DoubleEscape::Tree,
+            editor_padding: 1,
+            autocomplete_items: 5,
+            scoped_models: Vec::new(),
+        }
+    }
+}
+
+// Only these terminal-owned keys can cross from the legacy document into native settings.
+const FIELDS: &[(&str, &str)] = &[
+    ("theme", "theme"),
+    ("showImages", "showImages"),
+    ("hideThinking", "hideThinkingBlock"),
+    ("copyOnSelect", "fullscreenCopyOnSelect"),
+    ("terminalProgress", "showTerminalProgress"),
+    ("quietStartup", "quietStartup"),
+    ("collapseChangelog", "collapseChangelog"),
+    ("cacheMissNotices", "showCacheMissNotices"),
+    ("lastHostVersion", "lastRpiChangelogVersion"),
+    ("doubleEscape", "doubleEscapeAction"),
+    ("editorPadding", "editorPaddingX"),
+    ("autocompleteItems", "autocompleteMaxVisible"),
+    ("scopedModels", "scopedModels"),
+];
+
+fn document(path: &Path) -> Result<Map<String, Value>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_PREFERENCES_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
+        return Err("Settings file exceeds 1 MiB".into());
+    }
+    // Native settings accept // comments outside JSON strings. Blank them in place to
+    // preserve line/column diagnostics without putting any setting values in errors.
+    let (mut quoted, mut escaped, mut comment) = (false, false, false);
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if comment && b == b'\n' {
+            comment = false;
+        }
+        if !quoted && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            comment = true;
+        }
+        if comment {
+            bytes[i] = b' ';
+        } else if escaped {
+            escaped = false;
+        } else if quoted && b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            quoted = !quoted;
+        }
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "Invalid settings object at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })
+}
+
+fn native_value<'a>(native: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    native.get(key).filter(|v| !v.is_null()).or_else(|| {
+        if matches!(key, "showImages" | "showTerminalProgress") {
+            native.get("terminal")?.get(key).filter(|v| !v.is_null())
+        } else {
+            None
+        }
+    })
+}
+
+fn preferences(
+    native: &Map<String, Value>,
+    legacy: &Map<String, Value>,
+) -> Result<Preferences, String> {
+    let mut fields = Map::new();
+    for &(old, key) in FIELDS {
+        if let Some(value) =
+            native_value(native, key).or_else(|| legacy.get(old).filter(|v| !v.is_null()))
+        {
+            fields.insert(old.to_owned(), value.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(fields))
+        .map_err(|_| "Invalid terminal appearance preference".into())
+}
+
+impl Preferences {
+    pub(crate) fn load() -> Result<Self, String> {
+        let Some(dir) = agent_dir() else {
+            return Ok(Self::default());
+        };
+        preferences(
+            &document(&dir.join("settings.json"))?,
+            &document(&dir.join("tui-settings.json"))?,
+        )
+    }
+
+    pub(crate) fn update(update: impl FnOnce(&mut Self)) -> Result<(), String> {
+        let dir = agent_dir().ok_or("Cannot locate the local agent settings directory")?;
+        Self::update_at(&dir, update)
+    }
+
+    fn update_at(dir: &Path, update: impl FnOnce(&mut Self)) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        // Same sidecar and locking API as rpi-cli's AgentHome::save_default_fields.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".settings.lock"))
+            .map_err(|e| e.to_string())?;
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .map_err(|e| format!("Settings file is unavailable: {e}"))?;
+        let path = dir.join("settings.json");
+        let mut native = document(&path)?;
+        let legacy = document(&dir.join("tui-settings.json"))?;
+        let mut prefs = preferences(&native, &legacy)?;
+        let before = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
+        update(&mut prefs);
+        let after = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
+        let mut changed = false;
+        for &(old, key) in FIELDS {
+            if before[old] != after[old]
+                || (native_value(&native, key).is_none()
+                    && legacy.get(old).is_some_and(|v| !v.is_null()))
+            {
+                native.insert(key.to_owned(), after[old].clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec_pretty(&native).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
+            return Err("Updated settings exceed 1 MiB".into());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(path).map_err(|e| e.error.to_string())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migrate_known_fields_without_losing_native_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            "{ // comment\n \"theme\":\"light\", \"other\":{\"url\":\"https://example.org\"}}",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("tui-settings.json"),
+            r#"{"theme":"dark","editorPadding":3}"#,
+        )
+        .unwrap();
+        Preferences::update_at(dir.path(), |p| {
+            assert_eq!(p.theme, "light");
+            assert_eq!(p.editor_padding, 3);
+            p.quiet_startup = true;
+        })
+        .unwrap();
+        let result = document(&path).unwrap();
+        assert_eq!(result["editorPaddingX"], 3);
+        assert_eq!(result["other"]["url"], "https://example.org");
+        assert_eq!(result["quietStartup"], true);
+    }
+}

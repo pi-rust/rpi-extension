@@ -1,17 +1,20 @@
 //! Optional userspace mesh inside the rpi-node extension.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     ffi::CString,
     fs::{self, File},
-    io::{self, Read as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-#[allow(unsafe_code)] // Only the two documented upstream FFI calls use unsafe code.
+#[allow(unsafe_code)] // The pinned SDK ABI is bound in one module.
 mod sdk;
 
 const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/easytier-ffi.bin"));
+const PROTOCOL: &str = "workrpi-easytier-credentials-v1";
 
 pub(super) struct Supervisor {
     sdk: std::sync::Arc<sdk::Library>,
@@ -34,6 +37,10 @@ impl Supervisor {
         std::fs::write(directory.path().join("relay"), &relay)
             .map_err(|error| error.to_string())?;
         let sdk = sdk::Library::open(&library_path(directory.path())?)?;
+        if sdk.supports_credentials() {
+            fs::write(directory.path().join("protocol"), PROTOCOL)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(Some(Self {
             sdk,
             directory,
@@ -46,15 +53,14 @@ impl Supervisor {
     }
 
     pub(super) async fn run(self) {
-        let requested = self.directory().join("workrpi.json");
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut instance = None;
         let mut generation = None;
         let mut next_start = Instant::now();
         loop {
             interval.tick().await;
-            let desired = RequestedProfile::read(&requested);
+            let desired = RequestedProfile::read(self.directory());
             if desired != generation {
                 // Stop before applying a replacement, even if both reads saw a
                 // file. WorkrPi can remove and recreate it between our ticks.
@@ -62,20 +68,107 @@ impl Supervisor {
                 generation = desired;
                 next_start = Instant::now();
             }
-            if instance.is_some() || Instant::now() < next_start {
+            if let Some(Running { credentials, .. }) = &instance {
+                if let Some((network, port)) = credentials {
+                    self.serve_requests(network, *port);
+                }
+                continue;
+            }
+            if Instant::now() < next_start {
                 continue;
             }
             if let Some(request) = &generation {
                 next_start = Instant::now() + Duration::from_secs(3);
-                match instance_config(&request.profile, &self.relay)
-                    .and_then(|config| self.sdk.start(&config))
-                {
+                match self.start_profile(&request.profile) {
                     Ok(running) => instance = Some(running),
                     Err(error) => eprintln!("rpi-node could not enable EasyTier: {error}"),
                 }
             }
         }
     }
+
+    fn start_profile(&self, profile: &Profile) -> Result<Running, &'static str> {
+        let (config, credentials) = match profile {
+            Profile::Legacy(profile) => (profile.config(&self.relay)?, None),
+            Profile::Secure(profile) => {
+                if !self.sdk.supports_credentials() {
+                    return Err("EasyTier SDK does not support device credentials");
+                }
+                let network = Network::load(&profile.storage)?;
+                let config = instance_config(
+                    &network.name,
+                    &network.secret,
+                    profile.port,
+                    &self.relay,
+                    Some(&profile.storage),
+                )?;
+                (config, Some((network, profile.port)))
+            }
+        };
+        Ok(Running {
+            _instance: self.sdk.start(&config)?,
+            credentials,
+        })
+    }
+
+    fn serve_requests(&self, network: &Network, port: u16) {
+        let Ok(entries) = std::fs::read_dir(self.directory()) else {
+            return;
+        };
+        for entry in entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("request-"))
+            .take(32)
+        {
+            let directory = entry.path();
+            let request = directory.join("request.json");
+            let claimed = directory.join("processing.json");
+            if std::fs::rename(request, &claimed).is_err() {
+                continue;
+            }
+            let result = self.handle_request(&claimed, network, port);
+            let response = match result {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": error}),
+            };
+            let _ = save_json(&directory.join("response.json"), &response);
+        }
+    }
+
+    fn handle_request(
+        &self,
+        path: &Path,
+        network: &Network,
+        port: u16,
+    ) -> Result<Value, &'static str> {
+        let request: Request = read_json(path, 1024)?;
+        if let Request::Revoke { id } = &request {
+            uuid::Uuid::parse_str(id).map_err(|_| "Invalid EasyTier credential ID")?;
+        }
+        let input =
+            CString::new(serde_json::to_vec(&request).map_err(|_| "Invalid EasyTier request")?)
+                .map_err(|_| "Invalid EasyTier request")?;
+        let response = self.sdk.credentials(&input)?;
+        match request {
+            Request::Issue => {
+                let credential = response["credential"]
+                    .as_str()
+                    .ok_or("Missing EasyTier credential")?;
+                let id = response["id"]
+                    .as_str()
+                    .ok_or("Missing EasyTier credential ID")?;
+                Ok(
+                    json!({"relay": self.relay, "network": network.name, "credential": credential, "id": id, "port": port}),
+                )
+            }
+            Request::List | Request::Revoke { .. } => Ok(response),
+        }
+    }
+}
+
+struct Running {
+    _instance: sdk::Instance,
+    credentials: Option<(Network, u16)>,
 }
 
 fn control_directory() -> io::Result<tempfile::TempDir> {
@@ -98,57 +191,172 @@ struct RequestedProfile {
 }
 
 impl RequestedProfile {
-    fn read(path: &Path) -> Option<Self> {
+    fn read(directory: &Path) -> Option<Self> {
+        let secure_path = directory.join("workrpi-secure.json");
+        let secure = secure_path.try_exists().ok()?;
+        let (path, limit) = if secure {
+            (secure_path, 4096)
+        } else {
+            (directory.join("workrpi.json"), 2048)
+        };
         if !path.is_file() {
             return None;
         }
         let file = same_file::Handle::from_file(File::open(path).ok()?).ok()?;
         let mut bytes = Vec::new();
-        file.as_file().take(2049).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 2048 {
+        file.as_file()
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > limit {
             return None;
         }
-        let profile = serde_json::from_slice(&bytes).ok()?;
+        let profile = if secure {
+            Profile::Secure(serde_json::from_slice(&bytes).ok()?)
+        } else {
+            Profile::Legacy(serde_json::from_slice(&bytes).ok()?)
+        };
         Some(Self { file, profile })
     }
 }
 
-#[derive(serde::Deserialize, PartialEq)]
+#[derive(PartialEq)]
+enum Profile {
+    Legacy(LegacyProfile),
+    Secure(SecureProfile),
+}
+
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+struct LegacyProfile {
     relay: String,
     network: String,
     secret: String,
     port: u16,
 }
 
-fn instance_config(profile: &Profile, relay: &str) -> Result<CString, &'static str> {
-    let hex = |value: &str, length| {
-        value.len() == length
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    };
-    if profile.relay != relay
-        || profile
-            .network
-            .strip_prefix("work-")
-            .is_none_or(|value| !hex(value, 32))
-        || !hex(&profile.secret, 64)
-        || profile.port == 0
-    {
-        return Err("Invalid WorkrPi tunnel profile");
+impl LegacyProfile {
+    fn config(&self, relay: &str) -> Result<CString, &'static str> {
+        let hex = |value: &str, length| {
+            value.len() == length
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        };
+        if self.relay != relay
+            || self
+                .network
+                .strip_prefix("work-")
+                .is_none_or(|value| !hex(value, 32))
+            || !hex(&self.secret, 64)
+            || self.port == 0
+        {
+            return Err("Invalid WorkrPi tunnel profile");
+        }
+        instance_config(&self.network, &self.secret, self.port, relay, None)
     }
-    let relay = serde_json::to_string(relay).map_err(|_| "Invalid EasyTier relay address")?;
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SecureProfile {
+    storage: PathBuf,
+    port: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Issue,
+    List,
+    Revoke { id: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Network {
+    name: String,
+    secret: String,
+}
+
+impl Network {
+    fn load(storage: &Path) -> Result<Self, &'static str> {
+        if !storage.is_absolute() || !storage.is_dir() {
+            return Err("Invalid EasyTier storage directory");
+        }
+        let path = storage.join("network.json");
+        if path.exists() {
+            return read_json(&path, 1024);
+        }
+        let network = Self {
+            name: format!("work-{}", uuid::Uuid::new_v4().simple()),
+            secret: format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ),
+        };
+        save_json(&path, &network)?;
+        Ok(network)
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, maximum: u64) -> Result<T, &'static str> {
+    let file = std::fs::File::open(path).map_err(|_| "Could not read EasyTier configuration")?;
+    if file.metadata().map_err(|_| "Invalid EasyTier file")?.len() > maximum {
+        return Err("EasyTier configuration is too large");
+    }
+    serde_json::from_reader(file.take(maximum)).map_err(|_| "Invalid EasyTier configuration")
+}
+
+fn save_json(path: &Path, value: &impl Serialize) -> Result<(), &'static str> {
+    let parent = path.parent().ok_or("Invalid EasyTier file path")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "Cannot save EasyTier configuration")?;
+    serde_json::to_writer(file.as_file_mut(), value)
+        .map_err(|_| "Cannot encode EasyTier configuration")?;
+    file.flush()
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| "Cannot save EasyTier configuration")?;
+    file.persist(path)
+        .map_err(|_| "Cannot replace EasyTier configuration")?;
+    Ok(())
+}
+
+fn instance_config(
+    name: &str,
+    secret: &str,
+    port: u16,
+    relay: &str,
+    storage: Option<&Path>,
+) -> Result<CString, &'static str> {
+    if port == 0 {
+        return Err("Invalid EasyTier service port");
+    }
+    let quote = |value: &str| serde_json::to_string(value).map_err(|_| "Invalid EasyTier string");
+    let (credential_file, secure_mode) = if let Some(storage) = storage {
+        let path = storage.join("credentials.json");
+        let path = quote(path.to_str().ok_or("Invalid EasyTier credentials path")?)?;
+        (
+            format!("credential_file = {path}\n"),
+            "[secure_mode]\nenabled = true\n",
+        )
+    } else {
+        (String::new(), "")
+    };
+    let relay = quote(relay)?;
+    let name = quote(name)?;
+    let secret = quote(secret)?;
     let config = format!(
         r#"instance_name = "work-node"
 ipv4 = "10.201.17.2"
 listeners = []
-
+{credential_file}
 [network_identity]
-network_name = "{}"
-network_secret = "{}"
+network_name = {name}
+network_secret = {secret}
 
+{secure_mode}
 [flags]
 no_tun = true
 encryption_algorithm = "aes-gcm"
@@ -169,11 +377,10 @@ default_action = 2
 name = "allow_workrpi_app"
 priority = 1000
 protocol = 1
-ports = ["{}"]
+ports = ["{port}"]
 action = 1
 enabled = true
 "#,
-        profile.network, profile.secret, profile.port
     );
     CString::new(config).map_err(|_| "Invalid EasyTier configuration")
 }
@@ -200,7 +407,6 @@ fn materialize_bundled_library(directory: &Path) -> io::Result<PathBuf> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
-    use std::io::Write as _;
 
     let mut output = fs::OpenOptions::new();
     output.write(true).create_new(true);
@@ -216,7 +422,6 @@ fn materialize_bundled_library(directory: &Path) -> io::Result<PathBuf> {
 #[cfg(windows)]
 fn materialize_bundled_library(_: &Path) -> io::Result<PathBuf> {
     use sha2::{Digest as _, Sha256};
-    use std::io::Write as _;
 
     // Windows keeps a loaded DLL locked. Cache the exact SDK separately so
     // shutdown can remove the private profile directory, and reuse the DLL on
@@ -277,9 +482,37 @@ mod tests {
     }
 
     #[test]
+    fn work_profile_restores_the_private_network_and_limits_access_to_app_tls() {
+        let folder = tempfile::tempdir().unwrap();
+        let profile = SecureProfile {
+            storage: folder.path().to_owned(),
+            port: 13033,
+        };
+        let network = Network::load(folder.path()).unwrap();
+        let restored = Network::load(folder.path()).unwrap();
+        assert_eq!(network.name, restored.name);
+        assert_eq!(network.secret, restored.secret);
+        let config = instance_config(
+            &network.name,
+            &network.secret,
+            profile.port,
+            "tcp://127.0.0.1:11010",
+            Some(&profile.storage),
+        )
+        .unwrap();
+        let config = config.to_str().unwrap();
+        assert!(config.contains("[secure_mode]\nenabled = true"));
+        assert!(config.contains("credential_file = "));
+        assert!(config.contains("no_tun = true"));
+        assert!(config.contains("listeners = []"));
+        assert!(config.contains("default_action = 2"));
+        assert!(config.contains("ports = [\"13033\"]"));
+    }
+
+    #[test]
     fn work_profile_produces_a_userspace_instance_with_a_single_allowed_port() {
         let folder = tempfile::tempdir().unwrap();
-        let request = folder.path().join("profile.json");
+        let request = folder.path().join("workrpi.json");
         let relay = "tcp://127.0.0.1:11010";
         let mut profile = serde_json::json!({
             "relay": relay,
@@ -288,19 +521,52 @@ mod tests {
             "port": 13033,
         });
         std::fs::write(&request, profile.to_string()).unwrap();
-        let config =
-            instance_config(&RequestedProfile::read(&request).unwrap().profile, relay).unwrap();
-        let config = config.to_str().unwrap();
-        assert!(config.contains("no_tun = true"));
-        assert!(config.contains("listeners = []"));
-        assert!(config.contains("default_action = 2"));
-        assert!(config.contains("ports = [\"13033\"]"));
+        let config = || {
+            let Profile::Legacy(profile) = RequestedProfile::read(folder.path()).unwrap().profile
+            else {
+                panic!("expected legacy profile")
+            };
+            profile.config(relay)
+        };
+        let legacy_config = config().unwrap();
+        let text = legacy_config.to_str().unwrap();
+        assert!(!text.contains("secure_mode"));
+        assert!(!text.contains("credential_file"));
+        assert!(text.contains("no_tun = true"));
+        assert!(text.contains("listeners = []"));
+        assert!(text.contains("default_action = 2"));
+        assert!(text.contains("ports = [\"13033\"]"));
 
         profile["relay"] = serde_json::json!("tcp://127.0.0.1:12000");
         std::fs::write(&request, profile.to_string()).unwrap();
-        assert!(
-            instance_config(&RequestedProfile::read(&request).unwrap().profile, relay).is_err()
-        );
+        assert!(config().is_err());
+    }
+
+    #[test]
+    fn secure_profile_takes_precedence_until_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let read = || RequestedProfile::read(folder.path());
+        let secure = folder.path().join("workrpi-secure.json");
+        let legacy = folder.path().join("workrpi.json");
+        let profile = json!({"storage": folder.path(), "port": 13033});
+        save_json(
+            &legacy,
+            &json!({"relay": "r", "network": "n", "secret": "s", "port": 1}),
+        )
+        .unwrap();
+        let initial = read().unwrap();
+        assert!(matches!(initial.profile, Profile::Legacy(_)));
+        save_json(&secure, &profile).unwrap();
+        let first = read().unwrap();
+        assert!(matches!(first.profile, Profile::Secure(_)));
+        // WorkrPi removes the previous request before publishing a new one.
+        fs::remove_file(&secure).unwrap();
+        save_json(&secure, &profile).unwrap();
+        assert!(read().unwrap() != first);
+        fs::write(&secure, b"{}").unwrap();
+        assert!(read().is_none());
+        fs::remove_file(secure).unwrap();
+        assert!(read().unwrap() == initial);
     }
 
     #[test]
@@ -315,10 +581,10 @@ mod tests {
         })
         .to_string();
         fs::write(&path, &data).unwrap();
-        let first = RequestedProfile::read(&path).unwrap();
-        assert!(RequestedProfile::read(&path).unwrap() == first);
+        let first = RequestedProfile::read(folder.path()).unwrap();
+        assert!(RequestedProfile::read(folder.path()).unwrap() == first);
         fs::remove_file(&path).unwrap();
         fs::write(&path, &data).unwrap();
-        assert!(RequestedProfile::read(&path).unwrap() != first);
+        assert!(RequestedProfile::read(folder.path()).unwrap() != first);
     }
 }

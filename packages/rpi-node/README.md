@@ -140,6 +140,11 @@ exit so its background tasks can finish safely. On Windows the bundled DLL is
 cached alongside the node identity, outside the temporary control directory. The
 Windows SDK uses TCP and UDP without requiring a packet capture driver.
 
-Release builds compile the pinned SDK with `protoc`. Archives that include the
+WorkrPi can issue a separate EasyTier credential for each authorized Android device.
+Use a relay with EasyTier secure mode enabled. WorkrPi can revoke an individual
+credential from its collaboration settings.
+
+The macOS, Windows and Linux GNU release builds compile the pinned SDK with
+`protoc`. The Linux musl release supports LAN access. Archives that include the
 SDK ship `LICENSE-EasyTier` with the LGPL-3.0 and GPL-3.0 texts and a link to the
 [corresponding EasyTier v2.6.4 source](https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626).

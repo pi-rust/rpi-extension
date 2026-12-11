@@ -2,6 +2,17 @@ import type { Row } from "./transcript";
 
 type Span = { first: number; last: number };
 
+export function isHiddenCompletionNote(row: Row): boolean {
+  if (row.kind !== "note") return false;
+  const { key, values } = row.translation ?? {};
+  return (
+    (key === "liveRun" || key === "restoredRun") &&
+    values?.outcome === "completed" &&
+    !values.aborted &&
+    !values.reason
+  );
+}
+
 /**
  * Restore authoritative message rows without moving browser-only notices to
  * the tail on every snapshot. Notices stay in their previous message gap;

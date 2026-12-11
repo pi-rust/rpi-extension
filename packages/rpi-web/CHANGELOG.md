@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- *(web)* keep the composer footer status row on screen while a soft keyboard is open; the row is no longer clipped by the composer box, and it keeps a real gap to the keyboard edge
+- *(web)* show uploaded files in their own strip above the composer box, so a long wrapped draft can no longer squeeze the attachment cards out of sight
+- *(web)* restore the fixed desktop draft height that the phone keyboard cap had shortened
+
+### Changed
+
+- *(web)* session work is back in the default footer row, as it was before the readouts became configurable; hide it under Settings → Footer readouts to stop the whole-session timing query entirely
+
+## [0.1.125](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.118...rpi-web-v0.1.125) - 2026-12-11
+
+### Fixed
+
+- *(web)* end the phone shell at the soft keyboard instead of leaving a blank band under the composer
+- *(web)* start a live conversation under the toolbar instead of pushing the opening message onto the composer
+- *(web)* remove the execution trace panel and its toolbar entry from the workspace
+- *(web)* keep the phone composer, footer metrics and attachments visible while a soft keyboard is open
+- *(web)* bound the slash palette by the toolbar-to-composer gap so its first command is no longer clipped
+
+### Added
+
+- *(web)* Session work footer readout, opt-in under Settings → Footer readouts; it sums every recorded native run in the session, so a session that never enables it issues no whole-session timing request and no startup history read
+
 ## [0.1.117](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.116...rpi-web-v0.1.117) - 2026-12-08
 
 ### Added

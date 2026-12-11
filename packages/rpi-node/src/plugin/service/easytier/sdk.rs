@@ -13,6 +13,8 @@ use std::{
 type Start = unsafe extern "C" fn(*const c_char) -> c_int;
 type Retain = unsafe extern "C" fn(*const *const c_char, usize) -> c_int;
 
+type Credentials = unsafe extern "C" fn(*const c_char, *mut u8, usize) -> isize;
+
 // EasyTier shares its instance registry across all callers of the same library.
 // This adapter owns at most one instance in the dedicated rpi supervisor.
 static INSTANCE: AtomicBool = AtomicBool::new(false);
@@ -22,6 +24,7 @@ pub(super) struct Library {
     start: Start,
     retain: Retain,
     pin: Once,
+    credentials: Option<Credentials>,
 }
 
 impl Library {
@@ -37,13 +40,37 @@ impl Library {
             let retain = *handle
                 .get::<Retain>(b"retain_network_instance\0")
                 .map_err(|_| "EasyTier SDK is missing retain_network_instance")?;
+            let credentials = handle
+                .get::<Credentials>(b"workrpi_easytier_credentials\0")
+                .ok()
+                .map(|symbol| *symbol);
             Ok(Arc::new(Self {
                 _handle: handle,
                 start,
                 retain,
                 pin: Once::new(),
+                credentials,
             }))
         }
+    }
+
+    pub(super) fn supports_credentials(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    pub(super) fn credentials(&self, request: &CStr) -> Result<serde_json::Value, &'static str> {
+        let credentials = self
+            .credentials
+            .ok_or("EasyTier SDK does not support device credentials")?;
+        let mut response = [0; 8192];
+        // SAFETY: Both pointers refer to live buffers for this synchronous call.
+        let length =
+            unsafe { credentials(request.as_ptr(), response.as_mut_ptr(), response.len()) };
+        let bytes = usize::try_from(length)
+            .ok()
+            .and_then(|length| response.get(..length))
+            .ok_or("EasyTier credential request failed")?;
+        serde_json::from_slice(bytes).map_err(|_| "Invalid EasyTier response")
     }
 
     pub(super) fn start(self: &Arc<Self>, config: &CStr) -> Result<Instance, &'static str> {

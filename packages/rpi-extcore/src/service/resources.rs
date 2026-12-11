@@ -225,6 +225,18 @@ pub(super) async fn prepare_open_observation(
         record.observation = Some(observation);
         return Ok(Some(record));
     }
+    if let Some(selection) = &state.native_startup.required_resources {
+        let observation = host.resource_state().await?;
+        observation.verify(id, selection)?;
+        return Ok(Some(ResourceConfiguration {
+            selection: selection.clone(),
+            revision: 1,
+            settings: Default::default(),
+            current_settings: None,
+            observation: Some(observation),
+            operations: Vec::new(),
+        }));
+    }
     Ok(None)
 }
 pub(super) async fn prepare_fork_selection(
@@ -450,17 +462,123 @@ impl Service {
         let owner = self.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            owner.apply_resources_owned(id, request).await
+            owner.apply_resources_owned(id, request, None).await
         })
         .await
         .map_err(|_| {
             ResourceError::unavailable("resource operation owner failed; inspect native status")
         })?
     }
+    /// Start a caller-supplied native CAS through the same fenced operation
+    /// ledger as other resource edits. Never replace its original expectation.
+    pub async fn apply_native_transition(
+        &self,
+        id: String,
+        transition: ResourceTransition,
+    ) -> ResourceResult<ResourceOperation> {
+        if transition.version != 1 {
+            return Err(ResourceError::conflict(
+                "unsupported native transition version",
+            ));
+        }
+        transition.expected.validate()?;
+        transition.target.validate()?;
+        validate_operation_id(&transition.operation_id)?;
+        // An explicit native session can predate this frontend index. Adopt
+        // its metadata under the writer gate only after a read-only, idle
+        // native observation; never do an ordinary open to prepare a CAS.
+        {
+            let _lifecycle = self.session_lifecycle.lock().await;
+            if self.registry.read().await.get(&id).is_none() {
+                self.check_session_admission(&id).await.map_err(|(_, e)| {
+                    ResourceError::conflict(e["error"].as_str().unwrap_or("session unavailable"))
+                })?;
+                let project = session_project(self, &id)
+                    .await
+                    .map_err(ResourceError::unavailable)?;
+                let (_, created) =
+                    saved_sessions::resolve(self, &project, &id)
+                        .await
+                        .map_err(|(_, e)| {
+                            ResourceError::unavailable(
+                                e["error"]
+                                    .as_str()
+                                    .unwrap_or("cannot resolve existing session"),
+                            )
+                        })?;
+                let read = crate::history::saved::read(
+                    self.config.rpi_bin.clone(),
+                    project.root.clone(),
+                    self.config.session_dir.clone(),
+                    id.clone(),
+                    ResourceHistoryRequest {
+                        limit: 1,
+                        cursor: None,
+                    },
+                )
+                .await?;
+                read.data.ensure_idle()?;
+                let binding = &read.data.binding;
+                if binding.expected() != transition.expected
+                    && !(binding.operation_id.as_ref() == Some(&transition.operation_id)
+                        && transition.expected.revision.checked_add(1) == Some(binding.revision))
+                {
+                    return Err(ResourceError::conflict(
+                        "stale native resource CAS expectation",
+                    ));
+                }
+                let mut indexed = entry(&id, &project);
+                indexed.created_at = created;
+                indexed.updated_at = created;
+                publish_started_session(self, indexed, None)
+                    .await
+                    .map_err(|(_, e)| {
+                        ResourceError::unavailable(
+                            e["error"].as_str().unwrap_or("cannot index session"),
+                        )
+                    })?;
+            }
+        }
+        let record = self.resource_record(&id).await?;
+        let previous = record.as_ref().and_then(|r| {
+            r.operations
+                .iter()
+                .find(|op| op.request.operation_id == transition.operation_id)
+        });
+        if previous.is_some_and(|op| op.transition != transition) {
+            return Err(ResourceError::conflict(
+                "transition ID reused with different payload",
+            ));
+        }
+        let request = ApplyResourcesRequest {
+            expected_revision: previous
+                .map(|op| op.request.expected_revision)
+                .unwrap_or_else(|| record.as_ref().map_or(0, |r| r.revision)),
+            operation_id: transition.operation_id,
+            target: transition.target,
+            supersedes_operation_id: None,
+        };
+        let permit = self
+            .resource_workers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ResourceError::conflict("resource operation at capacity"))?;
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            owner
+                .apply_resources_owned(id, request, Some(transition.expected))
+                .await
+        })
+        .await
+        .map_err(|_| ResourceError::unavailable("resource transition owner failed"))?
+    }
+
     async fn apply_resources_owned(
         &self,
         id: String,
         request: ApplyResourcesRequest,
+        native_expected: Option<ExpectedBinding>,
     ) -> ResourceResult<ResourceOperation> {
         request.validate()?;
         let _lifecycle = self.session_lifecycle.lock().await;
@@ -481,6 +599,14 @@ impl Service {
         let mut superseding = None;
         if let Some(index) = existing {
             let op = &record.as_ref().unwrap().operations[index];
+            if native_expected.as_ref().is_some_and(|expected| {
+                *expected != op.transition.expected
+                    || (matches!(op.status, ResourceOperationStatus::Applied)
+                        && op.result_revision != record.as_ref().map(|r| r.revision))
+                    || matches!(op.status, ResourceOperationStatus::Superseded)
+            }) {
+                return Err(ResourceError::conflict("stale native resource operation"));
+            }
             if op.request != request {
                 return Err(ResourceError::conflict(
                     "resource operation ID reused with different payload",
@@ -539,11 +665,17 @@ impl Service {
                 fingerprint: prior.binding.fingerprint.clone(),
             }
         } else {
-            ExpectedBinding {
+            native_expected.clone().unwrap_or(ExpectedBinding {
                 revision: 0,
                 fingerprint: None,
-            }
+            })
         };
+        let supplied_native_binding = native_expected.is_some();
+        if native_expected.is_some_and(|declared| declared != expected) {
+            return Err(ResourceError::conflict(
+                "native resource CAS expectation differs from the owner's binding",
+            ));
+        }
         // Pure whole-ledger/native-request preflight, including worst-case result
         // room, precedes even cleanup of an already closed/retired owned child.
         if existing.is_none() {
@@ -631,7 +763,7 @@ impl Service {
             .await?;
             read.data.ensure_idle()?;
             let actual = read.data.binding.expected();
-            let original_committed = existing.is_some()
+            let original_committed = (existing.is_some() || supplied_native_binding)
                 && read.data.binding.operation_id.as_ref() == Some(&request.operation_id)
                 && expected.revision.checked_add(1) == Some(actual.revision);
             if actual != expected && !original_committed {

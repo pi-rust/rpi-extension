@@ -8,6 +8,7 @@ export const FOOTER_METRICS = [
   "cached",
   "cache",
   "context",
+  "work",
   "total",
   "tools",
   "runs",
@@ -20,6 +21,7 @@ export const FOOTER_METRIC_LABELS: Record<FooterMetric, FooterMetricLabels> = {
   cached: { label: "cachedTokens" },
   cache: { label: "cacheHit" },
   context: { label: "context" },
+  work: { label: "sessionWork" },
   total: { label: "totalTokens", shortLabel: "footerTotal" },
   tools: { label: "footerLoadedToolCalls", shortLabel: "toolCalls" },
   runs: { label: "footerRunCount", shortLabel: "footerRuns" },
@@ -28,7 +30,11 @@ export const FOOTER_METRIC_LABELS: Record<FooterMetric, FooterMetricLabels> = {
 export type FooterMetricPreference = FooterMetric[];
 
 const STORAGE_KEY = "rpi-web-footer-metrics";
-const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context"];
+// Cache hit and context are cheap reads the page already has. Session work is
+// the readout the footer shipped with and users read as "how long did this
+// session take": keep it in the default row, but let a stored preference hide
+// it or any other readout.
+const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context", "work"];
 export const FOOTER_METRICS_STORAGE_KEY = STORAGE_KEY;
 
 let fallback: FooterMetricPreference | null = null;

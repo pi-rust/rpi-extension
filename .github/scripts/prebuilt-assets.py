@@ -122,8 +122,9 @@ def workspace_metadata(root=None):
 
 
 def package_targets_by_name(metadata, name):
+    workspace = set(metadata.get("workspace_members", []))
     for package in metadata.get("packages", []):
-        if package.get("name") == name:
+        if package.get("id") in workspace and package.get("name") == name:
             return package_supported_targets(package)
     return set(TARGETS)
 

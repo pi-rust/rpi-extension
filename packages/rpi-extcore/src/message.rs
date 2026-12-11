@@ -5,14 +5,14 @@ use serde_json::{json, Value};
 /// Structural snapshots always replace local state, including nonempty initial
 /// content and final corrections. This is not a second transcript/history store.
 #[derive(Debug, Default)]
-pub(crate) struct LiveMessageProjection {
+pub struct LiveMessageProjection {
     message: Option<Value>,
     message_id: Option<String>,
     tool_json: std::collections::HashMap<usize, String>,
 }
 
 impl LiveMessageProjection {
-    pub(crate) fn project(&mut self, event: &mut Value) {
+    pub fn project(&mut self, event: &mut Value) {
         match event["type"].as_str().unwrap_or("") {
             "message_start" | "message_update" | "message_end" => {
                 let index = event["contentIndex"]

@@ -1,0 +1,173 @@
+use super::{editor_draft, safe_text};
+use crossterm::event::{KeyCode, KeyEvent};
+use rpi_tui::{Container, Editor, Text};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+struct Menu {
+    draft: (String, usize),
+    start: usize,
+    end: usize,
+    items: Vec<(String, String, bool, bool)>,
+    path: bool,
+    selected: usize,
+    navigated: bool,
+}
+
+pub(super) struct Completion {
+    pub slot: Arc<Container>,
+    menu: Mutex<Option<Menu>>,
+    visible: usize,
+}
+
+impl Completion {
+    pub fn new(visible: usize) -> Self {
+        Self {
+            slot: Arc::new(Container::new()),
+            menu: Mutex::default(),
+            visible: visible.clamp(3, 20),
+        }
+    }
+
+    pub fn clear(&self) {
+        if self.menu.lock().unwrap().take().is_some() {
+            self.slot.clear();
+        }
+    }
+
+    pub fn show(&self, draft: (String, usize), reply: &Value) {
+        self.clear();
+        let Some(start) = reply["start"].as_u64().and_then(|n| n.try_into().ok()) else {
+            return;
+        };
+        let Some(end) = reply["end"].as_u64().and_then(|n| n.try_into().ok()) else {
+            return;
+        };
+        if start > draft.1 || draft.1 > end || draft.0.get(start..end).is_none() {
+            return;
+        }
+        let items: Vec<_> = reply["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(50)
+            .filter_map(|item| {
+                let text = item["text"].as_str()?;
+                if text.contains(char::is_control) {
+                    return None;
+                }
+                Some((
+                    text.to_owned(),
+                    safe_text(item["label"].as_str().unwrap_or(text)),
+                    item["space"] == true && item["directory"] != true,
+                    item["directory"] == true,
+                ))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let menu = Menu {
+            draft,
+            start,
+            end,
+            items,
+            path: reply["path"] == true,
+            selected: 0,
+            navigated: false,
+        };
+        self.paint(&menu);
+        *self.menu.lock().unwrap() = Some(menu);
+    }
+
+    fn paint(&self, menu: &Menu) {
+        let first = menu.selected.saturating_sub(self.visible - 1);
+        let text = menu
+            .items
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(self.visible)
+            .map(|(i, (_, label, _, _))| {
+                format!("{} {label}", if i == menu.selected { "›" } else { " " })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.slot
+            .replace_children(vec![Arc::new(Text::new(text, 1, 0))]);
+    }
+
+    pub fn key(&self, key: &KeyEvent, editor: &Editor) -> bool {
+        let mut slot = self.menu.lock().unwrap();
+        let Some(menu) = slot.as_mut() else {
+            return false;
+        };
+        if editor_draft(editor) != menu.draft || !key.modifiers.is_empty() {
+            *slot = None;
+            self.slot.clear();
+            return false;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                let count = menu.items.len();
+                menu.selected = (menu.selected
+                    + if key.code == KeyCode::Up {
+                        count - 1
+                    } else {
+                        1
+                    })
+                    % count;
+                menu.navigated = true;
+                self.paint(menu);
+                return true;
+            }
+            KeyCode::Tab | KeyCode::Enter | KeyCode::Char('\r' | '\n') => {
+                let enter = key.code != KeyCode::Tab;
+                let slash = menu.start == 0 && menu.draft.0.starts_with('/');
+                let argument = menu.draft.0.starts_with('/')
+                    && menu.draft.0.find(char::is_whitespace) == Some(menu.start)
+                    && menu.draft.1 > menu.start;
+                let path = menu.path
+                    && (menu.draft.0[..menu.start].ends_with('@')
+                        || menu.draft.0[..menu.start].ends_with("@\""));
+                if enter
+                    && !(slash
+                        || argument
+                        || (path
+                            && (menu.navigated
+                                || menu.items.len() == 1
+                                || menu.items[menu.selected].3)))
+                {
+                    *slot = None;
+                    self.slot.clear();
+                    return false;
+                }
+                let mut draft = menu.draft.0.clone();
+                let (text, _, add_space, directory) = &menu.items[menu.selected];
+                let mut insert = text.clone();
+                if argument && *add_space {
+                    insert.insert(0, ' ');
+                }
+                if *add_space && !draft[menu.end..].starts_with(char::is_whitespace) {
+                    insert.push(' ');
+                }
+                draft.replace_range(menu.start..menu.end, &insert);
+                let cursor =
+                    menu.start + insert.len() - usize::from(*directory && insert.ends_with('"'));
+                let prefix = &draft[..cursor];
+                let row = prefix.bytes().filter(|b| *b == b'\n').count();
+                let col = prefix.rsplit('\n').next().unwrap_or_default().len();
+                editor.set_text(&draft);
+                editor.set_cursor(row, col);
+                *slot = None;
+                self.slot.clear();
+                return !(enter && slash);
+            }
+            _ => {
+                *slot = None;
+                self.slot.clear();
+                return key.code == KeyCode::Esc;
+            }
+        }
+    }
+}

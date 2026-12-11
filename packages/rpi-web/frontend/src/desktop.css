@@ -1062,11 +1062,15 @@
 }
 .workspace .composer textarea {
   min-height: 88px;
-  max-height: 240px;
   padding: 17px 18px 8px;
   font-size: 13px;
   line-height: 1.7;
   background: transparent;
+  /* Desktop keeps the fixed historical cap: a 900px-tall window must still
+     allow the same five-line draft it always did. The keyboard-sized cap only
+     applies inside the phone breakpoint below, where the visible height is
+     the budget the composer has to share with its footer. */
+  max-height: 240px;
 }
 .workspace .composer-footer {
   padding: 4px 10px 5px 13px;
@@ -1768,6 +1772,23 @@
   .workspace .empty-conversation .transcript {
     padding-top: 60px;
   }
+  /* The empty conversation is one column that ends at the composer: the
+     welcome copy keeps its size when there is room, and the composer sits on
+     the pane's bottom edge. Without the stretch the composer stopped after the
+     copy, which left a large empty band under it once a soft keyboard shrank
+     the visible area. The frame may still shrink, so a narrow visible area
+     scrolls the copy instead of pushing the composer off-screen. */
+  .workspace .empty-conversation .transcript-frame {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+  .workspace .empty-conversation .composer-area {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    min-height: 0;
+  }
   /* A tall composer (attachments, a multiline draft) can reach past the gap
      reserved for the empty-state copy, so the project name and welcome text
      used to show through the translucent composer. Keep the copy where it is,
@@ -1780,6 +1801,47 @@
   .workspace .empty-conversation .composer {
     background: var(--surface);
   }
+  /* The composer stack owns the area below the transcript. Attachments scroll
+     inside their own strip, while the textarea, send button and footer stay in
+     view even when the soft keyboard shrinks the visible height. */
+  .workspace .composer-area {
+    /* Not compressible: its rows are a fixed-height draft, the toolbar and the
+       footer readout. Letting this shrink (`flex: 0 1 auto`) made the box lose
+       height, and `overflow: hidden` then cut off its own last child, which is
+       why the footer status row disappeared under the keyboard. The transcript
+       above scrolls and shrinks instead; the strip above the box scrolls on
+       its own, so this never has to give up either row. */
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+  .workspace .empty-conversation .composer-area {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+  }
+  /* The box is a flex item of the area, and a default `flex-shrink: 1` made it
+     shorter than its own rows: `overflow: hidden` then clipped the last child,
+     so the footer status row was the thing that vanished. Both the area and the
+     box keep their natural height; the strip above them scrolls. */
+  .workspace .composer-area > .composer {
+    flex: 0 0 auto;
+  }
+  .workspace .composer {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .workspace .composer-attachment {
+    max-height: 88px;
+  }
+  .workspace .composer textarea {
+    flex: 0 0 auto;
+  }
+  .workspace .composer-footer {
+    flex: 0 0 auto;
+  }
+  .workspace .composer-metrics {
+    flex: 0 0 auto;
+  }
   .workspace .composer-area {
     padding: 10px 13px 18px;
     --composer-pad-x: 13px;
@@ -1790,6 +1852,7 @@
   .workspace .composer textarea {
     font-size: 16px;
     min-height: 100px;
+    max-height: min(240px, 18vh);
   }
   .workspace .composer-footer {
     padding: 4px 8px 4px 12px;

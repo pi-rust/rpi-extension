@@ -68,7 +68,7 @@ esac
 # tags and skip musl entirely because the aggregate bundle is GNU-only.
 if [[ -n "${SOURCE_REF:-}" && "${PACKAGES_ONLY:-0}" != "1" && "${PACKAGE_RELEASES:-[]}" == "[]" ]]; then
   mkdir -p dist/release-assets
-  printf 'No package releases were selected for the musl target.\n' > dist/release-assets/.no-musl-packages
+  printf 'No package releases were selected for the musl target.\n' > dist/release-assets/no-musl-packages.txt
   exit 0
 fi
 if [[ "${PACKAGES_ONLY:-0}" == "1" ]]; then
@@ -106,7 +106,7 @@ PY
 
 if [[ -z "$MUSL_PACKAGE_NAMES" ]]; then
   mkdir -p dist/release-assets
-  printf 'No selected workspace packages declare %s support.\n' "$TARGET" > dist/release-assets/.no-musl-packages
+  printf 'No selected workspace packages declare %s support.\n' "$TARGET" > dist/release-assets/no-musl-packages.txt
   exit 0
 fi
 

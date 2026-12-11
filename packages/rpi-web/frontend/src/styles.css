@@ -375,7 +375,10 @@ code {
   margin: 5px;
 }
 .workspace {
-  height: 100dvh;
+  /* Phones size the shell from the visible area while a soft keyboard is open
+     (`--app-height`), so the composer ends at the keyboard's top edge instead
+     of running underneath it. Everything else keeps the viewport height. */
+  height: var(--app-height, 100dvh);
   min-height: 360px;
   display: flex;
   overflow: hidden;
@@ -646,7 +649,9 @@ code {
   display: none;
 }
 .workspace--immersive .main-content {
-  height: 100dvh;
+  /* Same visible-area height as the shell, so phone immersive mode cannot
+     overflow a shrunken viewport either. */
+  height: var(--app-height, 100dvh);
 }
 .workspace--immersive .chat-layout > :not(.conversation-column) {
   display: none;
@@ -726,6 +731,14 @@ code {
   flex-shrink: 0;
   gap: 6px;
 }
+.desktop-read-only {
+  padding: 3px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
 .connection {
   display: flex;
   align-items: center;
@@ -767,10 +780,16 @@ code {
   display: flex;
   flex-direction: column;
 }
+/* A live conversation reads from the top: an opening message sits under the
+   toolbar rather than being pushed down onto the composer. The list still
+   fills the pane when the content is shorter, so the out-of-flow working
+   indicator stays at the transcript's bottom edge instead of being stranded
+   under the last row. */
 .workspace .transcript[data-live-tail] > .message-list {
-  flex: none;
+  flex: 1 0 auto;
   width: 100%;
-  margin-block-start: auto;
+  margin-block: 0;
+  margin-inline: auto;
 }
 .virtual-transcript {
   overflow-anchor: none;
@@ -891,6 +910,8 @@ code {
 }
 .composer {
   position: relative;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--line);
   background: var(--bg);
   border-radius: 15px;
@@ -3727,8 +3748,7 @@ details[open] > summary:before {
   .composer-footer {
     padding-top: 8px;
   }
-  .inspector:not(.execution-trace),
-  .inspector.execution-trace:not(.execution-trace--embedded) {
+  .inspector {
     position: absolute;
     right: 0;
     top: 60px;
@@ -4139,6 +4159,34 @@ details[open] > summary:before {
   line-height: 1.75;
   white-space: pre-wrap;
 }
+.goal-dispatch-notice > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  list-style: none;
+}
+.goal-dispatch-notice > summary::-webkit-details-marker {
+  display: none;
+}
+.goal-dispatch-notice > summary > svg {
+  flex-shrink: 0;
+}
+.goal-dispatch-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-dispatch-chevron {
+  margin-inline-start: auto;
+}
+.goal-dispatch-notice:not([open]) .goal-dispatch-chevron {
+  transform: rotate(-90deg);
+}
+.goal-dispatch-notice > .goal-dispatch-detail {
+  overflow-wrap: anywhere;
+}
 .thinking-row-streaming {
   background: var(--soft);
   padding: 6px 12px 10px;
@@ -4248,12 +4296,13 @@ details[open] > summary:before {
     --composer-pad-x: 14px;
   }
   .slash-menu {
-    /* Soft keyboards report viewport geometry inconsistently across mobile
-       browsers. The workspace measures the live toolbar-to-composer gap and
-       publishes it here, so the palette always stays inside the visible area
-       and scrolls internally instead of hiding behind the toolbar. */
-    max-height: min(44dvh, 340px, var(--slash-keyboard-max-height, 340px));
+    /* The workspace measures the real gap between the toolbar and the visible
+       bottom edge while a keyboard is open. Keep the palette inside that strip
+       and start its scroll position at the first command. */
+    max-height: var(--slash-keyboard-max-height, 340px);
     overflow-y: auto;
+    overflow-anchor: none;
+    justify-content: var(--slash-keyboard-align, flex-start);
     overscroll-behavior: contain;
   }
   .slash-item {

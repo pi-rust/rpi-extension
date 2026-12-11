@@ -120,6 +120,172 @@ pub fn find_saved_session(directory: &Path, id: &str) -> Result<PathBuf, String>
     found.ok_or_else(|| "unknown sessionId: no saved native session".into())
 }
 
+/// Discover the regular native layout: `root/encoded-cwd/timestamp_UUID.jsonl`.
+/// The encoded directory is only a narrowing hint. Distinct workspaces can
+/// have the same encoding, so the native header authorizes each result.
+pub(crate) fn workspace_saved_sessions(
+    root: &Path,
+    workspace: &Path,
+) -> crate::reply::ServiceResult<Vec<crate::session_catalog::SessionSummary>> {
+    use crate::reply::{failure, ReplyKind};
+    let cwd = workspace
+        .to_str()
+        .ok_or_else(|| failure(ReplyKind::InvalidInput, "invalid project path"))?;
+    let cwd = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
+    let cwd = cwd.strip_prefix(['/', '\\']).unwrap_or(cwd);
+    let directory = root.join(format!("--{}--", cwd.replace(['/', '\\', ':'], "-")));
+    let metadata = match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failure(ReplyKind::Unavailable, &error.to_string())),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(failure(
+            ReplyKind::AccessDenied,
+            "invalid native workspace directory",
+        ));
+    }
+    list_saved_directories(
+        &[directory],
+        Some(workspace),
+        &mut saved::DiscoveryBudget::new(),
+    )
+}
+
+pub(crate) fn saved_sessions_in_root(
+    root: &Path,
+) -> crate::reply::ServiceResult<Vec<crate::session_catalog::SessionSummary>> {
+    use crate::reply::{failure, ReplyKind};
+    let mut budget = saved::DiscoveryBudget::new();
+    let mut directories = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failure(ReplyKind::Unavailable, &e.to_string())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| failure(ReplyKind::Unavailable, &e.to_string()))?;
+        let directory = entry
+            .file_type()
+            .map_err(|e| failure(ReplyKind::Unavailable, &e.to_string()))?
+            .is_dir();
+        budget
+            .record(directory)
+            .map_err(|e| failure(ReplyKind::LimitExceeded, &e.message))?;
+        if directory
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("--") && n.ends_with("--"))
+        {
+            directories.push(entry.path());
+        }
+    }
+    list_saved_directories(&directories, None, &mut budget)
+}
+
+fn list_saved_directories(
+    directories: &[PathBuf],
+    workspace: Option<&Path>,
+    budget: &mut saved::DiscoveryBudget,
+) -> crate::reply::ServiceResult<Vec<crate::session_catalog::SessionSummary>> {
+    use crate::reply::{failure, ReplyKind};
+    let mut sessions = Vec::new();
+    let mut ids = HashSet::new();
+    for directory in directories {
+        for entry in std::fs::read_dir(directory)
+            .map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?
+        {
+            budget
+                .record(false)
+                .map_err(|error| failure(ReplyKind::LimitExceeded, &error.message))?;
+            let entry =
+                entry.map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?;
+            let name = entry.file_name();
+            let Some((_, id)) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".jsonl")?.rsplit_once('_'))
+            else {
+                continue;
+            };
+            if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+                continue;
+            }
+            if !entry
+                .file_type()
+                .map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?
+                .is_file()
+            {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(mut session) = saved_workspace_summary_for_scope(&path, id, workspace)? {
+                if !ids.insert(session.id.clone()) {
+                    return Err(failure(
+                        ReplyKind::Conflict,
+                        "multiple saved files for sessionId",
+                    ));
+                }
+                session.modified_at_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
+                sessions.push(session);
+            }
+        }
+    }
+    budget
+        .check_deadline()
+        .map_err(|error| failure(ReplyKind::LimitExceeded, &error.message))?;
+    sessions.sort_unstable_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then(a.id.cmp(&b.id)));
+    Ok(sessions)
+}
+
+/// Validate the saved session identity and compare its recorded workspace to
+/// the configured canonical project. A folder-name match cannot grant access.
+pub(crate) fn saved_workspace_summary(
+    path: &Path,
+    id: &str,
+    workspace: &Path,
+) -> crate::reply::ServiceResult<Option<crate::session_catalog::SessionSummary>> {
+    saved_workspace_summary_for_scope(path, id, Some(workspace))
+}
+
+fn saved_workspace_summary_for_scope(
+    path: &Path,
+    id: &str,
+    workspace: Option<&Path>,
+) -> crate::reply::ServiceResult<Option<crate::session_catalog::SessionSummary>> {
+    use crate::reply::{failure, ReplyKind};
+    let header = read_saved_header(path, id, MAX_METADATA_HEADER_BYTES)
+        .map_err(|error| failure(ReplyKind::Unavailable, &error))?;
+    let cwd = header["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|cwd| cwd.is_absolute())
+        .ok_or_else(|| failure(ReplyKind::Unavailable, "invalid saved session cwd metadata"))?;
+    match std::fs::canonicalize(&cwd) {
+        Ok(canonical) if workspace.is_none_or(|p| canonical == p) => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failure(ReplyKind::Unavailable, &error.to_string())),
+    }
+    let created_at_ms = header["createdAt"].as_i64().ok_or_else(|| {
+        failure(
+            ReplyKind::Unavailable,
+            "invalid saved session creation time",
+        )
+    })?;
+    Ok(Some(crate::session_catalog::SessionSummary {
+        id: id.to_owned(),
+        cwd,
+        created_at_ms,
+        modified_at_ms: None,
+    }))
+}
+
 pub fn branch_messages(path: &Path, leaf: Option<&str>) -> Result<Vec<Value>, String> {
     let reader = BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let mut entries = HashMap::new();

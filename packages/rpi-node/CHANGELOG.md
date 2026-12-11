@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/pi-rust/rpi-extension/compare/rpi-node-v0.1.5...rpi-node-v0.1.6)
+
+- Issue and revoke individual EasyTier credentials for WorkrPi mobile devices.
+- Bundle the EasyTier SDK in macOS, Windows, and Linux GNU release archives. Configure the secure relay at runtime if the build has no default.
+
 ## [0.1.5](https://github.com/pi-rust/rpi-extension/compare/rpi-node-v0.1.4...rpi-node-v0.1.5) - 2026-12-04
 
 ### Other

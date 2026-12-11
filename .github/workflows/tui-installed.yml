@@ -1,0 +1,68 @@
+name: Installed rpi-tui
+on:
+  pull_request:
+    paths:
+      - 'packages/rpi-tui/**'
+      - 'packages/rpi-extcore/**'
+      - 'Cargo.lock'
+      - '.github/workflows/tui-installed.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  installed:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: extension
+      - uses: actions/checkout@v4
+        with:
+          repository: bigfish1913/pi-rust
+          # Native RPC and prebuilt installer fixture used by this frontend.
+          ref: c15dbaf34fb7a73c7e13afd8c1ad7de7e5f04b82
+          persist-credentials: false
+          path: native
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: runner.os == 'Windows'
+        run: python -m pip install pywinpty==3.1.2
+      - name: Build native CLI
+        working-directory: native
+        run: cargo build --locked -p rpi-cli --bin rpi --target-dir target
+      - name: Build frontend and fixture extension
+        working-directory: extension
+        run: cargo build --locked -p rpi-tui@0.23.0 -p rpi-ask-user --bins --lib --target-dir target
+      - name: Install a local release and exercise the real terminal
+        shell: python
+        run: |
+          import json, pathlib, subprocess, sys
+          root = pathlib.Path.cwd()
+          native, extension = root / 'native', root / 'extension'
+          build = subprocess.check_output(['cargo', 'test', '--locked', '-p', 'rpi-cli', '--lib',
+              '--no-run', '--target-dir', 'target', '--message-format=json'], cwd=native, text=True)
+          harness, = [m['executable'] for line in build.splitlines() if (m := json.loads(line)).get('executable') and m.get('profile', {}).get('test')]
+          windows = sys.platform == 'win32'
+          exe = '.exe' if windows else ''
+          suffix = '.dll' if windows else ('.dylib' if sys.platform == 'darwin' else '.so')
+          prefix = '' if windows else 'lib'
+          artifacts = extension / 'target/debug'
+          test = 'conpty_rpc.py' if windows else 'pty_rpc.py'
+          subprocess.run([sys.executable, '-u', extension / 'packages/rpi-tui/tests' / test,
+              '--host', native / 'target/debug' / ('rpi' + exe), '--tui', artifacts / ('rpi-tui' + exe),
+              '--extension', artifacts / (prefix + 'rpi_tui_extension' + suffix),
+              '--ask-user', artifacts / (prefix + 'rpi_ask_user' + suffix), '--installer-tests', harness,
+              *([] if windows else ['--installed-default-only'])], check=True)

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-const MAX_DISCOVERY_ENTRIES: usize = 32_768;
+pub(crate) const MAX_DISCOVERY_ENTRIES: usize = 32_768;
 pub(super) const MAX_DISCOVERY_DIRECTORIES: usize = 256;
 
 pub(super) struct DiscoveryBudget {

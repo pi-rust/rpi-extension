@@ -6,6 +6,8 @@ import {
   type Route,
   type WebSocketRoute,
 } from "@playwright/test";
+import { prependRows, rowsFromMessages } from "../src/transcript";
+import { retainEarlierTranscript } from "../src/transcriptWindow";
 
 // All API traffic, including command POSTs, terminates here. No prompt, model,
 // queue mutation, filesystem write, or real host is involved in these tests.
@@ -107,6 +109,7 @@ class MockHost {
   snapshotFailure: Reply | undefined;
   offline = new Set<string>();
   previews: Record<string, string> = {};
+  desktopAttached = false;
   sessionSettlements: Record<string, Json | null> = { [A]: null, [B]: null };
   sessionLastSeq: Record<string, number> = { [A]: 10, [B]: 10 };
   states: Record<string, Json> = { [A]: state(A), [B]: state(B) };
@@ -210,6 +213,7 @@ class MockHost {
             sessionWebSocket: this.sessionWebSocket,
             sessionPush: this.sessionPush,
             sessionIdleTimeoutSeconds: this.idleTimeoutSeconds,
+            desktopAttached: this.desktopAttached,
             supportedCommands: this.commands,
             supportedActions: [
               "projects",
@@ -663,6 +667,179 @@ for (const fails of [false, true]) {
   });
 }
 
+const historyMessages = (prefix: string, start: number, end: number) =>
+  Array.from({ length: end - start }, (_, index) => ({
+    role: "user",
+    entryId: `${prefix}-${start + index}`,
+    content: `${prefix} message ${start + index}`,
+  }));
+
+for (const overlapping of [true, false]) {
+  test(`a fresh tab reconciles a saved preview ${overlapping ? "with shared history" : "after a branch change"}`, async ({
+    page,
+    host,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    host.offline.add(A);
+    const saved = historyMessages("Saved", 0, 24);
+    const recent = overlapping
+      ? [...saved.slice(12), ...historyMessages("Saved", 24, 25)]
+      : historyMessages("Other branch", 0, 14);
+    host
+      .hold(A, "preview", 1, {
+        json: { sessionId: A, hasMore: false, messages: saved },
+      })
+      .release();
+    const opening = host.hold(A, "open");
+    const live = host.hold(A, "snapshot", 1, {
+      json: snapshot(A, {
+        messages: recent,
+        firstId: recent[0].entryId,
+        hasMore: true,
+      }),
+    });
+    await start(page, host);
+    await expect(rows(page)).toHaveCount(24);
+    await expect(composer(page)).toHaveJSProperty("readOnly", true);
+    opening.release();
+    await live.arrived.promise;
+    await expect(rows(page)).toHaveCount(24);
+    live.release();
+    await expect(composer(page)).toBeEditable();
+    const expected = overlapping ? [...saved, recent.at(-1)!] : recent;
+    await expect(rows(page)).toHaveText(
+      expected.map((message) => message.content),
+    );
+    expect(host.count(A, "snapshot")).toBe(1);
+    expect(host.count(A, "get_messages")).toBe(0);
+    await expect(
+      page.getByRole("button", { name: "Load earlier messages" }),
+    ).toHaveCount(overlapping ? 0 : 1);
+  });
+}
+
+test("revisiting a cached session keeps its loaded earlier page without fetching it twice", async ({
+  page,
+  host,
+}) => {
+  const first = historyMessages("Current", 12, 26);
+  const older = historyMessages("Current", 4, 12);
+  const next = [...first.slice(1), ...historyMessages("Current", 26, 27)];
+  host.snapshots[A] = snapshot(A, {
+    messages: first,
+    firstId: first[0].entryId,
+    hasMore: true,
+  });
+  const cursors: string[] = [];
+  await page.route(`**/api/v1/sessions/${A}/commands`, (route) => {
+    const request = route.request().postDataJSON();
+    if (request.type !== "get_messages") return route.fallback();
+    cursors.push(request.beforeId);
+    return route.fulfill({
+      json: {
+        type: "response",
+        command: "get_messages",
+        success: true,
+        data: { messages: older, firstId: older[0].entryId, hasMore: true },
+      },
+    });
+  });
+  await start(page, host);
+  const load = page.getByRole("button", { name: "Load earlier messages" });
+  await expect(load).toBeEnabled();
+  await load.evaluate((button: HTMLButtonElement) => button.click());
+  await expect(rows(page)).toHaveCount(22);
+  await select(page, B);
+  await expect(rows(page)).toHaveText(`History ${B}`);
+  const reopened = host.hold(A, "snapshot", 2, {
+    json: snapshot(A, {
+      messages: next,
+      firstId: next[0].entryId,
+      hasMore: true,
+    }),
+  });
+  await select(page, A);
+  await reopened.arrived.promise;
+  await expect(rows(page)).toHaveCount(22);
+  reopened.release();
+  await expect(rows(page)).toHaveText(
+    [...older, ...first, next.at(-1)!].map((message) => message.content),
+  );
+  expect(cursors).toEqual([first[0].entryId]);
+  await expect(load).toBeEnabled();
+  await load.evaluate((button: HTMLButtonElement) => button.click());
+  await expect
+    .poll(() => cursors)
+    .toEqual([first[0].entryId, older[0].entryId]);
+});
+
+test("a run-boundary snapshot keeps the first loaded row when its window advances", async ({
+  page,
+  host,
+}) => {
+  const initial = historyMessages("Recent", 0, 40);
+  const advanced = historyMessages("Recent", 1, 41);
+  host.snapshots[A] = snapshot(A, {
+    messages: initial,
+    firstId: initial[0].entryId,
+    hasMore: false,
+  });
+  await start(page, host);
+  await expect(rows(page)).toHaveCount(40);
+  await received(host, A, "events");
+  host.snapshots[A] = snapshot(A, {
+    messages: advanced,
+    firstId: advanced[0].entryId,
+    lastSeq: 11,
+    hasMore: true,
+  });
+  host.emit(A, [
+    { seq: 11, event: { type: "agent_settled", outcome: "completed" } },
+  ]);
+  await received(host, A, "snapshot", 2);
+  await expect(rows(page).last()).toHaveText("Recent message 40");
+  expect(host.count(A, "get_messages")).toBe(0);
+  await expect(rows(page).first()).toHaveText("Recent message 0");
+});
+
+test("a snapshot starting at a tool result retains calls from earlier native entries", () => {
+  const prefix = [
+    { role: "user", entryId: "question", content: "Read the files" },
+    {
+      role: "assistant",
+      entryId: "calls",
+      content: [
+        { type: "toolCall", id: "a", name: "read", arguments: { path: "a" } },
+        { type: "toolCall", id: "b", name: "read", arguments: { path: "b" } },
+      ],
+    },
+  ];
+  const results = ["a", "b"].map((id) => ({
+    role: "toolResult",
+    entryId: `result-${id}`,
+    toolCallId: id,
+    toolName: "read",
+    content: [{ type: "text", text: id }],
+  }));
+  const earlier = {
+    firstId: "question",
+    hasMore: false,
+    messages: [...prefix, ...results],
+    rows: prependRows(rowsFromMessages(prefix), rowsFromMessages(results)),
+  };
+  const retained = retainEarlierTranscript(
+    { firstId: "later", messages: historyMessages("Later", 0, 1) },
+    earlier,
+    { firstId: "result-a", messages: results, hasMore: true },
+  );
+  expect(retained?.firstId).toBe("question");
+  const tools = prependRows(
+    retained?.rows ?? [],
+    rowsFromMessages(results),
+  ).filter((row) => row.kind === "tool");
+  expect(tools.map((row) => row.args)).toEqual([{ path: "a" }, { path: "b" }]);
+});
+
 test("late previews cannot paint after navigation or a live snapshot", async ({ page, host }) => {
   host.offline.add(A);
   host.offline.add(B);
@@ -686,6 +863,57 @@ test("late previews cannot paint after navigation or a live snapshot", async ({ 
   await Promise.all([obsolete.finished.promise, opening.finished.promise, late.finished.promise]);
   await expect(rows(page)).toHaveText(`History ${B}`);
   expect(host.count(A, "snapshot")).toBe(0);
+});
+
+test("desktop attachment reads the requested live session without opening or mutating it", async ({
+  page,
+  host,
+}) => {
+  host.desktopAttached = true;
+  host.sessionWebSocket = true;
+  host.sessionPush = true;
+  host.snapshots[B] = snapshot(B, {
+    status: "running",
+    events: [{
+      seq: 9,
+      event: { type: "message_update", message: {
+        role: "assistant", content: [{ type: "text", text: "Already streamed on desktop" }],
+      } },
+    }],
+  });
+  await page.goto(`/?session=${B}`);
+  await expect(page.getByText("Desktop · Read-only")).toBeVisible();
+  await expect(rows(page)).toHaveText(`History ${B}`);
+  await expect(page.getByText("Already streamed on desktop")).toBeVisible();
+  await received(host, B, "events");
+  expect(host.calls.find((call) => call.kind === "snapshot")?.url.searchParams.get("includeLive")).toBe("true");
+  expect(host.calls.find((call) => call.kind === "events")?.url.searchParams.get("after")).toBe("10");
+  await expect(page.locator(".composer-area")).toHaveCount(0);
+  host.emit(B, [{
+    seq: 11,
+    event: { type: "message_end", message: {
+      role: "assistant", content: [{ type: "text", text: "Live desktop reply" }],
+    } },
+  }]);
+  await expect(page.getByText("Live desktop reply")).toBeVisible();
+  await expect(page.getByText("Already streamed on desktop")).toHaveCount(0);
+  expect(host.kinds(A)).toEqual([]);
+  expect(host.calls.filter((call) => call.request.method() !== "GET").map((call) => call.kind)).toEqual([]);
+});
+
+test("a missing desktop session never falls back to another session", async ({ page, host }) => {
+  host.desktopAttached = true;
+  await page.goto("/?session=missing");
+  await expect(page.getByText("Desktop session missing was not found.")).toBeVisible();
+  expect(host.calls).toEqual([]);
+});
+
+test("an inactive desktop session reports that it is offline without reopening it", async ({ page, host }) => {
+  host.desktopAttached = true;
+  host.snapshotFailure = { status: 404, json: { error: "not found" } };
+  await page.goto(`/?session=${B}`);
+  await expect(page.getByText("This desktop session is no longer running.")).toBeVisible();
+  expect(host.kinds(B)).toEqual(["snapshot"]);
 });
 
 test("open finishes before a bounded snapshot, and snapshot paints/connects before state", async ({

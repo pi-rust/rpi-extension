@@ -1,0 +1,478 @@
+.workspace .transcript-row:has(> .tool-card) {
+  container: tool-row / inline-size;
+}
+.workspace .transcript-row :is(.tool-card, .read-image-previews) {
+  --tool-summary-inline-padding: 2px;
+  --tool-status-width: 15px;
+  --tool-summary-gap: 9px;
+}
+/* A disclosure changes height immediately. The short reveal only animates paint. */
+.workspace .transcript-row > .tool-card {
+  margin-block: 0;
+  border-bottom-color: light-dark(#ecece8, #333331);
+}
+.workspace .transcript-row .tool-card > summary {
+  display: grid;
+  grid-template-columns: var(--tool-status-width) minmax(0, 1fr) minmax(0, auto) 14px;
+  gap: var(--tool-summary-gap);
+  min-height: 36px;
+  padding: 5px 5px 5px var(--tool-summary-inline-padding);
+}
+.workspace .transcript-row .tool-summary-text {
+  gap: 8px;
+}
+.workspace .transcript-row .tool-summary-facts {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+.workspace .transcript-row .tool-summary-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: inherit;
+}
+.todo-summary-count {
+  font-variant-numeric: tabular-nums;
+}
+.todo-summary-count > span {
+  margin-inline: 0.2ch;
+}
+.workspace .transcript-row .tool-row-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.workspace .transcript-row .tool-card .tool-status {
+  color: inherit;
+  opacity: 1;
+}
+.workspace .transcript-row .tool-running .tool-row-state {
+  color: light-dark(#736043, #d6b486);
+}
+.workspace .transcript-row .tool-error .tool-row-state {
+  color: var(--danger);
+}
+.workspace .transcript-row .tool-row-state .tool-status-text {
+  color: inherit;
+  font-size: inherit;
+}
+.workspace .transcript-row .tool-card > summary > .tool-chevron {
+  margin-inline-start: 0;
+}
+.workspace .transcript-row .tool-card[open] > summary {
+  background: light-dark(#efefec, #30302e);
+}
+@media (hover: hover) {
+  .workspace .transcript-row .tool-card > summary:hover {
+    background: light-dark(#efefec, #30302e);
+  }
+}
+.workspace .transcript-row .tool-card .tool-action {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+}
+.workspace .transcript-row .tool-card .tool-target {
+  color: var(--muted);
+}
+.workspace .transcript-row .tool-card .tool-elapsed {
+  margin-inline-start: 0;
+  min-inline-size: 4.2ch;
+  text-align: end;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.workspace .transcript-row .tool-card[open] > summary > .tool-chevron {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .workspace .transcript-row .tool-card > summary > .tool-chevron {
+    transition: transform 140ms ease-out;
+  }
+}
+@container tool-row (max-width: 480px) {
+  .workspace .transcript-row :is(.tool-card, .read-image-previews) {
+    --tool-status-width: 14px;
+    --tool-summary-gap: 6px;
+  }
+  .workspace .transcript-row .tool-card > summary {
+    grid-template-columns: var(--tool-status-width) minmax(0, 1fr) auto 14px;
+    min-height: 43px;
+  }
+  .workspace .transcript-row .tool-summary-facts,
+  .workspace .transcript-row .tool-summary-text {
+    gap: 5px;
+  }
+  .workspace .transcript-row .tool-summary-meta {
+    max-inline-size: min(20cqi, 90px);
+  }
+  .workspace .transcript-row .tool-card .tool-action {
+    max-inline-size: 57%;
+  }
+  .workspace .transcript-row .tool-path-target {
+    direction: rtl;
+    text-align: left;
+  }
+  .workspace .transcript-row .tool-status-text {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .workspace .transcript-row .tool-card > summary {
+    min-height: 44px;
+  }
+}
+.workspace .transcript-row .tool-card .tool-prose-target {
+  font-family: inherit;
+}
+.tool-status-text {
+  font-size: 10px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.tool-error .tool-status-text {
+  color: var(--danger);
+}
+.tool-running .tool-status-text {
+  color: var(--blue-text);
+}
+.workspace .transcript-row .tool-card > .tool-detail {
+  min-width: 0;
+  margin: 3px 0 10px;
+  padding: 0;
+  border-inline-start: 0;
+}
+.workspace .transcript-row .tool-card .tool-arguments {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 6px 9px;
+}
+.workspace .transcript-row .tool-output-pane,
+.workspace .transcript-row .read-code .markdown-code-block,
+.workspace .transcript-row .shell-card .shell-window {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.workspace .transcript-row .tool-output-pane > h4,
+.workspace .transcript-row .edit-content-heading {
+  margin: 0;
+  padding: 4px 9px;
+  border-block-end: 1px solid var(--line);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .tool-output-body {
+  min-width: 0;
+  padding: 5px 9px;
+}
+.workspace .transcript-row .tool-output-body > pre {
+  padding: 0;
+  background: transparent;
+}
+.tool-output-body .prose {
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.tool-detail-disclosure {
+  margin-top: 4px;
+}
+.workspace .tool-detail-disclosure > summary {
+  width: fit-content;
+  min-height: 25px;
+  gap: 4px;
+  padding: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.workspace .tool-detail-disclosure > summary::before {
+  content: none;
+}
+.tool-detail-disclosure > summary > svg {
+  flex-shrink: 0;
+}
+.tool-detail-disclosure[open] > summary > svg {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool-detail-disclosure > summary > svg {
+    transition: transform 140ms ease-out;
+  }
+}
+@media (pointer: coarse) {
+  .workspace .tool-detail-disclosure > summary {
+    min-height: 44px;
+  }
+}
+.read-code-file {
+  display: inline-flex;
+  align-items: baseline;
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+}
+.read-code-file .read-code-path,
+.edit-content-heading .edit-path {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .read-code .markdown-code-block[data-wrap] pre,
+.workspace .transcript-row .read-code .markdown-code-block[data-wrap] pre code {
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .read-code .markdown-wrap {
+  flex-shrink: 0;
+}
+.workspace .transcript-row .read-code .markdown-wrap[aria-pressed="true"] {
+  background: var(--hover);
+  color: var(--text);
+}
+.grep-result {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  font-size: 12px;
+}
+.grep-result-file + .grep-result-file {
+  border-block-start: 1px solid var(--line);
+}
+.grep-result-path {
+  display: block;
+  padding: 4px 8px;
+  border-block-end: 1px solid var(--line);
+  background: var(--soft);
+  overflow-wrap: anywhere;
+}
+.grep-result-line {
+  display: grid;
+  grid-template-columns: minmax(4ch, auto) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 7px;
+  padding: 3px 8px;
+  font-family: var(--mono);
+  user-select: text;
+}
+.grep-result-number,
+.grep-result-line[data-context="true"] {
+  color: var(--muted);
+}
+.grep-result-number {
+  text-align: right;
+  font-size: 10px;
+  user-select: none;
+}
+.grep-result-line[data-gap="true"] {
+  border-block-start: 1px dashed var(--line);
+}
+.grep-result-line code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.grep-result-line mark {
+  color: var(--amber);
+  background: light-dark(#f3ebd7, #443822);
+  border-radius: 2px;
+}
+.grep-result-notice {
+  margin: 0;
+  padding: 5px 8px;
+  border-block-start: 1px solid var(--line);
+  color: var(--muted);
+}
+.read-code-syntax,
+.edit-content-count {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.read-image-caption {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .edit-content-body {
+  padding: 0;
+}
+.workspace .transcript-row .edit-hunk {
+  border: 0;
+  border-radius: 0;
+}
+.workspace .transcript-row .edit-hunk + .edit-hunk {
+  margin: 0;
+  border-block-start: 1px solid var(--line);
+}
+.workspace .transcript-row .edit-line {
+  width: 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace .transcript-row .edit-line code {
+  flex-shrink: 1;
+}
+.workspace .transcript-row .edit-result {
+  margin-block-start: 3px;
+}
+.workspace .transcript-row .shell-card .shell-window {
+  padding: 0;
+}
+.workspace .transcript-row .shell-command-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 6px;
+  padding: 6px 9px;
+}
+.shell-command-text {
+  min-width: 0;
+}
+.shell-command-context {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.shell-command-context .shell-meta {
+  margin: 0;
+}
+.workspace .transcript-row .shell-card .shell-window :is(.shell-input, .shell-output, .shell-empty) {
+  padding: 0;
+  border: 0;
+}
+/* The header supplies the insets for the four-line preview. */
+.workspace .transcript-row .shell-card .shell-window .shell-command-preview {
+  max-height: 6.4em;
+  background: transparent;
+}
+.workspace .transcript-row .shell-card .shell-window .shell-command-preview.expanded {
+  max-height: none;
+}
+.workspace .transcript-row .shell-card .shell-body {
+  padding: 5px 9px;
+}
+.workspace .transcript-row .shell-card .shell-window .shell-output {
+  color: var(--text);
+}
+.workspace .transcript-row .shell-card .shell-command-heading .shell-copy {
+  flex-shrink: 0;
+}
+.workspace .transcript-row .read-code .markdown-code-block:has(.source-code-line) {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--soft);
+}
+.workspace .transcript-row .read-code .markdown-code-block:has(.source-code-line) pre {
+  padding: 4px 0;
+}
+.source-code-line {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+}
+.source-code-line::before {
+  content: attr(data-line);
+  padding-inline: 8px;
+  border-inline-end: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 10px;
+  white-space: pre;
+  user-select: none;
+}
+.source-code-line > span {
+  padding-inline: 7px;
+}
+.read-code-notice {
+  margin: 5px 0 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+.shell-test-failure {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-inline-start: 2px solid var(--danger);
+  border-radius: 6px;
+  background: light-dark(#fcf3f2, #302525);
+  font-size: 12px;
+}
+.workspace .transcript-row .shell-test-failure h4 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  color: var(--danger);
+  font-size: inherit;
+  font-weight: 600;
+}
+.shell-test-failure dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+}
+.shell-test-failure dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+.shell-test-failure dt,
+.shell-test-failure > code {
+  color: var(--muted);
+}
+.shell-test-failure dd {
+  margin: 0;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.shell-test-failure > code {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.structured-tool-facts {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  font: 12px/1.55 var(--mono);
+}
+.structured-tool-facts > div {
+  display: grid;
+  grid-template-columns: minmax(70px, 10ch) minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 4px;
+  overflow-wrap: anywhere;
+}
+.structured-tool-facts > div + div {
+  border-block-start: 1px solid var(--line);
+}
+.structured-tool-facts dt {
+  color: var(--muted);
+}
+.structured-tool-facts dd {
+  margin: 0;
+  user-select: text;
+}

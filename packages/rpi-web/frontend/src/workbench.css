@@ -466,8 +466,7 @@
     display: none;
   }
   .workbench,
-  .workspace .inspector:not(.execution-trace),
-  .workspace .inspector.execution-trace:not(.execution-trace--embedded) {
+  .workspace .inspector {
     position: fixed;
     inset: 56px 0 0;
     width: 100%;

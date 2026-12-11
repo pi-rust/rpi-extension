@@ -725,3 +725,40 @@ async fn redaction_masks_accounts_and_tokens_never_model_text() {
     let model_text = super::redaction::text("the-access-token is a great word", &[], &[]);
     assert_eq!(model_text, "the-access-token is a great word");
 }
+
+#[tokio::test]
+async fn device_login_uses_its_own_redirect_and_persists_a_standard_credential() {
+    let net = FakeNet::new(|request| {
+        let body: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(request.body.as_deref().unwrap().as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(
+            body["redirect_uri"],
+            "https://auth.openai.com/deviceauth/callback"
+        );
+        assert_eq!(body["code"], "device-approval");
+        assert_eq!(body["code_verifier"], "device-verifier");
+        (
+            200,
+            "OK",
+            token_json(&access_jwt("device-account"), "device-refresh", 60),
+        )
+    });
+    let reply = Reply {
+        status: 200,
+        status_text: "OK".into(),
+        body: FakeBody(
+            json!({
+                "authorization_code": "device-approval",
+                "code_verifier": "device-verifier",
+            })
+            .to_string(),
+        ),
+    };
+    let response = super::device_login::finish(&net, &Endpoints::production(), reply)
+        .await
+        .unwrap();
+    assert_eq!(response["kind"], "credential");
+    assert_eq!(response["payload"]["refresh"], "device-refresh");
+}

@@ -14,6 +14,11 @@ curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
   "https://api.github.com/repos/EasyTier/EasyTier/tarball/$revision" \
   -o "$build_dir/source.tar.gz"
 tar -xzf "$build_dir/source.tar.gz" --strip-components=1 -C "$source_dir"
+# Apply the patches against the original LF source before the Python helper
+# rewrites any of it using the build host's newline convention.
+for patch in easytier-ffi-secure-mode.patch easytier-credential-storage.patch; do
+  tr -d '\r' < "$script_dir/$patch" | git -C "$source_dir" apply
+done
 
 windows_patch=
 case "$(uname -s)" in
@@ -28,6 +33,8 @@ case "$(uname -s)" in
     ;;
   *) echo 'Unsupported EasyTier SDK build host' >&2; exit 1 ;;
 esac
+
+python "$script_dir/prepare-easytier-sdk.py" "$source_dir"
 
 # The extension workspace's warnings policy does not apply to upstream code.
 unset RUSTFLAGS

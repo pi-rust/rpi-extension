@@ -91,6 +91,35 @@ async fn idle_close(
     Ok(())
 }
 
+pub(super) async fn close_idle(state: &Service, id: String) -> (ReplyKind, Value) {
+    let permit = match retirement_permit(state) {
+        Ok(permit) => permit,
+        Err(error) => return error,
+    };
+    let owner = state.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _lifecycle = owner.session_lifecycle.lock().await;
+        if owner.closing.load(std::sync::atomic::Ordering::Acquire) {
+            return owner_error();
+        }
+        if let Err(error) = owner.check_session_admission(&id).await {
+            return error;
+        }
+        if owner.registry.read().await.get(&id).is_none()
+            && !owner.sessions.read().await.contains_key(&id)
+        {
+            return (ReplyKind::NotFound, json!({"error":"session not found"}));
+        }
+        match idle_close(&owner, &id, None).await {
+            Ok(()) => (ReplyKind::Success, json!({"sessionId":id,"closed":true})),
+            Err(error) => error,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| owner_error())
+}
+
 /// Retire live native hosts that have not received a Web/API request for the
 /// configured timeout. The session registry and native transcript are kept;
 /// only the in-memory host is released.

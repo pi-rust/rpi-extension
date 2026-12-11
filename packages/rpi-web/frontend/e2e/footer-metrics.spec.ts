@@ -15,9 +15,10 @@ test("only known readouts survive, in canonical order and without duplicates", (
   expect(normalizeFooterMetrics(["cache", "tokens"])).toEqual(["cache"]);
   // Hiding every readout is a real choice, not a reset to the default.
   expect(normalizeFooterMetrics([])).toEqual([]);
-  // A malformed record falls back to the full default row.
-  expect(normalizeFooterMetrics("cache")).toEqual(["cache", "context"]);
-  expect(normalizeFooterMetrics(null)).toEqual(["cache", "context"]);
+  // A malformed record falls back to the full default row, which is the
+  // historical one: cache hit, context and session work.
+  expect(normalizeFooterMetrics("cache")).toEqual(["cache", "context", "work"]);
+  expect(normalizeFooterMetrics(null)).toEqual(["cache", "context", "work"]);
 });
 
 test("a stored record cannot add an unknown readout or lose the canonical order", () => {
@@ -26,8 +27,9 @@ test("a stored record cannot add an unknown readout or lose the canonical order"
   expect(normalizeFooterMetrics(["work", "context", "cache"])).toEqual([
     "cache",
     "context",
+    "work",
   ]);
-  expect(normalizeFooterMetrics(["work"])).toEqual([]);
+  expect(normalizeFooterMetrics(["work"])).toEqual(["work"]);
   expect(normalizeFooterMetrics(["context", "cost"])).toEqual(["context"]);
   // Non-string members are ignored rather than coerced.
   expect(normalizeFooterMetrics([1, null, "cache"])).toEqual(["cache"]);

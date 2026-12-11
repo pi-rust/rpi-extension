@@ -31,16 +31,36 @@ pub(crate) struct RequestAuthorization {
 pub struct Security {
     host_policy: HostOriginPolicy,
     password: Option<[u8; 32]>,
+    cookie_name: &'static str,
+    strict_origin: bool,
     access: AccessState,
     attempts: Mutex<Vec<Instant>>,
 }
 
 impl Security {
     pub fn new(hosts: impl IntoIterator<Item = String>, password: Option<&str>) -> Self {
+        Self::with_password_digest(hosts, password.map(digest), "rpi_web_session", false)
+    }
+
+    pub(crate) fn desktop(
+        hosts: impl IntoIterator<Item = String>,
+        password: Option<[u8; 32]>,
+    ) -> Self {
+        Self::with_password_digest(hosts, password, "rpi_web_desktop_session", true)
+    }
+
+    fn with_password_digest(
+        hosts: impl IntoIterator<Item = String>,
+        password: Option<[u8; 32]>,
+        cookie_name: &'static str,
+        strict_origin: bool,
+    ) -> Self {
         Self {
             host_policy: HostOriginPolicy::new(hosts),
             access: AccessState::new(password.is_some(), 64),
-            password: password.map(digest),
+            password,
+            cookie_name,
+            strict_origin,
             attempts: Mutex::new(Vec::new()),
         }
     }
@@ -54,7 +74,26 @@ impl Security {
     }
 
     pub fn origin_allowed(&self, headers: &HeaderMap) -> bool {
-        self.host_policy.origin_allowed(headers)
+        if !self.strict_origin {
+            return self.host_policy.origin_allowed(headers);
+        }
+        if !headers.contains_key(header::ORIGIN) {
+            return true;
+        }
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let authority = origins.next().and_then(|value| {
+            let origin = value.to_str().ok()?;
+            origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"))
+        });
+        origins.next().is_none()
+            && authority.is_some_and(|authority| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|host| host.to_str().ok())
+                    == Some(authority)
+            })
     }
 
     pub async fn authorized(&self, headers: &HeaderMap) -> bool {
@@ -62,7 +101,7 @@ impl Security {
     }
 
     pub(crate) async fn lease_for(&self, headers: &HeaderMap) -> Option<crate::access::AuthLease> {
-        let token = cookie(headers)?;
+        let token = cookie(headers, self.cookie_name)?;
         self.access.authenticate(token).await.ok()
     }
 
@@ -96,7 +135,7 @@ impl Security {
     }
 
     pub async fn logout(&self, headers: &HeaderMap) {
-        if let Some(token) = cookie(headers) {
+        if let Some(token) = cookie(headers, self.cookie_name) {
             self.access.revoke_credential(token).await;
         }
     }
@@ -106,13 +145,16 @@ fn digest(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(header::COOKIE)?
         .to_str()
         .ok()?
         .split(';')
-        .find_map(|value| value.trim().strip_prefix("rpi_web_session="))
+        .find_map(|value| {
+            let (key, value) = value.trim().split_once('=')?;
+            (key == name).then_some(value)
+        })
 }
 
 fn request_marker_present(headers: &HeaderMap, method: &str) -> bool {
@@ -247,7 +289,8 @@ pub async fn login_for(
     response.headers_mut().insert(
         header::SET_COOKIE,
         format!(
-            "rpi_web_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}{secure_suffix}"
+            "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}{secure_suffix}",
+            security.cookie_name
         )
         .parse()
         .expect("valid session cookie"),
@@ -260,7 +303,12 @@ pub async fn logout_for(security: &Security, headers: &HeaderMap) -> Response {
     let mut response = Json(json!({"authenticated": false})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("rpi_web_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+        format!(
+            "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+            security.cookie_name
+        )
+        .parse()
+        .expect("valid logout cookie"),
     );
     response
 }
