@@ -98,6 +98,7 @@ async fn compact_shares_prompt_stream_and_holds_lease_through_cancel() {
         context_presentation: tokio::sync::Mutex::default(),
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
+        pump: Default::default(),
         title_recorded: std::sync::atomic::AtomicBool::new(false),
         session_directory: None,
         preserve_transcript: std::sync::atomic::AtomicBool::new(true),

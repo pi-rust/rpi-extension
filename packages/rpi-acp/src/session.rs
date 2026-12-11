@@ -88,6 +88,7 @@ pub struct Session {
     context_presentation: tokio::sync::Mutex<crate::protocol::context_usage::Presentation>,
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
+    pub(crate) pump: crate::external_run_pump::PumpSlot,
     /// Set once the first-prompt title anchor has fired for this ACP session.
     title_recorded: AtomicBool,
     session_directory: Option<PathBuf>,
@@ -137,6 +138,7 @@ impl Session {
         preserve_transcript: bool,
     ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
+            pump: crate::external_run_pump::PumpSlot::subscribe(&rpc),
             rpc,
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
@@ -147,6 +149,34 @@ impl Session {
             #[cfg(test)]
             events: None,
         }))
+    }
+
+    pub(crate) async fn start_external_run_pump(
+        &self,
+        session_id: &str,
+        writer: Arc<Writer>,
+        replay_events: Option<tokio::sync::broadcast::Receiver<Value>>,
+    ) {
+        self.pump
+            .start(session_id, writer, self.rpc.clone(), replay_events)
+            .await;
+    }
+
+    pub(crate) async fn subscribe_external_run_replay(
+        &self,
+    ) -> Result<Option<(u64, tokio::sync::broadcast::Receiver<Value>)>, String> {
+        if self.rpc.supports_correlated_execution() {
+            self.rpc.subscribe_raw_for_history().await.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn verify_external_run_replay(&self, boundary: u64) -> Result<(), String> {
+        if self.rpc.history_boundary().await? != boundary {
+            return Err("history event boundary changed; retry load".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn preserve_transcript(&self) {
@@ -348,6 +378,7 @@ impl Session {
         if cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
             return Ok(("cancelled", None));
         }
+        let mut order = self.pump.prompt_order().await;
         let compact = compact_instructions(blocks);
         let title_source = compact.is_none().then_some(blocks);
         let mut run = match compact {
@@ -359,8 +390,14 @@ impl Session {
         };
         let mut dialogs = DialogTasks::default();
         let (stop_reason, settled, title) = {
-            let stream =
-                self.stream_prompt(writer, acp_session_id, &mut run, &mut dialogs, title_source);
+            let stream = self.stream_prompt(
+                writer,
+                acp_session_id,
+                &mut run,
+                &mut dialogs,
+                title_source,
+                order.as_mut(),
+            );
             tokio::pin!(stream);
             if let Some(mut cancellation) = cancellation {
                 // Begin queues the native command before this abort can run.
@@ -392,6 +429,7 @@ impl Session {
         run: &mut PromptRun,
         dialogs: &mut DialogTasks,
         title_source: Option<&[ContentBlock]>,
+        mut order: Option<&mut crate::external_run_pump::PromptOrder>,
     ) -> (Result<&'static str, String>, bool, Option<String>) {
         let mut title = None;
         let mut cancelled = false;
@@ -413,6 +451,13 @@ impl Session {
             };
             match event {
                 Ok(value) => {
+                    if run.tracker.starts_execution(&value) {
+                        if let (Some(order), Some(execution)) =
+                            (order.as_deref_mut(), value["executionId"].as_str())
+                        {
+                            order.enter(execution).await;
+                        }
+                    }
                     let (progress, is_run_event) =
                         run.tracker.observe_with_scope(&value, cancelled);
                     if progress.accepted {
@@ -574,6 +619,7 @@ impl Session {
 
     /// Kill the child (session/close, process shutdown).
     pub async fn kill(&self) {
+        self.pump.stop().await;
         self.rpc.terminate().await;
         if let Some(Some(runtime)) = self.configuration.get() {
             runtime.shutdown().await;
@@ -612,7 +658,7 @@ impl StreamText {
         Ok(self.0.complete(text)?.map(text_update))
     }
 }
-fn text_update(delta: Value) -> Value {
+pub(crate) fn text_update(delta: Value) -> Value {
     let kind = if delta["kind"] == "thinking" {
         "agent_thought_chunk"
     } else {
@@ -623,6 +669,27 @@ fn text_update(delta: Value) -> Value {
         update["messageId"] = json!(id);
     }
     update
+}
+
+/// Translate one raw child event into the ACP updates the external-run pump
+/// forwards: tool calls and derived plan/todo updates. The injected user
+/// text is emitted by the pump itself; assistant deltas come from the
+/// tracker's projection.
+pub(crate) fn external_run_updates(event: &Value) -> Vec<Value> {
+    let mut updates = Vec::new();
+    if !matches!(
+        event["type"].as_str(),
+        Some("message_start" | "message_update" | "message_end")
+    ) {
+        updates.extend(translate_event(event));
+    }
+    if let Some(plan) = translate_plan_event(event) {
+        updates.push(plan);
+    }
+    if let Some(plan) = translate_todo_event(event) {
+        updates.push(plan);
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -1277,6 +1344,7 @@ mod tests {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            pump: Default::default(),
             title_recorded: std::sync::atomic::AtomicBool::new(false),
             session_directory: None,
             preserve_transcript: std::sync::atomic::AtomicBool::new(true),

@@ -206,7 +206,7 @@ impl Writer {
         }
     }
 
-    /// Bound only live configuration delivery. Other ACP writes retain their
+    /// Bound live configuration and external run delivery. Other ACP writes retain their
     /// existing backpressure behavior. A timeout invalidates the whole stream
     /// before the potentially partial frame is dropped.
     async fn write_configuration(&self, value: &Value) -> std::io::Result<()> {
@@ -218,6 +218,13 @@ impl Writer {
                 Err(std::io::ErrorKind::TimedOut.into())
             }
         }
+    }
+
+    pub(crate) async fn notify_external_run(&self, params: Value) -> std::io::Result<()> {
+        self.write_configuration(
+            &json!({"jsonrpc":"2.0", "method":"session/update", "params":params}),
+        )
+        .await
     }
 
     /// Usage frames alone share the configuration transport's fail-closed deadline.
@@ -1336,6 +1343,9 @@ where
                         session
                             .initial_context_usage(&writer, &session_id, &state)
                             .await;
+                        session
+                            .start_external_run_pump(&session_id, writer.clone(), None)
+                            .await;
                         if let Some((rx, gate, _)) = prepared {
                             configuration_watchers.insert(
                                 session_id.clone(),
@@ -1521,10 +1531,25 @@ where
                                 continue;
                             }
                         };
+                        let mut pump_pause = None;
+                        let mut replay_events = None;
                         let updates = if method == "session/load" {
-                            crate::history::Replay::prepare(&session, session_id, saved.as_deref())
-                                .await
-                                .map(Some)
+                            pump_pause = Some(session.pump.pause().await);
+                            async {
+                                let subscription = session.subscribe_external_run_replay().await?;
+                                let replay = crate::history::Replay::prepare(
+                                    &session,
+                                    session_id,
+                                    saved.as_deref(),
+                                )
+                                .await?;
+                                if let Some((boundary, events)) = subscription {
+                                    session.verify_external_run_replay(boundary).await?;
+                                    replay_events = Some(events);
+                                }
+                                Ok::<_, String>(Some(replay))
+                            }
+                            .await
                         } else {
                             Ok(None)
                         };
@@ -1582,6 +1607,14 @@ where
                                 session
                                     .initial_context_usage(&writer, session_id, &state)
                                     .await;
+                                session
+                                    .start_external_run_pump(
+                                        session_id,
+                                        writer.clone(),
+                                        replay_events,
+                                    )
+                                    .await;
+                                drop(pump_pause);
                                 if let Some((rx, gate, _)) = prepared {
                                     configuration_watchers.insert(
                                         session_id.to_owned(),

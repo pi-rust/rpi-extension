@@ -1824,9 +1824,8 @@ impl HostSession {
         self.notify(command).await?;
         let mut run = crate::run::PromptRun::new(events, cancellation, id, kind, lease);
         run.tracker.require_message_ids(self.supports_message_ids());
-        run.tracker.require_execution_identity(
-            self.ready["semantics"]["executionLifecycle"] == "correlated-v1",
-        );
+        run.tracker
+            .require_execution_identity(self.supports_correlated_execution());
         Ok(run)
     }
     pub async fn abort_run(&self) -> Result<(), String> {
@@ -1855,6 +1854,28 @@ impl HostSession {
         }
         self.cancellation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Autonomous events can only be distinguished from RPC-owned runs on
+    /// hosts that advertise correlated execution.
+    pub fn supports_correlated_execution(&self) -> bool {
+        self.ready["semantics"]["executionLifecycle"] == "correlated-v1"
+    }
+
+    /// Subscribe at an idle history boundary. The native reader observes
+    /// execution admission before publishing raw frames, and projects each
+    /// frame before reading the next one. A successful history read must
+    /// still verify this boundary before exposing replay to the client.
+    pub async fn subscribe_raw_for_history(
+        &self,
+    ) -> Result<(u64, broadcast::Receiver<Value>), String> {
+        let history = self.runtime.history.lock().await;
+        let events = self.subscribe_raw();
+        let execution = self.runtime.execution.lock().expect("execution admission");
+        if execution.unsettled() {
+            return Err("a native operation is already running; retry load".into());
+        }
+        Ok((history.latest(), events))
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<Value> {

@@ -26,6 +26,7 @@ pub mod deletion;
 pub use context_usage::{parse_context_usage, ContextUsage};
 pub mod dialogs;
 pub mod events;
+pub mod external_run;
 pub mod external_tools;
 pub mod file_io;
 pub mod history;

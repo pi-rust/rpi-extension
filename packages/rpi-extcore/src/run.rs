@@ -92,6 +92,14 @@ impl RunTracker {
         self.messages.require_message_ids(required);
     }
 
+    /// Identify the start frame for this request on a correlated host.
+    pub fn starts_execution(&self, event: &Value) -> bool {
+        self.correlated
+            && event["type"] == "execution_started"
+            && event["lane"] == "main"
+            && event["requestId"] == self.id
+    }
+
     /// Enable only when advertised by the native ready handshake.
     pub fn require_execution_identity(&mut self, required: bool) {
         self.correlated = required;

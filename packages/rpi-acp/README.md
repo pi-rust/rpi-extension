@@ -582,6 +582,15 @@ work. Once the prompt has been queued to native, the adapter sends abort after
 that command and waits for settlement. `$/cancel_request` targets the supplied
 request ID, while `session/cancel` targets the session.
 
+## Externally initiated runs
+
+With a native host advertising `correlated-v1` execution, ACP forwards
+autonomous main-lane runs after the session opens. It matches the input to
+the native run ID and emits available user messages before assistant and
+tool updates. If that exact history lookup is unavailable, the assistant
+and tool updates still stream. If the event stream falls behind, reload the
+session to recover from native history.
+
 ## Requirements
 
 * A current `rpi` RPC host with prompt `message`, `success`/`data` responses,

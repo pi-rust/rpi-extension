@@ -217,6 +217,16 @@ fn validate_message_images(message: &Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn live_user_updates(message: Value) -> Vec<Value> {
+    if message["role"] != "user"
+        || message["isMeta"] == true
+        || validate_message_images(&message).is_err()
+    {
+        return Vec::new();
+    }
+    message_updates(&message)
+}
+
 fn message_updates(message: &Value) -> Vec<Value> {
     let role = message["role"].as_str().unwrap_or("");
     if role == "toolResult" {
