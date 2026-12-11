@@ -311,7 +311,7 @@ class Terminal:
         # ConPTY can consume mode changes. Check the paste reset when it exposed the enable.
         if PASTE_ON in self.output[:offset] and PASTE_OFF not in self.output[offset:]:
             self.wait_for("bracketed paste reset", lambda: PASTE_OFF in self.output[offset:], 5, during_exit=True)
-        if not self.windows.exited(self.child, 5000):
+        if self.child is not None and not self.windows.exited(self.child, 5000):
             raise AssertionError("native RPC child survived frontend shutdown")
 
     def __exit__(self, _type, error, _traceback):
@@ -465,12 +465,39 @@ def verify(label, command, host, root, server, process_class, windows, ask_user)
     print(f"PASS {label}: Unicode and multiline input, model reply, resize reflow, screen restore and RPC child exit", flush=True)
 
 
+def verify_installed(host, library, installer_tests, root, server, process_class, windows):
+    import installed_release
+    project, env = configure(root, server.server_port)
+    decline_project_trust(host, project, env)
+    installed_release.install(root, library, installer_tests, env)
+    settings = root / "agent/settings.json"
+    sessions = root / "sessions"
+    settings.write_text(json.dumps(dict(json.loads(settings.read_text()), sessionDir=str(sessions))))
+    start = len(server.prompts)
+    for args in ([], ["--continue"]):
+        with Terminal(process_class, windows, [host, *args], project, env, host) as terminal:
+            terminal.wait_for("installed frontend RPC child", terminal.find_child, 75)
+            terminal.wait_text("ready · /help", timeout=75)
+            if not args:
+                terminal.send(PROMPT + "\r")
+            terminal.wait_text("terminal window wider.")
+            terminal.quit()
+    assert server.prompts[start:] == [PROMPT]
+    assert len([p for p in sessions.rglob("*.jsonl") if not p.name.endswith(".progress.jsonl")]) == 1
+    installed_release.uninstall(root, host, project, env)
+    with Terminal(process_class, windows, [host, "--no-session"], project, env, host) as terminal:
+        terminal.wait_text("interactive TUI", timeout=60)
+        terminal.quit()
+    print("PASS installed Windows frontend, plain rpi, same journal restore and uninstall", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tui", required=True, type=Path, help="built Windows rpi-tui.exe")
     parser.add_argument("--host", required=True, type=Path, help="built Windows native rpi.exe")
     parser.add_argument("--extension", required=True, type=Path, help="built Windows TUI DLL")
     parser.add_argument("--ask-user", type=Path, help="optional built Windows ask-user DLL to load")
+    parser.add_argument("--installer-tests", type=Path, help="also exercise installation, plain rpi and uninstall")
     args = parser.parse_args()
     try:
         process_class = conpty_class()
@@ -493,6 +520,8 @@ def main():
                    root / "standalone", server, process_class, windows, args.ask_user)
             verify("plugin", [args.host, "--extension", args.extension, "--tui"], args.host,
                    root / "plugin", server, process_class, windows, args.ask_user)
+            if args.installer_tests:
+                verify_installed(args.host, args.extension, args.installer_tests.resolve(), root / "installed", server, process_class, windows)
         finally:
             server.shutdown()
             worker.join(timeout=5)

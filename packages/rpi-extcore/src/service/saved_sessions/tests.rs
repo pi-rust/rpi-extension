@@ -141,3 +141,53 @@ done
     assert!(service.live_session(&other).await.is_none());
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn exact_file_restore_checks_the_owner_root_identity_and_workspace_without_discovery() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let sessions = root.join("sessions");
+    let workspace = root.join("project");
+    let foreign = root.join("foreign");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&foreign).unwrap();
+    let (id, file) = save(&sessions, &workspace, &workspace, 42);
+    let (foreign_id, foreign_file) = save(&sessions, &workspace, &foreign, 43);
+    let outside = root.join("outside.jsonl");
+    fs::copy(&file, &outside).unwrap();
+    for i in 0..257 {
+        fs::create_dir(sessions.join(format!("neighbor-{i}"))).unwrap();
+    }
+    let service = Service::new(BackendConfig {
+        project: workspace.clone(),
+        session_dir: Some(sessions),
+        registry: root.join("registry.json"),
+        ..BackendConfig::default()
+    })
+    .unwrap();
+    let project = Project::new(&workspace).unwrap();
+    assert_eq!(
+        resolve_path(&service, &project, &id, Some(file.clone()))
+            .await
+            .unwrap(),
+        (file.clone(), 42)
+    );
+    assert_eq!(
+        resolve_path(&service, &project, &id, Some(outside))
+            .await
+            .unwrap_err()
+            .0,
+        ReplyKind::AccessDenied
+    );
+    assert!(resolve_path(&service, &project, &foreign_id, Some(file))
+        .await
+        .is_err());
+    assert_eq!(
+        resolve_path(&service, &project, &foreign_id, Some(foreign_file))
+            .await
+            .unwrap_err()
+            .0,
+        ReplyKind::NotFound
+    );
+    service.shutdown().await;
+}

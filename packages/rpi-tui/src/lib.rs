@@ -36,10 +36,20 @@ enum Open {
     Picker,
     Saved(String),
     Selector(String),
+    ExactFile {
+        id: String,
+        path: PathBuf,
+    },
     Latest,
     Fork(String),
     Transition(String, rpi_extcore::resources::ResourceTransition),
     Area(String),
+    SelectedArea {
+        name: String,
+        host: String,
+        agent: String,
+        session: String,
+    },
     Remote(String),
 }
 
@@ -47,6 +57,7 @@ struct Options {
     native: PathBuf,
     registry: PathBuf,
     custom_registry: bool,
+    reservation: Option<registry_owner::Reservation>,
     launcher_session: Option<String>,
     launch: LaunchOptions,
     token: Option<String>,
@@ -68,6 +79,7 @@ impl Default for Options {
             native: PathBuf::from("rpi"),
             registry,
             custom_registry: false,
+            reservation: None,
             launcher_session: None,
             launch: LaunchOptions::default(),
             token: None,

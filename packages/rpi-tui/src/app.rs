@@ -71,7 +71,8 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
         session_dir: options.launch.session_dir,
         ..BackendConfig::default()
     };
-    if (options.host_socket.is_some() || matches!(options.open, Open::Area(_)))
+    if (options.host_socket.is_some()
+        || matches!(options.open, Open::Area(_) | Open::SelectedArea { .. }))
         && options.launch.native != Default::default()
     {
         return Err("configure native startup options on the shared Host".into());
@@ -81,7 +82,8 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
         Some(socket) => Service::with_local_host_socket(config, socket).await,
         None => {
             let mut startup = options.launch.native;
-            startup.local_user_shell = !matches!(options.open, Open::Area(_));
+            startup.local_user_shell =
+                !matches!(options.open, Open::Area(_) | Open::SelectedArea { .. });
             Service::with_native_startup(config, startup)
         }
     }
@@ -102,7 +104,7 @@ async fn run_local(
     launcher: Option<&str>,
     ephemeral: bool,
 ) -> Result<(), String> {
-    let can_switch = !ephemeral && !matches!(open, Open::Area(_));
+    let can_switch = !ephemeral && !matches!(open, Open::Area(_) | Open::SelectedArea { .. });
     let Some(mut id) = open_session(&service, screen, open, launcher).await? else {
         return Ok(());
     };
@@ -367,6 +369,15 @@ async fn open_session(
             Ok(Some(required_id(&checked(kind, reply)?)?))
         }
         Open::Saved(id) => reopen(service, id).await.map(Some),
+        Open::ExactFile { id, path } => service::open_local_session_file(service, id, path)
+            .await
+            .map(Some)
+            .map_err(|(_, error)| {
+                error["error"]
+                    .as_str()
+                    .unwrap_or("native session restore failed")
+                    .to_owned()
+            }),
         Open::Latest | Open::Selector(_) | Open::Fork(_) => {
             let fork = matches!(open, Open::Fork(_));
             let selector = match &open {
@@ -461,6 +472,18 @@ async fn open_session(
             Ok(Some(id))
         }
         Open::Picker => picker(service, screen, launcher.as_slice(), None).await,
+        Open::SelectedArea {
+            name,
+            host,
+            agent,
+            session,
+        } => {
+            screen.status("Attaching to native Host area…");
+            service
+                .attach_selected_host_area(&name, &host, &agent, &session)
+                .await?;
+            Ok(Some(session))
+        }
         Open::Area(area) => {
             screen.status("Attaching to native Host area…");
             service.attach_host_area(&area).await?;

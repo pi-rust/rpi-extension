@@ -218,7 +218,35 @@ pub async fn open_saved_session(
     project_id: Option<&str>,
 ) -> (ReplyKind, Value) {
     let project_id = project_id.unwrap_or(&state.default_project_id).to_owned();
-    open_session_admitted(state, id, Some(project_id)).await
+    open_session_admitted(state, id, Some(project_id), None).await
+}
+
+/// Restore the exact file selected by the local launcher in its current workspace.
+/// Re-check its canonical root, header identity and recorded cwd under session admission.
+/// Shared Hosts own their selection and cannot use this local-path entry point.
+pub async fn open_local_session_file(
+    state: &Service,
+    id: String,
+    path: PathBuf,
+) -> ServiceResult<String> {
+    if state.local_host_socket.is_some() || !path.is_absolute() {
+        return Err(failure(
+            ReplyKind::InvalidInput,
+            "exact-file restore requires a local absolute path",
+        ));
+    }
+    let (kind, reply) = open_session_admitted(
+        state,
+        id.clone(),
+        Some(state.default_project_id.clone()),
+        Some(path),
+    )
+    .await;
+    if kind == ReplyKind::Success {
+        Ok(id)
+    } else {
+        Err((kind, reply))
+    }
 }
 
 pub(super) async fn history_project(state: &Service, project_id: &str) -> ServiceResult<Project> {
@@ -251,6 +279,15 @@ pub(super) async fn resolve(
     project: &Project,
     id: &str,
 ) -> ServiceResult<(PathBuf, u64)> {
+    resolve_path(state, project, id, None).await
+}
+
+pub(super) async fn resolve_path(
+    state: &Service,
+    project: &Project,
+    id: &str,
+    exact: Option<PathBuf>,
+) -> ServiceResult<(PathBuf, u64)> {
     if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
         return Err(failure(
             ReplyKind::InvalidInput,
@@ -269,12 +306,16 @@ pub(super) async fn resolve(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),
             Err(error) => return Err(failure(ReplyKind::Unavailable, &error.to_string())),
         };
-        let path =
-            history::find_saved_session(&root, &id).map_err(|error| match error.as_str() {
-                "unknown sessionId: no saved native session" => not_found(),
-                "multiple saved files for sessionId" => failure(ReplyKind::Conflict, &error),
-                _ => failure(ReplyKind::Unavailable, &error),
-            })?;
+        let path = match exact {
+            Some(path) => path,
+            None => {
+                history::find_saved_session(&root, &id).map_err(|error| match error.as_str() {
+                    "unknown sessionId: no saved native session" => not_found(),
+                    "multiple saved files for sessionId" => failure(ReplyKind::Conflict, &error),
+                    _ => failure(ReplyKind::Unavailable, &error),
+                })?
+            }
+        };
         let path = std::fs::canonicalize(path)
             .map_err(|error| failure(ReplyKind::Unavailable, &error.to_string()))?;
         if !path.starts_with(&root) {
@@ -282,6 +323,9 @@ pub(super) async fn resolve(
                 ReplyKind::AccessDenied,
                 "saved session escaped native session root",
             ));
+        }
+        if !path.is_file() {
+            return Err(not_found());
         }
         let session =
             history::saved_workspace_summary(&path, &id, &workspace)?.ok_or_else(not_found)?;

@@ -26,7 +26,8 @@ mod retirement;
 mod saved_sessions;
 pub use saved_sessions::{
     import_into_project, import_saved_session, list_local_catalog, list_saved_sessions,
-    open_local_catalog_entry, open_saved_session, set_project_trust, set_workspace_trust,
+    open_local_catalog_entry, open_local_session_file, open_saved_session, set_project_trust,
+    set_workspace_trust,
 };
 #[cfg(test)]
 #[path = "service_retirement_tests.rs"]
@@ -541,7 +542,22 @@ impl Service {
     /// service retains only a client to the Session selected by the Host.
     pub async fn attach_host_area(&self, area: &str) -> Result<(), String> {
         let _lifecycle = self.session_lifecycle.lock().await;
-        self.attach_host_area_locked(area, None)
+        self.attach_host_area_locked(area, None, None)
+            .await
+            .map(|_| ())
+            .map_err(|(_, error)| error)
+    }
+
+    /// Attach a local terminal to the exact identities already selected by its native Host.
+    pub async fn attach_selected_host_area(
+        &self,
+        area: &str,
+        host: &str,
+        agent: &str,
+        session: &str,
+    ) -> Result<(), String> {
+        let _lifecycle = self.session_lifecycle.lock().await;
+        self.attach_host_area_locked(area, Some(session), Some((host, agent)))
             .await
             .map(|_| ())
             .map_err(|(_, error)| error)
@@ -555,6 +571,7 @@ impl Service {
         &self,
         area: &str,
         expected: Option<&str>,
+        selected_host: Option<(&str, &str)>,
     ) -> Result<String, (ReplyKind, String)> {
         let unavailable = || (ReplyKind::Unavailable, SERVICE_SHUTTING_DOWN.into());
         if self.is_closing() {
@@ -583,7 +600,12 @@ impl Service {
                 )
             })?
             .to_owned();
-        if expected.is_some_and(|expected| expected != id) {
+        if expected.is_some_and(|expected| expected != id)
+            || selected_host.is_some_and(|(host, agent)| {
+                session.ready()["hostId"].as_str() != Some(host)
+                    || session.ready()["agentId"].as_str() != Some(agent)
+            })
+        {
             session.shutdown().await;
             return Err((
                 ReplyKind::HostUnavailable,
@@ -1629,13 +1651,14 @@ async fn fork_session_owned(
 
 /// Reopen a remembered session whose native host is not running.
 pub async fn open_session(state: &Service, id: String) -> (ReplyKind, Value) {
-    open_session_admitted(state, id, None).await
+    open_session_admitted(state, id, None, None).await
 }
 
 async fn open_session_admitted(
     state: &Service,
     id: String,
     project_id: Option<String>,
+    exact_file: Option<PathBuf>,
 ) -> (ReplyKind, Value) {
     // Transfer the admission guard to the owner so concurrent opens cannot
     // start two native writers for the same transcript.
@@ -1643,7 +1666,7 @@ async fn open_session_admitted(
     let owner = state.clone();
     tokio::spawn(async move {
         let _lifecycle = lifecycle;
-        open_session_owned(&owner, id, project_id).await
+        open_session_owned(&owner, id, project_id, exact_file).await
     })
     .await
     .unwrap_or_else(|_| {
@@ -1657,6 +1680,7 @@ async fn open_session_owned(
     state: &Service,
     id: String,
     project_id: Option<String>,
+    exact_file: Option<PathBuf>,
 ) -> (ReplyKind, Value) {
     if state.is_closing() {
         return session_start_unavailable();
@@ -1695,7 +1719,22 @@ async fn open_session_owned(
         }
     }
     let existing = state.sessions.read().await.get(&id).cloned();
-    let mut saved_session = None;
+    let exact = if let (Some(path), Some(project)) = (exact_file, requested_project.as_ref()) {
+        if existing.is_some() {
+            return (
+                ReplyKind::Conflict,
+                json!({"error":"a session with this ID is already attached"}),
+            );
+        }
+        match saved_sessions::resolve_path(state, project, &id, Some(path)).await {
+            Ok(saved) => Some(saved),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    let verify_identity = exact.is_some() || known.is_none();
+    let mut saved_session = exact.as_ref().map(|(path, _)| path.clone());
     if let Some(session) = existing {
         let snapshot = session.snapshot().await;
         if snapshot.status != "closed" {
@@ -1715,7 +1754,7 @@ async fn open_session_owned(
             );
         }
         if let Some(area) = session.ready()["sharedHostArea"].as_str() {
-            return match state.attach_host_area_locked(area, Some(&id)).await {
+            return match state.attach_host_area_locked(area, Some(&id), None).await {
                 Ok(_) => (ReplyKind::Success, json!({"sessionId":id,"status":"ready"})),
                 Err((kind, error)) => (kind, json!({"error":error})),
             };
@@ -1754,7 +1793,6 @@ async fn open_session_owned(
             Err(error) => return resources::reply_error(error),
         }
     }
-    let importing = known.is_none();
     let (project, mut entry) = match (known, requested_project) {
         (Some(entry), requested_project) => {
             let project = match requested_project {
@@ -1767,9 +1805,12 @@ async fn open_session_owned(
             (project, entry)
         }
         (None, Some(project)) => {
-            let (path, created_at) = match saved_sessions::resolve(state, &project, &id).await {
-                Ok(saved) => saved,
-                Err(error) => return error,
+            let (path, created_at) = match exact {
+                Some(saved) => saved,
+                None => match saved_sessions::resolve(state, &project, &id).await {
+                    Ok(saved) => saved,
+                    Err(error) => return error,
+                },
             };
             saved_session = Some(path);
             let entry = RegistryEntry {
@@ -1798,7 +1839,7 @@ async fn open_session_owned(
     }
     match spawn_host(state, &id, &project, true, saved_session).await {
         Ok((session, record)) => {
-            if importing {
+            if verify_identity {
                 let verified = session
                     .command("get_state", json!({}), Duration::from_secs(10))
                     .await

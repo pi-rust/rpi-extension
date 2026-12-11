@@ -16,6 +16,7 @@ static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 struct Owner {
     token: usize,
     api: PluginApi,
+    reservation: Mutex<Option<registry_owner::Reservation>>,
     stop: watch::Sender<bool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -76,12 +77,17 @@ extern "C" fn start(_: StablePluginEvent, token: *mut c_void) -> i32 {
             return 0;
         }
         let api = owner.api;
+        let reservation = owner
+            .reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let result = std::thread::Builder::new()
             .name("rpi-tui".into())
             .spawn(move || {
                 let result =
                     rpi_plugin_sdk::guard_or(Err("terminal worker panicked".into()), || {
-                        run_plugin(&api, shutdown)
+                        run_plugin(&api, shutdown, reservation)
                     });
                 finish(&api, result);
             });
@@ -93,13 +99,17 @@ extern "C" fn start(_: StablePluginEvent, token: *mut c_void) -> i32 {
     })
 }
 
-fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
+fn run_plugin(
+    api: &PluginApi,
+    mut shutdown: watch::Receiver<bool>,
+    reservation: Option<registry_owner::Reservation>,
+) -> Result<(), String> {
     if *shutdown.borrow() {
         return Ok(());
     }
     let mode = flag(api, "tui");
     let automatic = automatic_startup(api);
-    let open = match mode.as_str() {
+    let mut open = match mode.as_str() {
         None | Some("true") => Open::New,
         Some("help") => {
             println!("rpi --tui[=resume|help] [--tui-screen=regular|fullscreen]\n{HELP}");
@@ -109,10 +119,24 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
         _ => return Err("use --tui, --tui=resume or --tui=help".into()),
     };
     let mut launch = LaunchOptions::from_host_args(std::env::args_os().skip(1))?;
-    if let Some(startup) = &automatic {
-        launch.selection = startup["session"]
-            .as_str()
-            .map(|path| Open::Selector(path.into()));
+    if let Some(area) = automatic.as_ref().and_then(|a| a.get("selectedArea")) {
+        open = Open::SelectedArea {
+            name: area["name"].as_str().unwrap().to_owned(),
+            host: area["host"].as_str().unwrap().to_owned(),
+            agent: area["agent"].as_str().unwrap().to_owned(),
+            session: area["session"].as_str().unwrap().to_owned(),
+        };
+    } else if let Some(startup) = &automatic {
+        launch.selection =
+            startup["session"]
+                .as_str()
+                .map(|path| match startup["sessionId"].as_str() {
+                    Some(id) => Open::ExactFile {
+                        id: id.to_owned(),
+                        path: path.into(),
+                    },
+                    None => Open::Selector(path.into()),
+                });
         launch.session_dir = startup["sessionDir"].as_str().map(Into::into);
     }
     launch.native.permission_gate = enabled(&flag(api, "permission-gate"));
@@ -120,6 +144,7 @@ fn run_plugin(api: &PluginApi, mut shutdown: watch::Receiver<bool>) -> Result<()
     #[cfg(unix)]
     retain_signal_handler_image()?;
     let mut options = Options {
+        reservation,
         native: std::env::current_exe().map_err(|error| error.to_string())?,
         fullscreen: if let Some(startup) = automatic {
             startup["screen"] == "fullscreen"
@@ -217,6 +242,13 @@ fn automatic_startup(api: &PluginApi) -> Option<Value> {
     if !flag(api, "tui").is_null() {
         return None;
     }
+    let area = flag(api, "rpi-auto-area-v1");
+    if ["name", "host", "agent", "session"]
+        .iter()
+        .all(|key| area[*key].as_str().is_some_and(|value| !value.is_empty()))
+    {
+        return Some(json!({"selectedArea":area,"screen":"regular"}));
+    }
     let startup = flag(api, "rpi-auto-tui-v1");
     (matches!(startup["screen"].as_str(), Some("regular" | "fullscreen"))
         && startup["sessionDir"].is_string()
@@ -259,6 +291,23 @@ fn register(api: &PluginApi) -> i32 {
     let (Some(declare), Some(handler)) = (api.declare, api.register_event_handler) else {
         return 1;
     };
+    let reservation = if automatic_startup(api).is_some() {
+        let Ok(launch) = LaunchOptions::from_host_args(std::env::args_os().skip(1)) else {
+            return 0;
+        };
+        match registry_owner::Reservation::preflight(&Options {
+            launch,
+            ..Default::default()
+        }) {
+            Ok(owner) => Some(owner),
+            Err(error) => {
+                eprintln!("rpi-tui: using the built-in terminal: {error}");
+                return 0;
+            }
+        }
+    } else {
+        None
+    };
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let context = token as *mut c_void;
     if let Some(lifecycle) = api.register_plugin_lifecycle {
@@ -284,6 +333,7 @@ fn register(api: &PluginApi) -> i32 {
         api: *api,
         stop: watch::channel(false).0,
         worker: Mutex::new(None),
+        reservation: Mutex::new(reservation),
     }));
     0
 }

@@ -11,12 +11,16 @@ On a supporting rpi release, run `rpi install rpi-tui` and start with `rpi` as
 usual. The installer uses the official prebuilt `rpi-tui` package.
 Ordinary interactive launches use the installed frontend and the native
 platform screen default. Same-project continue and resume use the existing
-native session files. Use `rpi --native-tui` to choose the built-in interface
+native session files, including exact paths in large session directories. On macOS,
+plain `rpi` also attaches to an initialized default Host area when configured
+for its current project. The Host selects the agent and session. Use `rpi --native-tui` to choose the built-in interface
 for one launch. `rpi uninstall rpi-tui` removes the installed frontend.
 
 The standard shell, PowerShell and global npm installers attempt this package
 installation after installing a supporting rpi binary. An unavailable package
-or a plugin that cannot register leaves the built-in interface available.
+or a plugin that cannot register leaves the built-in interface available. If the
+frontend index cannot be opened, automatic startup preserves it and uses the
+built-in terminal before opening any session writer.
 Headless modes, existing Host entry points and launch arguments outside the
 automatic frontend's supported set retain their native handling. The `rpi`
 process still owns execution, permissions and native transcripts.

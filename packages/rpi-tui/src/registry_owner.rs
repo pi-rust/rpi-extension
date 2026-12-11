@@ -4,46 +4,65 @@ use rpi_extcore::registry::RegistryOwner;
 
 use crate::{app, runtime, Options};
 
-pub(crate) fn run(mut options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
-    let ephemeral = options.launch.native.no_session || options.launch.native.mini;
-    let mut private = None;
-    if ephemeral {
-        if !matches!(options.open, crate::Open::New)
-            || options.host_socket.is_some()
-            || options.launch.native.required_resources.is_some()
-            || (options.launch.native.mini && options.launch.session_dir.is_some())
-        {
-            return Err("an ephemeral launch cannot attach to a host, restore a session or bind exact resources".into());
-        }
-        let dir = tempfile::Builder::new()
-            .prefix("rpi-tui-ephemeral-")
+pub(crate) struct Reservation {
+    owner: RegistryOwner,
+    _private: Option<tempfile::TempDir>,
+}
+
+impl Reservation {
+    fn private() -> Result<Self, String> {
+        let directory = tempfile::Builder::new()
+            .prefix("rpi-tui-index-")
             .tempdir()
             .map_err(|e| e.to_string())?;
-        options.registry = dir.path().join("sessions.json");
-        private = Some(dir);
+        let owner = RegistryOwner::acquire(&directory.path().join("sessions.json"))?;
+        Ok(Self {
+            owner,
+            _private: Some(directory),
+        })
     }
-    let owner = match RegistryOwner::acquire(&options.registry) {
-        Err(error) if !options.custom_registry && error.contains(" is already in use.") => {
-            // This window still writes a normal native transcript. Other TUI
-            // windows discover it from that authoritative store when resuming.
-            let directory = tempfile::Builder::new()
-                .prefix("rpi-tui-index-")
-                .tempdir()
-                .map_err(|error| error.to_string())?;
-            let owner = RegistryOwner::acquire(&directory.path().join("sessions.json"))?;
-            private = Some(directory);
-            owner
+
+    fn acquire(options: &Options) -> Result<Self, String> {
+        if options.launch.native.no_session || options.launch.native.mini {
+            if !matches!(options.open, crate::Open::New)
+                || options.host_socket.is_some()
+                || options.launch.native.required_resources.is_some()
+                || (options.launch.native.mini && options.launch.session_dir.is_some())
+            {
+                return Err("an ephemeral launch cannot attach to a host, restore a session or bind exact resources".into());
+            }
+            return Self::private();
         }
-        result => result?,
+        match RegistryOwner::acquire(&options.registry) {
+            Ok(owner) => Ok(Self {
+                owner,
+                _private: None,
+            }),
+            Err(error) if !options.custom_registry && error.contains(" is already in use.") => {
+                Self::private()
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Hold the same writer guard from validation through runtime shutdown.
+    pub(crate) fn preflight(options: &Options) -> Result<Self, String> {
+        let reservation = Self::acquire(options)?;
+        rpi_extcore::registry::Registry::load(reservation.owner.path().to_owned())?;
+        Ok(reservation)
+    }
+}
+
+pub(crate) fn run(mut options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
+    let reservation = match options.reservation.take() {
+        Some(reservation) => reservation,
+        None => Reservation::acquire(&options)?,
     };
-    options.registry = owner.path().to_path_buf();
-    // Keep ownership through runtime teardown, including any extcore blocking
-    // persistence workers left after the service shutdown future completes.
+    options.registry = reservation.owner.path().to_owned();
     let runtime = runtime()?;
     let result = runtime.block_on(app::run(options, stop));
     drop(runtime);
-    drop(owner);
-    drop(private);
+    drop(reservation);
     result
 }
 

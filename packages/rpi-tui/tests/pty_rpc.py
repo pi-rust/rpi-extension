@@ -1151,12 +1151,12 @@ def verify_linux_host_area(host, tui, root, env):
                 daemon.wait(timeout=10)
 
 
-def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
+def verify_macos_host_area(host, tui, root, env, server, *, tree=False, installed=False):
     area = "qa"
     agent_dir = Path(env["RPI_CODING_AGENT_DIR"])
     config = agent_dir / "hosts" / area / "host.json"
     settings = agent_dir / "host.json"
-    settings.write_text(json.dumps({"defaultArea": area, "areas": {area: {"tools": ["ask_user"]}}}))
+    settings.write_text(json.dumps({"defaultArea": area, "defaultTerminal": installed, "areas": {area: {"tools": ["ask_user"]}}}))
     settings.chmod(0o600)
     command = f"{host} host __supervisor --config {config}"
 
@@ -1169,8 +1169,16 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
     server.finish_response.set()
     answers = len(server.answers)
     try:
-        with Terminal([tui, "--rpi", host, "--host-area", area], root / "project", env) as terminal:
+        frontend = [tui, "--rpi", host, "--host-area", area]
+        if installed:
+            # An initialized default area must already exist for plain rpi to join it.
+            info_command = [host, f"--native-host={area}", "--mode", "json"]
+            before = json.loads(subprocess.check_output(info_command, cwd=root / "project", env=env, timeout=75))
+            frontend = [host]
+        with Terminal(frontend, root / "project", env) as terminal:
             terminal.wait_for(b"fixture/parity-model", timeout=60)
+            if installed:
+                terminal.wait_for("ready · /help".encode(), timeout=30)
             terminal.send(b"/model alternate-model\r")
             terminal.verify_current_model("alternate-model")
             terminal.send(b"/name Named Host fixture session\r")
@@ -1196,6 +1204,11 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False):
             terminal.quit()
         assert any("First fixture" in answer for answer in server.answers[answers:])
         assert supervisors(), "TUI shutdown stopped the named Host"
+        if installed:
+            after = json.loads(subprocess.check_output(info_command, cwd=root / "project", env=env, timeout=30))
+            assert all(before[k] == after[k] for k in ("hostId", "agentId", "sessionId", "sessionPath"))
+            assert b"named Host question fixture" in Path(after["sessionPath"]).read_bytes()
+            print("PASS plain rpi attached to the existing macOS default Host and session", flush=True)
     finally:
         for pid in supervisors():
             try:
@@ -1473,19 +1486,11 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 daemon.wait(timeout=10)
 
 
-def verify_installed_default(host, extension, root, server, version):
+def verify_installed_default(host, extension, root, server, version, installer_tests):
+    import installed_release
     env = configure(root, server.server_port, version)
     agent, project, sessions = (root / name for name in ("agent", "project", "sessions"))
-    extensions = agent / "extensions"
-    extensions.mkdir()
-    library = extensions / extension.name
-    shutil.copyfile(extension, library)
-    if sys.platform == "darwin":
-        subprocess.run(["codesign", "--force", "--sign", "-", library], check=True,
-                       capture_output=True)
-    registry = agent / "native-packages.json"
-    registry.write_text(json.dumps([{"name": "rpi-tui", "version": "0.1.0",
-                                     "artifacts": [library.name]}]))
+    library = installed_release.install(root, extension, installer_tests, env)
     settings = agent / "settings.json"
     settings.write_text(json.dumps(dict(json.loads(settings.read_text()), sessionDir=str(sessions))))
 
@@ -1500,12 +1505,31 @@ def verify_installed_default(host, extension, root, server, version):
     saved = set(sessions.rglob("*.jsonl"))
     histories = {path for path in saved if not path.name.endswith(".progress.jsonl")}
     assert len(histories) == 1, histories
-    with Terminal([host, "--continue", "--tui-mode=regular"], project, env) as terminal:
+    for n in range(257):
+        (sessions / f"other-{n}").mkdir()
+    with Terminal([host, "--session", next(iter(histories)), "--tui-mode=regular"], project, env) as terminal:
         terminal.wait_for(b"Native branch response tree fixture installed default", timeout=45)
         terminal.wait_for("ready · /help".encode())
         assert ALT_ENTER not in terminal.output
         terminal.quit()
     assert set(sessions.rglob("*.jsonl")) == saved
+
+    if sys.platform == "darwin":
+        verify_macos_host_area(host, None, root, env, server, installed=True)
+        assert set(sessions.rglob("*.jsonl")) == saved
+        (agent / "host.json").unlink()  # exercise ordinary local startup below
+
+    # The corrupt side index stays intact and fallback creates no launcher journal.
+    index = root / "home/.rpi-tui/sessions.json"
+    intact = index.read_bytes()
+    index.write_bytes(b"{")
+    with Terminal([host], project, env) as terminal:
+        terminal.wait_for(b"interactive TUI", timeout=45)
+        terminal.send(b"/quit\r")
+        terminal.finish(0)
+    assert index.read_bytes() == b"{"
+    assert len([p for p in sessions.rglob("*.jsonl") if not p.name.endswith(".progress.jsonl")]) == 2
+    index.write_bytes(intact)
 
     # Check the explicit rollback, loader rejection, and stale registry entries.
     for fallback in ("explicit", "unloadable", "missing"):
@@ -1521,7 +1545,12 @@ def verify_installed_default(host, extension, root, server, version):
             terminal.send(b"/quit\r")
             terminal.finish(0)
             terminal.assert_restored()
-    print("PASS installed TUI is the default, restores one journal and falls back to the native TUI", flush=True)
+    installed_release.uninstall(root, host, project, env)
+    with Terminal([host, "--no-session"], project, env) as terminal:
+        terminal.wait_for(b"interactive TUI", timeout=45)
+        terminal.send(b"/quit\r")
+        terminal.finish(0)
+    print("PASS prebuilt install, default startup, exact restore, corrupt index fallback and uninstall", flush=True)
 
 
 def main():
@@ -1532,6 +1561,7 @@ def main():
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
     parser.add_argument("--ui-extension", type=Path, help="exercise the native SDK UI fixture")
+    parser.add_argument("--installer-tests", type=Path, help="native rpi-cli lib test executable for the local release fixture")
     parser.add_argument("--installed-default-only", action="store_true", help="verify the installed default and native fallback")
     parser.add_argument("--session-switch", action="store_true", help="exercise saved session switching and cloning")
     parser.add_argument("--queue", action="store_true", help="exercise live steering and follow-ups")
@@ -1544,7 +1574,7 @@ def main():
                                      (args.host, args.tui, args.extension, args.ask_user))
     version = subprocess.check_output([host, "--version"], text=True).split()[-1]
     # Darwin's socket path budget also includes the canonical temporary directory.
-    prefix = "rpi-" if args.macos_host_area else "rpi-tui-rpc-"
+    prefix = "rpi-" if args.macos_host_area or args.installed_default_only else "rpi-tui-rpc-"
     with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         root = Path(directory)
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
@@ -1565,7 +1595,9 @@ def main():
             worker.start()
             try:
                 if args.installed_default_only:
-                    verify_installed_default(host, extension, root, server, version)
+                    if args.installer_tests is None:
+                        parser.error("--installed-default-only requires --installer-tests")
+                    verify_installed_default(host, extension, root, server, version, args.installer_tests.resolve())
                     return
                 env = configure(root, server.server_port, version)
                 extensions = root / "agent" / "extensions"
