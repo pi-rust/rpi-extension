@@ -28,7 +28,7 @@ process still owns execution, permissions and native transcripts.
 ## Run from source
 
 ```sh
-cargo build --locked -p rpi-tui@0.1.0
+cargo build --locked -p rpi-tui@0.23.0
 ./target/debug/rpi-tui --rpi /path/to/rpi
 ```
 
@@ -209,8 +209,8 @@ built `rpc_ui_fixture` example to verify native SDK status, notification,
 editor edits, delayed submission and command inputs.
 
 ```sh
-cargo build --locked -p rpi-tui@0.1.0 -p rpi-ask-user
-cargo build --locked -p rpi-tui@0.1.0 --example rpc_ui_fixture
+cargo build --locked -p rpi-tui@0.23.0 -p rpi-ask-user
+cargo build --locked -p rpi-tui@0.23.0 --example rpc_ui_fixture
 python3 packages/rpi-tui/tests/pty_rpc.py \
   --host /path/to/rpi \
   --tui target/debug/rpi-tui \

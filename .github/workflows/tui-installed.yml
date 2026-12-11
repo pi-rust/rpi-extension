@@ -45,7 +45,7 @@ jobs:
         run: cargo build --locked -p rpi-cli --bin rpi --target-dir target
       - name: Build frontend and fixture extension
         working-directory: extension
-        run: cargo build --locked -p rpi-tui@0.1.0 -p rpi-ask-user --bins --lib --target-dir target
+        run: cargo build --locked -p rpi-tui@0.23.0 -p rpi-ask-user --bins --lib --target-dir target
       - name: Install a local release and exercise the real terminal
         shell: python
         run: |

@@ -17,10 +17,10 @@ def install(root, library, installer_tests, env):
         bundle.write(library, library.name)
     archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
     repository = "https://github.com/pi-rust/rpi-extension"
-    manifest = {"schema_version": 1, "name": "rpi-tui", "version": "0.1.0",
-                "repository": repository, "tag": "rpi-tui-v0.1.0", "source_commit": "a" * 40,
+    manifest = {"schema_version": 1, "name": "rpi-tui", "version": "0.23.0",
+                "repository": repository, "tag": "rpi-tui-v0.23.0", "source_commit": "a" * 40,
                 "sdk": {"version": "0.31.0", "plugin_abi": 4}, "targets": {target: {
-                    "url": f"{repository}/releases/download/rpi-tui-v0.1.0/fixture.zip",
+                    "url": f"{repository}/releases/download/rpi-tui-v0.23.0/fixture.zip",
                     "format": "zip", "size": archive.stat().st_size, "sha256": archive_hash,
                     "library": {"path": library.name, "sha256": hashlib.sha256(library.read_bytes()).hexdigest()}}}}
     (root / "rpi-extension.json").write_text(json.dumps(manifest), encoding="utf-8")
