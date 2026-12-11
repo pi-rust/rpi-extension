@@ -979,16 +979,26 @@ def verify_loaded_resources(host, tui, root, env, server):
         offset = len(terminal.output)
         terminal.send(b"/changelog\r")
         terminal.wait_for(b"the parsed prefix", offset=offset, timeout=30)
+
+        def expect_theme(theme):
+            # Terminal diffs can reuse the "Theme set to" prefix. Check the
+            # applied preference rather than the bytes of a partial repaint.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                prefs = json.loads((root / "agent/settings.json").read_text())
+                if prefs.get("theme") == theme:
+                    return
+                terminal.receive(0.1)
+            assert prefs.get("theme") == theme, prefs.get("theme")
+
         terminal.send(b"/theme\r")
         terminal.wait_for(b"3. monochrome", timeout=30)
         terminal.send(b"3\r")
-        terminal.wait_for(b"Theme set to monochrome", timeout=30)
+        expect_theme("monochrome")
         terminal.send(b"/theme light\r")
-        terminal.wait_for(b"Theme set to light", timeout=30)
+        expect_theme("light")
         terminal.send(b"/theme Fixture\r")
-        terminal.wait_for(b"Theme set to Fixture", timeout=30)
-        prefs = json.loads((root / "agent/settings.json").read_text())
-        assert Path(prefs["theme"]).resolve() == custom_theme.resolve()
+        expect_theme(str(custom_theme.resolve()))
 
         def submit(data):
             offset = submit_running_prompt(terminal, server, data)
