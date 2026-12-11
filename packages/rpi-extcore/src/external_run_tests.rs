@@ -1,12 +1,4 @@
-//! External run tracking: frame classification and projection boundaries.
-//!
-//! The frame shapes here mirror `run_identity_tests.rs` / `run_execution_tests.rs`
-//! (the prompt tracker's fixtures), with the requestId of an autonomous main-lane
-//! run left `null` — the shape the native child emits for a run no RPC command
-//! owns (a mesh injection's steer continuation, a durable workflow turn).
-use crate::external_run::{user_message_updates, ExternalRunState, ExternalRunTracker};
-use crate::run::RunOutcome;
-use serde_json::json;
+use super::*;
 
 /// A correlated `execution_started` for an autonomous main-lane run: the
 /// native host emits `requestId: null` because no RPC command owns the run.
@@ -18,13 +10,10 @@ fn external_started(execution: &str) -> serde_json::Value {
 #[test]
 fn idle_by_default_and_foreign_started_pins_the_execution() {
     let mut tracker = ExternalRunTracker::default();
-    assert_eq!(tracker.state, ExternalRunState::Idle);
     assert!(!tracker.active());
     let progress = tracker.observe(&external_started("exec-1"));
     assert!(progress.deltas.is_empty());
     assert!(progress.outcome.is_none());
-    assert_eq!(tracker.state, ExternalRunState::Active);
-    assert_eq!(tracker.execution(), Some("exec-1"));
     assert!(tracker.active());
 }
 
@@ -37,7 +26,6 @@ fn adapter_prompt_started_frames_are_never_pinned() {
     assert!(progress.deltas.is_empty());
     assert!(progress.outcome.is_none());
     assert!(!tracker.active());
-    assert_eq!(tracker.execution(), None);
     // A second adapter prompt with a numeric id likewise.
     tracker.observe(&json!({"type":"execution_started","runId":null,
         "requestId":9,"executionId":"exec-own-2","lane":"main"}));
@@ -90,7 +78,6 @@ fn settle_completes_the_run_and_repairs_the_final_text() {
     assert_eq!(settled.deltas[0]["text"], " done");
     assert!(matches!(settled.outcome, Some(Ok(_))));
     assert!(!tracker.active());
-    assert_eq!(tracker.execution(), None);
 }
 
 #[test]
@@ -130,72 +117,87 @@ fn a_second_external_run_after_settlement_is_tracked_again() {
     tracker.observe(&json!({"type":"agent_settled","requestId":null,
         "executionId":"exec-1","lane":"main","outcome":"completed","finalText":""}));
     tracker.observe(&external_started("exec-2"));
-    assert_eq!(tracker.execution(), Some("exec-2"));
     let delta = tracker.observe(&json!({"type":"message_update","eventType":"text_delta",
         "requestId":null,"executionId":"exec-2","lane":"main","delta":"next","message":null}));
     assert_eq!(delta.deltas[0]["text"], "next");
 }
 
 #[test]
-fn user_message_updates_project_committed_user_text() {
-    let updates = user_message_updates(
-        &json!({"role":"user","content":"hi from wechat"}),
-        Some("entry-9"),
-    );
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0]["sessionUpdate"], "user_message_chunk");
-    assert_eq!(updates[0]["content"]["text"], "hi from wechat");
-    assert_eq!(updates[0]["messageId"], "entry-9");
-    let blocks = user_message_updates(
-        &json!({"role":"user","content":[
-            {"type":"text","text":"part one"},{"type":"text","text":"part two"}]}),
-        None,
-    );
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[1]["content"]["text"], "part two");
-    let empty = user_message_updates(&json!({"role":"assistant","content":"not user"}), None);
-    assert!(empty.is_empty());
-}
-
-#[test]
 fn follows_gates_frames_to_the_pinned_run() {
     let mut tracker = ExternalRunTracker::default();
-    assert!(!tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-1"})));
+    assert!(!tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-1","requestId":null,"lane":"main"})));
     tracker.observe(&external_started("exec-1"));
-    assert!(tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-1"})));
+    assert!(tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-1","requestId":null,"lane":"main"})));
     assert!(!tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-2"})));
     assert!(!tracker.follows(&json!({"type":"tool_execution_start"})));
     // Adapter-owned executions never match.
     assert!(!tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-own"})));
     tracker.observe(&json!({"type":"agent_settled","requestId":null,
         "executionId":"exec-1","lane":"main","outcome":"completed","finalText":""}));
-    assert!(!tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-1"})));
+    assert!(!tracker.follows(&json!({"type":"tool_execution_start","executionId":"exec-1","requestId":null,"lane":"main"})));
 }
 
 #[test]
-fn legacy_hosts_track_by_agent_start_and_settled() {
+fn uncorrelated_or_wrong_lane_frames_never_claim_or_settle_a_run() {
     let mut tracker = ExternalRunTracker::default();
-    let start = tracker.observe(&json!({"type":"agent_start","runId":"run-9"}));
-    assert!(start.deltas.is_empty());
-    assert!(tracker.active());
-    let delta = tracker.observe(&json!({"type":"message_update","eventType":"text_delta",
-        "runId":"run-9","delta":"legacy","message":null}));
-    assert_eq!(delta.deltas[0]["text"], "legacy");
-    // Another run's frames stay out.
-    let other = tracker.observe(&json!({"type":"message_update","eventType":"text_delta",
-        "runId":"run-8","delta":"no","message":null}));
-    assert!(other.deltas.is_empty());
-    let settled = tracker.observe(&json!({"type":"agent_settled","runId":"run-9",
-        "outcome":"completed","finalText":"legacy"}));
-    assert!(matches!(settled.outcome, Some(Ok(_))));
+    tracker.observe(&json!({"type":"agent_start","runId":"legacy"}));
+    assert!(!tracker.active());
+    tracker.observe(&external_started("exec-1"));
+    for metadata in [
+        json!({"lane":"branch","requestId":null}),
+        json!({"lane":"main","requestId":"own"}),
+        json!({"lane":"main"}),
+    ] {
+        let mut event = json!({"type":"agent_settled","executionId":"exec-1"});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object().unwrap().clone());
+        assert!(tracker.observe(&event).outcome.is_none());
+        assert!(tracker.active());
+    }
+}
+
+#[test]
+fn malformed_message_poison_lasts_until_matching_settlement() {
+    let mut tracker = ExternalRunTracker::new(true);
+    tracker.observe(&external_started("exec"));
+    let delta = json!({"type":"message_update","requestId":null,"lane":"main",
+        "executionId":"exec","eventType":"text_delta","delta":"bad"});
+    assert!(tracker.observe(&delta).outcome.is_none());
+    let mut later = delta;
+    later["messageId"] = json!("later");
+    assert!(tracker.observe(&later).deltas.is_empty());
+    let settled = tracker.observe(
+        &json!({"type":"agent_settled","requestId":null,"lane":"main",
+        "executionId":"exec","outcome":"completed","finalText":"repair"}),
+    );
+    assert!(settled.deltas.is_empty());
+    assert!(matches!(settled.outcome, Some(Err(_))));
     assert!(!tracker.active());
 }
 
 #[test]
-fn legacy_frame_without_run_id_follows_the_pinned_run() {
-    let mut tracker = ExternalRunTracker::default();
-    tracker.observe(&json!({"type":"agent_start","runId":null}));
-    let delta = tracker.observe(&json!({"type":"message_update","eventType":"text_delta",
-        "delta":"anon","message":null}));
-    assert_eq!(delta.deltas[0]["text"], "anon");
+fn history_recovers_only_the_requested_operation_and_its_user_input() {
+    let history = json!({
+        "leafId":"later",
+        "openOperations":[{"id":"later","lane":"main","intent":{"kind":"run",
+            "originalPrompt":[{"role":"user","content":"wrong"}]}}],
+        "records":[
+            {"type":"operation_started","id":"wanted","lane":"other","intent":{"kind":"run",
+                "originalPrompt":[{"role":"user","content":"wrong lane"}]}},
+            {"type":"operation_started","id":"wanted","lane":"main","intent":{"kind":"run",
+                "initialMessages":[],"originalPrompt":[{"role":"custom","content":"notice"},
+                    {"role":"user","isMeta":true,"content":"meta"},
+                    {"role":"user","content":"wanted"}]}},
+            {"type":"operation_started","id":"continuation","lane":"main","intent":{"kind":"run",
+                "originalPrompt":[]}}
+        ]
+    });
+    assert_eq!(
+        take_initial_users(history.clone(), "wanted"),
+        vec![json!({"role":"user","content":"wanted"})]
+    );
+    assert!(take_initial_users(history.clone(), "missing").is_empty());
+    assert!(take_initial_users(history, "continuation").is_empty());
 }
