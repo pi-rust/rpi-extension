@@ -42,6 +42,17 @@ crates.io 发布并创建各包标签，入口是
 如果你想直接向**本仓库**贡献代码或文档，请遵循[贡献指南](CONTRIBUTING.md)；
 外部贡献者需先提 issue，再提交 PR。
 
+## 终端前端（rpi-tui）
+
+首次安装执行第一行。以后在项目目录运行第二行即可开始会话。
+
+这两条命令需要宿主支持。若 `rpi install --help` 列出了 `rpi install rpi-tui` 示例，就可以使用。稳定版 rpi 1.0.1 尚未包含此功能。[宿主 PR #586](https://github.com/bigfish1913/pi-rust/pull/586)
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
 ## 扩展包列表
 
 | 包 | 工具与能力 |
@@ -77,7 +88,7 @@ crates.io 发布并创建各包标签，入口是
 | [rpi-mess](packages/rpi-mess/README.zh-CN.md) | 通过持久化房间、消息和任务队列协调代理 |
 | [rpi-acp](packages/rpi-acp/README.md) | 接入 ACP 客户端，包括 Zed 与 Open WebUI Computer |
 | [rpi-http](packages/rpi-http/README.zh-CN.md) | 用 `rpi --http` 提供共享 HTTP/SSE 服务 |
-| [rpi-tui](packages/rpi-tui/README.md) | 运行 `rpi install rpi-tui` 安装终端前端，继续使用 `rpi` 启动。也可从源码构建独立程序。 |
+| [rpi-tui](packages/rpi-tui/README.md) | 原生 RPC 会话的终端前端，也可从源码构建独立程序。 |
 | [rpi-web](packages/rpi-web/README.zh-CN.md) | 用 `rpi --webserver` 启动浏览器工作台 |
 | [rpi-ui-adapter](packages/rpi-ui-adapter/README.md) | 通过 `--webui=openwebui` 直接对接 Open WebUI |
 | [rpi-node-core](packages/rpi-node-core/README.md) | 协议中立的节点身份、发现与能力契约 |

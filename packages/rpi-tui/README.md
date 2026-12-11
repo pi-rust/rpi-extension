@@ -7,8 +7,17 @@ transcripts. The standalone binary uses pipes to its local RPC child.
 
 ## Install and run
 
-On a supporting rpi release, run `rpi install rpi-tui` and start with `rpi` as
-usual. The installer uses the official prebuilt `rpi-tui` package.
+These commands require a Host build with official TUI package lookup and default
+TUI startup. Check `rpi install --help` for the `rpi install rpi-tui` example.
+Stable rpi 1.0.1 predates this support. [Host PR #586](https://github.com/bigfish1913/pi-rust/pull/586)
+
+Install the extension once, then run `rpi` from your project directory for each session.
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
 Ordinary interactive launches use the installed frontend and the native
 platform screen default. Same-project continue and resume use the existing
 native session files, including exact paths in large session directories. On macOS,
