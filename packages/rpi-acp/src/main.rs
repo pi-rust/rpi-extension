@@ -191,9 +191,6 @@ fn serve() {
         }
     };
 
-    // `run` returns when the client closes stdin; exit the process with its code.
-    // The standalone bridge has no host to signal shutdown, so keep the sender
-    // alive: EOF on stdin is the only stop condition.
-    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    std::process::exit(runtime.block_on(rpi_acp::protocol::run(stop_rx, input, pending)));
+    let code = runtime.block_on(rpi_acp::protocol::serve_stdio(input, pending));
+    std::process::exit(code);
 }

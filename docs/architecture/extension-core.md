@@ -219,13 +219,13 @@ transcript store, native spawn, model call or Web catalog change.
 ACP resolves its existing ACP store, supplies cwd/cursor/limit and maps neutral
 summaries/errors to v1 `session/list`. It owns capability negotiation,
 connection-scoped request IDs/tasks, cancellation notifications, transport-close
-output policy and RFC3339 formatting. It omits titles and treats optional mtime
-as observed filesystem metadata, not authoritative activity. Empty scan pages
+output policy and RFC3339 formatting. Core reads optional titles from bounded
+sidecars, and optional mtime reflects observed filesystem metadata. Empty scan pages
 with a continuation are not completion. Cursor lifetime is bounded to the
 connection's retained generations; listing grants no new filesystem authority.
 See [core bounds and filesystem limits](../../packages/rpi-extcore/README.md#read-only-session-discovery)
 and [ACP wire semantics](../../packages/rpi-acp/README.md#discovering-saved-sessions).
-No fork/title/archive/mode/remote/v2 capability is implied. Fixture tests and
+No fork/archive/mode/remote/v2 capability is implied. Fixture tests and
 three-platform CI do not substitute for provenance-gated Windows native smoke,
 installed-extension qualification, Unix native execution or deployment.
 

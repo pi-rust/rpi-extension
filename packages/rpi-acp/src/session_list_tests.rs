@@ -78,6 +78,7 @@ fn response_omits_absent_or_unrepresentable_dates_titles_and_cursor() {
                 cwd: cwd.clone(),
                 created_at_ms: 123,
                 modified_at_ms,
+                title: None,
             })
             .collect(),
         next_cursor: None,
@@ -187,4 +188,40 @@ async fn dropping_list_tasks_cancels_controls_and_signals_closing() {
     .await
     .unwrap();
     assert!(!root.exists());
+}
+
+#[test]
+fn response_carries_sidecar_title_and_stays_absent_without_one() {
+    use rpi_extcore::session_catalog::SessionSummary;
+    let cwd = std::env::temp_dir();
+    let page = CatalogPage {
+        sessions: vec![
+            SessionSummary {
+                id: "named".into(),
+                cwd: cwd.clone(),
+                created_at_ms: 1,
+                modified_at_ms: None,
+                title: Some("  Fix the parser  ".into()),
+            },
+            SessionSummary {
+                id: "plain".into(),
+                cwd: cwd.clone(),
+                created_at_ms: 2,
+                modified_at_ms: None,
+                title: None,
+            },
+            SessionSummary {
+                id: "blank".into(),
+                cwd: cwd.clone(),
+                created_at_ms: 3,
+                modified_at_ms: None,
+                title: Some("   ".into()),
+            },
+        ],
+        next_cursor: None,
+    };
+    let result = format_page(page).unwrap();
+    assert_eq!(result["sessions"][0]["title"], json!("Fix the parser"));
+    assert!(result["sessions"][1].get("title").is_none());
+    assert!(result["sessions"][2].get("title").is_none());
 }

@@ -89,6 +89,10 @@ pub struct Session {
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
     pub(crate) pump: crate::external_run_pump::PumpSlot,
+    /// Set once the first-prompt title anchor has fired for this ACP session.
+    title_recorded: AtomicBool,
+    session_directory: Option<PathBuf>,
+    preserve_transcript: AtomicBool,
     #[cfg(test)]
     events: Option<rpi_extcore::host::TestEvents>,
 }
@@ -125,16 +129,23 @@ impl Session {
             resources: None,
         })
         .await?;
-        Self::attach(rpc).await
+        Self::attach(rpc, Some(directory), saved.is_some()).await
     }
 
-    async fn attach(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
+    pub(crate) async fn attach(
+        rpc: Arc<HostSession>,
+        session_directory: Option<PathBuf>,
+        preserve_transcript: bool,
+    ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             pump: crate::external_run_pump::PumpSlot::subscribe(&rpc),
             rpc,
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            title_recorded: AtomicBool::new(false),
+            session_directory,
+            preserve_transcript: AtomicBool::new(preserve_transcript),
             #[cfg(test)]
             events: None,
         }))
@@ -168,9 +179,28 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn preserve_transcript(&self) {
+        self.preserve_transcript.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn unused_new_directory(&self) -> Option<&Path> {
+        if self.preserve_transcript.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.session_directory.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attach_new_for_test(
+        rpc: Arc<HostSession>,
+        directory: PathBuf,
+    ) -> Result<Arc<Self>, String> {
+        Self::attach(rpc, Some(directory), false).await
+    }
+
     #[cfg(test)]
     pub(crate) async fn attach_for_test(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
-        Self::attach(rpc).await
+        Self::attach(rpc, None, true).await
     }
 
     pub(crate) async fn tool_program_children(
@@ -306,6 +336,25 @@ impl Session {
         self.rpc.abort_run().await
     }
 
+    /// Called under the native run lease when a prompt is acknowledged. A blank
+    /// prompt leaves the anchor available, and a stored title survives reloads.
+    fn record_first_prompt_title(&self, blocks: &[ContentBlock]) -> Option<String> {
+        let directory = self.session_directory.as_deref()?;
+        if self.title_recorded.load(Ordering::Relaxed) {
+            return None;
+        }
+        let title = rpi_extcore::naming::fallback_title(&prompt_text(blocks));
+        if title.is_empty() {
+            return None;
+        }
+        self.title_recorded.store(true, Ordering::Relaxed);
+        if rpi_extcore::session_catalog::read_title_sidecar(directory).is_some() {
+            return None;
+        }
+        crate::history::store_title(directory, &title);
+        Some(title)
+    }
+
     /// Run one prompt turn to completion, streaming `session/update`
     /// notifications to the client. Returns the ACP `stopReason` or a run error.
     pub async fn prompt(
@@ -316,6 +365,7 @@ impl Session {
     ) -> Result<&'static str, String> {
         self.prompt_with_cancellation(writer, acp_session_id, blocks, None)
             .await
+            .map(|(stop_reason, _)| stop_reason)
     }
 
     pub(crate) async fn prompt_with_cancellation(
@@ -324,12 +374,14 @@ impl Session {
         acp_session_id: &str,
         blocks: &[ContentBlock],
         cancellation: Option<watch::Receiver<bool>>,
-    ) -> Result<&'static str, String> {
+    ) -> Result<(&'static str, Option<String>), String> {
         if cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
-            return Ok("cancelled");
+            return Ok(("cancelled", None));
         }
         let mut order = self.pump.prompt_order().await;
-        let mut run = match compact_instructions(blocks) {
+        let compact = compact_instructions(blocks);
+        let title_source = compact.is_none().then_some(blocks);
+        let mut run = match compact {
             Some(instructions) => self.rpc.begin_compaction(instructions).await?,
             None => match prompt_content(blocks)? {
                 Some(content) => self.rpc.begin_prompt_content(content).await?,
@@ -337,12 +389,13 @@ impl Session {
             },
         };
         let mut dialogs = DialogTasks::default();
-        let (stop_reason, settled) = {
+        let (stop_reason, settled, title) = {
             let stream = self.stream_prompt(
                 writer,
                 acp_session_id,
                 &mut run,
                 &mut dialogs,
+                title_source,
                 order.as_mut(),
             );
             tokio::pin!(stream);
@@ -366,7 +419,7 @@ impl Session {
         if settled {
             self.refresh_context_usage(writer, acp_session_id).await;
         }
-        stop_reason
+        stop_reason.map(|reason| (reason, title))
     }
 
     async fn stream_prompt(
@@ -375,8 +428,10 @@ impl Session {
         acp_session_id: &str,
         run: &mut PromptRun,
         dialogs: &mut DialogTasks,
+        title_source: Option<&[ContentBlock]>,
         mut order: Option<&mut crate::external_run_pump::PromptOrder>,
-    ) -> (Result<&'static str, String>, bool) {
+    ) -> (Result<&'static str, String>, bool, Option<String>) {
+        let mut title = None;
         let mut cancelled = false;
         let mut settled = false;
 
@@ -405,6 +460,10 @@ impl Session {
                     }
                     let (progress, is_run_event) =
                         run.tracker.observe_with_scope(&value, cancelled);
+                    if progress.accepted {
+                        title =
+                            title_source.and_then(|blocks| self.record_first_prompt_title(blocks));
+                    }
                     for delta in progress.deltas {
                         writer
                             .notify(
@@ -492,7 +551,7 @@ impl Session {
                 }
             }
         };
-        (stop_reason, settled)
+        (stop_reason, settled, title)
     }
 
     /// A presentation gate spans the native read and completed frame write.
@@ -1286,6 +1345,9 @@ mod tests {
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
             pump: Default::default(),
+            title_recorded: std::sync::atomic::AtomicBool::new(false),
+            session_directory: None,
+            preserve_transcript: std::sync::atomic::AtomicBool::new(true),
             events: Some(events),
         });
         (session, commands)
@@ -1578,7 +1640,7 @@ mod tests {
             session
                 .prompt_with_cancellation(&writer, "s", &[], Some(cancelled))
                 .await,
-            Ok("cancelled"),
+            Ok(("cancelled", None)),
         );
         let (_cancel, live) = watch::channel(false);
         let task = tokio::spawn({
@@ -1592,7 +1654,7 @@ mod tests {
         let command = read_json(&mut commands).await;
         assert_eq!(command["type"], "prompt");
         settle_prompt(&session, &command, json!({"outcome":"completed"}));
-        assert_eq!(task.await.unwrap(), Ok("end_turn"));
+        assert_eq!(task.await.unwrap(), Ok(("end_turn", None)));
     }
 
     #[tokio::test]
@@ -1641,7 +1703,7 @@ mod tests {
             frame["params"]["update"]["content"]["text"],
             "blocked output"
         );
-        assert_eq!(task.await.unwrap(), Ok("cancelled"));
+        assert_eq!(task.await.unwrap(), Ok(("cancelled", None)));
     }
 
     #[tokio::test]
@@ -1725,6 +1787,40 @@ mod tests {
         }
         prompt.await.unwrap();
         assert_eq!(text, "前半段🌊，后半段。");
+    }
+
+    #[tokio::test]
+    async fn blank_prompt_leaves_anchor_open_and_reloaded_title_is_preserved() {
+        let root = std::env::temp_dir().join(format!("acp-title-anchor-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (mut session, _commands) = test_session();
+        Arc::get_mut(&mut session).unwrap().session_directory = Some(root.clone());
+        let prompt = |text: &str| vec![ContentBlock::Text { text: text.into() }];
+
+        assert_eq!(session.record_first_prompt_title(&prompt("   ")), None);
+        assert!(!root.join("name.json").exists());
+        assert_eq!(
+            session
+                .record_first_prompt_title(&prompt("Fix the parser"))
+                .as_deref(),
+            Some("Fix the parser")
+        );
+        assert_eq!(
+            session.record_first_prompt_title(&prompt("Follow-up")),
+            None
+        );
+
+        let (mut reloaded, _commands) = test_session();
+        Arc::get_mut(&mut reloaded).unwrap().session_directory = Some(root.clone());
+        assert_eq!(
+            reloaded.record_first_prompt_title(&prompt("After reload")),
+            None
+        );
+        assert_eq!(
+            rpi_extcore::session_catalog::read_title_sidecar(&root).as_deref(),
+            Some("Fix the parser")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

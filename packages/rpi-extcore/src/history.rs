@@ -283,6 +283,7 @@ fn saved_workspace_summary_for_scope(
         cwd,
         created_at_ms,
         modified_at_ms: None,
+        title: None,
     }))
 }
 

@@ -51,6 +51,9 @@ mod protocol_context_usage_tests;
 #[path = "protocol_response_progress_tests.rs"]
 mod protocol_response_progress_tests;
 #[cfg(test)]
+#[path = "protocol_shutdown_cleanup_tests.rs"]
+mod protocol_shutdown_cleanup_tests;
+#[cfg(test)]
 #[path = "protocol_tool_program_tests.rs"]
 mod protocol_tool_program_tests;
 #[path = "tool_program_live.rs"]
@@ -816,6 +819,58 @@ async fn stop_all_prompt_tasks(prompt_tasks: &mut HashMap<String, PromptTask>) {
     }
 }
 
+/// Serve the standalone bridge until stdin closes or a Unix SIGTERM arrives.
+pub async fn serve_stdio(input: StdinLines, pending: Option<String>) -> i32 {
+    let (stop, receiver) = watch::channel(false);
+    run_until_termination(&stop, run(receiver, input, pending)).await
+}
+
+pub(crate) async fn run_until_termination(
+    #[cfg_attr(not(unix), allow(unused_variables))] stop: &watch::Sender<bool>,
+    server: impl std::future::Future<Output = i32>,
+) -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                return drain_on_termination(stop, server, async {
+                    term.recv().await;
+                })
+                .await;
+            }
+            Err(error) => diagln!("[rpi-acp] cannot listen for SIGTERM: {error}"),
+        }
+    }
+    server.await
+}
+
+#[cfg(unix)]
+async fn drain_on_termination(
+    stop: &watch::Sender<bool>,
+    server: impl std::future::Future<Output = i32>,
+    terminate: impl std::future::Future<Output = ()>,
+) -> i32 {
+    let mut server = std::pin::pin!(server);
+    tokio::select! {
+        biased;
+        code = server.as_mut() => code,
+        _ = terminate => {
+            diagln!("[rpi-acp] SIGTERM: stopping");
+            stop.send_replace(true);
+            // Keep polling the same dispatcher, including cleanup that may
+            // already be underway following EOF or SessionShutdown.
+            match tokio::time::timeout(std::time::Duration::from_secs(5), server).await {
+                Ok(code) => code,
+                Err(_) => {
+                    diagln!("[rpi-acp] SIGTERM: shutdown deadline exceeded");
+                    2
+                }
+            }
+        }
+    }
+}
+
 /// Run the ACP server until the client closes stdin, then return an exit code.
 ///
 /// The owner reports the returned code to the host's stdio lifecycle. The
@@ -1253,7 +1308,7 @@ where
                 match open(session_id.clone(), cwd, None, servers).await {
                     Ok((session, state)) => {
                         if let Err(error) = session.configure_file_io(&writer, &session_id).await {
-                            session.kill().await;
+                            retire_session(&session_id, &session).await;
                             writer.session_error(&id, "session/new", &error).await;
                             continue;
                         }
@@ -1261,7 +1316,7 @@ where
                         let runtime = match session.configuration().await {
                             Ok(runtime) => runtime,
                             Err(error) => {
-                                session.kill().await;
+                                retire_session(&session_id, &session).await;
                                 writer.session_error(&id, "session/new", &error).await;
                                 continue;
                             }
@@ -1352,6 +1407,7 @@ where
                 let session = sessions.lock().await.get(&session_id).cloned();
                 match session {
                     Some(session) => {
+                        session.preserve_transcript();
                         let task_writer = Arc::clone(&writer);
                         let writer = Arc::clone(&writer);
                         let task_session = session.clone();
@@ -1359,19 +1415,31 @@ where
                         let task_id = id.clone();
                         let (cancellation, cancelled) = watch::channel(false);
                         let handle = tokio::spawn(async move {
-                            match task_session
+                            let outcome = task_session
                                 .prompt_with_cancellation(
                                     &writer,
                                     &task_session_id,
                                     &prompt,
                                     Some(cancelled),
                                 )
-                                .await
-                            {
-                                Ok(stop_reason) => {
+                                .await;
+                            match outcome {
+                                Ok((stop_reason, title)) => {
                                     writer
                                         .respond(&task_id, json!({"stopReason": stop_reason}))
-                                        .await
+                                        .await;
+                                    // The first-prompt anchor may have named the
+                                    // session; tell the client after the response,
+                                    // like available_commands_update.
+                                    if let Some(title) = title {
+                                        writer
+                                            .notify(
+                                                "session/update",
+                                                json!({"sessionId": task_session_id,
+                                                       "update": {"sessionUpdate":"session_info_update", "title": title}}),
+                                            )
+                                            .await;
+                                    }
                                 }
                                 Err(error) => {
                                     diagln!(
@@ -1525,6 +1593,7 @@ where
                                     ),
                                 }
                                 let compact_available = session.compact_available();
+                                session.preserve_transcript();
                                 sessions
                                     .lock()
                                     .await
@@ -1704,10 +1773,8 @@ where
                 // frame cannot drain, stop() marks the WHOLE connection terminal.
                 if let Some(watcher) = configuration_watchers.remove(&session_id) {
                     watcher.stop(&writer).await;
-                    if writer.closed.load(Ordering::Acquire) {
-                        break 'input;
-                    }
                 }
+                // Complete an admitted delete even if shutdown closed its writer.
                 if method == "session/close" {
                     // Close deliberately preserves the native transcript so a
                     // later load/resume can reopen it. Repeating close is safe.
@@ -1840,11 +1907,11 @@ where
     const NATIVE_SHUTDOWN_WORKERS: usize = 8;
     let sessions = std::mem::take(&mut *sessions.lock().await);
     let mut shutdowns = tokio::task::JoinSet::new();
-    for session in sessions.into_values() {
+    for (session_id, session) in sessions {
         if shutdowns.len() == NATIVE_SHUTDOWN_WORKERS {
             let _ = shutdowns.join_next().await;
         }
-        shutdowns.spawn(async move { session.kill().await });
+        shutdowns.spawn(async move { retire_session(&session_id, &session).await });
     }
     while shutdowns.join_next().await.is_some() {}
     // The owned ingress sends its actual outcome, independently of queue
@@ -1861,6 +1928,22 @@ where
     // is what a client's "transport closed" actually corresponds to.
     diagln!("[rpi-acp] server stopping ({reason}, exit {exit_code})");
     exit_code
+}
+
+async fn retire_session(session_id: &str, session: &Session) {
+    session.kill().await;
+    if let Some(directory) = session.unused_new_directory() {
+        // A native turn may have started outside this ACP client. After the
+        // child exits, only remove a transcript proven to be header-only.
+        if !crate::history::is_header_only(directory, session_id) {
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(directory) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                diagln!("[rpi-acp] session {session_id}: cleanup after shutdown failed: {error}");
+            }
+        }
+    }
 }
 
 fn capitalize(value: &str) -> String {
@@ -2117,7 +2200,7 @@ async fn open_session_with_bypass(
     match prepare_session_tools(&session, id, cwd, Some(servers)).await {
         Ok(state) => Ok((session, state)),
         Err(error) => {
-            session.kill().await;
+            retire_session(id, &session).await;
             Err(error)
         }
     }

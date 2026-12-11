@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Unix, SIGTERM asks the ACP dispatcher to stop in both standalone and
+  `--acp` extension modes. Both entrypoints give the dispatcher up to five
+  seconds to retire its sessions before reporting a shutdown timeout.
+- When the connection ends, still-open sessions this connection created via
+  `session/new` that the client never prompted are removed (the same persisted
+  state `session/delete` removes), so a client that opens a chat and quits
+  cannot leave empty sessions behind in `session/list` or on disk. Sessions
+  the client prompted, and sessions opened with `session/load` or
+  `session/resume` (saved history from an earlier process), are always kept.
+- This closes the kill race with ACP clients that delete the unused session
+  and close the transport in the same breath: the delete may never run on the
+  agent side, but the exit-time cleanup removes the same state.
+
 ## [0.2.28](https://github.com/pi-rust/rpi-extension/compare/rpi-acp-v0.2.27...rpi-acp-v0.2.28) - 2026-12-08
 
 ### Other

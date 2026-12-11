@@ -319,8 +319,10 @@ frozen-page tokens are retryable. Idle expiry is checked on admission after
 60 seconds, and a fresh generation may evict the oldest nonbusy generation.
 Stale/foreign/changed-filter tokens fail explicitly. This is observed discovery,
 not a transactional filesystem snapshot; a listed session may later fail to load.
-`modified_at_ms` is observed filesystem mtime, not authoritative last activity;
-no title is invented from message text.
+`modified_at_ms` is observed filesystem mtime, not authoritative last activity.
+`title` comes from a regular, bounded `name.json` sidecar written by adapters.
+Sidecar reads can span scan steps, and actual bytes read count toward both read
+budgets. Missing, malformed, oversized or unsafe sidecars yield no title.
 
 ## Live runtime configuration
 

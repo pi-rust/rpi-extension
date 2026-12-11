@@ -12,6 +12,9 @@ async fn compact_reuses_dialog_and_tool_updates_then_settles() {
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
         pump: Default::default(),
+        title_recorded: std::sync::atomic::AtomicBool::new(false),
+        session_directory: None,
+        preserve_transcript: std::sync::atomic::AtomicBool::new(true),
         events: Some(events),
     });
     let (output, peer) = tokio::io::duplex(8192);
@@ -74,6 +77,9 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             file_io: tokio::sync::OnceCell::new(),
             configuration: tokio::sync::OnceCell::new(),
             pump: Default::default(),
+            title_recorded: std::sync::atomic::AtomicBool::new(false),
+            session_directory: None,
+            preserve_transcript: std::sync::atomic::AtomicBool::new(true),
             events: Some(events),
         });
         let task = tokio::spawn({
