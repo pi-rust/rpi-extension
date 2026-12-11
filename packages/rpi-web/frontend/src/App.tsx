@@ -4591,10 +4591,11 @@ export default function App() {
             );
         });
       }
-      // The live work clock is the only consumer of `openOperations`, so the
-      // history read is gated on that readout: with it hidden the diagnostics
-      // sequence is exactly queue, stats, auth and no history page is requested.
-      if (sessionWorkEnabled && supported.has("get_history")) {
+      // `openOperations` only feeds the live work clock, so the history read
+      // runs only while a run is in flight. An idle session never gains an
+      // extra diagnostics read just because the session work readout is
+      // visible, and the idle sequence stays queue, stats, auth.
+      if (sessionWorkEnabled && runActive && supported.has("get_history")) {
         jobs.push(async () => {
           const value = await api.history(id, {}, controller.signal);
           if (!current()) return;
@@ -8247,6 +8248,21 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {attachments.length > 0 && (
+                <div
+                  className="composer-attachments"
+                  aria-label={t("attachedFiles")}
+                >
+                  {attachments.map((file) => (
+                    <AttachmentCard
+                      key={file.path}
+                      {...file}
+                      language={language}
+                      onRemove={() => removeAttachment(file.path)}
+                    />
+                  ))}
+                </div>
+              )}
               <div
                 className={`composer${dropping ? " composer-dropping" : ""}`}
                 onDragEnter={onComposerDragEnter}
@@ -8271,21 +8287,6 @@ export default function App() {
                   <div className="composer-drop-hint" aria-hidden="true">
                     <Paperclip size={14} />
                     <span>{t("dropFilesHere")}</span>
-                  </div>
-                )}
-                {attachments.length > 0 && (
-                  <div
-                    className="composer-attachments"
-                    aria-label={t("attachedFiles")}
-                  >
-                    {attachments.map((file) => (
-                      <AttachmentCard
-                        key={file.path}
-                        {...file}
-                        language={language}
-                        onRemove={() => removeAttachment(file.path)}
-                      />
-                    ))}
                   </div>
                 )}
                 <textarea

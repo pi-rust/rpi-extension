@@ -30,9 +30,11 @@ export const FOOTER_METRIC_LABELS: Record<FooterMetric, FooterMetricLabels> = {
 export type FooterMetricPreference = FooterMetric[];
 
 const STORAGE_KEY = "rpi-web-footer-metrics";
-// `work` is selectable but not part of the default row: the whole-session
-// timing scan it needs is opt-in, matching the shipped footer default.
-const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context"];
+// Cache hit and context are cheap reads the page already has. Session work is
+// the readout the footer shipped with and users read as "how long did this
+// session take": keep it in the default row, but let a stored preference hide
+// it or any other readout.
+const DEFAULT_PREFERENCE: FooterMetricPreference = ["cache", "context", "work"];
 export const FOOTER_METRICS_STORAGE_KEY = STORAGE_KEY;
 
 let fallback: FooterMetricPreference | null = null;

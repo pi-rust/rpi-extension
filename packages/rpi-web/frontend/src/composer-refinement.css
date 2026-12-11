@@ -4,7 +4,19 @@
   background: var(--surface);
 }
 .workspace .composer-attachments {
-  margin: 9px 14px 0;
+  /* The uploaded files are their own block above the input box. Inside the
+     composer a long draft competed with them for one bounded stack and won:
+     the strip collapsed to a few pixels and the cards were cut off. Keeping
+     the strip out of the box means the draft can never hide an upload. */
+  margin: 0 0 6px;
+  /* One full card stays visible: the icon and name are the affordance for
+     removing a wrong upload, so the strip may scroll but never collapse. The
+     draft below is a fixed-height box, so a tall keyboard shrinks the
+     transcript instead of eating the uploads. */
+  min-height: 66px;
+  max-height: min(46vh, 240px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .workspace .composer-attachment {
   border-radius: 6px;

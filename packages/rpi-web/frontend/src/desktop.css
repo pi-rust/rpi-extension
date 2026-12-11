@@ -1066,10 +1066,11 @@
   font-size: 13px;
   line-height: 1.7;
   background: transparent;
-  /* The attachment card and the input are one bounded stack. Without this
-     cap a long message pushed the send button and footer under the soft
-     keyboard, and the attachment card hid behind the transcript. */
-  max-height: min(240px, 16vh);
+  /* Desktop keeps the fixed historical cap: a 900px-tall window must still
+     allow the same five-line draft it always did. The keyboard-sized cap only
+     applies inside the phone breakpoint below, where the visible height is
+     the budget the composer has to share with its footer. */
+  max-height: 240px;
 }
 .workspace .composer-footer {
   padding: 4px 10px 5px 13px;
@@ -1804,24 +1805,30 @@
      inside their own strip, while the textarea, send button and footer stay in
      view even when the soft keyboard shrinks the visible height. */
   .workspace .composer-area {
-    flex: 0 1 auto;
+    /* Not compressible: its rows are a fixed-height draft, the toolbar and the
+       footer readout. Letting this shrink (`flex: 0 1 auto`) made the box lose
+       height, and `overflow: hidden` then cut off its own last child, which is
+       why the footer status row disappeared under the keyboard. The transcript
+       above scrolls and shrinks instead; the strip above the box scrolls on
+       its own, so this never has to give up either row. */
+    flex: 0 0 auto;
     min-height: 0;
   }
   .workspace .empty-conversation .composer-area {
     flex: 1 1 auto;
     justify-content: flex-end;
   }
+  /* The box is a flex item of the area, and a default `flex-shrink: 1` made it
+     shorter than its own rows: `overflow: hidden` then clipped the last child,
+     so the footer status row was the thing that vanished. Both the area and the
+     box keep their natural height; the strip above them scrolls. */
+  .workspace .composer-area > .composer {
+    flex: 0 0 auto;
+  }
   .workspace .composer {
     display: flex;
     flex-direction: column;
     min-height: 0;
-  }
-  .workspace .composer-attachments {
-    flex: 0 1 auto;
-    min-height: 0;
-    max-height: min(96px, 14vh);
-    overflow-y: auto;
-    overscroll-behavior: contain;
   }
   .workspace .composer-attachment {
     max-height: 88px;
