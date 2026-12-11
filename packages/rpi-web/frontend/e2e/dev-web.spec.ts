@@ -108,6 +108,7 @@ async function mockHost(
     snapshotMessages?: unknown[];
     messageSummaries?: unknown[];
     nativeMessageQueries?: boolean;
+    sessionStats?: Record<string, number>;
     /**
      * Context window usage reported by `get_state`; callable so a live test can
      * watch the meter move without a page reload.
@@ -519,7 +520,7 @@ async function mockHost(
         case "get_stats":
           return route.fulfill({
             json: response(
-              {
+              options.sessionStats ?? {
                 messageCount: 1,
                 input: 100,
                 output: 252,
@@ -2868,6 +2869,8 @@ test("footer context meter refreshes with the cache-hit stat on message_end", as
     arguments: { query: "x" },
   };
   await mockHost(page, {
+    // A session with no cumulative usage falls back to the assistant event.
+    sessionStats: { messageCount: 0, input: 0, output: 0, totalTokens: 0 },
     contextUsage,
     liveEvents: [
       'event: ready\ndata: {"type":"ready"}\n\n',
