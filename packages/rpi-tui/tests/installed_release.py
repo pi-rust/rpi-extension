@@ -2,8 +2,10 @@
 import hashlib
 import json
 import platform
+from pathlib import Path
 import subprocess
 import sys
+import tomllib
 import zipfile
 
 
@@ -17,10 +19,13 @@ def install(root, library, installer_tests, env):
         bundle.write(library, library.name)
     archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
     repository = "https://github.com/pi-rust/rpi-extension"
-    manifest = {"schema_version": 1, "name": "rpi-tui", "version": "0.23.0",
-                "repository": repository, "tag": "rpi-tui-v0.23.0", "source_commit": "a" * 40,
+    package = Path(__file__).resolve().parents[1] / "Cargo.toml"
+    version = tomllib.loads(package.read_text(encoding="utf-8"))["package"]["version"]
+    tag = f"rpi-tui-v{version}"
+    manifest = {"schema_version": 1, "name": "rpi-tui", "version": version,
+                "repository": repository, "tag": tag, "source_commit": "a" * 40,
                 "sdk": {"version": "0.31.0", "plugin_abi": 4}, "targets": {target: {
-                    "url": f"{repository}/releases/download/rpi-tui-v0.23.0/fixture.zip",
+                    "url": f"{repository}/releases/download/{tag}/fixture.zip",
                     "format": "zip", "size": archive.stat().st_size, "sha256": archive_hash,
                     "library": {"path": library.name, "sha256": hashlib.sha256(library.read_bytes()).hexdigest()}}}}
     (root / "rpi-extension.json").write_text(json.dumps(manifest), encoding="utf-8")
