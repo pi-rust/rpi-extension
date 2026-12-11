@@ -249,7 +249,12 @@ fn automatic_startup(api: &PluginApi) -> Option<Value> {
     {
         return Some(json!({"selectedArea":area,"screen":"regular"}));
     }
-    let startup = flag(api, "rpi-auto-tui-v1");
+    let restore = flag(api, "rpi-auto-tui-restore-v1");
+    let startup = if restore.is_null() {
+        flag(api, "rpi-auto-tui-v1")
+    } else {
+        restore
+    };
     (matches!(startup["screen"].as_str(), Some("regular" | "fullscreen"))
         && startup["sessionDir"].is_string()
         && (startup["session"].is_null() || startup["session"].is_string()))

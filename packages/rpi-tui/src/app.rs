@@ -263,6 +263,16 @@ async fn run_session(
     if let Some(notice) = notice {
         screen.notice(&notice);
     }
+    // The owned local child is subscribed and its transcript is visible.
+    // Shared Host and remote sessions keep control of their own runs.
+    if can_switch && state.pending_resume && !state.running && session.supports("resume_pending") {
+        if let Err(error) = state
+            .start_operation(session, screen, json!({"type":"resume_pending"}))
+            .await
+        {
+            screen.notice(&error);
+        }
+    }
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut editor_tick = tokio::time::interval(Duration::from_millis(100));
@@ -1865,15 +1875,7 @@ impl ViewState {
                 } else {
                     json!({"type":"resume_pending"})
                 };
-                let reply = session.command(request).await?;
-                if reply["resumed"] == false {
-                    self.pending_resume = false;
-                    self.render_status(screen);
-                    screen.notice("No interrupted run to resume");
-                } else if reply["accepted"] == true {
-                    self.running = true;
-                    self.render_status(screen);
-                }
+                self.start_operation(session, screen, request).await?;
             }
             "/queue" => {
                 let state = session.command(json!({"type":"get_state"})).await?;
@@ -3215,6 +3217,24 @@ impl ViewState {
         self.user_shell = Some(id.to_owned());
         screen.start_user_shell(command, excluded);
         self.render_status(screen);
+        Ok(())
+    }
+
+    async fn start_operation(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        request: Value,
+    ) -> Result<(), String> {
+        let reply = session.command(request).await?;
+        if reply["resumed"] == false {
+            self.pending_resume = false;
+            self.render_status(screen);
+            screen.notice("No interrupted run to resume");
+        } else if reply["accepted"] == true {
+            self.running = true;
+            self.render_status(screen);
+        }
         Ok(())
     }
 

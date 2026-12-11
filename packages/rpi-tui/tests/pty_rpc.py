@@ -437,8 +437,6 @@ def verify_pending_resume(host, tui, root, env, server):
         server.queue_release.set()
     command = [tui, "--rpi", host, "--registry", registry, "--session-id", session]
     with Terminal(command, root / "project", env) as terminal:
-        terminal.wait_for(b"/resume-pending", timeout=60)
-        terminal.send(b"/resume-pending\r")
         terminal.wait_for(b"Native answer for queue fixture resume source", timeout=45)
         assert server.resume_context, "resumed model call did not retain the interrupted prompt"
         terminal.quit()
