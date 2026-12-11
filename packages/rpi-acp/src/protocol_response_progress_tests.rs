@@ -638,7 +638,22 @@ async fn dispatcher_routes_title_to_the_native_accepted_prompt() {
         assert_eq!(frame(&mut lines).await["error"]["message"], "rejected");
         assert!(!stored.exists());
 
-        send_prompt(4, "Fix the parser regression");
+        // A destination directory makes the atomic rename fail on every OS.
+        std::fs::create_dir(&stored).unwrap();
+        send_prompt(7, "Fix the parser regression");
+        let (command, native) = native_prompts.recv().await.unwrap();
+        native.send(json!({"type":"response","id":command["id"],"success":true,"data":{"accepted":true}})).unwrap();
+        native
+            .send(json!({"type":"agent_settled","outcome":"completed"}))
+            .unwrap();
+        let response = frame(&mut lines).await;
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+        assert!(stored.is_dir());
+        assert!(!stored.with_file_name(".name.json.tmp").exists());
+        std::fs::remove_dir(&stored).unwrap();
+
+        send_prompt(4, "Retry storage with a different prompt");
         let (command, native) = native_prompts.recv().await.unwrap();
         assert!(!stored.exists());
         native.send(json!({"type":"response","id":command["id"],"success":true,"data":{"accepted":true}})).unwrap();
