@@ -88,6 +88,9 @@ pub struct Session {
     context_presentation: tokio::sync::Mutex<crate::protocol::context_usage::Presentation>,
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
+    /// Only freshly created sessions are eligible for automatic removal.
+    new_session_directory: Option<PathBuf>,
+    preserve_transcript: AtomicBool,
     #[cfg(test)]
     events: Option<rpi_extcore::host::TestEvents>,
 }
@@ -124,23 +127,47 @@ impl Session {
             resources: None,
         })
         .await?;
-        Self::attach(rpc).await
+        Self::attach(rpc, saved.is_none().then_some(directory)).await
     }
 
-    async fn attach(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
+    async fn attach(
+        rpc: Arc<HostSession>,
+        new_session_directory: Option<PathBuf>,
+    ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             rpc,
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            new_session_directory,
+            preserve_transcript: AtomicBool::new(false),
             #[cfg(test)]
             events: None,
         }))
     }
 
+    pub(crate) fn preserve_transcript(&self) {
+        self.preserve_transcript.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn unused_new_directory(&self) -> Option<&Path> {
+        if self.preserve_transcript.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.new_session_directory.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) async fn attach_for_test(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
-        Self::attach(rpc).await
+        Self::attach(rpc, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attach_new_for_test(
+        rpc: Arc<HostSession>,
+        directory: PathBuf,
+    ) -> Result<Arc<Self>, String> {
+        Self::attach(rpc, Some(directory)).await
     }
 
     pub(crate) async fn tool_program_children(
@@ -1218,6 +1245,8 @@ mod tests {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            new_session_directory: None,
+            preserve_transcript: std::sync::atomic::AtomicBool::new(false),
             events: Some(events),
         });
         (session, commands)

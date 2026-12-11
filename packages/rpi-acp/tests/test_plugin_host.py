@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -90,6 +91,25 @@ class AcpPluginTests(unittest.TestCase):
             self.assertTrue(self.response(output, 2)["result"]["sessionId"])
         process.stdin.close()
         self.assertEqual(process.wait(timeout=15), 0, "".join(errors))
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM shutdown requires Unix")
+    def test_sigterm_drains_unused_session_with_stdin_open(self):
+        self.env.update(RPI_BIN=os.environ["RPI_TEST_HOST"], RPI_ACP_NO_PERMISSION_GATE="1")
+        process, output, errors = self.start("--acp")
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                        "params": {"protocolVersion": 1}}) + "\n")
+        process.stdin.flush()
+        self.assertEqual(self.response(output, 1)["result"]["protocolVersion"], 1)
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                                        "params": {"cwd": str(self.workspace), "mcpServers": []}}) + "\n")
+        process.stdin.flush()
+        session_id = self.response(output, 2)["result"]["sessionId"]
+        directory = self.root / "sessions" / session_id
+        self.assertTrue(directory.is_dir())
+
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=8), 0, "".join(errors))
+        self.assertFalse(directory.exists())
 
     def test_print_zed_exits_while_stdin_remains_open(self):
         process, output, errors = self.start("--print-zed")

@@ -11,6 +11,8 @@ async fn compact_reuses_dialog_and_tool_updates_then_settles() {
         context_presentation: tokio::sync::Mutex::default(),
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
+        new_session_directory: None,
+        preserve_transcript: std::sync::atomic::AtomicBool::new(false),
         events: Some(events),
     });
     let (output, peer) = tokio::io::duplex(8192);
@@ -68,12 +70,14 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             json!({"supportedCommands":["compact"]}),
         );
         let session = Arc::new(Session {
-            rpc,
-            context_presentation: tokio::sync::Mutex::default(),
-            file_io: tokio::sync::OnceCell::new(),
-            configuration: tokio::sync::OnceCell::new(),
-            events: Some(events),
-        });
+        rpc,
+        context_presentation: tokio::sync::Mutex::default(),
+        file_io: tokio::sync::OnceCell::new(),
+        configuration: tokio::sync::OnceCell::new(),
+        new_session_directory: None,
+        preserve_transcript: std::sync::atomic::AtomicBool::new(false),
+        events: Some(events),
+    });
         let task = tokio::spawn({
             let session = session.clone();
             async move {

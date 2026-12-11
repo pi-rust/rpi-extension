@@ -38,6 +38,29 @@ pub(crate) fn saved_session(id: &str) -> Result<PathBuf, String> {
     find_saved_session(&session_directory(id)?, id)
 }
 
+/// Only freshly created, header-only native transcripts are safe to discard.
+pub(crate) fn is_header_only(directory: &Path, id: &str) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+
+    const HEADER_LIMIT: u64 = 256 * 1024;
+    let Ok(path) = find_saved_session(directory, id) else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(size) = file.metadata().map(|metadata| metadata.len()) else {
+        return false;
+    };
+    if size == 0 || size > HEADER_LIMIT {
+        return false;
+    }
+    let mut header = Vec::new();
+    BufReader::new(file.take(HEADER_LIMIT))
+        .read_until(b'\n', &mut header)
+        .is_ok_and(|bytes| bytes as u64 == size)
+}
+
 fn find_saved_session(directory: &Path, id: &str) -> Result<PathBuf, String> {
     rpi_extcore::history::find_saved_session(directory, id)
         .map_err(|error| error.replace("no saved native session", "no saved ACP session"))

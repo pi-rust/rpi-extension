@@ -117,6 +117,9 @@ def check(command, env, cwd, store):
             "sessionId": session_id, "configId": "model", "value": "acp-fixture/fixture"
         })
         assert "error" not in switched, (switched, "".join(first.errors))
+        # Keep the unused session so the fixture can seed its retired transcript.
+        closed, _ = first.request("session/close", {"sessionId": session_id})
+        assert "result" in closed, (closed, "".join(first.errors))
     finally:
         first.close()
 
