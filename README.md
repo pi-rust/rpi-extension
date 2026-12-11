@@ -53,6 +53,19 @@ requirements and packaging templates. To contribute code or documentation to
 **this repository** instead, follow [CONTRIBUTING.md](CONTRIBUTING.md); outside
 contributors must open an issue before submitting a pull request.
 
+## Terminal frontend (rpi-tui)
+
+Install once, then run `rpi` from your project directory for each session.
+
+Use a host build whose `rpi install --help` lists `rpi install rpi-tui`.
+The install and launch flow is tested with the linked rpi 2.0.0 source revision.
+[rpi 2.0.0 host source](https://github.com/bigfish1913/pi-rust/blob/c15dbaf34fb7a73c7e13afd8c1ad7de7e5f04b82/crates/rpi-cli/src/install.rs#L2136)
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
 ## Packages
 
 | Package | Tools and capabilities |
@@ -88,7 +101,7 @@ contributors must open an issue before submitting a pull request.
 | [rpi-mess](packages/rpi-mess/README.md) | Coordinate agents through persistent rooms, messages, and queued tasks |
 | [rpi-acp](packages/rpi-acp/README.md) | Connect ACP clients, including Zed and Open WebUI Computer |
 | [rpi-http](packages/rpi-http/README.md) | Expose the shared HTTP/SSE service with `rpi --http` |
-| [rpi-tui](packages/rpi-tui/README.md) | Install with `rpi install rpi-tui` and start with `rpi`. Also available as a standalone source build. |
+| [rpi-tui](packages/rpi-tui/README.md) | Terminal frontend for native RPC sessions. Also available as a standalone source build. |
 | [rpi-web](packages/rpi-web/README.md) | Run the browser workspace with `rpi --webserver` |
 | [rpi-ui-adapter](packages/rpi-ui-adapter/README.md) | Connect Open WebUI directly through `--webui=openwebui` |
 | [rpi-node-core](packages/rpi-node-core/README.md) | Protocol-neutral node identity, discovery and capability contracts |
