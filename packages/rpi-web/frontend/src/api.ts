@@ -52,6 +52,7 @@ export interface UpdateTaskStatus {
 
 export interface Capabilities {
   desktopAttached?: boolean;
+  desktopLivePrompt?: boolean;
   /** Installed build reported by the host; absent on older services. */
   version?: string;
   /**
@@ -860,6 +861,12 @@ function gitStatus(projectId: string) {
 }
 
 export const api = {
+  desktopPrompt: (id: string, message: string) =>
+    request<HostResponse>(`/sessions/${encodeURIComponent(id)}/prompt`, {
+      method: "POST",
+      redirect: "error",
+      body: JSON.stringify({ message }),
+    }),
   projects: () =>
     request<{
       projects: Project[];

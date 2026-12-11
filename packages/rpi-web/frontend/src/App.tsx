@@ -887,6 +887,8 @@ export default function App() {
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [sessionSelectionInitialized, setSessionSelectionInitialized] = useState(false);
   const desktopAttached = capabilities?.desktopAttached === true;
+  const desktopLivePrompt =
+    desktopAttached && capabilities?.desktopLivePrompt === true;
   const [missingDesktopSession, setMissingDesktopSession] = useState<string | null>(null);
   const sessionPush = !desktopAttached && capabilities?.sessionPush === true;
   const [nativeMessageQueries, setNativeMessageQueries] = useState(false);
@@ -1381,7 +1383,7 @@ export default function App() {
     value: string,
     targetSession = activeSessionRef.current,
   ) {
-    setDraft(value);
+    if (targetSession === activeSessionRef.current) setDraft(value);
     if (!targetSession) return;
     if (value.length > 0) draftBySession.current.set(targetSession, value);
     else draftBySession.current.delete(targetSession);
@@ -2407,6 +2409,10 @@ export default function App() {
   const metadataQueues = useRef(new Map<string, Promise<void>>());
   const metadataRevisions = useRef(new Map<string, number>());
   const source = useRef<ReturnType<typeof openSessionEventStream> | null>(null);
+  const [desktopPromptStream, setDesktopPromptStream] =
+    useState<ReturnType<typeof openSessionEventStream> | null>(null);
+  const desktopSendingRef = useRef(false);
+  const [desktopSending, setDesktopSending] = useState(false);
 
   const supported = useMemo(
     () => new Set(capabilities?.supportedCommands ?? []),
@@ -2434,6 +2440,16 @@ export default function App() {
     status === "compacting" ||
     status === "starting" ||
     status === "awaiting_input";
+  const desktopComposerReady =
+    desktopLivePrompt &&
+    Boolean(sessionId) &&
+    !loadingSession &&
+    !connectionFailed &&
+    !busy &&
+    status === "ready" &&
+    desktopPromptStream !== null &&
+    desktopPromptStream === source.current &&
+    desktopPromptStream.isOpen();
   // The indicator names the operation kind, not the transport state: a Web
   // session that is compacting keeps that label while its SSE reconnects,
   // otherwise a dropped stream relabels an in-flight compaction as an ordinary
@@ -4092,6 +4108,7 @@ export default function App() {
       let priorStatus = "ready";
       const onOpen = () => {
         if (!isCurrent()) return;
+        if (desktopLivePrompt) setDesktopPromptStream(stream);
         // A stream that opens proves the host is healthy again; refill the budget
         // so a later genuine retirement still gets its own recovery attempt.
         rearmBudget.current = 0;
@@ -4178,6 +4195,7 @@ export default function App() {
       };
       const onError = (terminal: boolean) => {
         if (!isCurrent()) return;
+        if (desktopLivePrompt) setDesktopPromptStream(null);
         // `host_closed` is the native host shutting down on purpose, not an idle
         // retirement. Reviving it here would silently undo that decision.
         if (hostClosedRef.current) return;
@@ -4452,6 +4470,7 @@ export default function App() {
     capabilities,
     clearAccess,
     desktopAttached,
+    desktopLivePrompt,
     handleEvent,
     patchCompacting,
     sessionId,
@@ -5127,6 +5146,46 @@ export default function App() {
       }
       return current.filter((file) => file.path !== path);
     });
+  }
+
+  async function submitDesktopPrompt(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (
+      !desktopComposerReady ||
+      desktopSendingRef.current ||
+      !desktopPromptStream?.isOpen() ||
+      sessionId !== activeSessionRef.current ||
+      !draft.trim()
+    )
+      return;
+    if (new TextEncoder().encode(draft).byteLength > 16 * 1024) {
+      setError(t("desktopPromptTooLong"));
+      return;
+    }
+    const target = sessionId;
+    const navigation = navigationRevision.current;
+    const message = draft;
+    desktopSendingRef.current = true;
+    setDesktopSending(true);
+    setError("");
+    try {
+      const result = await api.desktopPrompt(target, message);
+      if (result?.success !== true)
+        throw new Error(result?.error || t("desktopPromptFailed"));
+      if (draftBySession.current.get(target) === message)
+        updateDraft("", target);
+    } catch (cause) {
+      if (navigation === navigationRevision.current) {
+        setError(
+          cause instanceof ApiError && cause.status >= 400 && cause.status < 500
+            ? errorText(cause)
+            : t("desktopPromptFailed"),
+        );
+      }
+    } finally {
+      desktopSendingRef.current = false;
+      setDesktopSending(false);
+    }
   }
 
   async function submit(event?: FormEvent, forceContinue = false) {
@@ -7437,7 +7496,9 @@ export default function App() {
           </div>
           <div className="toolbar-actions">
             {desktopAttached && (
-              <span className="desktop-read-only">{t("desktopReadOnly")}</span>
+              <span className="desktop-read-only">
+                {t(desktopLivePrompt ? "desktopAttached" : "desktopReadOnly")}
+              </span>
             )}
             <button
               type="button"
@@ -8174,6 +8235,42 @@ export default function App() {
               </button>
             )}
 
+            {desktopComposerReady && (
+              <form className="composer-area" onSubmit={submitDesktopPrompt}>
+                <div className="composer">
+                  <textarea
+                    value={draft}
+                    onChange={(event) =>
+                      updateDraft(event.target.value, sessionId)
+                    }
+                    placeholder={t("sendPlaceholder")}
+                    aria-label={t("sendPlaceholder")}
+                    readOnly={desktopSending}
+                  />
+                  <div className="composer-footer">
+                    <div className="composer-controls">
+                      <button
+                        type="submit"
+                        className="send-button"
+                        aria-label={t("send")}
+                        title={t("send")}
+                        disabled={desktopSending || !draft.trim()}
+                      >
+                        {desktopSending ? (
+                          <Loader2
+                            size={17}
+                            className="spin"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ArrowUp size={17} aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </form>
+            )}
             {!desktopAttached && <form
               className={`composer-area${dialog ? " composer-area-answering" : ""}`}
               onSubmit={submit}
