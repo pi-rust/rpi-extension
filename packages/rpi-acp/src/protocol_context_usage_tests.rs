@@ -126,12 +126,44 @@ async fn usage_frame(lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStr
     )
     .unwrap()
 }
+/// Read the next `usage_update` frame, skipping the once-per-session
+/// `session_info_update` the first-prompt title anchor may send first.
+async fn usage_frame_skip_title(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+) -> Value {
+    loop {
+        let next = usage_frame(lines).await;
+        if next["params"]["update"]["sessionUpdate"] == json!("session_info_update") {
+            continue;
+        }
+        return next;
+    }
+}
+
 fn assert_usage(frame: &Value, id: &str, used: u64) {
     assert_eq!(
         *frame,
         json!({"jsonrpc":"2.0","method":"session/update","params":{
         "sessionId":id,"update":{"sessionUpdate":"usage_update","used":used,"size":100}}})
     );
+}
+
+/// Read frames until the response with `id`; tolerate the once-per-session
+/// `session_info_update` that the first-prompt title anchor sends after it.
+async fn usage_until_id_skip_title(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    id: u64,
+) -> Value {
+    loop {
+        let next = usage_frame(lines).await;
+        if next["id"] == id {
+            return next;
+        }
+        if next["params"]["update"]["sessionUpdate"] == json!("session_info_update") {
+            continue;
+        }
+        panic!("unexpected frame: {next}");
+    }
 }
 
 #[tokio::test]
@@ -194,9 +226,8 @@ async fn dispatcher_usage_new_load_resume_prompt_compact_exact_commands_and_orde
                 "session/prompt",
                 json!({"sessionId":id,"prompt":[{"type":"text","text":prompt}]}),
             );
-            assert_usage(&usage_frame(&mut lines).await, &id, used);
-            let response = usage_frame(&mut lines).await;
-            assert_eq!(response["id"], request);
+            assert_usage(&usage_frame_skip_title(&mut lines).await, &id, used);
+            let response = usage_until_id_skip_title(&mut lines, request).await;
             assert_eq!(response["result"]["stopReason"], "end_turn");
         }
         let commands = fixtures.lock().unwrap()[0].types();
@@ -280,9 +311,8 @@ async fn dispatcher_usage_unknown_malformed_timeout_and_failed_settlement_preser
                 "session/prompt",
                 json!({"sessionId":id,"prompt":[{"type":"text","text":"fail this run"}]}),
             );
-            assert_usage(&usage_frame(&mut lines).await, id, 30);
-            let response = usage_frame(&mut lines).await;
-            assert_eq!(response["id"], 2);
+            assert_usage(&usage_frame_skip_title(&mut lines).await, id, 30);
+            let response = usage_until_id_skip_title(&mut lines, 2).await;
             assert!(response.get("error").is_some());
             assert_eq!(
                 fixture.types(),
@@ -353,10 +383,8 @@ async fn immediate_cancel_completes_without_overtaking_native_prompt() {
                 "session/prompt",
                 json!({"sessionId":id,"prompt":[{"type":"text","text":"next prompt"}]}),
             );
-            assert_eq!(
-                usage_frame(&mut lines).await["result"]["stopReason"],
-                "end_turn"
-            );
+            let response = usage_until_id_skip_title(&mut lines, 3).await;
+            assert_eq!(response["result"]["stopReason"], "end_turn");
             expected.push("prompt".into());
             assert_eq!(fixture.types(), expected);
             drop(tx);
@@ -412,10 +440,9 @@ async fn cancelling_a_second_prompt_does_not_abort_the_running_prompt() {
 
         // Closing still cancels the active prompt and joins it before replying.
         send_usage(&tx, 4, "session/close", json!({"sessionId":id}));
-        let first = usage_frame(&mut lines).await;
-        assert_eq!(first["id"], 1);
+        let first = usage_until_id_skip_title(&mut lines, 1).await;
         assert_eq!(first["result"]["stopReason"], "cancelled");
-        assert_eq!(usage_frame(&mut lines).await["id"], 4);
+        assert_eq!(usage_until_id_skip_title(&mut lines, 4).await["id"], 4);
         assert_eq!(fixture.types(), ["prompt", "abort"]);
         drop(tx);
     };
@@ -468,10 +495,9 @@ async fn dispatcher_usage_cancel_reads_after_settlement_and_unsupported_host_nev
             )
             .unwrap();
             if supported {
-                assert_usage(&usage_frame(&mut lines).await, id, 10);
+                assert_usage(&usage_frame_skip_title(&mut lines).await, id, 10);
             }
-            let response = usage_frame(&mut lines).await;
-            assert_eq!(response["id"], 1);
+            let response = usage_until_id_skip_title(&mut lines, 1).await;
             assert_eq!(response["result"]["stopReason"], "cancelled");
             let expected = if supported {
                 vec!["prompt", "abort", "get_state"]

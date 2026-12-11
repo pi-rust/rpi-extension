@@ -147,7 +147,7 @@ impl Drop for NativeFixture {
     }
 }
 
-struct Client {
+pub(super) struct Client {
     input: mpsc::UnboundedSender<String>,
     output: Lines<BufReader<DuplexStream>>,
 }
@@ -177,7 +177,7 @@ impl Client {
     }
 }
 
-fn transport() -> (Client, Arc<Writer>, mpsc::UnboundedReceiver<String>) {
+pub(super) fn transport() -> (Client, Arc<Writer>, mpsc::UnboundedReceiver<String>) {
     let (output, peer) = tokio::io::duplex(65536);
     let (input, requests) = mpsc::unbounded_channel();
     (
@@ -190,7 +190,7 @@ fn transport() -> (Client, Arc<Writer>, mpsc::UnboundedReceiver<String>) {
     )
 }
 
-fn poll(requests: &mut mpsc::UnboundedReceiver<String>) -> std::io::Result<InputLine> {
+pub(super) fn poll(requests: &mut mpsc::UnboundedReceiver<String>) -> std::io::Result<InputLine> {
     Ok(match requests.try_recv() {
         Ok(line) => InputLine::Line(line),
         Err(mpsc::error::TryRecvError::Empty) => InputLine::Pending,

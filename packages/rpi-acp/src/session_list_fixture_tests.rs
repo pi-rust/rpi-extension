@@ -144,3 +144,69 @@ async fn synthetic_135_headers_paginate_fixed_50_filter_and_preserve_files() {
         assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
 }
+
+#[tokio::test]
+async fn listed_sessions_carry_the_sidecar_title_through_the_wire() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let base = std::env::temp_dir().join(format!("acp-list-title-{}", uuid::Uuid::new_v4()));
+    let root = base.join("sessions");
+    let cwd = base.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut ids = Vec::new();
+    for (i, title) in [None, Some("Rename me")].into_iter().enumerate() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let encoded = {
+            let cwd_text = cwd.to_str().unwrap();
+            let stripped = cwd_text
+                .strip_prefix('/')
+                .or_else(|| cwd_text.strip_prefix('\\'))
+                .unwrap_or(cwd_text);
+            format!("--{}--", stripped.replace(['/', '\\', ':'], "-"))
+        };
+        let directory = root.join(&id).join(&encoded);
+        std::fs::create_dir_all(&directory).unwrap();
+        let timestamp = utc_date(i as i64).unwrap().replace([':', '.'], "-");
+        std::fs::write(
+            directory.join(format!("{timestamp}_{id}.jsonl")),
+            format!(
+                "{}\nbody\n",
+                serde_json::json!({"kind":"header","version":4,"id":id,"cwd":cwd,"createdAt":i})
+            ),
+        )
+        .unwrap();
+        if let Some(title) = title {
+            std::fs::write(
+                root.join(&id).join("name.json"),
+                serde_json::json!({"title": title}).to_string(),
+            )
+            .unwrap();
+        }
+        ids.push((id, title));
+    }
+    let (output, peer) = tokio::io::duplex(65_536);
+    let writer = Arc::new(Writer::with_output(output));
+    let mut lines = BufReader::new(peer).lines();
+    let mut tasks = ListTasks::new(Ok(root.clone()));
+    tasks
+        .start(json!(1), "1".to_string(), &json!({}), writer.clone())
+        .await;
+    let response: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let sessions = response["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    // Pages are sorted by creation time, which the fixture wrote as 0,1.
+    let by_id: HashMap<&str, &Value> = sessions
+        .iter()
+        .map(|session| (session["sessionId"].as_str().unwrap(), session))
+        .collect();
+    for (id, title) in &ids {
+        let session = by_id
+            .get(id.as_str())
+            .unwrap_or_else(|| panic!("missing session {id}"));
+        match title {
+            Some(name) => assert_eq!(session["title"], json!(name)),
+            None => assert!(session.get("title").is_none()),
+        }
+    }
+    tasks.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}

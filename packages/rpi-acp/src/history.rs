@@ -38,6 +38,29 @@ pub(crate) fn saved_session(id: &str) -> Result<PathBuf, String> {
     find_saved_session(&session_directory(id)?, id)
 }
 
+/// Only freshly created, header-only native transcripts are safe to discard.
+pub(crate) fn is_header_only(directory: &Path, id: &str) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+
+    const HEADER_LIMIT: u64 = 256 * 1024;
+    let Ok(path) = find_saved_session(directory, id) else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(size) = file.metadata().map(|metadata| metadata.len()) else {
+        return false;
+    };
+    if size == 0 || size > HEADER_LIMIT {
+        return false;
+    }
+    let mut header = Vec::new();
+    BufReader::new(file.take(HEADER_LIMIT))
+        .read_until(b'\n', &mut header)
+        .is_ok_and(|bytes| bytes as u64 == size)
+}
+
 fn find_saved_session(directory: &Path, id: &str) -> Result<PathBuf, String> {
     rpi_extcore::history::find_saved_session(directory, id)
         .map_err(|error| error.replace("no saved native session", "no saved ACP session"))
@@ -76,6 +99,25 @@ pub(crate) fn validate_restored_workspace(
         return Err("saved session workspace differs from requested cwd; reopen with its recorded cwd to configure MCP servers".into());
     }
     Ok(())
+}
+
+/// Supplemental display title for `session/list`, stored as `name.json`
+/// next to the transcript in the session directory. The native transcript
+/// stays the only conversation record; this is metadata like tool-timings.
+/// A title is written once, at the first-prompt anchor, and never blocks a
+/// prompt: every failure here is silent, leaving the session untitled.
+pub(crate) fn store_title(directory: &Path, title: &str) {
+    let Ok(body) = serde_json::to_vec(&json!({"title": title.trim()})) else {
+        return;
+    };
+    if body.len() as u64 > rpi_extcore::session_catalog::TITLE_SIDECAR_BYTES {
+        return;
+    }
+    let temp = directory.join(".name.json.tmp");
+    if std::fs::write(&temp, &body).is_ok() {
+        let _ = std::fs::rename(&temp, directory.join("name.json"));
+    }
+    let _ = std::fs::remove_file(&temp);
 }
 
 #[cfg(test)]
@@ -173,6 +215,16 @@ fn validate_message_images(message: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn live_user_updates(message: Value) -> Vec<Value> {
+    if message["role"] != "user"
+        || message["isMeta"] == true
+        || validate_message_images(&message).is_err()
+    {
+        return Vec::new();
+    }
+    message_updates(&message)
 }
 
 fn message_updates(message: &Value) -> Vec<Value> {

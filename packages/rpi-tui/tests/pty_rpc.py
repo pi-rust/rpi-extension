@@ -1537,9 +1537,19 @@ def verify_installed_default(host, tui, extension, root, server, version, instal
         terminal.wait_for("ready · /help".encode(), timeout=45)
         assert (ALT_ENTER in terminal.output) == (sys.platform != "darwin")
         server.finish_response.set()
-        terminal.send(b"tree fixture installed default\r")
-        terminal.wait_for(b"Native branch response tree fixture installed default", timeout=40)
-        terminal.wait_for("ready · /help".encode(), offset=terminal.output.find(b"Native branch response"), timeout=30)
+        working = b"\x1b]7501;state=working:app=rpi-tui\x1b\\"
+        idle = b"\x1b]7501;state=idle:app=rpi-tui\x1b\\"
+        offset = len(terminal.output)
+        server.prompt_reply_release.clear()
+        try:
+            terminal.send(b"tree fixture installed default\r")
+            terminal.wait_for(working, offset=offset, visible=False, timeout=25)
+            offset = len(terminal.output)
+        finally:
+            server.prompt_reply_release.set()
+        # The status report and transcript may appear in either order.
+        terminal.wait_for(b"Native branch response tree fixture installed default", offset=offset, timeout=40)
+        terminal.wait_for(idle, offset=offset, visible=False, timeout=30)
         terminal.quit()
     saved = set(sessions.rglob("*.jsonl"))
     histories = {path for path in saved if not path.name.endswith(".progress.jsonl")}

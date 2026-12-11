@@ -21,7 +21,10 @@ impl Launch {
     pub(crate) fn from_env(bind: Option<String>, port: Option<String>) -> Result<Self, String> {
         let origin = required_env("RPI_WEB_DESKTOP_ORIGIN")?;
         let token = required_env("RPI_WEB_DESKTOP_TOKEN")?;
-        let upstream = DesktopUpstream::new(&origin, &token).map_err(|error| error.to_string())?;
+        let allow_prompts = optional_env("RPI_WEB_DESKTOP_ALLOW_PROMPTS")?.as_deref() == Some("1");
+        let upstream = DesktopUpstream::new(&origin, &token)
+            .map_err(|error| error.to_string())?
+            .with_prompts(allow_prompts);
         let bind = bind
             .as_deref()
             .map_or(Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)), str::parse)

@@ -203,12 +203,19 @@ captures the existing ACP session-root configuration once; listing does not
 create it, launch native/MCP processes, run models, or modify saved sessions.
 It discovers persisted native transcripts, not merely in-memory sessions.
 
-Responses contain `sessions` with `sessionId`, absolute recorded `cwd` and,
-when representable, `updatedAt` from observed file mtime. That timestamp is not
-authoritative last user/model activity. This slice deliberately omits `title`,
-message counts and private filesystem/tool configuration. Wire pages are fixed
-at 50; client metadata cannot increase them. Ordering is native header creation
-time descending, then canonical UUID ascending, not mtime.
+Responses contain `sessions` with `sessionId`, absolute recorded `cwd`, an
+optional `title` and, when representable, `updatedAt` from observed file mtime.
+That timestamp is not authoritative last user/model activity. This slice
+deliberately omits message counts and private filesystem/tool configuration.
+Wire pages are fixed at 50; client metadata cannot increase them. Ordering is
+native header creation time descending, then canonical UUID ascending, not
+mtime.
+
+The optional `title` comes from the session's supplemental `name.json` sidecar.
+ACP derives it with `rpi_extcore::naming::fallback_title` when native acknowledges
+that session's first meaningful prompt. ACP sends the `session_info_update`
+after that prompt's successful response. Sessions without a sidecar have no
+listed title.
 
 **Continue while `nextCursor` is present, including empty scan pages.**
 Cursors are opaque and connection-local; retain the same cwd filter. Scan tokens
@@ -574,6 +581,15 @@ before the prompt starts, the request returns `cancelled` without starting nativ
 work. Once the prompt has been queued to native, the adapter sends abort after
 that command and waits for settlement. `$/cancel_request` targets the supplied
 request ID, while `session/cancel` targets the session.
+
+## Externally initiated runs
+
+With a native host advertising `correlated-v1` execution, ACP forwards
+autonomous main-lane runs after the session opens. It matches the input to
+the native run ID and emits available user messages before assistant and
+tool updates. If that exact history lookup is unavailable, the assistant
+and tool updates still stream. If the event stream falls behind, reload the
+session to recover from native history.
 
 ## Requirements
 

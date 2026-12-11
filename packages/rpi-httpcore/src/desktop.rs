@@ -1,4 +1,4 @@
-//! Browser-facing, read-only HTTP adapter for a Work-owned private listener.
+//! Browser-facing HTTP adapter for a Work-owned private listener.
 use crate::{
     security::{self, Security},
     transport::authorized_stream,
@@ -13,12 +13,17 @@ use axum::{
     Json, Router,
 };
 use futures_util::{stream, StreamExt};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 
 const CONTROL: &str = "x-rpi-node-control";
+const LIVE_PROMPT: &str = "desktopLivePrompt";
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CAPABILITIES_BYTES: usize = 256 * 1024;
+const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_PROMPT_BODY_BYTES: usize = 6 * MAX_PROMPT_BYTES + 128;
 
 type ServerError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -27,6 +32,7 @@ pub struct DesktopUpstream {
     address: SocketAddr,
     token: HeaderValue,
     client: reqwest::Client,
+    allow_prompts: bool,
 }
 
 impl DesktopUpstream {
@@ -56,7 +62,21 @@ impl DesktopUpstream {
             address,
             token,
             client,
+            allow_prompts: false,
         })
+    }
+
+    pub fn with_prompts(mut self, allow_prompts: bool) -> Self {
+        self.allow_prompts = allow_prompts;
+        self
+    }
+
+    fn request(&self, method: Method, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, url)
+            .header(header::HOST, self.address.to_string())
+            .header(CONTROL, self.token.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
     }
 }
 
@@ -80,6 +100,9 @@ pub async fn serve_until(
     if password_digest.is_none() && !requested.ip().is_loopback() {
         return Err("desktop Web requires a password digest for a non-loopback bind".into());
     }
+    if upstream.allow_prompts && password_digest.is_none() {
+        return Err("desktop Web prompts require RPI_WEB_DESKTOP_PASSWORD_DIGEST".into());
+    }
     let listener = TcpListener::bind(requested).await?;
     let address = listener.local_addr()?;
     let mut hosts = hosts.unwrap_or_default();
@@ -99,7 +122,7 @@ pub async fn serve_until(
         shutdown: receiver.clone(),
     };
     let router = Router::new()
-        .route("/api/v1/{*path}", any(read))
+        .route("/api/v1/{*path}", any(dispatch))
         .route(
             "/api/v1/auth",
             get(auth_status).post(auth_login).delete(auth_logout),
@@ -165,13 +188,7 @@ fn read_route(uri: &Uri) -> Option<ReadRoute> {
     }
     let mut segments = path.strip_prefix("sessions/")?.split('/');
     let id = segments.next()?;
-    // Work session IDs are opaque URL-safe identifiers. Reject encoded separators
-    // and dot segments before either URL parsing or upstream path extraction.
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !valid_session_id(id) {
         return None;
     }
     let route = match segments.next() {
@@ -183,7 +200,30 @@ fn read_route(uri: &Uri) -> Option<ReadRoute> {
     segments.next().is_none().then_some(route)
 }
 
-async fn read(State(state): State<Attachment>, request: Request) -> Response {
+// Validate raw path segments before either URL parsing or upstream path extraction.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+async fn dispatch(State(state): State<Attachment>, request: Request) -> Response {
+    if state.upstream.allow_prompts && request.method() == Method::POST {
+        let uri = request.uri();
+        if let Some(id) = uri
+            .path()
+            .strip_prefix("/api/v1/sessions/")
+            .and_then(|path| path.strip_suffix("/prompt"))
+            .filter(|id| valid_session_id(id) && uri.query().is_none())
+        {
+            return prompt(&state, id.to_owned(), request).await;
+        }
+    }
+    read(state, request).await
+}
+
+async fn read(state: Attachment, request: Request) -> Response {
     let Some(route) = read_route(request.uri()) else {
         return api_error(StatusCode::NOT_FOUND, "unknown desktop attachment endpoint");
     };
@@ -212,21 +252,14 @@ async fn read(State(state): State<Attachment>, request: Request) -> Response {
         target.push('?');
         target.push_str(query);
     }
-    let mut upstream = state
-        .upstream
-        .client
-        .get(target)
-        .header(header::HOST, address.to_string())
-        .header(CONTROL, state.upstream.token.clone())
-        .header(
-            header::ACCEPT,
-            if events {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .header(header::ACCEPT_ENCODING, "identity");
+    let mut upstream = state.upstream.request(Method::GET, target).header(
+        header::ACCEPT,
+        if events {
+            "text/event-stream"
+        } else {
+            "application/json"
+        },
+    );
     if events {
         if let Some(id) = request.headers().get("last-event-id") {
             upstream = upstream.header("last-event-id", id.clone());
@@ -234,20 +267,11 @@ async fn read(State(state): State<Attachment>, request: Request) -> Response {
     } else {
         upstream = upstream.timeout(UPSTREAM_TIMEOUT);
     }
-    let response = tokio::select! {
-        biased;
-        _ = stopping(state.shutdown.clone()) => {
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "desktop attachment is stopping");
-        }
-        response = timeout(UPSTREAM_TIMEOUT, upstream.send()) => response,
-    };
-    let Ok(Ok(upstream)) = response else {
-        return upstream_error();
+    let upstream = match send(&state, upstream).await {
+        Ok(upstream) => upstream,
+        Err(error) => return error.into_response(),
     };
     let status = upstream.status();
-    if status.is_redirection() {
-        return upstream_error();
-    }
     let sse = events && status.is_success();
     if sse
         && !upstream
@@ -263,13 +287,7 @@ async fn read(State(state): State<Attachment>, request: Request) -> Response {
     {
         return upstream_error();
     }
-    let body = stream::try_unfold(upstream, |mut upstream| async {
-        upstream
-            .chunk()
-            .await
-            .map(|chunk| chunk.map(|chunk| (chunk, upstream)))
-    })
-    .take_until(stopping(state.shutdown));
+    let body = upstream_stream(upstream).take_until(stopping(state.shutdown));
     let body = match crate::transport::lease_from_request(&request) {
         Some(lease) => Body::from_stream(authorized_stream(
             body,
@@ -279,7 +297,7 @@ async fn read(State(state): State<Attachment>, request: Request) -> Response {
         None => Body::from_stream(body),
     };
     if route == ReadRoute::Capabilities && status.is_success() {
-        return capabilities(body).await;
+        return capabilities(body, state.upstream.allow_prompts).await;
     }
     (
         status,
@@ -299,14 +317,74 @@ async fn read(State(state): State<Attachment>, request: Request) -> Response {
         .into_response()
 }
 
-async fn capabilities(body: Body) -> Response {
-    let Some(Value::Object(mut caps)) = to_bytes(body, 256 * 1024)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    else {
+enum UpstreamFailure {
+    Stopping,
+    Unavailable,
+}
+
+impl IntoResponse for UpstreamFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Stopping => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "desktop attachment is stopping",
+            ),
+            Self::Unavailable => upstream_error(),
+        }
+    }
+}
+
+async fn send(
+    state: &Attachment,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, UpstreamFailure> {
+    tokio::select! {
+        biased;
+        _ = stopping(state.shutdown.clone()) => {
+            Err(UpstreamFailure::Stopping)
+        }
+        response = timeout(UPSTREAM_TIMEOUT, request.send()) => match response {
+            Ok(Ok(upstream)) if !upstream.status().is_redirection() => Ok(upstream),
+            _ => Err(UpstreamFailure::Unavailable),
+        }
+    }
+}
+
+fn upstream_stream(
+    upstream: reqwest::Response,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> {
+    stream::try_unfold(upstream, |mut upstream| async {
+        upstream
+            .chunk()
+            .await
+            .map(|chunk| chunk.map(|chunk| (chunk, upstream)))
+    })
+}
+
+async fn read_capabilities(body: Body) -> Option<Map<String, Value>> {
+    let bytes = to_bytes(body, MAX_CAPABILITIES_BYTES).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn supports_live_prompt(caps: &Map<String, Value>) -> bool {
+    caps.get(LIVE_PROMPT) == Some(&Value::Bool(true))
+        && caps
+            .get("supportedCommands")
+            .and_then(Value::as_array)
+            .is_some_and(|commands| {
+                commands
+                    .iter()
+                    .any(|command| command.as_str() == Some("prompt"))
+            })
+}
+
+async fn capabilities(body: Body, allow_prompts: bool) -> Response {
+    let Some(mut caps) = read_capabilities(body).await else {
         return upstream_error();
     };
+    if !allow_prompts || !supports_live_prompt(&caps) {
+        caps.remove(LIVE_PROMPT);
+    }
     let mut commands = vec!["get_messages"];
     let upstream = caps.get("supportedCommands").and_then(Value::as_array);
     for command in ["get_message_summaries", "get_message_window"] {
@@ -322,6 +400,122 @@ async fn capabilities(body: Body) -> Response {
     caps.remove("sessionPush");
     caps.remove("sessionWebSocket");
     ([(header::CACHE_CONTROL, "private, no-store")], Json(caps)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextPrompt {
+    message: String,
+}
+
+async fn prompt(state: &Attachment, id: String, request: Request) -> Response {
+    // The shared guard validates both the Origin's authority and the write marker.
+    if !request.headers().contains_key(header::ORIGIN) {
+        return api_error(StatusCode::FORBIDDEN, "desktop prompts require an Origin");
+    }
+    let Some(authorization) = request
+        .extensions()
+        .get::<security::RequestAuthorization>()
+        .cloned()
+    else {
+        return security::unauthorized_response();
+    };
+    let is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "desktop prompts require JSON",
+        );
+    }
+    let body = match timeout(
+        UPSTREAM_TIMEOUT,
+        to_bytes(request.into_body(), MAX_PROMPT_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => {
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "desktop prompt body is too large",
+            )
+        }
+        Err(_) => return api_error(StatusCode::REQUEST_TIMEOUT, "desktop prompt body timed out"),
+    };
+    let Ok(TextPrompt { message }) = serde_json::from_slice(&body) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "expected a JSON object with only a text message",
+        );
+    };
+    if message.len() > MAX_PROMPT_BYTES {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "desktop prompt exceeds 16 KiB",
+        );
+    }
+    if message.trim().is_empty() || message.contains('\0') {
+        return api_error(StatusCode::BAD_REQUEST, "invalid desktop prompt text");
+    }
+
+    // Older Work listeners open dormant sessions on /commands. Require the
+    // private listener to advertise atomic live-only admission before writing.
+    let base = format!("http://{}/api/v1", state.upstream.address);
+    let caps_request = state
+        .upstream
+        .request(Method::GET, format!("{base}/capabilities"))
+        .header(header::ACCEPT, "application/json")
+        .timeout(UPSTREAM_TIMEOUT);
+    let caps = match send(state, caps_request).await {
+        Ok(response) if response.status().is_success() => {
+            read_capabilities(Body::from_stream(
+                upstream_stream(response).take_until(stopping(state.shutdown.clone())),
+            ))
+            .await
+        }
+        Ok(_) => return upstream_error(),
+        Err(error) => return error.into_response(),
+    };
+    let Some(caps) = caps else {
+        return upstream_error();
+    };
+    if !supports_live_prompt(&caps) {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Work does not support live-only desktop prompts",
+        );
+    }
+    let Some(_commit) = security::commit_fence(&state.security, &authorization).await else {
+        return security::unauthorized_response();
+    };
+    let upstream = state
+        .upstream
+        .request(
+            Method::POST,
+            format!("{base}/sessions/{id}/observer/prompt"),
+        )
+        .header(header::ACCEPT, "application/json")
+        .header("x-rpi-web", "1")
+        .timeout(UPSTREAM_TIMEOUT)
+        .json(&json!({"message": message}));
+    let upstream = match send(state, upstream).await {
+        Ok(upstream) => upstream,
+        Err(error) => return error.into_response(),
+    };
+    (
+        upstream.status(),
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        Body::from_stream(upstream_stream(upstream).take_until(stopping(state.shutdown.clone()))),
+    )
+        .into_response()
 }
 
 fn upstream_error() -> Response {
@@ -374,13 +568,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_prompts_are_advertised_only_with_opt_in_and_upstream_support() {
+        for (opted_in, live_only, commands, expected) in [
+            (false, true, vec!["prompt"], false),
+            (true, false, vec!["prompt"], false),
+            (true, true, vec!["get_messages"], false),
+            (true, true, vec!["prompt"], true),
+        ] {
+            let body = Body::from(
+                json!({
+                    LIVE_PROMPT: live_only,
+                    "supportedCommands": commands,
+                })
+                .to_string(),
+            );
+            let response = capabilities(body, opted_in).await;
+            let result = read_capabilities(response.into_body()).await.unwrap();
+            assert_eq!(
+                result.get(LIVE_PROMPT),
+                expected.then_some(&Value::Bool(true))
+            );
+            assert_eq!(result["supportedCommands"], json!(["get_messages"]));
+        }
+    }
+
+    #[tokio::test]
     async fn attachment_filters_requests_and_ends_live_streams_on_logout_and_shutdown() {
         const FRAME: &str =
             ": keepalive\r\nid: 42\r\nevent: message_update\r\ndata: {\"text\":\"你好\"}\r\n\r\n";
         let work = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", work.local_addr().unwrap());
         let token = "aB".repeat(32);
-        let upstream = DesktopUpstream::new(&origin, &token).unwrap();
+        let upstream = DesktopUpstream::new(&origin, &token)
+            .unwrap()
+            .with_prompts(true);
         let (requests, mut observed) = mpsc::unbounded_channel();
         let (streams, mut active_streams) = mpsc::unbounded_channel();
         let fixture = Router::new().fallback(move |request: Request| {
@@ -388,23 +609,28 @@ mod tests {
             let streams = streams.clone();
             let token = token.clone();
             async move {
-                assert_eq!(request.method(), Method::GET);
                 assert_eq!(request.headers()[CONTROL], token);
-                for forbidden in [
-                    "cookie",
-                    "authorization",
-                    "origin",
-                    "forwarded",
-                    "x-rpi-web",
-                ] {
+                for forbidden in ["cookie", "authorization", "origin", "forwarded"] {
                     assert!(!request.headers().contains_key(forbidden), "{forbidden}");
                 }
                 let path = request.uri().path_and_query().unwrap().as_str();
                 requests.send(path.to_owned()).unwrap();
+                if path == "/api/v1/sessions/id/observer/prompt" {
+                    assert_eq!(request.method(), Method::POST);
+                    assert_eq!(request.headers()["x-rpi-web"], "1");
+                    let bytes = to_bytes(request.into_body(), 1024).await.unwrap();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body, json!({"message": "isolated fixture"}));
+                    return Json(json!({"type": "response", "command": "prompt", "success": true}))
+                        .into_response();
+                }
+                assert_eq!(request.method(), Method::GET);
+                assert!(!request.headers().contains_key("x-rpi-web"));
                 match request.uri().path() {
                     "/api/v1/capabilities" => Json(json!({
                         "protocol": "rpi", "parityComplete": true,
                         "sessionPush": true, "sessionWebSocket": true,
+                        "desktopLivePrompt": true,
                         "supportedActions": ["projects", "clone", "files"],
                         "supportedCommands": ["get_messages", "prompt", "get_message_window"]
                     }))
@@ -586,6 +812,67 @@ mod tests {
         );
         assert_eq!(caps["parityComplete"], false);
         assert_eq!(observed.recv().await.unwrap(), "/api/v1/capabilities");
+        assert_eq!(caps[LIVE_PROMPT], true);
+        let submit = || send(Method::POST, "/api/v1/sessions/id/prompt").header("x-rpi-web", "1");
+        let message = json!({"message":"isolated fixture"});
+        assert_eq!(
+            submit()
+                .header(header::ORIGIN, "http://browser.test")
+                .json(&message)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let authenticated = || submit().header(header::COOKIE, &cookie);
+        assert_eq!(
+            authenticated()
+                .json(&message)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            authenticated()
+                .header(header::ORIGIN, "http://other.test")
+                .json(&message)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            authenticated()
+                .header(header::ORIGIN, "http://browser.test")
+                .json(&json!({"message":"isolated fixture", "type":"abort"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(observed.try_recv().is_err());
+        let submitted = authenticated()
+            .header(header::ORIGIN, "http://browser.test")
+            .json(&message)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(submitted["success"], true);
+        assert_eq!(observed.recv().await.unwrap(), "/api/v1/capabilities");
+        assert_eq!(
+            observed.recv().await.unwrap(),
+            "/api/v1/sessions/id/observer/prompt"
+        );
         for (path, forwarded) in [
             ("/api/v1/projects", "/api/v1/projects"),
             (

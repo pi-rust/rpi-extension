@@ -212,6 +212,8 @@ def run(bridge, rpi, root, logs):
         result, _ = success(first, "session/new", dict(cwd=str(root), mcpServers=[]))
         session_id = result["sessionId"]
         uuid.UUID(session_id)
+        # Keep the unused session so the fixture can seed its retired transcript.
+        success(first, "session/close", dict(sessionId=session_id))
     finally:
         first.close()
     # The native progress sidecar is separate from the saved transcript.

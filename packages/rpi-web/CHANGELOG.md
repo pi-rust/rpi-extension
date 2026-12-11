@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.127](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.125...rpi-web-v0.1.127) - 2026-12-11
+
+### Added
+
+- Allow authenticated Web clients to send text to an already-open, idle WorkrPi conversation when the desktop node opts in. ([#447](https://github.com/pi-rust/rpi-extension/pull/447))
+
 ### Fixed
 
 - *(web)* keep the composer footer status row on screen while a soft keyboard is open; the row is no longer clipped by the composer box, and it keeps a real gap to the keyboard edge

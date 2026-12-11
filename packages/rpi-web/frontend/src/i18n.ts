@@ -67,6 +67,10 @@ const messages = {
     archived: "Archived",
     noSessions: "No sessions yet.",
     desktopReadOnly: "Desktop · Read-only",
+    desktopAttached: "Desktop",
+    desktopPromptTooLong: "The message exceeds 16 KiB.",
+    desktopPromptFailed:
+      "Work did not confirm the message. Check the transcript before sending again.",
     desktopStreamUnavailable: "The desktop session stream disconnected.",
     desktopSessionMissing: "Desktop session {id} was not found.",
     desktopSessionOffline: "This desktop session is no longer running.",
@@ -584,6 +588,10 @@ const messages = {
     archived: "已归档",
     noSessions: "暂无会话。",
     desktopReadOnly: "桌面端 · 只读",
+    desktopAttached: "桌面端",
+    desktopPromptTooLong: "消息超过 16 KiB。",
+    desktopPromptFailed:
+      "Work 未确认这条消息。请先查看会话记录，再决定是否重发。",
     desktopStreamUnavailable: "桌面会话的实时连接已断开。",
     desktopSessionMissing: "找不到桌面会话 {id}。",
     desktopSessionOffline: "这个桌面会话已停止运行。",
