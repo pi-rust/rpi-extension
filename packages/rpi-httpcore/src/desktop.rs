@@ -269,7 +269,7 @@ async fn read(state: Attachment, request: Request) -> Response {
     }
     let upstream = match send(&state, upstream).await {
         Ok(upstream) => upstream,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let status = upstream.status();
     let sse = events && status.is_success();
@@ -317,18 +317,35 @@ async fn read(state: Attachment, request: Request) -> Response {
         .into_response()
 }
 
+enum UpstreamFailure {
+    Stopping,
+    Unavailable,
+}
+
+impl IntoResponse for UpstreamFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Stopping => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "desktop attachment is stopping",
+            ),
+            Self::Unavailable => upstream_error(),
+        }
+    }
+}
+
 async fn send(
     state: &Attachment,
     request: reqwest::RequestBuilder,
-) -> Result<reqwest::Response, Response> {
+) -> Result<reqwest::Response, UpstreamFailure> {
     tokio::select! {
         biased;
         _ = stopping(state.shutdown.clone()) => {
-            Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "desktop attachment is stopping"))
+            Err(UpstreamFailure::Stopping)
         }
         response = timeout(UPSTREAM_TIMEOUT, request.send()) => match response {
             Ok(Ok(upstream)) if !upstream.status().is_redirection() => Ok(upstream),
-            _ => Err(upstream_error()),
+            _ => Err(UpstreamFailure::Unavailable),
         }
     }
 }
@@ -462,7 +479,7 @@ async fn prompt(state: &Attachment, id: String, request: Request) -> Response {
             .await
         }
         Ok(_) => return upstream_error(),
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let Some(caps) = caps else {
         return upstream_error();
@@ -488,7 +505,7 @@ async fn prompt(state: &Attachment, id: String, request: Request) -> Response {
         .json(&json!({"message": message}));
     let upstream = match send(state, upstream).await {
         Ok(upstream) => upstream,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     (
         upstream.status(),
