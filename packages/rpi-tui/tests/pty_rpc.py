@@ -1507,11 +1507,12 @@ def verify_installed_default(host, extension, root, server, version, installer_t
     assert len(histories) == 1, histories
     for n in range(257):
         (sessions / f"other-{n}").mkdir()
-    with Terminal([host, "--session", next(iter(histories)), "--tui-mode=regular"], project, env) as terminal:
-        terminal.wait_for(b"Native branch response tree fixture installed default", timeout=45)
-        terminal.wait_for("ready · /help".encode())
-        assert ALT_ENTER not in terminal.output
-        terminal.quit()
+    for selector in (["--session", next(iter(histories))], ["--continue"]):
+        with Terminal([host, *selector, "--tui-mode=regular"], project, env) as terminal:
+            terminal.wait_for(b"Native branch response tree fixture installed default", timeout=45)
+            terminal.wait_for("ready · /help".encode())
+            assert ALT_ENTER not in terminal.output
+            terminal.quit()
     assert set(sessions.rglob("*.jsonl")) == saved
 
     if sys.platform == "darwin":
@@ -1535,7 +1536,8 @@ def verify_installed_default(host, extension, root, server, version, installer_t
     for fallback in ("explicit", "unloadable", "missing"):
         args = ["--native-tui"] if fallback == "explicit" else []
         if fallback == "unloadable":
-            library.unlink()
+            backup = root / "installed-library.backup"
+            library.rename(backup)
             library.write_bytes(b"not a native extension")
         elif fallback == "missing":
             library.unlink()
@@ -1545,7 +1547,9 @@ def verify_installed_default(host, extension, root, server, version, installer_t
             terminal.send(b"/quit\r")
             terminal.finish(0)
             terminal.assert_restored()
+    backup.rename(library)
     installed_release.uninstall(root, host, project, env)
+    assert not library.exists()
     with Terminal([host, "--no-session"], project, env) as terminal:
         terminal.wait_for(b"interactive TUI", timeout=45)
         terminal.send(b"/quit\r")
@@ -1576,7 +1580,7 @@ def main():
     # Darwin's socket path budget also includes the canonical temporary directory.
     prefix = "rpi-" if args.macos_host_area or args.installed_default_only else "rpi-tui-rpc-"
     with tempfile.TemporaryDirectory(prefix=prefix) as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
             server.daemon_threads = True
             server.finish_response = threading.Event()

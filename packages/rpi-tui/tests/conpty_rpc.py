@@ -469,7 +469,7 @@ def verify_installed(host, library, installer_tests, root, server, process_class
     import installed_release
     project, env = configure(root, server.server_port)
     decline_project_trust(host, project, env)
-    installed_release.install(root, library, installer_tests, env)
+    installed = installed_release.install(root, library, installer_tests, env)
     settings = root / "agent/settings.json"
     sessions = root / "sessions"
     settings.write_text(json.dumps(dict(json.loads(settings.read_text()), sessionDir=str(sessions))))
@@ -485,6 +485,7 @@ def verify_installed(host, library, installer_tests, root, server, process_class
     assert server.prompts[start:] == [PROMPT]
     assert len([p for p in sessions.rglob("*.jsonl") if not p.name.endswith(".progress.jsonl")]) == 1
     installed_release.uninstall(root, host, project, env)
+    assert not installed.exists()
     with Terminal(process_class, windows, [host, "--no-session"], project, env, host) as terminal:
         terminal.wait_text("interactive TUI", timeout=60)
         terminal.quit()
@@ -514,7 +515,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rpi-conpty-") as directory, LoopbackModel() as server:
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         worker.start()
-        root = Path(directory)
+        root = Path(directory).resolve()
         try:
             verify("standalone", [args.tui, "--rpi", args.host], args.host,
                    root / "standalone", server, process_class, windows, args.ask_user)
