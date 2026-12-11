@@ -356,7 +356,9 @@ Web shares one implementation between a native extension and a standalone execut
 
 ### Native extension
 
-WorkrPi can start the installed extension in desktop attachment mode. In WorkrPi, open **Settings → Collaboration → rpi-web** and choose **Open Current Session in rpi-web**. This mode shares the desktop session list, native transcript snapshots and live updates in a read-only workbench. WorkrPi supplies the private node connection and configures trusted domains and browser login. Closing Web leaves the desktop session running.
+WorkrPi can start the installed extension in desktop attachment mode. In WorkrPi, open **Settings → Collaboration → rpi-web** and choose **Open Current Session in rpi-web**. This mode shares the desktop session list, native transcript snapshots and live updates in a workbench that defaults to read-only access. WorkrPi supplies the private node connection and configures trusted domains and browser login. Closing Web leaves the desktop session running.
+
+To send text from the browser, save a Web sharing password and start a compatible WorkrPi desktop node with `RPI_WORK_WEB_ALLOW_PROMPTS=1`. The composer appears for an already-open desktop session when its event stream is connected and the session is ready. Messages can contain up to 16 KiB of UTF-8 text. WorkrPi owns prompt admission, response events, and session history.
 
 ```bash
 rpi install rpi-web --github pi-rust/rpi-extension

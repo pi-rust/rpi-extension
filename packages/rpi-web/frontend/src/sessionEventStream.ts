@@ -151,5 +151,9 @@ export function openSessionEventStream(options: SessionEventStreamOptions) {
     connect();
     if (canPark) onVisibility();
   }
-  return { close };
+  return {
+    close,
+    isOpen: () =>
+      source?.readyState === EventSource.OPEN || socket?.readyState === WebSocket.OPEN,
+  };
 }

@@ -110,6 +110,7 @@ class MockHost {
   offline = new Set<string>();
   previews: Record<string, string> = {};
   desktopAttached = false;
+  desktopLivePrompt = false;
   sessionSettlements: Record<string, Json | null> = { [A]: null, [B]: null };
   sessionLastSeq: Record<string, number> = { [A]: 10, [B]: 10 };
   states: Record<string, Json> = { [A]: state(A), [B]: state(B) };
@@ -214,6 +215,7 @@ class MockHost {
             sessionPush: this.sessionPush,
             sessionIdleTimeoutSeconds: this.idleTimeoutSeconds,
             desktopAttached: this.desktopAttached,
+            desktopLivePrompt: this.desktopLivePrompt,
             supportedCommands: this.commands,
             supportedActions: [
               "projects",
@@ -899,6 +901,102 @@ test("desktop attachment reads the requested live session without opening or mut
   await expect(page.getByText("Already streamed on desktop")).toHaveCount(0);
   expect(host.kinds(A)).toEqual([]);
   expect(host.calls.filter((call) => call.request.method() !== "GET").map((call) => call.kind)).toEqual([]);
+});
+
+test("desktop browser sends only through the opted-in live prompt route", async ({
+  page,
+  host,
+}) => {
+  host.desktopAttached = true;
+  host.desktopLivePrompt = true;
+  // Keep a controllable event stream open across the held POST response.
+  await page.addInitScript(() => {
+    class DesktopEventSource extends EventTarget {
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        super();
+        window.addEventListener("desktop-fixture-open", () => {
+          if (this.readyState === 2) return;
+          this.readyState = 1;
+          this.onopen?.();
+        });
+        window.addEventListener("desktop-fixture-disconnect", () => {
+          if (this.readyState !== 1) return;
+          this.readyState = 0;
+          this.onerror?.();
+        });
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    Object.defineProperty(window, "EventSource", { value: DesktopEventSource });
+  });
+  const promptArrived = latch();
+  const releasePrompt = latch();
+  const submissions: unknown[] = [];
+  await page.route(`**/api/v1/sessions/${B}/prompt`, async (route) => {
+    submissions.push(route.request().postDataJSON());
+    if (submissions.length === 1) {
+      promptArrived.release();
+      await releasePrompt.promise;
+      return route.fulfill({
+        status: 502,
+        json: { error: "The upstream response was lost" },
+      });
+    }
+    return route.fulfill({
+      json: { type: "response", command: "prompt", success: true },
+    });
+  });
+  await page.goto(`/?session=${B}`);
+  await expect(rows(page)).toHaveText(`History ${B}`);
+  const composer = page.locator(".composer textarea");
+  const send = page.getByRole("button", { name: "Send message" });
+  await expect(composer).toHaveCount(0);
+  await expect
+    .poll(async () => {
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event("desktop-fixture-open")),
+      );
+      return composer.count();
+    })
+    .toBe(1);
+  await composer.fill("你".repeat(6000));
+  await send.click();
+  await expect(page.getByText("The message exceeds 16 KiB.")).toBeVisible();
+  expect(submissions).toEqual([]);
+  try {
+    await composer.fill("Continue on the desktop");
+    await send.click();
+    await promptArrived.promise;
+    await expect(send).toBeDisabled();
+  } finally {
+    releasePrompt.release();
+  }
+  await expect(
+    page.getByText(/Work did not confirm the message/),
+  ).toBeVisible();
+  await expect(composer).toHaveValue("Continue on the desktop");
+  expect(submissions).toEqual([{ message: "Continue on the desktop" }]);
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("desktop-fixture-disconnect")),
+  );
+  await expect(composer).toHaveCount(0);
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("desktop-fixture-open")),
+  );
+  await expect(composer).toHaveValue("Continue on the desktop");
+  await send.click();
+  await expect(composer).toHaveValue("");
+  expect(submissions).toHaveLength(2);
+  expect(host.calls.filter((call) => call.request.method() !== "GET")).toEqual(
+    [],
+  );
 });
 
 test("a missing desktop session never falls back to another session", async ({ page, host }) => {
