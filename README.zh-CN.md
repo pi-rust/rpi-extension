@@ -46,7 +46,9 @@ crates.io 发布并创建各包标签，入口是
 
 首次安装执行第一行。以后在项目目录运行第二行即可开始会话。
 
-这两条命令需要宿主支持。若 `rpi install --help` 列出了 `rpi install rpi-tui` 示例，就可以使用。稳定版 rpi 1.0.1 尚未包含此功能。[宿主 PR #586](https://github.com/bigfish1913/pi-rust/pull/586)
+请使用在 `rpi install --help` 中列出 `rpi install rpi-tui` 的宿主构建。
+安装和启动流程已使用下方链接中的 rpi 2.0.0 源码版本验证。
+[rpi 2.0.0 宿主源码](https://github.com/bigfish1913/pi-rust/blob/c15dbaf34fb7a73c7e13afd8c1ad7de7e5f04b82/crates/rpi-cli/src/install.rs#L2136)
 
 ```sh
 rpi install rpi-tui

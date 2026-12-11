@@ -57,7 +57,9 @@ contributors must open an issue before submitting a pull request.
 
 Install once, then run `rpi` from your project directory for each session.
 
-These commands require a Host build that lists `rpi install rpi-tui` in `rpi install --help`. Stable rpi 1.0.1 predates this support. [Host PR #586](https://github.com/bigfish1913/pi-rust/pull/586)
+Use a host build whose `rpi install --help` lists `rpi install rpi-tui`.
+The install and launch flow is tested with the linked rpi 2.0.0 source revision.
+[rpi 2.0.0 host source](https://github.com/bigfish1913/pi-rust/blob/c15dbaf34fb7a73c7e13afd8c1ad7de7e5f04b82/crates/rpi-cli/src/install.rs#L2136)
 
 ```sh
 rpi install rpi-tui
