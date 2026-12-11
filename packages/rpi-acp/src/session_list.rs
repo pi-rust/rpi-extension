@@ -76,7 +76,16 @@ pub(crate) fn format_page(page: CatalogPage) -> Result<Value, CatalogError> {
         if let Some(date) = session.modified_at_ms.and_then(utc_date) {
             value["updatedAt"] = json!(date);
         }
-        // No invented title, activity time, createdAt or metadata sidecar.
+        // A title comes only from the supplemental sidecar; it is never
+        // invented from message content. createdAt and other metadata stay out.
+        if let Some(title) = session
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            value["title"] = json!(title);
+        }
         sessions.push(value);
     }
     let mut result = json!({"sessions":sessions});

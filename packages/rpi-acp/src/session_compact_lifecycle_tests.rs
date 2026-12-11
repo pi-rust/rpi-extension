@@ -11,8 +11,9 @@ async fn compact_reuses_dialog_and_tool_updates_then_settles() {
         context_presentation: tokio::sync::Mutex::default(),
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
-        new_session_directory: None,
-        preserve_transcript: std::sync::atomic::AtomicBool::new(false),
+        title_recorded: std::sync::atomic::AtomicBool::new(false),
+        session_directory: None,
+        preserve_transcript: std::sync::atomic::AtomicBool::new(true),
         events: Some(events),
     });
     let (output, peer) = tokio::io::duplex(8192);
@@ -70,14 +71,15 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             json!({"supportedCommands":["compact"]}),
         );
         let session = Arc::new(Session {
-        rpc,
-        context_presentation: tokio::sync::Mutex::default(),
-        file_io: tokio::sync::OnceCell::new(),
-        configuration: tokio::sync::OnceCell::new(),
-        new_session_directory: None,
-        preserve_transcript: std::sync::atomic::AtomicBool::new(false),
-        events: Some(events),
-    });
+            rpc,
+            context_presentation: tokio::sync::Mutex::default(),
+            file_io: tokio::sync::OnceCell::new(),
+            configuration: tokio::sync::OnceCell::new(),
+            title_recorded: std::sync::atomic::AtomicBool::new(false),
+            session_directory: None,
+            preserve_transcript: std::sync::atomic::AtomicBool::new(true),
+            events: Some(events),
+        });
         let task = tokio::spawn({
             let session = session.clone();
             async move {
@@ -114,13 +116,11 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             "session ended"
         }));
         if lag {
-            assert!(
-                session
-                    .state()
-                    .await
-                    .unwrap_err()
-                    .contains("backend stopped")
-            );
+            assert!(session
+                .state()
+                .await
+                .unwrap_err()
+                .contains("backend stopped"));
         }
     }
 }

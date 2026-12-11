@@ -51,6 +51,8 @@ pub enum RunOutcome {
 
 #[derive(Default)]
 pub struct RunProgress {
+    /// True on the first successful native acceptance response for this run.
+    pub accepted: bool,
     pub deltas: Vec<Value>,
     pub outcome: Option<Result<RunOutcome, String>>,
 }
@@ -122,6 +124,7 @@ impl RunTracker {
                     self.kind.command()
                 )));
             } else {
+                progress.accepted = !self.accepted;
                 self.accepted = true;
             }
             return (progress, false);
@@ -242,13 +245,18 @@ mod tests {
     #[test]
     fn acceptance_is_correlated_and_settlement_repairs_the_tail() {
         let mut run = RunTracker::new(json!("request"));
-        assert!(run
-            .observe(
-                &json!({"type":"response","id":"other","success":true,"data":{"accepted":true}}),
-                false
-            )
-            .outcome
-            .is_none());
+        let unrelated = run.observe(
+            &json!({"type":"response","id":"other","success":true,"data":{"accepted":true}}),
+            false,
+        );
+        assert!(!unrelated.accepted);
+        assert!(unrelated.outcome.is_none());
+        let invalid = run.observe(
+            &json!({"type":"response","id":"request","success":true,"data":{}}),
+            false,
+        );
+        assert!(!invalid.accepted);
+        assert!(invalid.outcome.unwrap().is_err());
         assert!(run
             .observe(
                 &json!({"type":"agent_settled","outcome":"completed"}),
@@ -256,10 +264,9 @@ mod tests {
             )
             .outcome
             .is_none());
-        run.observe(
-            &json!({"type":"response","id":"request","success":true,"data":{"accepted":true}}),
-            false,
-        );
+        let ack = json!({"type":"response","id":"request","success":true,"data":{"accepted":true}});
+        assert!(run.observe(&ack, false).accepted);
+        assert!(!run.observe(&ack, false).accepted);
         assert!(run
             .observe(&json!({"type":"agent_end"}), false)
             .outcome

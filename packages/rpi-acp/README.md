@@ -203,12 +203,19 @@ captures the existing ACP session-root configuration once; listing does not
 create it, launch native/MCP processes, run models, or modify saved sessions.
 It discovers persisted native transcripts, not merely in-memory sessions.
 
-Responses contain `sessions` with `sessionId`, absolute recorded `cwd` and,
-when representable, `updatedAt` from observed file mtime. That timestamp is not
-authoritative last user/model activity. This slice deliberately omits `title`,
-message counts and private filesystem/tool configuration. Wire pages are fixed
-at 50; client metadata cannot increase them. Ordering is native header creation
-time descending, then canonical UUID ascending, not mtime.
+Responses contain `sessions` with `sessionId`, absolute recorded `cwd`, an
+optional `title` and, when representable, `updatedAt` from observed file mtime.
+That timestamp is not authoritative last user/model activity. This slice
+deliberately omits message counts and private filesystem/tool configuration.
+Wire pages are fixed at 50; client metadata cannot increase them. Ordering is
+native header creation time descending, then canonical UUID ascending, not
+mtime.
+
+The optional `title` comes from the session's supplemental `name.json` sidecar.
+ACP derives it with `rpi_extcore::naming::fallback_title` when native acknowledges
+that session's first meaningful prompt. ACP sends the `session_info_update`
+after that prompt's successful response. Sessions without a sidecar have no
+listed title.
 
 **Continue while `nextCursor` is present, including empty scan pages.**
 Cursors are opaque and connection-local; retain the same cwd filter. Scan tokens

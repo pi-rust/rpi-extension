@@ -1405,19 +1405,31 @@ where
                         let task_id = id.clone();
                         let (cancellation, cancelled) = watch::channel(false);
                         let handle = tokio::spawn(async move {
-                            match task_session
+                            let outcome = task_session
                                 .prompt_with_cancellation(
                                     &writer,
                                     &task_session_id,
                                     &prompt,
                                     Some(cancelled),
                                 )
-                                .await
-                            {
-                                Ok(stop_reason) => {
+                                .await;
+                            match outcome {
+                                Ok((stop_reason, title)) => {
                                     writer
                                         .respond(&task_id, json!({"stopReason": stop_reason}))
-                                        .await
+                                        .await;
+                                    // The first-prompt anchor may have named the
+                                    // session; tell the client after the response,
+                                    // like available_commands_update.
+                                    if let Some(title) = title {
+                                        writer
+                                            .notify(
+                                                "session/update",
+                                                json!({"sessionId": task_session_id,
+                                                       "update": {"sessionUpdate":"session_info_update", "title": title}}),
+                                            )
+                                            .await;
+                                    }
                                 }
                                 Err(error) => {
                                     diagln!(

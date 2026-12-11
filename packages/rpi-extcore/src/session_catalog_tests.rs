@@ -658,3 +658,154 @@ async fn session_catalog_junction_negatives() {
         fs::remove_dir(target).unwrap();
     }
 }
+
+fn write_title(f: &Fixture, id: &str, body: &[u8]) {
+    let dir = f.root.join("sessions").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("name.json"), body).unwrap();
+}
+
+#[tokio::test]
+async fn session_catalog_oversized_title_sidecar_uses_no_read_budget() {
+    let f = Fixture::new();
+    let big = id();
+    let second = id();
+    let transcript = f.write(&big, 0);
+    write_title(&f, &big, &[b'x'; 8192]);
+    let other_transcript = f.write(&second, 1000);
+    let limits = CatalogLimits {
+        total_read_bytes: (fs::metadata(transcript).unwrap().len()
+            + fs::metadata(other_transcript).unwrap().len()) as usize,
+        ..CatalogLimits::default()
+    };
+    let c = f.catalog(limits);
+    let sessions = all(&c, 50).await;
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|session| session.title.is_none()));
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_catalog_resumes_title_reads_and_charges_actual_bytes() {
+    let f = Fixture::new();
+    let sid = id();
+    let transcript = f.write(&sid, 0);
+    let header_bytes = fs::read(&transcript)
+        .unwrap()
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap()
+        + 1;
+    let title = "a".repeat(4096 - br#"{"title":""}"#.len());
+    let body = serde_json::to_vec(&json!({"title": title})).unwrap();
+    assert_eq!(body.len(), 4096);
+    write_title(&f, &sid, &body);
+    let mut limits = CatalogLimits {
+        // First step ends exactly at the transcript newline. The sidecar is
+        // much larger than a whole step and must resume over many cursors.
+        step_read_bytes: header_bytes,
+        total_read_bytes: header_bytes + body.len(),
+        ..CatalogLimits::default()
+    };
+    let c = f.catalog(limits.clone());
+    let first = c
+        .page(query(None, 50), CatalogControl::default())
+        .await
+        .unwrap();
+    assert!(first.sessions.is_empty());
+    let mut cursor = first.next_cursor;
+    let mut continuations = 0;
+    let listed = loop {
+        let page = c
+            .page(query(cursor, 50), CatalogControl::default())
+            .await
+            .unwrap();
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break page.sessions;
+        }
+        assert!(page.sessions.is_empty());
+        continuations += 1;
+        assert!(continuations < 100);
+    };
+    assert!(continuations > 1);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title.as_deref(), Some(title.as_str()));
+    c.shutdown().await;
+
+    limits.total_read_bytes -= 1;
+    let c = f.catalog(limits);
+    assert_eq!(until_error(&c).await, CatalogError::LimitExceeded);
+    c.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_catalog_ignores_linked_and_nonregular_title_sidecars() {
+    let f = Fixture::new();
+    let linked = id();
+    let directory = id();
+    f.write(&linked, 0);
+    f.write(&directory, 1000);
+    let target = f.root.join("outside.json");
+    fs::write(&target, br#"{"title":"outside"}"#).unwrap();
+    let linked_dir = f.root.join("sessions").join(&linked);
+    std::os::unix::fs::symlink(target, linked_dir.join("name.json")).unwrap();
+    fs::create_dir(f.root.join("sessions").join(directory).join("name.json")).unwrap();
+    assert_eq!(read_title_sidecar(&linked_dir), None);
+    let c = f.catalog(CatalogLimits::default());
+    let sessions = all(&c, 50).await;
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|session| session.title.is_none()));
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_catalog_reads_title_sidecar_when_present() {
+    let f = Fixture::new();
+    let named = id();
+    let blank = id();
+    f.write(&named, 100);
+    write_title(&f, &named, br#"{"title":"  Fix the parser  "}"#);
+    f.write(&blank, 200);
+    write_title(&f, &blank, b"\nnot json at all\n");
+    let c = f.catalog(CatalogLimits::default());
+    let mut sessions = all(&c, 50).await;
+    sessions.sort_by_key(|s| s.created_at_ms);
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].title.as_deref(), Some("Fix the parser"));
+    assert_eq!(sessions[1].title, None);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_catalog_title_sidecar_failures_are_no_title() {
+    let f = Fixture::new();
+    let over = id();
+    let null_title = id();
+    let absent_dir_body = id();
+    f.write(&over, 10);
+    write_title(&f, &over, &[b'x'; 5000]);
+    f.write(&null_title, 20);
+    write_title(&f, &null_title, br#"{"title":null}"#);
+    f.write(&absent_dir_body, 30);
+    write_title(&f, &absent_dir_body, br#"{"title":42}"#);
+    let c = f.catalog(CatalogLimits::default());
+    for session in all(&c, 50).await {
+        assert_eq!(session.title, None, "{}", session.id);
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_catalog_absent_sidecar_is_no_title_and_lists_otherwise() {
+    let f = Fixture::new();
+    let sid = id();
+    f.write(&sid, 0);
+    let c = f.catalog(CatalogLimits::default());
+    let sessions = all(&c, 50).await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].title, None);
+    assert_eq!(sessions[0].id, sid);
+    c.shutdown().await;
+}
