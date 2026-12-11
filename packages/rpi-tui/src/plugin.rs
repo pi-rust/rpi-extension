@@ -143,9 +143,13 @@ fn run_plugin(
     launch.native.bypass = enabled(&flag(api, "bypass"));
     #[cfg(unix)]
     retain_signal_handler_image()?;
+    let project = automatic
+        .as_ref()
+        .and_then(|startup| startup["cwd"].as_str().map(Into::into));
     let mut options = Options {
         reservation,
         native: std::env::current_exe().map_err(|error| error.to_string())?,
+        project,
         fullscreen: if let Some(startup) = automatic {
             startup["screen"] == "fullscreen"
         } else {
@@ -247,16 +251,14 @@ fn automatic_startup(api: &PluginApi) -> Option<Value> {
         .iter()
         .all(|key| area[*key].as_str().is_some_and(|value| !value.is_empty()))
     {
-        return Some(json!({"selectedArea":area,"screen":"regular"}));
+        return Some(json!({"selectedArea":area,"screen":"regular","cwd":area["cwd"]}));
     }
-    let restore = flag(api, "rpi-auto-tui-restore-v1");
-    let startup = if restore.is_null() {
-        flag(api, "rpi-auto-tui-v1")
-    } else {
-        restore
-    };
+    let startup = flag(api, "rpi-auto-tui-v2");
     (matches!(startup["screen"].as_str(), Some("regular" | "fullscreen"))
         && startup["sessionDir"].is_string()
+        && startup["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd).is_absolute())
         && (startup["session"].is_null() || startup["session"].is_string()))
     .then_some(startup)
 }

@@ -65,7 +65,7 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
         return result.and(cleanup);
     }
     let config = BackendConfig {
-        project: std::env::current_dir().map_err(|error| error.to_string())?,
+        project: options.project_dir()?,
         rpi_bin: options.native,
         registry: options.registry,
         session_dir: options.launch.session_dir,

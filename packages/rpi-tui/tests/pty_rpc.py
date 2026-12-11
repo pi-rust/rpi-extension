@@ -408,7 +408,7 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
         models_path.write_bytes(original)
 
 
-def verify_pending_resume(host, tui, root, env, server):
+def verify_pending_resume(host, tui, root, env, server, *, installed=False):
     server.finish_response.set()
     server.queue_started.clear()
     server.queue_release.clear()
@@ -435,10 +435,14 @@ def verify_pending_resume(host, tui, root, env, server):
     finally:
         server.resume_interrupted.set()
         server.queue_release.set()
-    command = [tui, "--rpi", host, "--registry", registry, "--session-id", session]
+    command = ([host, "--continue"] if installed
+               else [tui, "--rpi", host, "--registry", registry, "--session-id", session])
     with Terminal(command, root / "project", env) as terminal:
-        terminal.wait_for(b"Native answer for queue fixture resume source", timeout=45)
+        answer = b"Native answer for queue fixture resume source"
+        terminal.wait_for(answer, timeout=45)
         assert server.resume_context, "resumed model call did not retain the interrupted prompt"
+        if installed:
+            terminal.wait_for("ready · /help".encode(), offset=terminal.output.find(answer))
         terminal.quit()
 
 
@@ -1484,7 +1488,33 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 daemon.wait(timeout=10)
 
 
-def verify_installed_default(host, extension, root, server, version, installer_tests):
+def configure_installed_case(root, installed_root, server, version):
+    env = configure(root, server.server_port, version)
+    shutil.copyfile(installed_root / "agent/native-packages.json", root / "agent/native-packages.json")
+    shutil.copytree(installed_root / "agent/extensions", root / "agent/extensions")
+    return env
+
+
+def verify_installed_workspace(host, fixture, root, env, server):
+    other = root / "other"
+    other.mkdir()
+    shutil.copyfile(fixture, root / "agent/extensions" / fixture.name)
+    env = dict(env, RPI_TUI_FIXTURE_CWD=str(other), RPI_CODING_AGENT_SESSION_DIR=str(root / "sessions"))
+    project = root / "project"
+    with Terminal([host], project, env) as terminal:
+        terminal.wait_for("ready · /help".encode(), timeout=45)
+        server.finish_response.set()
+        terminal.send(b"tree fixture workspace handoff\r")
+        terminal.wait_for(b"Native branch response tree fixture workspace handoff")
+        terminal.quit()
+    assert (other / "fixture-ran").is_file(), "working-directory fixture did not run"
+    journal, = (path for path in (root / "sessions").rglob("*.jsonl")
+                if not path.name.endswith(".progress.jsonl"))
+    with journal.open() as handle:
+        assert Path(json.loads(handle.readline())["cwd"]) == project
+
+
+def verify_installed_default(host, tui, extension, root, server, version, installer_tests, cwd_extension):
     import installed_release
     env = configure(root, server.server_port, version)
     agent, project, sessions = (root / name for name in ("agent", "project", "sessions"))
@@ -1512,6 +1542,17 @@ def verify_installed_default(host, extension, root, server, version, installer_t
             assert ALT_ENTER not in terminal.output
             terminal.quit()
     assert set(sessions.rglob("*.jsonl")) == saved
+
+    recovery = root / "recovery"
+    recovery_env = configure_installed_case(recovery, root, server, version)
+    verify_pending_resume(host, tui, recovery, recovery_env, server, installed=True)
+    print("PASS installed frontend automatically resumes a crashed run through --continue", flush=True)
+
+    if cwd_extension is not None:
+        workspace = root / "workspace-handoff"
+        workspace_env = configure_installed_case(workspace, root, server, version)
+        verify_installed_workspace(host, cwd_extension, workspace, workspace_env, server)
+        print("PASS installed frontend keeps the selected workspace after plugin registration", flush=True)
 
     if sys.platform == "darwin":
         verify_macos_host_area(host, None, root, env, server, installed=True)
@@ -1563,6 +1604,7 @@ def main():
     parser.add_argument("--ask-user", required=True, type=Path)
     parser.add_argument("--server-extension", type=Path)
     parser.add_argument("--ui-extension", type=Path, help="exercise the native SDK UI fixture")
+    parser.add_argument("--cwd-extension", type=Path, help="exercise the workspace handoff fixture")
     parser.add_argument("--installer-tests", type=Path, help="native rpi-cli lib test executable for the local release fixture")
     parser.add_argument("--installed-default-only", action="store_true", help="verify the installed default and native fallback")
     parser.add_argument("--session-switch", action="store_true", help="exercise saved session switching and cloning")
@@ -1599,7 +1641,8 @@ def main():
                 if args.installed_default_only:
                     if args.installer_tests is None:
                         parser.error("--installed-default-only requires --installer-tests")
-                    verify_installed_default(host, extension, root, server, version, args.installer_tests.resolve())
+                    verify_installed_default(host, tui, extension, root, server, version,
+                                             args.installer_tests.resolve(), args.cwd_extension)
                     return
                 env = configure(root, server.server_port, version)
                 extensions = root / "agent" / "extensions"
