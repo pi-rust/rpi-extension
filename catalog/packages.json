@@ -486,14 +486,14 @@
     "descriptionZh": "集成 DeepSeek、OpenRouter、OpenCode Go、llama.cpp、Proxy、Antigravity 和 OpenAI Codex，支持浏览器登录。",
     "descriptionEn": "Integrate DeepSeek, OpenRouter, OpenCode Go, llama.cpp, Proxy, Antigravity and OpenAI Codex with browser sign-in support.",
     "description": "Integrate DeepSeek, OpenRouter, OpenCode Go, llama.cpp, Proxy, Antigravity and OpenAI Codex with browser sign-in support.",
-    "version": "0.1.16",
+    "version": "0.1.17",
     "type": "extension",
     "tool": null,
     "inspiredBy": "Provider integrations",
     "sourceDownloadsPerMonth": null,
     "install": "rpi install rpi-provider --github pi-rust/rpi-extension",
     "repository": "https://github.com/pi-rust/rpi-extension",
-    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-provider-v0.1.16/rpi-extension.json"
+    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-provider-v0.1.17/rpi-extension.json"
   },
   {
     "name": "rpi-web",
@@ -534,13 +534,13 @@
     "descriptionZh": "通过原生扩展或独立服务提供 HTTP/SSE API，复用共享运行时且不附带前端界面。",
     "descriptionEn": "Serve the shared runtime through an HTTP/SSE API using a native extension or standalone service, without a frontend.",
     "description": "Serve the shared runtime through an HTTP/SSE API using a native extension or standalone service, without a frontend.",
-    "version": "0.2.14",
+    "version": "0.2.15",
     "type": "extension",
     "tool": null,
     "inspiredBy": "API-only HTTP/SSE service over the shared rpi core",
     "sourceDownloadsPerMonth": null,
     "install": "rpi install rpi-http --github pi-rust/rpi-extension",
     "repository": "https://github.com/pi-rust/rpi-extension",
-    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-http-v0.2.14/rpi-extension.json"
+    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-http-v0.2.15/rpi-extension.json"
   }
 ]

@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-http"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "rpi-httpcore",
  "rpi-plugin-sdk",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-httpcore"
-version = "0.1.33"
+version = "0.1.34"
 dependencies = [
  "axum",
  "futures-util",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-provider"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

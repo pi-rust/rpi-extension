@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-11
+
+### Other
+
+- Attach rpi-web to live WorkrPi desktop sessions (#420)
+
 ## [0.1.33](https://github.com/pi-rust/rpi-extension/compare/rpi-httpcore-v0.1.32...rpi-httpcore-v0.1.33) - 2026-12-08
 
 ### Added
