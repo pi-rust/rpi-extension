@@ -2299,6 +2299,8 @@ impl ViewState {
                 reload_provider_catalog(commands, session, screen);
             }
             "/provider" if args.is_empty() => {
+                let state = session.command(json!({"type":"get_state"})).await?;
+                let current = state["provider"].as_str();
                 let data = session
                     .command(json!({"type":"get_available_models"}))
                     .await?;
@@ -2308,10 +2310,15 @@ impl ViewState {
                     .flatten()
                     .filter_map(|model| model["provider"].as_str())
                     .collect::<std::collections::BTreeSet<_>>();
+                let mut providers: Vec<_> = providers.into_iter().collect();
+                let is_current = |provider: &str| {
+                    current.is_some_and(|value| provider.eq_ignore_ascii_case(value))
+                };
+                providers.sort_by_key(|provider| !is_current(provider));
                 let mut rows: Vec<_> = providers
                     .into_iter()
                     .map(|provider| OptionRow {
-                        label: provider.to_owned(),
+                        label: option_label(provider, is_current(provider)),
                         pick: Pick::Provider(provider.to_owned()),
                     })
                     .collect();
@@ -2511,9 +2518,7 @@ impl ViewState {
     }
 
     fn show_tool_picker(&mut self, data: &Value) -> Result<(), String> {
-        let active = data["activeTools"]
-            .as_array()
-            .ok_or("This host does not report active tools")?;
+        let active = effective_tools(data)?;
         let rows = data["tools"]
             .as_array()
             .into_iter()
@@ -3165,24 +3170,31 @@ impl ViewState {
                 self.options = None;
             }
             Some(Pick::ToggleTool(name)) => {
-                let mut data = session
+                let data = session
                     .command(json!({"type":"get_available_tools"}))
                     .await?;
-                let tools = data["activeTools"]
-                    .as_array_mut()
-                    .ok_or("This host does not report active tools")?;
+                if data["toolsEditable"] == false {
+                    return Err("This session has fixed tool permissions.".into());
+                }
+                let mut tools = effective_tools(&data)?.clone();
                 if let Some(index) = tools.iter().position(|tool| tool == &name) {
+                    if tools.len() == 1 {
+                        return Err(
+                            "Keep at least one tool enabled. An empty selection enables all tools."
+                                .into(),
+                        );
+                    }
                     tools.remove(index);
                 } else {
                     tools.push(json!(name));
                 }
-                let reply = session
+                session
                     .command(json!({"type":"set_active_tools","tools":tools}))
                     .await?;
-                if let Some(active) = reply.get("activeTools") {
-                    data["activeTools"] = active.clone();
-                }
-                self.show_tool_picker(&data)?;
+                let confirmed = session
+                    .command(json!({"type":"get_available_tools"}))
+                    .await?;
+                self.show_tool_picker(&confirmed)?;
             }
             None => {}
         }
@@ -3430,6 +3442,13 @@ async fn usage_text(session: &Session) -> Result<String, String> {
         };
     Ok(format!("Tokens {tokens} · Cached input {cached} · Uncached input {uncached}\nMessages {} · Cost ${:.4}",
         messages.unwrap_or_default(), cost.unwrap_or_default()))
+}
+
+fn effective_tools(data: &Value) -> Result<&Vec<Value>, String> {
+    data["effectiveActiveTools"]
+        .as_array()
+        .or_else(|| data["activeTools"].as_array())
+        .ok_or_else(|| "This host does not report active tools".to_owned())
 }
 
 fn option_label(name: &str, current: bool) -> String {

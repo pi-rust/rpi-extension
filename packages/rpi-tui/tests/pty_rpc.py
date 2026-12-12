@@ -866,7 +866,7 @@ def verify_control_options(host, tui, root, env, server):
     with Terminal(command, root / "project", env) as terminal:
         terminal.wait_for(b"fixture/parity-model", timeout=60)
         terminal.send(b"/provider\r")
-        terminal.wait_for(b"Providers")
+        terminal.wait_for(b"1. fixture (current)")
         terminal.send(b"fixture\r")
         terminal.send(b"1\r")
         terminal.wait_for(b"Models")
@@ -951,6 +951,24 @@ def verify_control_options(host, tui, root, env, server):
             terminal.wait_for(answer, offset=offset, timeout=30)
             terminal.wait_for("eady · /help".encode(), offset=terminal.output.find(answer, offset), timeout=30)
         terminal.wait_for(b"Cache miss: 4096 tokens re-billed", offset=start, timeout=30)
+        terminal.quit()
+
+
+def verify_tool_picker_preserves_last_tool(host, tui, root, env, server):
+    server.finish_response.set()
+    server.selected_controls = None
+    command = [tui, "--rpi", host, "--registry", root / "last-tool-index.json", "--tools", "read"]
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"fixture/parity-model", timeout=60)
+        terminal.send(b"/tools\r")
+        terminal.wait_for(b"[on] read")
+        terminal.send(b"read\r1\r")
+        terminal.wait_for(b"Keep at least one tool enabled")
+        terminal.send(b"\x03")
+        offset = submit_running_prompt(terminal, server, b"tree fixture tools changed\r")
+        terminal.wait_for(b"Native branch response tree fixture tools changed", offset=offset)
+        assert server.selected_controls is not None, "native provider never received the prompt"
+        assert server.selected_controls[1] == ["read"], server.selected_controls
         terminal.quit()
 
 
@@ -1773,6 +1791,7 @@ def main():
                     verify_loaded_resources(host, tui, root, env, server)
                     print("PASS loaded skill and quoted template invocation through native prompts", flush=True)
                     verify_control_options(host, tui, root, env, server)
+                    verify_tool_picker_preserves_last_tool(host, tui, root, env, server)
                     print("PASS native model, provider, thinking and tool selectors", flush=True)
                     verify_tree_reload(host, tui, root, env, server)
                     print("PASS native tree, live reload, usage, context files and terminal copy", flush=True)
