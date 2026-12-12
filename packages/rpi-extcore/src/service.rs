@@ -38,7 +38,7 @@ pub use saved_sessions::{
 mod service_retirement_tests;
 mod title;
 use crate::{
-    host::{ExitConfirmation, ForkPosition, HostSession, TurnEndObservation},
+    host::{ExitConfirmation, ForkPosition, HostSession, NativeLaunch, TurnEndObservation},
     projects::Projects,
     protocol::{self, ApiCommand},
     registry::{Registry, RegistryEntry},
@@ -266,6 +266,7 @@ pub struct Service {
     pub config: BackendConfig,
     local_host_socket: Option<PathBuf>,
     native_startup: crate::host::NativeStartupOptions,
+    native_launch: Option<Arc<Mutex<NativeLaunch>>>,
     client_tools: Option<crate::external_tools::ClientTools>,
     projects: Arc<RwLock<Projects>>,
     project_worktree_workers: Arc<tokio::sync::Semaphore>,
@@ -328,7 +329,18 @@ impl Service {
         config: BackendConfig,
         startup: crate::host::NativeStartupOptions,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        Self::build_with_startup(config, None, None, startup)
+        Self::with_native_launch(config, startup, NativeLaunch::default())
+    }
+
+    pub fn with_native_launch(
+        config: BackendConfig,
+        startup: crate::host::NativeStartupOptions,
+        launch: NativeLaunch,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        if launch.timeout_seconds == Some(0) {
+            return Err("Request timeout must be positive".into());
+        }
+        Self::build_with_startup(config, None, None, startup, launch)
     }
 
     /// Use one prestarted local Host for all native sessions owned by this service.
@@ -385,7 +397,13 @@ impl Service {
         local_host_socket: Option<PathBuf>,
         client_tools: Option<crate::external_tools::ClientTools>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        Self::build_with_startup(config, local_host_socket, client_tools, Default::default())
+        Self::build_with_startup(
+            config,
+            local_host_socket,
+            client_tools,
+            Default::default(),
+            Default::default(),
+        )
     }
 
     fn build_with_startup(
@@ -393,6 +411,7 @@ impl Service {
         local_host_socket: Option<PathBuf>,
         client_tools: Option<crate::external_tools::ClientTools>,
         native_startup: crate::host::NativeStartupOptions,
+        launch: NativeLaunch,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(selection) = &native_startup.required_resources {
             selection.validate()?;
@@ -420,6 +439,8 @@ impl Service {
             config,
             local_host_socket,
             native_startup,
+            native_launch: (launch != NativeLaunch::default())
+                .then(|| Arc::new(Mutex::new(launch))),
             client_tools,
             projects: Arc::new(RwLock::new(projects)),
             project_worktree_workers: Arc::new(tokio::sync::Semaphore::new(
@@ -498,8 +519,15 @@ impl Service {
                 let _ = socket;
                 return Err("local Host socket requires Unix-domain sockets".into());
             }
-        } else if startup != Default::default() || fork_cut.is_some() {
-            HostSession::spawn_positioned(options, &startup, fork_cut, reopening).await?
+        } else if self.native_launch.is_some()
+            || startup != Default::default()
+            || fork_cut.is_some()
+        {
+            let launch = match &self.native_launch {
+                Some(extra) => extra.lock().await.for_child(options.fork_source.is_some()),
+                None => NativeLaunch::default(),
+            };
+            HostSession::spawn_positioned(options, &startup, &launch, fork_cut, reopening).await?
         } else if reopening {
             HostSession::reopen_options(options).await?
         } else {
