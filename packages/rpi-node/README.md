@@ -132,6 +132,12 @@ Build with `--features easy-tier` and opt in with `rpi --node=service --node-eas
 or `RPI_NODE_EASYTIER=1`. Set `RPI_NODE_EASYTIER_RELAY` at build or run time (for
 example, `tcp://relay.example:11010`). With no relay, the service uses its LAN path.
 
+For device credentials, the supervisor can join two more contacts in the same
+private network. Set `RPI_NODE_EASYTIER_PRIVATE_PEER` for independent P2P
+discovery and `RPI_NODE_EASYTIER_OFFICIAL_RELAY` for the final relay at runtime.
+Both are optional and require the primary address. Use distinct Secure Mode
+endpoints. Legacy profiles continue to use the primary address alone.
+
 Set `RPI_NODE_BUILTIN_EASYTIER` at build time to embed the SDK, or set
 `RPI_NODE_EASYTIER_LIBRARY` to an absolute path to load a local replacement.
 WorkrPi submits its pairing profile in the private control directory. Disabling

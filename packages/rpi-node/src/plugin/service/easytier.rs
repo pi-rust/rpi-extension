@@ -1,6 +1,6 @@
 //! Optional userspace mesh inside the rpi-node extension.
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     ffi::CString,
     fs::{self, File},
@@ -20,6 +20,7 @@ pub(super) struct Supervisor {
     sdk: std::sync::Arc<sdk::Library>,
     directory: tempfile::TempDir,
     relay: String,
+    peers: Vec<String>,
 }
 
 impl Supervisor {
@@ -33,11 +34,25 @@ impl Supervisor {
         if relay.len() > 512 || relay.chars().any(char::is_control) {
             return Err("Invalid EasyTier relay address".into());
         }
+        let peers = additional_peers(
+            &relay,
+            [
+                std::env::var("RPI_NODE_EASYTIER_PRIVATE_PEER").ok(),
+                std::env::var("RPI_NODE_EASYTIER_OFFICIAL_RELAY").ok(),
+            ],
+        )?;
         let directory = control_directory().map_err(|error| error.to_string())?;
         std::fs::write(directory.path().join("relay"), &relay)
             .map_err(|error| error.to_string())?;
         let sdk = sdk::Library::open(&library_path(directory.path())?)?;
         if sdk.supports_credentials() {
+            if !peers.is_empty() {
+                fs::write(
+                    directory.path().join("roaming-peers.json"),
+                    json!(peers).to_string(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
             fs::write(directory.path().join("protocol"), PROTOCOL)
                 .map_err(|error| error.to_string())?;
         }
@@ -45,6 +60,7 @@ impl Supervisor {
             sdk,
             directory,
             relay,
+            peers,
         }))
     }
 
@@ -100,6 +116,7 @@ impl Supervisor {
                     &network.secret,
                     profile.port,
                     &self.relay,
+                    &self.peers,
                     Some(&profile.storage),
                 )?;
                 (config, Some((network, profile.port)))
@@ -253,7 +270,7 @@ impl LegacyProfile {
         {
             return Err("Invalid WorkrPi tunnel profile");
         }
-        instance_config(&self.network, &self.secret, self.port, relay, None)
+        instance_config(&self.network, &self.secret, self.port, relay, &[], None)
     }
 }
 
@@ -323,11 +340,46 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<(), &'static str> {
     Ok(())
 }
 
+// Optional additional contacts for the same private network, never
+// independent credential issuers. The old single-peer wire format is unchanged.
+fn additional_peers(primary: &str, values: [Option<String>; 2]) -> Result<Vec<String>, String> {
+    let mut peers = Vec::new();
+    for peer in values.into_iter().flatten() {
+        if peer.len() > 512
+            || peer.chars().any(|c| c.is_control() || c.is_whitespace())
+            || peer.contains(['@', '#', '?', '\\', '"'])
+            || !["wss://", "tcp://", "udp://"].iter().any(|prefix| {
+                peer.strip_prefix(prefix)
+                    .is_some_and(|s| !s.is_empty() && !s.starts_with('/'))
+            })
+            || peer == primary
+            || peers.contains(&peer)
+        {
+            return Err("Invalid or duplicate EasyTier fallback address".into());
+        }
+        peers.push(peer);
+    }
+    Ok(peers)
+}
+
+#[test]
+fn additional_contacts_are_opt_in_and_distinct() {
+    let primary = "wss://main.example";
+    assert!(additional_peers(primary, [None, None]).unwrap().is_empty());
+    assert!(additional_peers(primary, [None, Some(primary.into())]).is_err());
+    assert!(additional_peers(primary, [Some("tcp://user@host:1".into()), None]).is_err());
+    assert_eq!(
+        additional_peers(primary, [Some("wss://second.example".into()), None]).unwrap(),
+        ["wss://second.example"]
+    );
+}
+
 fn instance_config(
     name: &str,
     secret: &str,
     port: u16,
     relay: &str,
+    peers: &[String],
     storage: Option<&Path>,
 ) -> Result<CString, &'static str> {
     if port == 0 {
@@ -344,7 +396,10 @@ fn instance_config(
     } else {
         (String::new(), "")
     };
-    let relay = quote(relay)?;
+    let mut peer_config = format!("[[peer]]\nuri = {}\n", quote(relay)?);
+    for peer in peers {
+        peer_config.push_str(&format!("[[peer]]\nuri = {}\n", quote(peer)?));
+    }
     let name = quote(name)?;
     let secret = quote(secret)?;
     let config = format!(
@@ -364,8 +419,7 @@ enable_ipv6 = false
 disable_kcp_input = true
 disable_quic_input = true
 
-[[peer]]
-uri = {relay}
+{peer_config}
 
 [[acl.acl_v1.chains]]
 name = "workrpi_tls"
@@ -497,12 +551,20 @@ mod tests {
             &network.secret,
             profile.port,
             "tcp://127.0.0.1:11010",
+            &[
+                "wss://signal.example".into(),
+                "udp://relay.example:1234".into(),
+            ],
             Some(&profile.storage),
         )
         .unwrap();
         let config = config.to_str().unwrap();
         assert!(config.contains("[secure_mode]\nenabled = true"));
         assert!(config.contains("credential_file = "));
+        assert_eq!(config.matches("[[peer]]").count(), 3);
+        assert!(
+            config.contains("wss://signal.example") && config.contains("udp://relay.example:1234")
+        );
         assert!(config.contains("no_tun = true"));
         assert!(config.contains("listeners = []"));
         assert!(config.contains("default_action = 2"));
