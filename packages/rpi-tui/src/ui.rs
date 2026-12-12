@@ -1787,9 +1787,6 @@ impl Screen {
         if self.bound(key, keys::DEQUEUE) {
             return Some(Input::Dequeue);
         }
-        if self.bound(key, keys::EXIT) && !self.has_prompt_draft() {
-            return Some(Input::Shortcut(Shortcut::Exit));
-        }
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
             let draft = self.editor.get_text();
             if !draft.is_empty() {
@@ -2017,6 +2014,14 @@ impl Screen {
                 let question = self.question.lock().expect("question editor");
                 if question.is_none() {
                     if self.completion_key(&key) {
+                        self.terminal.request_render(false);
+                        return Ok(None);
+                    }
+                    if self.bound(&key, keys::EXIT) {
+                        if !self.has_prompt_draft() {
+                            return Ok(Some(Input::Shortcut(Shortcut::Exit)));
+                        }
+                        self.editor.handle_key(key);
                         self.terminal.request_render(false);
                         return Ok(None);
                     }

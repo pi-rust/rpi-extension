@@ -318,6 +318,7 @@ def verify_transcript(terminal, server):
     # characters on screen without printing the whole draft a second time.
     terminal.send(b"\r")
     terminal.wait_for(b"Native model received the preserved draft.", timeout=30)
+    terminal.wait_settled(offset=terminal.output.find(b"Native model received the preserved draft."))
     assert server.prompts[-1] == "draft-must-survive", server.prompts
 
 
@@ -1786,10 +1787,12 @@ def main():
                 (project / ".rpi" / "extensions").mkdir(parents=True)
                 with Terminal([tui, "--rpi", host], project, env) as terminal:
                     verify_transcript(terminal, server)
+                    command_at = len(terminal.output)
                     terminal.send(b'/ask_user {"question":"Command fixture","options":["First choice","Second choice"]}\r')
-                    terminal.wait_for(b"Enter selects", timeout=30)
+                    terminal.wait_for("Enter select · Esc/Ctrl+C cancel".encode(), offset=command_at, timeout=30)
+                    terminal.wait_screen("Second choice")
                     terminal.send(b"\x1b[B\r")
-                    terminal.wait_for(b"Selected: Second choice", timeout=30)
+                    terminal.wait_screen("Selected: Second choice")
                     terminal.quit()
                     assert ALT_ENTER in terminal.output and ALT_EXIT in terminal.output
                 print("PASS standalone RPC input, resize, live answer, streaming and cleanup", flush=True)

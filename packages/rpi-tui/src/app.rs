@@ -241,6 +241,15 @@ enum SessionAction {
 }
 
 impl SessionAction {
+    fn busy_shell(&self) -> &'static str {
+        match self {
+            Self::New => "Wait for the !command to finish before starting a new session, or press Esc to cancel it.",
+            Self::Fork(_) => "Wait for the !command to finish before forking a session, or press Esc to cancel it.",
+            Self::Import(_) => "Wait for the !command to finish before importing a session, or press Esc to cancel it.",
+            _ => "Wait for the !command to finish before switching sessions, or press Esc to cancel it.",
+        }
+    }
+
     fn notice(&self, id: &str, ephemeral: bool) -> String {
         match self {
             Self::New if ephemeral => "Started a new ephemeral session (--no-session).".into(),
@@ -389,6 +398,23 @@ async fn run_session(
     let mut git_tick = tokio::time::interval(Duration::from_secs(2));
     git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
+        // A native switch can be submitted while the prompt is running.
+        // Keep pumping the current session through its settlement and any
+        // questions. Never transfer a live writer into the next session.
+        if !state.running
+            && state.dialogs.is_empty()
+            && !screen.dialog_open()
+            && commands.is_empty()
+            && initial.is_empty()
+        {
+            if let Some(action) = state.after_turn.take() {
+                if state.user_shell.is_some() {
+                    screen.notice(action.busy_shell());
+                } else {
+                    break Ok(Some(action));
+                }
+            }
+        }
         // Follow the native startup order, waiting for each run to settle
         // without blocking the event pump or sending an interactive draft.
         if !state.running && state.dialogs.is_empty() {
@@ -868,6 +894,8 @@ struct ViewState {
     previous_escape: Option<tokio::time::Instant>,
     previous_interrupt: Option<tokio::time::Instant>,
     next_session: Option<SessionAction>,
+    after_turn: Option<SessionAction>,
+    navigated_leaf: Option<String>,
     running: bool,
     settled_status: ProgramState,
     settled_error: Option<String>,
@@ -1026,10 +1054,26 @@ impl ViewState {
         })
     }
 
+    fn request_switch(&mut self, action: SessionAction) -> Result<bool, String> {
+        if self.user_shell.is_some() {
+            return Err(action.busy_shell().into());
+        }
+        if self.after_turn.is_some() {
+            return Err("A session switch is already pending".into());
+        }
+        if self.running {
+            self.after_turn = Some(action);
+            Ok(false)
+        } else {
+            self.next_session = Some(action);
+            Ok(true)
+        }
+    }
+
     fn reject_fork(&self, screen: &Screen) -> bool {
         match self.mode {
             SessionMode::Mini => screen.error(MINI_RESTRICTION),
-            _ if self.user_shell.is_some() => screen.notice("Wait for the !command to finish before forking a session, or press Esc to cancel it."),
+            _ if self.user_shell.is_some() => screen.notice(SessionAction::Fork(None).busy_shell()),
             SessionMode::Ephemeral => {
                 screen.error("Could not fork session: current session ephemeral not found on disk")
             }
@@ -1474,6 +1518,17 @@ impl ViewState {
         } else if event["type"] == "session_tree_changed" {
             self.refresh_snapshot(session, screen).await?;
             self.update_model(session).await?;
+            // Named Hosts broadcast the same move to every attachment. If
+            // that broadcast followed the navigate response, the refreshed
+            // tree must still show this client's successful move.
+            if self.navigated_leaf.take().is_some_and(|id| {
+                self.history_leaf
+                    .as_deref()
+                    .or_else(|| self.messages.last()?.get("entryId")?.as_str())
+                    == Some(id.as_str())
+            }) {
+                screen.notice("Moved to the selected session entry.");
+            }
             self.render_status(screen);
         } else if event["type"] == "session_entry_committed"
             && event["lane"] == "main"
@@ -1745,7 +1800,10 @@ impl ViewState {
 
     fn update_lifecycle(&mut self, event: &Value) {
         match event["type"].as_str() {
-            Some("agent_start") => self.running = true,
+            Some("agent_start") => {
+                self.running = true;
+                self.navigated_leaf = None;
+            }
             Some("model_changed") => {
                 if let Some(model) = event["modelId"].as_str() {
                     self.model = event["provider"].as_str().map_or_else(
@@ -2040,11 +2098,10 @@ impl ViewState {
                         self.sessions = None;
                         if self.mode == SessionMode::Mini {
                             screen.error(MINI_RESTRICTION);
-                        } else if self.user_shell.is_some() {
-                            screen.notice("Wait for the !command to finish before switching sessions, or press Esc to cancel it.");
                         } else if !matches!(session,Session::Local{id,..} if id==&selected) {
-                            self.next_session = Some(SessionAction::Selected(selected, cwd, path));
-                            return Ok(true);
+                            self.render_status(screen);
+                            return self
+                                .request_switch(SessionAction::Selected(selected, cwd, path));
                         }
                     }
                 }
@@ -2091,6 +2148,7 @@ impl ViewState {
                                 .into());
                         }
                         self.tree = None;
+                        self.navigated_leaf = result["leafId"].as_str().map(str::to_owned);
                         self.refresh_snapshot(session, screen).await?;
                         self.update_model(session).await?;
                         screen
@@ -2167,8 +2225,7 @@ impl ViewState {
                                 if self.reject_fork(screen) {
                                     return Ok(false);
                                 }
-                                self.next_session = Some(SessionAction::Fork(None));
-                                return Ok(true);
+                                return self.request_switch(SessionAction::Fork(None));
                             }
                             _ => {}
                         }
@@ -2274,7 +2331,7 @@ impl ViewState {
                 if !self.mode.can_switch() {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
                 }
-                if self.running || !commands.is_empty() {
+                if !commands.is_empty() {
                     return Err("Wait for active operations before switching sessions".into());
                 }
                 if matches!(word, "/fork" | "/clone") && self.reject_fork(screen) {
@@ -2300,19 +2357,8 @@ impl ViewState {
                         }
                     }
                 }
-                if self.user_shell.is_some() {
-                    let action = match word {
-                        "/new" | "/clear" => Some("starting a new session"),
-                        "/import" if !args.is_empty() => Some("importing a session"),
-                        "/session" | "/resume" if args.len() == 36 => Some("switching sessions"),
-                        _ => None,
-                    };
-                    if let Some(action) = action {
-                        return Err(format!("Wait for the !command to finish before {action}, or press Esc to cancel it."));
-                    }
-                }
                 let arg = (!args.is_empty()).then(|| args.to_owned());
-                self.next_session = Some(match word {
+                let action = match word {
                     "/new" | "/clear" => SessionAction::New,
                     "/session" | "/resume" => {
                         // A complete ID is the RPC frontend's direct-open shortcut.
@@ -2333,8 +2379,8 @@ impl ViewState {
                     "/clone" => SessionAction::Fork(None),
                     "/import" => SessionAction::Import(arg.ok_or("Usage: /import <path-to-session.jsonl> — copies the file into the session dir and switches to it.")?),
                     _ => SessionAction::Fork(arg),
-                });
-                return Ok(true);
+                };
+                return self.request_switch(action);
             }
             "/name" => {
                 if args.is_empty() {

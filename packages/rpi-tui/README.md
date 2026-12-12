@@ -356,6 +356,8 @@ removal, and cleanup of the default provider and model.
 Use `--resources` to check hidden flags across reloads, search, completion, and skill
 activation during a turn. The loopback model checks the received text
 after a skill file changes and for both forms of a template name.
+Use `--turns` for `/new` during generation, checking both journals and the
+draft after the switch. It also covers search, navigation and exit.
 Use `--footer` to check all four footer modes, wrapped Unicode input and
 completion. Use `--shell` for live `!` and `!!` output, expansion, cancellation
 and commands submitted while a shell is running.

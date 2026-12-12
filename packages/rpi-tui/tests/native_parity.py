@@ -237,6 +237,9 @@ def seeded_session(host, root, env):
 
 def check_frame(reference, label, terminal, name, keys, marker, *, live=False, leaf=None):
     lines, cursor, styles = capture_frame(terminal, name, keys, marker, live=live)
+    if name == "new after reply":
+        lines = [re.sub(r"(Started new session )[0-9a-f-]{36}\.", r"\g<1>" + "0" * 36 + ".", line)
+                 for line in lines]
     if name.startswith("durable "):
         # Separate RPC children issue independent binding and journal UUIDs.
         # Keep the format, width, ordering and repeated references identical.
@@ -1107,6 +1110,62 @@ def compare_widgets(host, frontend, port, fixture):
                 terminal.quit()
 
 
+def compare_turns(host, frontend, server):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, server.server_port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        for label, command in [("native", native), ("extension", frontend)]:
+            sessions = root / label
+            with Terminal([*command, "--session-dir", sessions], root / "project", env) as terminal:
+                terminal.resize(38, 116)
+                terminal.wait_screen("(fixture) parity-model")
+                server.prompt_reply_release.clear()
+                try:
+                    terminal.send(b"tree fixture delayed\r")
+                    terminal.wait_screen("Working…")
+                    check_frame(reference, label, terminal, "pending new", b"/new\runsubmitted",
+                                "unsubmitted", live=True)
+                finally:
+                    server.prompt_reply_release.set()
+                check_frame(reference, label, terminal, "new after reply", b"", "Started new session")
+                rows, _ = screen(terminal.output, *terminal.size)
+                [current] = re.findall(r"Started new session ([0-9a-f-]{36})\.", "\n".join(rows))
+                assert any("unsubmitted" in line for line in rows)
+                terminal.send(b"\x15tree fixture second session\r")
+                terminal.wait_screen("Native branch response tree fixture second session")
+                terminal.quit()
+            journals = [file for file in sessions.rglob("*_*.jsonl") if not file.name.endswith(".progress.jsonl")]
+            assert len(journals) == 2, journals
+            for path in journals:
+                content = path.read_bytes()
+                assert (b"Native branch response tree fixture delayed" in content) == (current not in path.name)
+                assert (b"Native branch response tree fixture second session" in content) == (current in path.name)
+                assert b"unsubmitted" not in content
+
+            with Terminal([*command, "--no-session"], root / "project", env) as terminal:
+                terminal.resize(38, 116)
+                terminal.wait_screen("(fixture) parity-model")
+                terminal.send(b"/usage\r")
+                terminal.wait_screen("cache hit ratio")
+                for name, keys, marker in [
+                    ("open", b"\x1b[102;6uTUI", "Search: TUI"),
+                    ("replace", b"\x7f\x7f\x7fe", "Search: e"),
+                    ("first", b"\r", "Search: e"),
+                    ("next", b"\r", "2/"),
+                    ("back", b"\x1b[13;2u", "1/"),
+                    ("clear", b"\x7f", "Search:"),
+                ]:
+                    check_frame(reference, label, terminal, f"search {name}", keys, marker)
+                terminal.send(b"\x04")
+                terminal.finish(0)
+                terminal.assert_restored()
+
+
 def compare_footer(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1656,6 +1715,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_widgets(host, frontend, server.server_port, ask_user)
             elif suite == "tasks":
                 compare_tasks(host, frontend, server.server_port, ask_user)
+            elif suite == "turns":
+                compare_turns(host, frontend, server)
             elif suite == "footer":
                 compare_footer(host, frontend, server.server_port)
             elif suite == "shell":
@@ -1742,6 +1803,8 @@ if __name__ == "__main__":
                         help="compare extension panel layouts, voice stage and side conversations")
     suites.add_argument("--tasks", nargs=2, type=Path, metavar=("PLAN", "TODO"),
                         help="compare plan and todo tools, commands and journal restore")
+    suites.add_argument("--turns", action="store_true",
+                        help="compare session commands during generation and transcript search")
     suites.add_argument("--footer", action="store_true",
                         help="compare all four footer modes and unbracketed input bursts")
     suites.add_argument("--shell", action="store_true",
@@ -1765,7 +1828,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "turns", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth", "widgets", "tasks") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth or args.widgets or args.tasks)
