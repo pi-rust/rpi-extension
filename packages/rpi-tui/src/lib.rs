@@ -29,7 +29,8 @@ const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir
     \x20              [--fork-entry ID [--fork-position at|before]]\n\
     \x20              [--host-area NAME | --connect ADDRESS] [--mini | --no-session]\n\
     \x20              [--host-socket PATH] [--token TOKEN] [--tui-mode regular|fullscreen]\n\
-    \x20              [--theme NAME_OR_FILE] [--no-themes] [--verbose]\n\
+    \x20              [--name TITLE] [--theme NAME_OR_FILE] [--no-themes] [--verbose]\n\
+    \x20              [--timeout SECONDS] [--stream-idle-timeout SECONDS]\n\
     \x20              [--provider NAME] [--model MODEL] [--models PATTERNS] [--base-url URL] [--api-key KEY]\n\
     \x20              [--thinking LEVEL] [--system-prompt TEXT] [--append-system-prompt TEXT]...\n\
     \x20              [--resource-config FILE | --resource-transition FILE] [--tui-footer full|context|hidden|auto]\n\
@@ -157,6 +158,7 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             || options.launch.resource_config.is_some()
             || options.launch.session_dir.is_some()
             || options.launch.native != Default::default()
+            || options.launch.child != Default::default()
         {
             return Err("remote startup options must be configured on rpi-server".into());
         }
@@ -183,6 +185,8 @@ impl Options {
         if let Some(selected) = self.launch.selection.take() {
             self.set_open(selected)?;
         }
+        self.launch.child.name_fork =
+            self.launch.child.name.is_some() && matches!(self.open, Open::Fork { .. });
         if self.launch.fork_entry.is_some() || self.launch.fork_at.is_some() {
             let Open::Fork {
                 selector,
@@ -236,6 +240,9 @@ impl Options {
                     )
                 }
             };
+            if self.launch.child.name.is_some() || !self.launch.initial.is_empty() {
+                return Err("resource transition cannot include a name or startup prompt".into());
+            }
             if self.launch.resource_config.is_some() || self.launch.native.no_session {
                 return Err(
                     "resource transition conflicts with exact config or ephemeral mode".into(),

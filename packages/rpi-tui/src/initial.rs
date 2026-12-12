@@ -19,6 +19,10 @@ pub(crate) struct Arguments {
 }
 
 impl Arguments {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.messages.is_empty()
+    }
+
     pub(crate) fn push(&mut self, value: OsString) -> Result<(), String> {
         let text = crate::option_text(value)?;
         if let Some(path) = text.strip_prefix('@').filter(|s| !s.is_empty()) {

@@ -16,6 +16,7 @@ pub(crate) struct LaunchOptions {
     pub(crate) verbose: bool,
     pub(crate) session_dir: Option<PathBuf>,
     pub(crate) native: NativeStartupOptions,
+    pub(crate) child: rpi_extcore::host::NativeLaunch,
     pub(crate) resource_config: Option<PathBuf>,
     pub(crate) transition: Option<PathBuf>,
     pub(crate) selection: Option<crate::Open>,
@@ -51,15 +52,10 @@ impl LaunchOptions {
             // Native extension flags consume an optional separated value.
             // Never treat that value as user input, even for a plugin whose
             // flags this frontend doesn't know about.
-            let (flag, inline) = split_option(&arg)?;
+            let (_, inline) = split_option(&arg)?;
             if inline.is_none()
                 && args.peek().is_some_and(|value| {
-                    !is_flag_shaped(value)
-                        && (!value.as_encoded_bytes().starts_with(b"@")
-                            || matches!(
-                                flag.to_str(),
-                                Some("--name" | "-n" | "--timeout" | "--stream-idle-timeout")
-                            ))
+                    !is_flag_shaped(value) && !value.as_encoded_bytes().starts_with(b"@")
                 })
             {
                 args.next();
@@ -159,6 +155,21 @@ impl LaunchOptions {
                     return Err("--session-dir requires a nonempty path".into());
                 }
                 self.session_dir = Some(path.into());
+            }
+            "--name" | "-n" => self.child.name = Some(text()?),
+            "--timeout" => {
+                self.child.timeout_seconds = Some(
+                    text()?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--timeout requires a positive integer number of seconds")?,
+                );
+            }
+            "--stream-idle-timeout" => {
+                self.child.stream_idle_seconds = Some(text()?.parse::<u64>().map_err(|_| {
+                    "--stream-idle-timeout requires a non-negative integer number of seconds"
+                })?);
             }
             "--model" => native.model = Some(text()?),
             "--provider" => native.provider = Some(text()?),
@@ -349,18 +360,45 @@ mod tests {
     }
 
     #[test]
+    fn native_deadlines_and_names_are_options_even_before_positional_prompts() {
+        let args = [
+            "--stream-idle-timeout",
+            "0",
+            "--timeout=45",
+            "-n",
+            "@title",
+            "message",
+        ];
+        let launch = LaunchOptions::from_host_args(args.map(Into::into)).unwrap();
+        assert_eq!(launch.child.stream_idle_seconds, Some(0));
+        assert_eq!(launch.child.timeout_seconds, Some(45));
+        assert_eq!(launch.child.name.as_deref(), Some("@title"));
+        assert_eq!(launch.initial.prepare(Path::new(".")).unwrap().len(), 1);
+        for arg in ["--timeout=0", "--timeout=-1", "--stream-idle-timeout=1.5"] {
+            assert!(LaunchOptions::from_host_args([arg.into()]).is_err());
+        }
+    }
+
+    #[test]
     fn explicit_fork_cut_requires_one_valid_entry_and_a_persistent_source() {
         for args in [
             vec!["--fork-entry", "entry"],
             vec!["--fork=session", "--fork-position=at"],
             vec!["--fork=session", "--fork-entry="],
             vec!["--fork=session", "--fork-entry=e", "--fork-entry=second"],
-            vec!["--fork=session", "--fork-entry=e", "--fork-position=unknown"],
+            vec![
+                "--fork=session",
+                "--fork-entry=e",
+                "--fork-position=unknown",
+            ],
             vec!["--fork=session", "--fork-entry=e", "--mini"],
         ] {
             let parsed = LaunchOptions::from_host_args(args.into_iter().map(Into::into));
             if let Ok(launch) = parsed {
-                let mut options = crate::Options {launch, ..Default::default()};
+                let mut options = crate::Options {
+                    launch,
+                    ..Default::default()
+                };
                 assert!(options.finish_launch().is_err());
             }
         }

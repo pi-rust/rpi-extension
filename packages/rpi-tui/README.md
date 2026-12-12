@@ -75,6 +75,11 @@ and `--mini` use an in-memory native session and a temporary frontend index.
 Local sessions use the active project’s trusted `.rpi/settings.json` for startup
 appearance, editor padding and the maximum number of completion rows.
 Use `--verbose` to show startup details even with quiet startup enabled.
+Use `--name TITLE` or `-n TITLE` to name the initial session and
+`--name=` to clear a saved name. With `--fork` the name applies only to the
+destination. `--timeout SECONDS` sets a positive model request deadline.
+`--stream-idle-timeout SECONDS` limits gaps between response bytes. Zero
+disables the idle timeout. These deadlines follow subsequent owned sessions.
 Use `--thinking`, `--system-prompt`, repeated `--append-system-prompt` and
 `--base-url` to configure the local RPC child. When `--api-key` is supplied,
 the frontend hands the override to a supporting child through its stdin pipe.

@@ -79,6 +79,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = (ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
                      and not any("cache hit ratio" in line or "no entries to navigate" in line
                                  for line in lines))
+        if name.endswith((" startup turns", " manual", " fork reply")):
+            ready = ready and not any("Working…" in row for row in lines)
         if name == "regular recall":
             ready = ready and sum("tree fixture second" in line for line in lines) >= 3
         if name == "resume clear filter":
@@ -646,10 +648,11 @@ def compare_fork(host, frontend, port):
                 folder = root / f"{label}-{mode}"
                 shutil.copytree(seed, folder)
                 args = [*command, "--session-dir", folder, "--fork", source,
-                        "--fork-entry", target, *position]
+                        "--fork-entry", target, *position, "--name", "Destination only"]
                 with Terminal(args, root / "project", env) as terminal:
                     terminal.resize(46, 116)
                     check_frame(reference, label, terminal, f"{mode} fork", b"", "(fixture) parity-model")
+                    terminal.wait_screen("Destination only")
                     check_frame(reference, label, terminal, f"{mode} fork reply",
                                 b"tree fixture new destination\r", "Native branch response tree fixture new destination")
                     terminal.quit()
@@ -691,8 +694,10 @@ def compare_initial(host, frontend, server):
                      [attached, "tree fixture after file"])]:
                 start = len(server.prompts)
                 folder = root / f"{label}-{mode}"
-                with Terminal([*command, "--session-dir", folder, *args], project, env) as terminal:
+                with Terminal([*command, "--session-dir", folder, "-n", "Session 一个",
+                               "--timeout=90", "--stream-idle-timeout", "0", *args], project, env) as terminal:
                     terminal.resize(38, 116)
+                    terminal.wait_screen("Session 一个")
                     check_frame(reference, label, terminal, f"{mode} startup turns", b"", "↑20 ↓10")
                     assert server.prompts[start:] == expected, server.prompts[start:]
                     if mode == "image":
@@ -711,6 +716,14 @@ def compare_initial(host, frontend, server):
                                 "Native branch response tree fixture manual")
                     terminal.quit()
                     assert server.prompts[start:] == [*expected, "tree fixture manual"]
+                if mode == "positional":
+                    with Terminal([*command, "--session-dir", folder, "--continue", "--name="],
+                                  project, env) as terminal:
+                        terminal.resize(38, 116)
+                        check_frame(reference, label, terminal, "clear restored name", b"",
+                                    "Native branch response tree fixture manual")
+                        assert "Session 一个" not in str(screen(terminal.output, *terminal.size)[0])
+                        terminal.quit()
 
 
 def compare_project(host, frontend, port):

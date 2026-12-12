@@ -100,7 +100,8 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
     };
     if (options.host_socket.is_some()
         || matches!(options.open, Open::Area(_) | Open::SelectedArea { .. }))
-        && options.launch.native != Default::default()
+        && (options.launch.native != Default::default()
+            || options.launch.child != Default::default())
     {
         return Err("configure native startup options on the shared Host".into());
     }
@@ -111,7 +112,7 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
             let mut startup = options.launch.native;
             startup.local_user_shell =
                 !matches!(options.open, Open::Area(_) | Open::SelectedArea { .. });
-            Service::with_native_startup(config, startup)
+            Service::with_native_launch(config, startup, options.launch.child)
         }
     }
     .map_err(|error| error.to_string())?;
