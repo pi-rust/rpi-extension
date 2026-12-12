@@ -23,6 +23,11 @@ name = "rpc_ui_fixture"
 path = "tests/fixtures/rpc_ui.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "oauth_fixture"
+path = "tests/fixtures/oauth.rs"
+crate-type = ["cdylib"]
+
 [package.metadata.rpi.prebuilt]
 supported-targets = [
     "x86_64-pc-windows-msvc",

@@ -284,6 +284,7 @@ enum DialogEditor {
     Text(Arc<Editor>),
     SingleLine(Arc<rpi_tui::Input>),
     Protocol(Arc<rpi_tui::SelectList>),
+    Waiting,
 }
 
 impl DialogEditor {
@@ -293,6 +294,7 @@ impl DialogEditor {
             Self::Text(editor) => editor.clone(),
             Self::SingleLine(editor) => editor.clone(),
             Self::Protocol(list) => list.clone(),
+            Self::Waiting => Arc::new(Text::new("Please wait…", 0, 0)),
             Self::Ask(answer) => answer.clone(),
         }
     }
@@ -302,14 +304,14 @@ impl DialogEditor {
             Self::Picker(view) => view.focus(focused),
             Self::Text(editor) => editor.set_focused(focused),
             Self::SingleLine(editor) => editor.set_focused(focused),
-            Self::Protocol(_) => {}
+            Self::Protocol(_) | Self::Waiting => {}
             Self::Ask(answer) => answer.focus(focused),
         }
     }
 
     fn value(&self) -> String {
         match self {
-            Self::Picker(_) => String::new(),
+            Self::Picker(_) | Self::Waiting => String::new(),
             Self::Text(editor) => editor.get_expanded_text(),
             Self::SingleLine(editor) => editor.get_value(),
             Self::Protocol(list) => list
@@ -325,7 +327,7 @@ impl DialogEditor {
             Self::Picker(_) => {}
             Self::Text(editor) => editor.set_text(""),
             Self::SingleLine(editor) => editor.clear(),
-            Self::Protocol(_) => {}
+            Self::Protocol(_) | Self::Waiting => {}
             Self::Ask(answer) => answer.clear(),
         }
     }
@@ -337,6 +339,7 @@ impl DialogEditor {
                 editor.handle_key(key);
             }
             Self::SingleLine(editor) => editor.handle_key(key),
+            Self::Waiting => {}
             Self::Protocol(list) => match key.code {
                 KeyCode::Char(number @ '1'..='3') => {
                     list.set_selected_index((number as usize) - ('1' as usize))
@@ -353,7 +356,7 @@ impl DialogEditor {
             Self::Picker(view) => view.paste(&text),
             Self::Text(editor) => editor.handle_paste(&text),
             Self::SingleLine(editor) => editor.handle_paste(&text),
-            Self::Protocol(_) => {}
+            Self::Protocol(_) | Self::Waiting => {}
             Self::Ask(answer) => answer.paste(&text),
         }
     }
@@ -730,20 +733,6 @@ impl Screen {
     }
 
     pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
-        self.show_dialog(request_id, text, initial, false);
-    }
-
-    pub(crate) fn secret_dialog(&self, text: &str) {
-        self.show_dialog(Some("provider-auth"), text, None, true);
-    }
-
-    fn show_dialog(
-        &self,
-        request_id: Option<&str>,
-        text: &str,
-        initial: Option<&str>,
-        masked: bool,
-    ) {
         if text.is_empty() {
             self.dialog.clear();
         } else {
@@ -760,17 +749,11 @@ impl Screen {
         }
         if let Some(id) = request_id {
             self.editor.set_focused(false);
-            let editor = if masked {
-                let input = Arc::new(rpi_tui::Input::new());
-                input.set_masked(true);
-                DialogEditor::SingleLine(input)
-            } else {
-                let editor = Arc::new(Editor::simple());
-                if let Some(initial) = initial {
-                    editor.set_text(&safe_text(initial));
-                }
-                DialogEditor::Text(editor)
-            };
+            let editor = Arc::new(Editor::simple());
+            if let Some(initial) = initial {
+                editor.set_text(&safe_text(initial));
+            }
+            let editor = DialogEditor::Text(editor);
             editor.focus(true);
             let component = editor.component();
             self.editor_slot.replace_children(vec![component.clone()]);
@@ -1929,7 +1912,7 @@ impl Screen {
                                 editor.paste(&text);
                                 true
                             }),
-                        Some(DialogEditor::Protocol(_)) => true,
+                        Some(DialogEditor::Protocol(_) | DialogEditor::Waiting) => true,
                         Some(DialogEditor::SingleLine(editor)) => self
                             .clipboard(|clipboard| clipboard.get_text().ok())
                             .flatten()

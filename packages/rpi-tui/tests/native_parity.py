@@ -102,7 +102,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
     startup_list = any("Tab: all projects · Enter to resume" in line for line in lines)
     protocol_list = ("Add provider · step 2/6" in lines and
                      "Enter selects · Esc cancels" in lines)
-    if not visible and (cursor[1] == size[1] or choosing or startup_list or protocol_list):
+    waiting = "Provider authentication" in lines and "Please wait…" in lines
+    if not visible and (cursor[1] == size[1] or choosing or startup_list or protocol_list or waiting):
         cursor = None
     return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
@@ -480,6 +481,71 @@ def compare_notices(host, frontend, port):
                 (project / name).unlink()
 
 
+def compare_auth(host, frontend, port, oauth):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        if "--extension" in frontend:
+            native += ["--extension", frontend[frontend.index("--extension") + 1]]
+        if oauth:
+            directory = root / "agent/extensions"
+            directory.mkdir()
+            shutil.copyfile(oauth, directory / oauth.name)
+        auth = root / "agent/auth.json"
+        reference = {}
+        for label, command in [("native", native), ("extension", frontend)]:
+            auth.unlink(missing_ok=True)
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(44, 116)
+                terminal.wait_screen("(fixture) parity-model")
+
+                def check(name, keys, marker):
+                    check_frame(reference, label, terminal, name, keys, marker)
+
+                def reload(name, keys, marker):
+                    offset = len(terminal.output)
+                    terminal.send(keys)
+                    terminal.wait_for(b"Reloaded ", offset=offset)
+                    check(name, None, marker)
+
+                check("sign in", b"/login\r", "Log in to provider")
+                if oauth:
+                    check("waiting for oauth", b"zz-fixture\r", "Starting OAuth login for zz-fixture")
+                    check("cancel pending oauth", b"stray\x1b", "OAuth flow cancelled.")
+                    assert not auth.exists() or not json.loads(auth.read_text())
+                    check("oauth input", b"/login\rzz-fixture\r", "Authorize the local fixture")
+                    check("empty oauth response", b"\r", "OAuth input cannot be empty.")
+                    check("cancel oauth", b"\x1b", "OAuth login cancelled.")
+                    assert not auth.exists() or not json.loads(auth.read_text())
+                    check("retry oauth", b"/login\rzz-fixture\r", "Authorize the local fixture")
+                    check("rejected", b"invalid\r", "did not return credentials.")
+                    assert not auth.exists() or not json.loads(auth.read_text())
+                    check("restart oauth", b"/login\rzz-fixture\r", "Authorize the local fixture")
+                    check("second interaction", b"next\r", "Second fixture step")
+                    reload("oauth saved", b"approved\r", "OAuth credentials saved for zz-fixture")
+                    assert json.loads(auth.read_text())["zz-fixture"]["type"] == "oauth"
+                    check("oauth stored", b"/logout\r", "OAuth · remove saved credentials")
+                    reload("oauth revoked", b"\r", "OAuth credentials revoked for zz-fixture")
+                    for value in (b"do-not-display-token", b"test-access-opaque", b"test-refresh-opaque"):
+                        assert value not in terminal.output
+                else:
+                    check("filtered login", b"ANTHROPIC", "→ Anthropic")
+                    check("auth input", b"\r", "API key for anthropic")
+                    check("empty key", b"\r", "cannot be empty.")
+                    reload("saved key", b"parity-test-only\r", "Saved credentials for anthropic")
+                    assert "anthropic" in json.loads(auth.read_text())
+                    assert b"parity-test-only" not in terminal.output
+                    check("stored key", b"/logout\r", "API key · remove saved credentials")
+                    check("cancel removal", b"\x1b", "Saved credentials for anthropic")
+                    reload("removed key", b"/logout Anthropic\r", "Removed saved credentials for anthropic")
+                assert not json.loads(auth.read_text())
+                terminal.quit()
+
+
 def compare_providers(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -623,6 +689,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_history(host, frontend, server.server_port)
             elif suite == "notices":
                 compare_notices(host, frontend, server.server_port)
+            elif suite in ("auth", "oauth"):
+                compare_auth(host, frontend, server.server_port, ask_user if suite == "oauth" else None)
             elif suite == "providers":
                 compare_providers(host, frontend, server.server_port)
             elif suite == "tools":
@@ -655,6 +723,10 @@ if __name__ == "__main__":
                         help="compare release notes, resume and export notices on a matching host")
     suites.add_argument("--tools", action="store_true",
                         help="compare read, edit and bash cards and history with a matching host")
+    suites.add_argument("--auth", action="store_true",
+                        help="compare local credential prompts, save, and removal")
+    suites.add_argument("--oauth", type=Path, metavar="OAUTH_FIXTURE",
+                        help="compare a complete offline OAuth login and revocation")
     suites.add_argument("--providers", action="store_true",
                         help="compare provider creation, validation, removal, and default cleanup")
     suites.add_argument("--controls", action="store_true",
@@ -670,7 +742,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "providers", "notices", "tools", "ask_user")
-    selected = choices if args.all else [next((key for key in choices[1:] if getattr(args, key)), "default")]
+    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "notices", "tools", "ask_user")
+    selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
-        run_suite(host, frontend, suite, args.all or args.ask_user)
+        run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

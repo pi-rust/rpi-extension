@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::appearance::{self, DoubleEscape, Preferences, ThemeChoice};
 use crate::options_picker::{OptionRow, OptionsPicker, Pick, SettingsPage};
-use crate::provider_auth::{Login, ProviderForm};
+use crate::provider_auth::{self, Login, OAuthAction, ProviderForm};
 use crate::provider_menu;
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
@@ -349,6 +349,9 @@ async fn run_session(
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
+                    Some(Ok((name, result))) if name == "oauth" => {
+                        state.oauth_result(session, screen, commands, result);
+                    }
                     Some(Ok((name, Ok(result)))) if name == "/reload" => {
                         screen.notice(result["summary"].as_str().unwrap_or("Resource reload finished"));
                         for detail in result["details"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -389,7 +392,10 @@ async fn run_session(
                 .command_dialog
                 .as_ref()
                 .is_some_and(|d| d.value["kind"] == "selector");
-        if state.share_editor && selector != state.extension_prompt_open {
+        if state.share_editor
+            && selector != state.extension_prompt_open
+            && !matches!(state.login, Some(Login::Waiting { .. }))
+        {
             state.extension_prompt_open = selector;
             if session.supports("extension_prompt") {
                 let _ = session
@@ -1224,11 +1230,7 @@ impl ViewState {
                 );
             }
         } else if let Some(login) = &self.login {
-            if login.is_oauth() {
-                screen.secret_dialog(&login.text());
-            } else {
-                screen.provider_login(&login.provider);
-            }
+            screen.provider_login(login);
         } else if let Some(form) = &self.provider_form {
             screen.provider_form(form);
         } else if let Some(menu) = &self.sessions {
@@ -1769,24 +1771,47 @@ impl ViewState {
             return Ok(false);
         }
         if let Some(login) = &mut self.login {
-            match input {
-                Input::Escape | Input::Interrupt => {
-                    screen.notice(if login.is_oauth() {
-                        "OAuth login cancelled."
-                    } else {
+            match (login, input) {
+                (Login::Waiting { cancel, .. }, key) => {
+                    // The native RPC owns any credential mutation. A queued
+                    // Escape must not reach the next prompt or claim a rollback.
+                    *cancel |= matches!(key, Input::Escape);
+                }
+                (login, Input::Escape | Input::Interrupt) => {
+                    screen.notice(if matches!(login, Login::Key(_)) {
                         "Provider login cancelled."
+                    } else {
+                        "OAuth login cancelled."
                     });
                     self.login = None;
                 }
-                Input::Submit { text, .. } => {
+                (Login::Key(provider), Input::Submit { text, .. }) => {
                     screen.clear_dialog_input();
-                    if login.submit(session, &text).await? {
-                        screen.notice(&format!("Saved credentials for {}", login.provider));
-                        self.login = None;
-                        reload_resources(commands, session, screen);
+                    match provider_auth::save_key(session, provider, text.trim()).await {
+                        Ok(()) => {
+                            screen.notice(&format!(
+                                "Saved credentials for {provider}; reloading providers…"
+                            ));
+                            self.login = None;
+                            reload_resources(commands, session, screen);
+                        }
+                        Err(error) => screen.error(&error),
                     }
                 }
-                Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+                (Login::Interaction { provider, .. }, Input::Submit { text, .. }) => {
+                    screen.clear_dialog_input();
+                    let value = text.trim();
+                    if value.is_empty() {
+                        screen.error("OAuth input cannot be empty.");
+                    } else if value.len() > 16 * 1024 {
+                        screen.error("OAuth input exceeds 16 KiB.");
+                    } else {
+                        let provider = provider.clone();
+                        screen.notice(&OAuthAction::Exchange.status(&provider));
+                        self.start_oauth(session, commands, provider, OAuthAction::Exchange, value);
+                    }
+                }
+                (_, Input::History(_) | Input::Dequeue | Input::Shortcut(_)) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -3114,31 +3139,133 @@ impl ViewState {
         commands: &mut JoinSet<(String, Result<Value, String>)>,
         pick: Pick,
     ) -> Result<(), String> {
+        self.options = None;
         match pick {
             Pick::Login {
-                provider, oauth, ..
+                provider,
+                oauth: false,
+                ..
+            } => self.login = Some(Login::Key(provider)),
+            Pick::Login {
+                provider,
+                oauth: true,
+                ..
             } => {
-                self.login = Login::begin(session, provider.clone(), oauth).await?;
-                if self.login.is_none() {
-                    screen.notice(&format!("Saved credentials for {provider}"));
-                    reload_resources(commands, session, screen);
-                }
+                self.start_oauth(session, commands, provider, OAuthAction::Begin, "");
             }
-            Pick::Logout { provider, .. } => {
-                let response = session
+            Pick::Logout {
+                provider,
+                oauth: true,
+            } => {
+                self.start_oauth(session, commands, provider, OAuthAction::Revoke, "");
+            }
+            Pick::Logout {
+                provider,
+                oauth: false,
+            } => {
+                match session
                     .command(json!({"type":"logout_provider","provider":provider}))
-                    .await?;
-                if response["removed"] == true {
-                    screen.notice(&format!("Removed saved credentials for {provider}"));
-                    reload_resources(commands, session, screen);
-                } else {
-                    screen.notice(&format!("No saved credentials for {provider}"));
+                    .await
+                {
+                    Ok(reply) if reply["removed"] == true => {
+                        screen.notice(&format!(
+                            "Removed saved credentials for {provider}; reloading providers…"
+                        ));
+                        reload_resources(commands, session, screen);
+                    }
+                    Ok(_) => screen.notice(&format!("No saved credentials found for {provider}.")),
+                    Err(error) => {
+                        screen.error(&format!("Could not remove {provider} credentials: {error}"))
+                    }
                 }
             }
             _ => unreachable!("provider picker item"),
         }
-        self.options = None;
         Ok(())
+    }
+
+    fn start_oauth(
+        &mut self,
+        session: &Session,
+        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        provider: String,
+        action: OAuthAction,
+        value: &str,
+    ) {
+        let request = match action {
+            OAuthAction::Begin => {
+                json!({"type":"oauth","provider":provider,"action":"begin","input":{}})
+            }
+            OAuthAction::Exchange => {
+                json!({"type":"oauth","provider":provider,"action":"exchange","input":{"value":value}})
+            }
+            OAuthAction::Revoke => json!({"type":"logout_provider","provider":provider}),
+        };
+        self.login = Some(Login::Waiting {
+            provider,
+            action,
+            cancel: false,
+        });
+        spawn_request(commands, session, "oauth", request);
+    }
+
+    fn oauth_result(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        result: Result<Value, String>,
+    ) {
+        let Some(Login::Waiting {
+            provider,
+            action,
+            cancel,
+        }) = self.login.take()
+        else {
+            return;
+        };
+        match result {
+            Ok(reply) if action == OAuthAction::Revoke => {
+                if reply["removed"] == true {
+                    screen.notice(&format!(
+                        "OAuth credentials revoked for {provider}; reloading providers…"
+                    ));
+                    reload_resources(commands, session, screen);
+                } else {
+                    screen.notice(&format!("No saved credentials found for {provider}."));
+                }
+            }
+            Ok(reply) if reply["status"] == "authenticated" => {
+                screen.notice(&format!(
+                    "OAuth credentials saved for {provider}; reloading providers…"
+                ));
+                reload_resources(commands, session, screen);
+            }
+            _ if cancel => screen.notice("OAuth flow cancelled."),
+            Ok(reply) if reply["status"] == "interaction" => {
+                self.login = Some(Login::interaction(provider, &reply["display"]));
+            }
+            Err(_) if action == OAuthAction::Revoke => {
+                screen.error(&format!(
+                    "OAuth revoke for {provider} did not succeed; local credentials were kept."
+                ));
+            }
+            Err(error) if error.contains("OAuth provider rejected the request") => screen.error(
+                &format!("OAuth login for {provider} did not return credentials."),
+            ),
+            Ok(_) => screen.error(&format!(
+                "OAuth login for {provider} did not return credentials."
+            )),
+            Err(error) => {
+                let name = if action == OAuthAction::Begin {
+                    "begin"
+                } else {
+                    "exchange"
+                };
+                screen.error(&format!("OAuth {name} failed for {provider}: {error}"));
+            }
+        }
+        self.render_status(screen);
     }
 
     async fn handle_options(

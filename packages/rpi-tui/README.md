@@ -189,6 +189,11 @@ a provider. Removing the default provider also clears its saved default model.
 project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
 The terminal asks the native host to refresh providers after a credential change.
+OAuth prompts show the provider's URL and instructions. Esc cancels response
+entry. While a provider request is pending, keystrokes never go to the chat
+draft. The host owns an in-flight exchange or revocation. Esc dismisses a
+pending interaction when the request returns and cannot undo a completed save
+or revocation.
 TCP and named Host sessions use credentials and trust managed by their owners.
 
 On frontend-owned local sessions with shell support, `!command` runs in the
@@ -256,6 +261,12 @@ opens independent copies of the same journal. It checks the restored history,
 tree navigation and filtering, session discovery, model switching, fork and
 rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
+Use `--auth` to compare masked key login, validation, logout and cancellation.
+For a separate offline OAuth test, build the fixture with
+`cargo build --locked -p rpi-tui@0.23.2 --example oauth_fixture` and pass
+`--oauth target/debug/examples/liboauth_fixture.dylib` instead of `--all`.
+The test covers pending input, cancellation, rejection, multiple interactions,
+save and revoke against a local test provider. It never contacts a real provider.
 Use `--providers` for all six form steps, validation errors, protocol labels,
 removal, and cleanup of the default provider and model.
 Use `--tools` to run read, edit and bash against a temporary file. It checks
