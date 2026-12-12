@@ -167,6 +167,7 @@ pub struct Screen {
     header: Arc<Container>,
     setup: Arc<Container>,
     rows: Arc<Container>,
+    durable_notice: Arc<Container>,
     has_notices: AtomicBool,
     search: AltScreenSearch,
     completion: completion::Completion,
@@ -493,6 +494,8 @@ impl Screen {
         document.add_child(header.clone());
         document.add_child(setup.clone());
         document.add_child(rows.clone());
+        let durable_notice = Arc::new(Container::new());
+        document.add_child(durable_notice.clone());
         document.add_child(Arc::new(rpi_tui::Spacer::new(1)));
         let scroll = Arc::new(ScrollView::new(
             document,
@@ -582,6 +585,7 @@ impl Screen {
             header,
             setup,
             rows,
+            durable_notice,
             has_notices: AtomicBool::new(false),
             search: AltScreenSearch::new(),
             completion,
@@ -1135,7 +1139,18 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn durable_notice(&self, text: Option<&str>) {
+        self.durable_notice.clear();
+        if let Some(text) = text {
+            self.durable_notice.add_child(Self::note_text(text));
+            self.durable_notice
+                .add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        }
+        self.terminal.request_render(false);
+    }
+
     pub(crate) fn reset_header(&self) {
+        self.durable_notice.clear();
         self.header.clear();
         self.setup.clear();
     }

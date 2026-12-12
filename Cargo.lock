@@ -3051,6 +3051,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpi-durable"
+version = "1.1.1"
+source = "git+https://github.com/bigfish1913/pi-rust.git?rev=ab8aa07a49758371bf3ddbfdb9c33cdc023b9f72#ab8aa07a49758371bf3ddbfdb9c33cdc023b9f72"
+dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rpi-edit-diagnostics"
 version = "0.1.6"
 dependencies = [
@@ -3498,6 +3509,7 @@ dependencies = [
  "image",
  "libc",
  "png",
+ "rpi-durable",
  "rpi-extcore",
  "rpi-plugin-sdk",
  "rpi-tui 1.1.1",

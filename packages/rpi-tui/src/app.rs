@@ -357,6 +357,7 @@ async fn run_session(
     screen.reset_header();
     screen.pending_queue(&Value::Null);
     state.refresh_snapshot(session, screen).await?;
+    screen.durable_notice(crate::durable::notice::read(session).await.as_deref());
     screen.document(&Value::Null);
     screen.set_side_view(&Value::Null);
     screen.set_panels(Value::Null);
@@ -445,6 +446,7 @@ async fn run_session(
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
+                    Some(Ok((name, Err(error)))) if name == "durable_view" => screen.error(&error),
                     Some(Ok((name, result))) if name == "oauth" => {
                         state.oauth_result(session, screen, commands, result);
                     }
@@ -2090,6 +2092,8 @@ impl ViewState {
                         self.tree = None;
                         self.refresh_snapshot(session, screen).await?;
                         self.update_model(session).await?;
+                        screen
+                            .durable_notice(crate::durable::notice::read(session).await.as_deref());
                         screen.notice("Moved to the selected session entry.");
                     } else {
                         tree.turn(session, true).await?;
@@ -2204,6 +2208,16 @@ impl ViewState {
             "" if !screen.has_attachments() => {}
             "/q" | "/quit" | "/exit" => return Ok(true),
             "/abort" => self.abort(session, screen).await?,
+            "/durable" if crate::durable::enabled(session).is_some() => {
+                let args = text.trim_start()[word.len()..].trim_start().to_owned();
+                let session = session.clone();
+                commands.spawn(async move {
+                    let result = crate::durable::command(&session, &args)
+                        .await
+                        .map(Value::String);
+                    ("durable_view".to_owned(), result)
+                });
+            }
             "/compact" | "/resume-pending" => {
                 if self.running || !commands.is_empty() {
                     return Err(

@@ -268,6 +268,17 @@ questions. Tab changes editor focus while a side thread is open. Esc hides
 that thread and Ctrl+C cancels its active question. Remote TCP sessions can display extension status
 without transmitting unsent text. Named Host owns its UI dialog mailbox.
 
+On a local host with native durable v1 enabled, `/durable` shows the workflow
+and manual queue. `/durable help` includes the supported JSON commands.
+The frontend sends a mutation once, preserving the original arguments and any
+explicit guard. It displays the host’s receipt or conflict. `/durable runs`
+shows a read-only index using up to 16 scope-checked RPC pages and 64 verified
+or unavailable runs. The host counts all operation starts in its native index.
+For longer histories `/durable runs-page` reads one window of up to 64 records
+and prints the continuation command. Reopening the session displays the saved
+workflow status and outstanding counts without showing queue text.
+`--no-native-durable` disables the native workflow feature.
+
 With a host that advertises tree RPC, `/tree` opens the current session tree.
 The selector opens on the current leaf, with entries in chronological order.
 Type to filter by type, sequence, ID or preview. For trees larger than 320
@@ -349,8 +360,11 @@ Use `--notices` to check deferred release notes, export paths and errors.
 Use `--ephemeral` to compare in-memory session controls, explicit exports,
 read-only browsing in mini mode and switching to a saved session. It checks
 the transcript and required progress file in an isolated project.
-Use `--history` to generate a real three-page native journal and check both
-keyboard and command navigation while a live reply arrives.
+Use `--durable` to check the queue, receipt lookup, duplicate requests,
+conflicts, help, and the notice on reopening the session.
+Use `--history` to check run pagination and an explicit run ID in a
+three-page native journal. It also tests keyboard and command navigation
+while a live reply arrives.
 The live comparison ignores spinner phase and elapsed digits. It compares
 the status glyph, viewport, styles, token totals, cursor visibility and editor
 caret. A hidden terminal pen in a selection-only list has no visible position.

@@ -3,6 +3,7 @@
 mod app;
 mod appearance;
 mod changelog;
+mod durable;
 mod footer;
 mod initial;
 mod launch;

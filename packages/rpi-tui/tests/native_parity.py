@@ -81,6 +81,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                                  for line in lines))
         if name.endswith((" startup turns", " manual", " fork reply")):
             ready = ready and not any("Working…" in row for row in lines)
+        if name == "durable continued page":
+            ready = sum("Scanned raw records:" in line for line in lines) == 2
         if name in ("--mini export", "--mini import"):
             # Each rejected command prints the same error. Do not capture a
             # partially typed draft just because the previous notice matches.
@@ -223,6 +225,14 @@ def seeded_session(host, root, env):
 
 def check_frame(reference, label, terminal, name, keys, marker, *, live=False, leaf=None):
     lines, cursor, styles = capture_frame(terminal, name, keys, marker, live=live)
+    if name.startswith("durable "):
+        # Separate RPC children issue independent binding and journal UUIDs.
+        # Keep the format, width, ordering and repeated references identical.
+        ids = {}
+        def normalize(match):
+            return ids.setdefault(match[0], f"{len(ids):036d}")
+        lines = [re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                        normalize, line) for line in lines]
     if leaf is not None:
         # Independent journals assign different entry UUIDs. Check the real
         # value first, then compare its width, location and styles.
@@ -469,6 +479,24 @@ def compare_history(host, frontend, port):
             session_dir = root / label
             shutil.copytree(seed, session_dir)
             argv = [*command, "--session-dir", session_dir, "--session", session_dir / journal]
+            with Terminal(argv, root / "project", env) as terminal:
+                terminal.resize(96, 390)
+                terminal.wait_screen("Native branch response tree fixture page 53")
+                check_frame(reference, label, terminal, "durable run list", b"/durable runs\r",
+                            "Displayed 54 of 54 verified run rows")
+                check_frame(reference, label, terminal, "durable first page", b"/durable runs-page\r",
+                            "Next page command:")
+                rows = screen(terminal.output, *terminal.size)[0]
+                more = next(row.split("Next page command: ")[1] for row in rows if "Next page command:" in row)
+                assert more.startswith("/durable runs-page {") and more.endswith("}")
+                latest = next(re.search(r'Run "([^"]+)"', row)[1]
+                              for row in rows if 'Run "' in row and " | status " in row)
+                check_frame(reference, label, terminal, "durable continued page",
+                            b"\x1b[200~" + more.encode() + b"\x1b[201~\r", "Scanned raw records:")
+                request = json.dumps({"action": "status", "runId": latest})
+                check_frame(reference, label, terminal, "durable explicit run",
+                            f"/durable {request}\r".encode(), f'Explicit run "{latest}"')
+                terminal.quit()
             with Terminal(argv, root / "project", env) as terminal:
                 for name, keys, marker in [
                     ("latest", b"", "Native branch response tree fixture page 53"),
@@ -957,6 +985,69 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
+def compare_durable(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        enqueue = b'/durable {"action":"enqueue","requestId":"job-1","text":"private  example"}\r'
+        for label, command in [("native", native), ("extension", frontend)]:
+            def check(name, keys, marker):
+                check_frame(reference, label, terminal, "durable " + name, keys, marker)
+
+            with Terminal([*command, "--no-session"], project, env) as terminal:
+                terminal.resize(66, 107)
+                terminal.wait_screen("parity-model")
+                check("completion", b"/dura", "explicit run view")
+                check("help", b"ble help\r", "No automatic recovery or replay.")
+                check("invalid request", b"/durable broken\r", 'code "invalid_request"')
+                terminal.quit()
+            with Terminal([*command, "--no-session"], project, env) as terminal:
+                terminal.resize(58, 277)
+                terminal.wait_screen("parity-model")
+                check("control", b"/durable\r", "Workflow: none")
+                check("index", b"/durable runs\r", "Displayed 0 of 0 verified")
+                check("page", b"/durable runs-page\r", "No next cursor in this captured scope")
+                check("bad cursor", b"/durable runs-page {}\r", 'code "invalid_request"')
+                check("missing receipt", b'/durable {"action":"status","requestId":"missing"}\r',
+                      "No current-actor/current-branch receipt")
+                terminal.quit()
+            with Terminal([*command, "--no-session"], project, env) as terminal:
+                terminal.resize(68, 277)
+                terminal.wait_screen("parity-model")
+                check("enqueue", enqueue, "private  example")
+                check("receipt", b'/durable {"action":"status","requestId":"job-1"}\r',
+                      "Stored ACK lookup")
+                rows = screen(terminal.output, *terminal.size)[0]
+                guard = next(line.split("guard): ", 1)[1] for line in rows if "Original guard (" in line)
+                replay = enqueue[:-2] + b',"expected":' + guard.encode() + b'}\r'
+                check("repeated request", replay, "Deduplicated stored ACK")
+                check("conflict", replay.replace(b"private  example", b"do not commit"), "CAS conflict")
+                check("duplicate key", b'/durable {"action":"status","action":"queue"}\r',
+                      'code "invalid_request"')
+                assert b"item-2" not in terminal.output
+                terminal.quit()
+            session_dir = root / label
+            args = [*command, "--session-dir", session_dir]
+            with Terminal(args, project, env) as terminal:
+                terminal.wait_screen("parity-model")
+                terminal.send(enqueue)
+                terminal.wait_screen("private  example")
+                terminal.quit()
+            [journal] = [p for p in session_dir.rglob("*_*.jsonl") if not p.name.endswith(".progress.jsonl")]
+            with Terminal([*args, "--session", journal], project, env) as terminal:
+                terminal.resize(42, 116)
+                check("view entry", b"", "queue queued=1, claimed=0")
+                assert b"private  example" not in terminal.output
+                check("notice placement", b"/version\r", "Rust implementation")
+                terminal.quit()
+
+
 def compare_ephemeral(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1375,6 +1466,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "durable":
+                compare_durable(host, frontend, server.server_port)
             elif suite == "ephemeral":
                 compare_ephemeral(host, frontend, server.server_port)
             elif suite == "fork":
@@ -1451,6 +1544,8 @@ if __name__ == "__main__":
                         help="compare local credential prompts, save, and removal")
     suites.add_argument("--oauth", type=Path, metavar="OAUTH_FIXTURE",
                         help="compare a complete offline OAuth login and revocation")
+    suites.add_argument("--durable", action="store_true",
+                        help="compare native queue, receipts, runs, and view-entry notices")
     suites.add_argument("--ephemeral", action="store_true",
                         help="compare in-memory session controls, storage, and exports")
     suites.add_argument("--resources", action="store_true",
@@ -1470,7 +1565,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)
