@@ -1,6 +1,7 @@
 """Compare fullscreen cells and cursor placement with the built-in TUI."""
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import re
@@ -91,9 +92,12 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         previous = (lines, cursor)
         assert time.monotonic() < deadline, (name, marker, lines)
     visible = terminal.output.rfind(b"\x1b[?25h") >= terminal.output.rfind(b"\x1b[?25l")
-    # No widget cursor in a selection-only dialog. A full-width repaint
-    # leaves a hidden terminal pen at the end of whichever row changed last.
-    if not visible and cursor[1] == size[1]:
+    # A list with no focused text input has no caret. The hidden terminal
+    # pen merely follows the last output byte, even when a checkbox toggles.
+    # Keep checking the focus arrow, checkbox, SGR and hardware visibility.
+    choosing = live and any("Enter select · Esc cancel" in line or
+                            "Space toggle · Enter submit" in line for line in lines)
+    if not visible and (cursor[1] == size[1] or choosing):
         cursor = None
     return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
@@ -211,6 +215,42 @@ def check_frame(reference, label, terminal, name, keys, marker, *, live=False):
     print("PASS", terminal.size, name)
 
 
+def compare_questions(command, label, root, env, server, reference):
+    server.ask_now.set()
+    server.finish_response.set()
+    with Terminal([*command, "--session-dir", root / (label + "-questions")],
+                  root / "project", env) as terminal:
+        terminal.resize(42, 116)
+        terminal.wait_screen("(fixture) parity-model")
+
+        def check(name, keys, marker, title=None):
+            offset = len(terminal.output)
+            check_frame(reference, label, terminal, name, keys, marker, live=True)
+            if title:
+                signal = b":kind=question:msg=" + base64.b64encode(title.encode())
+                terminal.wait_for(signal, offset=offset, visible=False)
+
+        def settle(name, glyph, answer):
+            offset = len(terminal.output)
+            terminal.send(b"\r")
+            terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+            assert answer in server.answers[-1], server.answers[-1]
+            check(name + " history", None, glyph + " ▸")
+            check(name + " details", b"\x0f", glyph + " ▾")
+            check(name + " close", b"\x0f", glyph + " ▸")
+
+        check("batch question", b"batch dialog fixture\r", "→ [ ] First item", "Select fixture items")
+        check("multiple choices", b" \x1b[B\x1b[B ", "→ [x] Third item")
+        check("free response", b"\r", "Type a fixture response", "Type a fixture response")
+        check("free text", b"typed fixture response", "> typed fixture response")
+        settle("multiple", '"suggest":"Suggested value"}]', "typed fixture response")
+        assert all(choice in server.answers[-1] for choice in ("First item", "Third item"))
+        check("confirm", b"confirm dialog fixture\r", "→ Yes", "Confirm fixture action")
+        check("decline", b"\x1b[B", "→ No")
+        settle("confirm", 'ask_user "confirm"', "Declined: Confirm fixture action")
+        terminal.quit()
+
+
 def compare_streaming(host, frontend, server, ask_user):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -262,6 +302,7 @@ def compare_streaming(host, frontend, server, ask_user):
                 assert server.queue_prompts == ["queue fixture initial", "queue fixture steering",
                                                 "queue fixture followup"]
                 terminal.quit()
+            compare_questions(command, label, root, env, server, reference)
 
 
 def compare_tools(host, frontend, port):

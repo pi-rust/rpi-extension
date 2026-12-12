@@ -235,9 +235,29 @@ fn question_history_args(args: &str) -> String {
     let Ok(value) = serde_json::from_str::<Value>(args) else {
         return String::new();
     };
+    let mut fields = question_fields(&value);
+    if let Some(questions) = value["questions"].as_array() {
+        let questions = questions
+            .iter()
+            .map(|q| format!("{{{}}}", question_fields(q).join(",")))
+            .collect::<Vec<_>>()
+            .join(",");
+        fields.push(format!(r#""questions":[{questions}]"#));
+    }
+    safe_text(&format!("{{{}}}", fields.join(",")))
+}
+
+fn question_fields(value: &Value) -> Vec<String> {
     let mut fields = Vec::new();
-    for key in ["question", "summary", "header", "context", "suggest"] {
+    for key in [
+        "type", "id", "header", "question", "summary", "context", "suggest",
+    ] {
         if value[key].is_string() {
+            fields.push(format!(r#""{key}":{}"#, value[key]));
+        }
+    }
+    for key in ["allowMultiple", "allowFreeform"] {
+        if value[key].is_boolean() {
             fields.push(format!(r#""{key}":{}"#, value[key]));
         }
     }
@@ -248,13 +268,7 @@ fn question_history_args(args: &str) -> String {
             .collect();
         fields.push(format!(r#""options":{}"#, serde_json::json!(titles)));
     }
-    if value["questions"].is_array() {
-        fields.push(format!(
-            r#""questions":{}"#,
-            serde_json::json!(ask_user_args_display(&value))
-        ));
-    }
-    safe_text(&format!("{{{}}}", fields.join(",")))
+    fields
 }
 
 /// Render ask_user tool-call ARGUMENTS as a readable question. The raw
@@ -383,6 +397,18 @@ mod tests {
         card.set_expanded(true);
         let expanded = rpi_tui::strip_ansi(&rows.render(80).join("\n"));
         assert!(expanded.contains("args: command=echo test"), "{expanded}");
+    }
+
+    #[test]
+    fn nested_question_history_excludes_transport_values() {
+        let args = json!({"questions":[{"id":"choice", "question":"Choose", "private":"hidden",
+            "options":[{"title":"One", "value":"hidden"}], "allowMultiple":true}],
+            "requestId":"hidden"});
+        let display = question_history_args(&args.to_string());
+        assert_eq!(
+            display,
+            r#"{"questions":[{"id":"choice","question":"Choose","allowMultiple":true,"options":["One"]}]}"#
+        );
     }
 
     #[test]
