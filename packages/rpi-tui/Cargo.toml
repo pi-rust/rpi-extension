@@ -1,6 +1,6 @@
 [package]
 name = "rpi-tui"
-version = "0.23.1"
+version = "0.23.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -39,7 +39,7 @@ crossterm = { version = "=0.27.0", features = ["bracketed-paste", "events"] }
 rpi-extcore = { path = "../rpi-extcore" }
 rpi-plugin-sdk.workspace = true
 # Only the reusable terminal components are linked into this frontend.
-rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "7b16ee26e419d85380fb3744fb75a899b6eecb3d" }
+rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "ab8aa07a49758371bf3ddbfdb9c33cdc023b9f72" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

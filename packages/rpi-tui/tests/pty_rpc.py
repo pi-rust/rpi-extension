@@ -1558,7 +1558,14 @@ def verify_installed_default(host, tui, extension, root, server, version, instal
     settings = agent / "settings.json"
     settings.write_text(json.dumps(dict(json.loads(settings.read_text()), sessionDir=str(sessions))))
 
-    with Terminal([host], project, env) as terminal:
+    # Exercise discovery rather than forcing support. A reply after the old
+    # 150 ms deadline must not become part of the first submitted prompt.
+    probe_env = env.copy()
+    probe_env.pop("RPI_PROGRAM_STATUS", None)
+    with Terminal([host], project, probe_env) as terminal:
+        terminal.wait_for(b"\x1b]7501;?\x1b\\", visible=False, timeout=45)
+        time.sleep(0.4)
+        terminal.send(b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\")
         terminal.wait_for("ready · /help".encode(), timeout=45)
         assert (ALT_ENTER in terminal.output) == (sys.platform != "darwin")
         server.finish_response.set()
