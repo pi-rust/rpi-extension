@@ -730,6 +730,14 @@ fn display_name(name: &Value) -> String {
         .collect()
 }
 
+// The native editor echoes direct resource prompts as typed. Its explicit
+// /skills command shows only an activation notice until the journal settles.
+enum ResourceEcho {
+    Activation,
+    Typed(String),
+    Displayed,
+}
+
 #[derive(Default)]
 struct ViewState {
     seq: u64,
@@ -774,6 +782,7 @@ struct ViewState {
     messages: Vec<Value>,
     // Count from the end so prepending older pages never shifts this window.
     unsettled_messages: usize,
+    resource_echo: Option<ResourceEcho>,
     before: Option<String>,
     history_leaf: Option<String>,
     // Only exclusive page starts, newest first. A return fetches a fresh
@@ -849,6 +858,10 @@ impl ViewState {
         }
         if draft.0.is_empty() || !session.supports("complete_editor") {
             screen.clear_completion();
+            return;
+        }
+        if screen.just_completed(&draft) {
+            self.completion_retries = 0;
             return;
         }
         if changed || self.completion_retries > 0 {
@@ -1044,6 +1057,7 @@ impl ViewState {
             self.pending_resume = pending;
         }
         self.unsettled_messages = 0;
+        self.resource_echo = None;
         self.messages = snapshot
             .get_mut("messages")
             .and_then(Value::as_array_mut)
@@ -1427,7 +1441,19 @@ impl ViewState {
             message["entryId"] = json!(id);
         }
         if self.history_starts.is_empty() {
-            screen.message(&message, true);
+            match self
+                .resource_echo
+                .as_mut()
+                .filter(|_| message["role"] == "user")
+            {
+                Some(echo @ (ResourceEcho::Activation | ResourceEcho::Typed(_))) => {
+                    if let ResourceEcho::Typed(text) = echo {
+                        screen.user_row(text, &message["content"]);
+                    }
+                    *echo = ResourceEcho::Displayed;
+                }
+                _ => screen.message(&message, true),
+            }
         }
         self.messages.push(message);
         self.unsettled_messages += 1;
@@ -1540,8 +1566,13 @@ impl ViewState {
                 if self.unsettled_messages > 0 && !event["error"].is_string() {
                     screen.retire_notices();
                 }
+                let expanded = matches!(self.resource_echo.take(), Some(ResourceEcho::Displayed));
                 if self.history_starts.is_empty() {
-                    screen.settle_tools(&self.messages[start..]);
+                    if expanded {
+                        self.repaint(screen);
+                    } else {
+                        screen.settle_tools(&self.messages[start..]);
+                    }
                 }
                 self.unsettled_messages = 0;
                 self.queue_visible = false;
@@ -2254,27 +2285,25 @@ impl ViewState {
                     screen,
                     Group::Skills,
                     name,
-                    &format!("/skills {args}"),
+                    &format!(
+                        "/skills {}",
+                        args.split_whitespace().collect::<Vec<_>>().join(" ")
+                    ),
                     follow_up,
                 )
                 .await?;
             }
-            word if word.starts_with("/skill:") || word.starts_with("/template:") => {
+            word if (word.starts_with("/skill:") || word.starts_with("/template:"))
+                && !(session.is_local_terminal() && session.supports("get_context_inventory")) =>
+            {
                 let (prefix, name) = word.split_once(':').expect("resource command prefix");
                 let group = if prefix == "/skill" {
                     Group::Skills
                 } else {
                     Group::Templates
                 };
-                self.submit_resource(
-                    session,
-                    screen,
-                    group,
-                    name,
-                    &format!("{word} {args}"),
-                    follow_up,
-                )
-                .await?;
+                self.submit_resource(session, screen, group, name, trimmed, follow_up)
+                    .await?;
             }
             "/login" | "/logout" => {
                 if !self.can_switch || !matches!(session, Session::Local { .. }) {
@@ -2605,6 +2634,13 @@ impl ViewState {
         } else if !prompt.starts_with("/skill:") {
             return Err("This RPC host cannot invoke loaded resources".into());
         }
+        if prompt.starts_with("/skills ") {
+            if self.running {
+                screen.error("A run is already in progress. Press Esc to abort it first.");
+                return Ok(());
+            }
+            screen.skill_activation(name);
+        }
         self.submit_prompt_or_restore(session, screen, prompt, follow_up)
             .await
     }
@@ -2637,8 +2673,11 @@ impl ViewState {
         match ResourceBrowser::contains(session, Group::Templates, name).await {
             Err(error) if error.contains("unknown command type") => Ok(SlashTarget::Command),
             Err(error) => Err(error),
+            // Native completion offers /NAME, but the harness expands only
+            // /template:NAME. Preserve the exact line for the owned host,
+            // including an unregistered /skill:NAME or /template:NAME.
+            Ok(_) if known_catalog && session.is_local_terminal() => Ok(SlashTarget::Prompt),
             Ok(true) => Ok(SlashTarget::Template),
-            Ok(false) if known_catalog && session.is_local_terminal() => Ok(SlashTarget::Prompt),
             Ok(false) => Ok(SlashTarget::Command),
         }
     }
@@ -2967,7 +3006,7 @@ impl ViewState {
             .await
             .into_iter()
             .take(40)
-            .map(|(name, description)| json!({"text":name,"description":description,"space":true}))
+            .map(|(name, description)| json!({"text":name,"description":description,"space":false}))
             .collect::<Vec<_>>();
         Some(json!({"start":0,"end":end,"items":items,"commandName":true}))
     }
@@ -3625,7 +3664,19 @@ impl ViewState {
         let result = session
             .submit_prompt(screen.prompt(text)?, delivery)
             .await?;
-        screen.remember_prompt(text);
+        let activation = text.starts_with("/skills ");
+        if !activation {
+            screen.remember_prompt(text);
+        }
+        if result["disposition"] != "queued" && session.is_local_terminal() {
+            self.resource_echo = if activation {
+                Some(ResourceEcho::Activation)
+            } else if text.starts_with("/skill:") || text.starts_with("/template:") {
+                Some(ResourceEcho::Typed(text.to_owned()))
+            } else {
+                None
+            };
+        }
         screen.clear_attachments();
         self.load_reclaimed(screen);
         if result["disposition"] == "queued" {

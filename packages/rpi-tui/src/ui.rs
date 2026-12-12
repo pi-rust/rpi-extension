@@ -963,6 +963,18 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub fn skill_activation(&self, name: &str) {
+        let c = theme().colors;
+        let message = format!(
+            "  {} {}",
+            c.accent.fg("[skill]"),
+            c.text.fg(&format!("Activating {}", safe_text(name))),
+        );
+        self.add_notice_row(Arc::new(Text::new(message, 1, 0)));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
+        self.terminal.request_render(false);
+    }
+
     pub fn notice(&self, text: &str) {
         self.add_notice_row(Self::note_text(text));
         self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
@@ -1228,6 +1240,24 @@ impl Screen {
         }
     }
 
+    pub(crate) fn user_row(&self, text: &str, content: &Value) {
+        self.rows
+            .add_child(Arc::new(rpi_tui::UserMessageComponent::new(safe_text(
+                text,
+            ))));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        let mut images = ImageBudget::default();
+        for block in content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "image")
+        {
+            self.rows
+                .add_child(images.component(block, self.images_visible()));
+        }
+    }
+
     pub fn message(&mut self, message: &Value, finished: bool) {
         let show_images = self.images_visible();
         match message["role"].as_str() {
@@ -1290,19 +1320,8 @@ impl Screen {
                 }
             }
             Some("user") if finished => {
-                let text = safe_text(&text_content(&message["content"]));
-                self.rows
-                    .add_child(Arc::new(rpi_tui::UserMessageComponent::new(text)));
-                self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
-                let mut images = ImageBudget::default();
-                for block in message["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|b| b["type"] == "image")
-                {
-                    self.rows.add_child(images.component(block, show_images));
-                }
+                let content = &message["content"];
+                self.user_row(&text_content(content), content);
             }
             // A typed !command is a native custom message. Its streaming
             // panel is removed at completion and the ordinary fallback below
@@ -1644,6 +1663,10 @@ impl Screen {
     pub(crate) fn show_completion(&self, draft: (String, usize), reply: &Value) {
         self.completion.show(draft, reply);
         self.terminal.request_render(false);
+    }
+
+    pub(crate) fn just_completed(&self, draft: &(String, usize)) -> bool {
+        self.completion.just_completed(draft)
     }
 
     pub(crate) fn accept_completion(&self) -> bool {

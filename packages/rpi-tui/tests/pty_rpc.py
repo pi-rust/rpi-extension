@@ -64,11 +64,15 @@ class Model(BaseHTTPRequestHandler):
             self.server.resume_context = messages
             deltas = [{"content": "Native answer for queue fixture resume source"}]
             reason = "stop"
-        elif any(marker in content for marker in ("Private skill marker", "Fixture rendered")):
+        elif (content.startswith("/greet-fixture")
+              or any(marker in content for marker in ("Private skill marker", "Fixture rendered"))):
             self.server.resource_prompts.append(content)
             if not self.server.prompt_reply_release.wait(35):
                 return
             deltas = [{"content": "Native model received the resource fixture."}]
+            reason = "stop"
+        elif content.startswith("/skill:parity-missing"):
+            deltas = [{"content": "Model received the unknown skill."}]
             reason = "stop"
         elif content == "/unregistered fixture":
             deltas = [{"content": "Unregistered slash line reached the model."}]
@@ -1091,11 +1095,11 @@ def verify_loaded_resources(host, tui, root, env, server):
         complete_at = len(terminal.output)
         terminal.send(b"/ctchk")
         terminal.wait_for(b"/skill:context-check", offset=complete_at, timeout=25)
-        submit(b"\tsecond instructions\r")
+        submit(b"\t second instructions\r")
         complete_at = len(terminal.output)
         terminal.send("/greet-fix尾\x1b[D\t".encode())
         terminal.wait_for(b"ture", offset=complete_at, timeout=25)
-        submit(b'"two words" last\r')
+        submit(b' "two words" last\r')
         terminal.send(b"/prompts\r")
         terminal.wait_screen("Greeting template fixture")
         terminal.send(b"\r")
@@ -1105,7 +1109,7 @@ def verify_loaded_resources(host, tui, root, env, server):
         assert "first instructions" in server.resource_prompts[0]
         assert "Private skill marker LIVE-EDIT" in server.resource_prompts[1]
         assert "second instructions" in server.resource_prompts[1]
-        assert "Fixture rendered two words / last" in server.resource_prompts[2]
+        assert server.resource_prompts[2] == '/greet-fixture "two words" last', server.resource_prompts[2]
         assert "Fixture rendered another phrase / tail" in server.resource_prompts[3]
         start = len(terminal.output)
         terminal.send(b"/login\r")

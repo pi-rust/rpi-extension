@@ -39,6 +39,7 @@ struct Menu {
 pub(super) struct Completion {
     pub slot: Arc<Container>,
     menu: Mutex<Option<Menu>>,
+    accepted_command: Mutex<Option<(String, usize)>>,
     visible: usize,
 }
 
@@ -47,12 +48,20 @@ impl Completion {
         Self {
             slot: Arc::new(Container::new()),
             menu: Mutex::default(),
+            accepted_command: Mutex::default(),
             visible: visible.clamp(3, 20),
         }
     }
 
+    // The editor still publishes the completed draft to extensions. Do not
+    // reopen the same slash popup automatically until the next edit.
+    pub fn just_completed(&self, draft: &(String, usize)) -> bool {
+        self.accepted_command.lock().unwrap().take().as_ref() == Some(draft)
+    }
+
     pub fn clear(&self) -> bool {
         *self.menu.lock().unwrap() = None;
+        *self.accepted_command.lock().unwrap() = None;
         if self.slot.get_children().is_empty() {
             return false;
         }
@@ -186,9 +195,11 @@ impl Completion {
                 // must still match the whole typed command before it can run it.
                 let matches_typed_command = !menu.command_name
                     || menu.navigated
-                    || menu.items[menu.selected]
-                        .text
-                        .starts_with(&menu.draft.0[..menu.end]);
+                    || rpi_tui::autocomplete::slash_command_rank(
+                        menu.draft.0[..menu.end].trim_start_matches('/'),
+                        menu.items[menu.selected].text.trim_start_matches('/'),
+                    )
+                    .is_some();
                 if enter
                     && !((slash && matches_typed_command)
                         || argument
@@ -223,6 +234,9 @@ impl Completion {
                 let col = prefix.rsplit('\n').next().unwrap_or_default().len();
                 editor.set_text(&draft);
                 editor.set_cursor(row, col);
+                if menu.command_name && !enter {
+                    *self.accepted_command.lock().unwrap() = Some((draft, cursor));
+                }
                 *slot = None;
                 self.slot.clear();
                 !(enter && slash)
@@ -270,6 +284,31 @@ mod tests {
         assert!(lines[1].contains("/model"));
         popup.clear();
         assert!(popup.slot.render(20).is_empty());
+    }
+
+    #[test]
+    fn enter_accepts_the_highlighted_fuzzy_skill_and_submits_it() {
+        let editor = Editor::simple();
+        let completion = Completion::new(5);
+        editor.set_text("/ctchk");
+        editor.set_cursor(0, 6);
+        let reply = json!({
+            "start": 0, "end": 6, "commandName": true,
+            "items": [{"text":"/skill:context-check", "space":false}]
+        });
+        completion.show(editor_draft(&editor), &reply);
+        assert!(!completion.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &editor));
+        assert_eq!(editor.get_text(), "/skill:context-check");
+
+        editor.set_text("/ctchk");
+        editor.set_cursor(0, 6);
+        completion.show(editor_draft(&editor), &reply);
+        assert!(completion.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &editor));
+        let draft = editor_draft(&editor);
+        assert_eq!(draft.0, "/skill:context-check");
+        assert_eq!(draft.1, draft.0.len());
+        assert!(completion.just_completed(&draft));
+        assert!(!completion.just_completed(&draft));
     }
 
     #[test]

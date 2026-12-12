@@ -481,6 +481,92 @@ def compare_notices(host, frontend, port):
                 (project / name).unlink()
 
 
+def compare_resources(host, frontend, server):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, server.server_port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        (root / "agent/AGENTS.md").write_text("These instructions are for an offline test.")
+        skill = root / "agent/skills/context-check/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        metadata = "---\nname: context-check\ndescription: Native fixture skill\n---\n"
+        template = root / "agent/prompts/greet-fixture.md"
+        template.parent.mkdir()
+        template.write_text("---\ndescription: Greeting template fixture\n---\nFixture rendered $1 / $2\n")
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            server.resource_prompts = []
+            skill.write_text(metadata + "Private skill marker SNAPSHOT\n")
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(45, 116)
+
+                def check(name, keys, marker, *, live=False):
+                    check_frame(reference, label, terminal, name, keys, marker, live=live)
+
+                def start_resource(keys):
+                    previous = len(server.resource_prompts)
+                    server.prompt_reply_release.clear()
+                    terminal.send(keys)
+                    deadline = time.monotonic() + 10
+                    while len(server.resource_prompts) == previous and time.monotonic() < deadline:
+                        terminal.receive(.05)
+                    assert len(server.resource_prompts) == previous + 1, keys
+
+                def finish(name, keys, marker):
+                    offset = len(terminal.output)
+                    if keys:
+                        terminal.send(keys)
+                    server.prompt_reply_release.set()
+                    terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+                    check(name, None, marker)
+
+                check("resource header", b"", "Skills (1)")
+                check("loaded skills", b"/skills\r", "Invoke with:")
+                check("resource list", b"/context\r", "Greeting template fixture")
+                check("filter resources", b"fixture", "> fixture")
+                check("dismiss context", b"\r", "Invoke with:")
+                assert b"Private skill marker" not in terminal.output
+                check("skill completion", b"/skill:context-", "/skill:context-check")
+                check("template completion", b"\x15/greet-fix", "Greeting template fixture")
+                finish("unknown skill syntax", b"\x15/skill:parity-missing  pass  through\r",
+                       "Model received the unknown skill.")
+                assert server.prompts[-1] == "/skill:parity-missing  pass  through", server.prompts[-1]
+                check("unknown explicit skill", b"/skills parity-missing\r", 'Unknown skill "parity-missing"')
+                skill.write_text(metadata + "Private skill marker LIVE\n")
+                try:
+                    start_resource(b"/skills context-check custom  instructions\r")
+                    assert "SNAPSHOT" in server.resource_prompts[-1]
+                    assert "custom instructions" in server.resource_prompts[-1]
+                    check("activation", None, "Activating context-check", live=True)
+                    check("busy skill", b"/skills context-check\r", "A run is already in progress", live=True)
+                    finish("completed skill", None, "Native model received the resource fixture.")
+                finally:
+                    server.prompt_reply_release.set()
+                try:
+                    start_resource(b"/skill:context-check suffix\r")
+                    check("live skill input", None, "/skill:context-check suffix", live=True)
+                    finish("live skill", None, "Native model received the resource fixture.")
+                finally:
+                    server.prompt_reply_release.set()
+                assert "Private skill marker LIVE" in server.resource_prompts[-1]
+                finish("short template name", b'/greet-fixture "one two" three\r',
+                       "Native model received the resource fixture.")
+                assert server.resource_prompts[-1] == '/greet-fixture "one two" three', server.resource_prompts[-1]
+                check("template after tab", b"/greet-fix\t", "/greet-fixture")
+                assert screen(terminal.output, *terminal.size)[0][-4] == " /greet-fixture"
+                finish("tab completed template", b' "one two" three\r',
+                       "Native model received the resource fixture.")
+                assert server.resource_prompts[-1] == '/greet-fixture "one two" three', server.resource_prompts[-1]
+                finish("rendered template", b'/template:greet-fixture "one two" three\r',
+                       "Native model received the resource fixture.")
+                assert "Fixture rendered one two / three" in server.resource_prompts[-1]
+                terminal.quit()
+
+
 def compare_auth(host, frontend, port, oauth):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -554,10 +640,10 @@ def compare_auth(host, frontend, port, oauth):
                     if label == "extension":
                         assert b"test-only-shortcut" not in terminal.output
                         assert b"test-only-inline" not in terminal.output
-                        # Tab completion supplies the separating space.
+                        # Slash completion leaves the separator to the user.
                         terminal.send(b"/logi\t")
                         terminal.wait_screen("/login")
-                        terminal.send(b"test-only-cancel")
+                        terminal.send(b" test-only-cancel")
                         terminal.wait_screen("/login ****************")
                         terminal.send(b"\x03")
                         terminal.send(b"\x1b[A")
@@ -714,6 +800,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_notices(host, frontend, server.server_port)
             elif suite in ("auth", "oauth"):
                 compare_auth(host, frontend, server.server_port, ask_user if suite == "oauth" else None)
+            elif suite == "resources":
+                compare_resources(host, frontend, server)
             elif suite == "providers":
                 compare_providers(host, frontend, server.server_port)
             elif suite == "tools":
@@ -750,6 +838,8 @@ if __name__ == "__main__":
                         help="compare local credential prompts, save, and removal")
     suites.add_argument("--oauth", type=Path, metavar="OAUTH_FIXTURE",
                         help="compare a complete offline OAuth login and revocation")
+    suites.add_argument("--resources", action="store_true",
+                        help="compare loaded resources, skill activation and prompt templates")
     suites.add_argument("--providers", action="store_true",
                         help="compare provider creation, validation, removal, and default cleanup")
     suites.add_argument("--controls", action="store_true",
@@ -765,7 +855,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "notices", "tools", "ask_user")
+    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

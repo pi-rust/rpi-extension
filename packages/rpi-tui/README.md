@@ -134,12 +134,20 @@ return trip. A reply that arrives while browsing leaves the older page in place.
 context files, skills, and prompt templates. The overview previews up to 40
 entries per group. `/context files`, `/context skills` and `/context templates`
 open paged lists. Type to filter the current page. Page Down applies a new
-query across pages, then Page Down and Page Up browse the results. `/skills` lists skill descriptions and `/skills NAME` invokes a loaded
-skill with optional instructions, while `/skill:NAME` uses native live-file
-behavior when the resource is not pinned. `/prompts` lists templates, and
-`/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. On owned local sessions with a complete native command and resource catalog,
-an unregistered slash line is sent to the model as chat. Registered commands take
-precedence over templates of the same name. Commands that return a
+query across pages, then Page Down and Page Up browse the results.
+
+`/skills` lists skill descriptions. `/skills NAME [instructions]` uses the
+loaded skill and shows an activation notice. `/skill:NAME` reads the live
+file unless the host pins the resource. `/prompts` lists prompt templates
+and prepares `/template:NAME` for native quoted arguments. Tab completes a
+slash command without adding a space. Type a space before the arguments.
+
+On owned local sessions with a complete native command and resource catalog,
+registered commands take precedence. The host receives an unregistered
+slash line as typed, including a bare template name such as `/greet` and
+an unknown `/skill:NAME`. Use `/template:greet` to expand the template.
+`/copy` copies the last assistant reply. `/commands` lists host extension
+commands. Commands that return a
 selector or editor can continue through the TUI. User questions use a separate
 input area, preserving the current chat draft. Use ↑/↓ and Enter to select,
 Space to toggle multiple answers, or choose “Type another answer…” when
@@ -274,6 +282,9 @@ The test covers pending input, cancellation, rejection, multiple interactions,
 save and revoke against a local test provider. It never contacts a real provider.
 Use `--providers` for all six form steps, validation errors, protocol labels,
 removal, and cleanup of the default provider and model.
+Use `--resources` to check inventory, search, completion, and skill
+activation during a turn. The loopback model checks the received text
+after a skill file changes and for both forms of a template name.
 Use `--tools` to run read, edit and bash against a temporary file. It checks
 collapsed and expanded tool cards after a turn and after reopening the journal.
 Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an
