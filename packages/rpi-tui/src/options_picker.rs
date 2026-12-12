@@ -288,6 +288,7 @@ fn item(index: usize, row: &OptionRow) -> SelectItem {
             "dark" => ("Dark", "Default dark theme"),
             "light" => ("Light", "Light background"),
             "monochrome" => ("Monochrome", "No color accents"),
+            _ if selected.is_empty() => return SelectItem::new(&key, name),
             _ => (name, "Custom theme"),
         },
         _ => return SelectItem::new(&key, &label).with_search_text(name),

@@ -3,6 +3,7 @@
 mod ask;
 mod brand;
 mod completion;
+mod file_theme;
 mod help;
 mod images;
 mod keybindings;
@@ -29,15 +30,14 @@ use rpi_tui::{
     bash_execution::BashExecutionComponent,
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
-    theme,
-    theme_json::ThemeJson,
-    AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container, Editor,
-    EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown, ProcessTerminal,
-    ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
+    theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container,
+    Editor, EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown,
+    ProcessTerminal, ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack,
+    TUI,
 };
 use serde_json::Value;
 
-use crate::appearance::{resolve_theme, Preferences, ThemeChoice};
+use crate::appearance::{resolve_theme, Preferences};
 use crate::options_picker::PickerView;
 use images::{ImageBudget, StagedImages};
 use tools::{safe_excerpt, ToolRow};
@@ -145,6 +145,7 @@ impl Component for ResumeFilter {
 
 pub struct Screen {
     fullscreen: bool,
+    active_theme: Mutex<file_theme::Active>,
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
     tool_outputs_expanded: bool,
@@ -501,6 +502,7 @@ impl Screen {
         let mut screen = Self {
             fullscreen,
             show_images: AtomicBool::new(true),
+            active_theme: Mutex::default(),
             hide_thinking: AtomicBool::new(false),
             tool_outputs_expanded: false,
             auto_copy: AtomicBool::new(true),
@@ -554,8 +556,8 @@ impl Screen {
                 screen.set_hide_thinking(preferences.hide_thinking);
                 screen.set_copy_on_select(preferences.copy_on_select);
                 screen.set_image_visibility(preferences.show_images);
-                if let Err(error) =
-                    resolve_theme(&preferences.theme).and_then(|choice| screen.apply_theme(&choice))
+                if let Err(error) = resolve_theme(&preferences.theme)
+                    .and_then(|choice| screen.apply_theme(&choice, &preferences.theme))
                 {
                     screen.notice(&format!("Could not load the terminal theme: {error}"));
                 }
@@ -997,20 +999,6 @@ impl Screen {
             }
         }
         Arc::new(Text::new(formatted, 1, 0))
-    }
-
-    pub(crate) fn apply_theme(&self, choice: &ThemeChoice) -> Result<(), String> {
-        match choice {
-            ThemeChoice::Preset(_, preset) => theme::apply_theme_preset(*preset),
-            ThemeChoice::File(_, path) => {
-                let theme = ThemeJson::from_file(path)
-                    .and_then(|parsed| parsed.to_theme())
-                    .map_err(|error| error.to_string())?;
-                theme::set_theme(theme);
-            }
-        }
-        self.terminal.request_render(true);
-        Ok(())
     }
 
     pub(crate) fn thinking_hidden(&self) -> bool {

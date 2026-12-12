@@ -323,10 +323,13 @@ async fn run_session(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut editor_tick = tokio::time::interval(Duration::from_millis(100));
     editor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_tick = tokio::time::interval(Duration::from_secs(1));
+    theme_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut git_tick = tokio::time::interval(Duration::from_secs(2));
     git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
         tokio::select! {
+            _ = theme_tick.tick() => screen.poll_theme_file(),
             _=git_tick.tick(), if can_switch && matches!(session,Session::Local{..}) => {
                 let cwd=std::path::PathBuf::from(&state.cwd);
                 let branch=tokio::task::spawn_blocking(move ||crate::footer::git_branch(&cwd)).await.unwrap_or_default();
@@ -362,6 +365,7 @@ async fn run_session(
                         state.oauth_result(session, screen, commands, result);
                     }
                     Some(Ok((name, Ok(result)))) if name == "/reload" => {
+                        if result["hadErrors"] != true { screen.reconcile_theme(); }
                         screen.notice(result["summary"].as_str().unwrap_or("Resource reload finished"));
                         for detail in result["details"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                             screen.notice(detail);
@@ -706,17 +710,19 @@ fn cycle_index(len: usize, current: Option<usize>, backwards: bool) -> usize {
     }
 }
 
-fn apply_theme(screen: &Screen, choice: &ThemeChoice) -> Result<(), String> {
-    screen.apply_theme(choice)?;
+fn apply_theme(screen: &Screen, choice: &ThemeChoice, spec: &str) {
+    if let Err(error) = screen.apply_theme(choice, spec) {
+        screen.error(&error);
+        return;
+    }
     let label = match choice {
         ThemeChoice::Preset(_, preset) => format!("{preset:?}"),
         ThemeChoice::File(label, _) => label.clone(),
     };
-    match Preferences::update(|preferences| preferences.theme = choice.setting()) {
+    match Preferences::update(|preferences| preferences.theme = spec.to_owned()) {
         Ok(()) => screen.notice(&format!("Theme set to {label} (saved)")),
         Err(error) => screen.error(&format!("Theme set to {label}. Could not save: {error}")),
     }
-    Ok(())
 }
 
 fn apply_images(screen: &Screen, visible: bool) {
@@ -2462,7 +2468,7 @@ impl ViewState {
                     .await?;
             }
             "/theme" => match appearance::resolve_theme(args) {
-                Ok(choice) => apply_theme(screen, &choice)?,
+                Ok(choice) => apply_theme(screen, &choice, &choice.setting()),
                 Err(error) => screen.error(&error),
             },
             "/images" => match args.to_ascii_lowercase().as_str() {
@@ -2859,13 +2865,16 @@ impl ViewState {
                 return Ok(());
             }
             SettingsPage::Theme => {
-                let current = Preferences::load()?.theme;
+                let current = screen.active_theme_spec();
                 (
                     "Themes",
                     appearance::themes()
                         .into_iter()
                         .map(|choice| OptionRow {
-                            label: option_label(choice.label(), current == choice.setting()),
+                            label: option_label(
+                                choice.label(),
+                                current.eq_ignore_ascii_case(choice.label()),
+                            ),
                             pick: Pick::Theme(choice),
                         })
                         .collect(),
@@ -3500,7 +3509,7 @@ impl ViewState {
                 self.options = None;
             }
             Some(Pick::Theme(choice)) => {
-                apply_theme(screen, &choice)?;
+                apply_theme(screen, &choice, choice.label());
                 self.options = None;
             }
             Some(Pick::InlineImages(visible)) => {

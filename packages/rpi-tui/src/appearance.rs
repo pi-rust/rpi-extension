@@ -65,8 +65,11 @@ pub(crate) fn themes() -> Vec<ThemeChoice> {
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_stem()?.to_str()?.to_owned();
-            (path.extension().is_some_and(|ext| ext == "json") && path.is_file())
-                .then_some((name, path))
+            (path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                && path.is_file())
+            .then_some((name, path))
         })
         .collect::<Vec<_>>();
     files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -86,7 +89,11 @@ pub(crate) fn resolve_theme(name: &str) -> Result<ThemeChoice, String> {
         return Ok(choice);
     }
     let path = Path::new(name);
-    if path.extension().is_some_and(|ext| ext == "json") && path.is_file() {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && path.is_file()
+    {
         let path = path.canonicalize().map_err(|error| error.to_string())?;
         let label = path
             .file_stem()

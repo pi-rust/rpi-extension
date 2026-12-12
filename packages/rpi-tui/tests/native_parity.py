@@ -622,6 +622,79 @@ def compare_resources(host, frontend, server):
                 terminal.quit()
 
 
+def compare_file_theme(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        prefs = root / "agent/settings.json"
+        original = prefs.read_bytes()
+        path = root / "agent/themes/Ocean.json"
+        path.parent.mkdir()
+
+        def write(color):
+            data = {"name": "Ocean", "colors": {"accent": color, "muted": color}}
+            pending = path.with_suffix(".tmp")
+            pending.write_text(json.dumps(data))
+            pending.replace(path)
+
+        reference = {}
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        if "--extension" in frontend:
+            native += ["--extension", frontend[frontend.index("--extension") + 1]]
+        for label, command in [("native", native), ("extension", frontend)]:
+            prefs.write_bytes(original)
+            write("#1155aa")
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(46, 116)
+                terminal.wait_screen("(fixture) parity-model")
+
+                def check(name, keys, marker):
+                    check_frame(reference, label, terminal, name, keys, marker)
+
+                def wait_for_save(count):
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        terminal.receive(.08)
+                        if sum(saved in row for row in screen(terminal.output, *terminal.size)[0]) == count:
+                            return
+                    raise AssertionError(f"expected {count} theme updates")
+
+                saved = "Theme set to Ocean (saved)"
+                check("custom theme list", b"/theme\r", "Ocean")
+                check("custom theme", b"\x1b[A\r", saved)
+                assert json.loads(prefs.read_text())["theme"] == "Ocean"
+                check("current file theme", b"/theme\r", "Custom theme (current)")
+                check("preserve theme draft", b"\x03draft in progress", "draft in progress")
+                write("#39cba4")
+                wait_for_save(2)
+                check("replace theme file", None, "draft in progress")
+                path.write_text("{")
+                check("invalid theme change", None, "cannot load theme")
+                write("#ae458c")
+                wait_for_save(3)
+                check("repair theme file", None, "draft in progress")
+                check("stop watching", b"\x15/theme light\r", "Theme set to Light (saved)")
+                path.write_text("{")
+                deadline = time.monotonic() + 1.3
+                while time.monotonic() < deadline:
+                    terminal.receive(.1)
+                check("inactive theme", b"/theme\r", "Light background (current)")
+                write("#1155aa")
+                terminal.send(b"\x03/theme Ocean\r")
+                wait_for_save(4)
+                check("file theme by name", None, saved)
+                assert json.loads(prefs.read_text())["theme"] == str(path)
+                path.unlink()
+                check("theme deleted", None, "cannot read theme file")
+                check("theme fallback", b"/reload\r", "Reloaded ")
+                check("default restored", b"/theme\r", "Default dark theme (current)")
+                terminal.send(b"\x03")
+                terminal.quit()
+
+
 def compare_settings(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -941,6 +1014,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "themes":
+                compare_file_theme(host, frontend, server.server_port)
             elif suite == "settings":
                 compare_settings(host, frontend, server.server_port)
             elif suite == "regular":
@@ -980,6 +1055,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--themes", action="store_true",
+                        help="compare file themes, live replacement, failure and recovery")
     suites.add_argument("--settings", action="store_true",
                         help="compare live settings changes, themes and persisted preferences")
     suites.add_argument("--regular", action="store_true",
@@ -1015,7 +1092,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

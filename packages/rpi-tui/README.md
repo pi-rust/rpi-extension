@@ -174,7 +174,11 @@ local HTTP idle timeout setting applies to future native sessions.
 shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
 
 `/theme` selects a preset or a theme installed in the local agent `themes`
-directory. `/theme NAME` applies one directly. `/images [on|off]` controls inline
+directory. `/theme NAME` applies one directly. The terminal checks the
+active theme file once a second. A failed edit keeps the previous palette
+and reports the error. Saving a corrected file restores live updates.
+Switching to a preset stops the watch. After the active file is deleted,
+`/reload` falls back to dark. `/images [on|off]` controls inline
 image rendering, including images already in the transcript. The frontend saves
 these choices in the native agent’s `settings.json`. Existing `tui-settings.json` preferences supply defaults for unset fields.
 
@@ -282,6 +286,8 @@ rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
 Use `--settings` for live changes, restart-only settings, timeout labels,
 theme switching and a second launch with the saved preferences.
+Use `--themes` to compare custom palette selection, replacement, error
+recovery, switching away, deletion and fallback after a reload.
 Use `--auth` to compare masked key login, validation, logout and cancellation.
 For a separate offline OAuth test, build the fixture with
 `cargo build --locked -p rpi-tui@0.23.2 --example oauth_fixture` and pass
