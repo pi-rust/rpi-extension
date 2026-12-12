@@ -6,6 +6,7 @@
 //! shutdown additionally waits for that exit. Kernel filesystem calls cannot be
 //! hard-preempted. Metadata checks/open are not an atomic filesystem sandbox.
 use super::*;
+use crate::history::encoded_cwd;
 use std::{
     collections::HashSet,
     fs::{self, File, ReadDir},
@@ -830,13 +831,6 @@ fn system_millis(t: std::time::SystemTime) -> Option<i64> {
         Ok(d) => i64::try_from(d.as_millis()).ok(),
         Err(e) => i64::try_from(e.duration().as_millis()).ok()?.checked_neg(),
     }
-}
-fn encoded_cwd(cwd: &str) -> String {
-    let stripped = cwd
-        .strip_prefix('/')
-        .or_else(|| cwd.strip_prefix('\\'))
-        .unwrap_or(cwd);
-    format!("--{}--", stripped.replace(['/', '\\', ':'], "-"))
 }
 fn filename(ms: i64, id: &str) -> Option<String> {
     // Four-digit Gregorian UTC year only (0000 through 9999).

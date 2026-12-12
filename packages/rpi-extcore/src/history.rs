@@ -120,6 +120,27 @@ pub fn find_saved_session(directory: &Path, id: &str) -> Result<PathBuf, String>
     found.ok_or_else(|| "unknown sessionId: no saved native session".into())
 }
 
+/// Mirror the native JSONL repository's directory key. Only a literal
+/// Win32 verbatim prefix is special. Keep the header cwd for identity checks.
+pub(crate) fn encoded_cwd(cwd: &str) -> String {
+    let plain;
+    let cwd = if let Some(rest) = cwd.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            plain = format!(r"\\{}", &rest[4..]);
+            &plain
+        } else {
+            rest
+        }
+    } else {
+        cwd
+    };
+    let stripped = cwd.strip_prefix(['/', '\\']).unwrap_or(cwd);
+    format!("--{}--", stripped.replace(['/', '\\', ':'], "-"))
+}
+
 /// Discover the regular native layout: `root/encoded-cwd/timestamp_UUID.jsonl`.
 /// The encoded directory is only a narrowing hint. Distinct workspaces can
 /// have the same encoding, so the native header authorizes each result.
@@ -131,9 +152,7 @@ pub(crate) fn workspace_saved_sessions(
     let cwd = workspace
         .to_str()
         .ok_or_else(|| failure(ReplyKind::InvalidInput, "invalid project path"))?;
-    let cwd = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
-    let cwd = cwd.strip_prefix(['/', '\\']).unwrap_or(cwd);
-    let directory = root.join(format!("--{}--", cwd.replace(['/', '\\', ':'], "-")));
+    let directory = root.join(encoded_cwd(cwd));
     let metadata = match std::fs::symlink_metadata(&directory) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

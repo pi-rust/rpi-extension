@@ -809,3 +809,19 @@ async fn session_catalog_absent_sidecar_is_no_title_and_lists_otherwise() {
     assert_eq!(sessions[0].id, sid);
     c.shutdown().await;
 }
+
+#[test]
+fn native_directory_keys_match_windows_and_posix_headers() {
+    for (cwd, key) in [
+        (r"\\?\C:\Users\bob", "--C--Users-bob--"),
+        (r"C:\Users\bob", "--C--Users-bob--"),
+        (r"\\?\UNC\server\share\proj", "---server-share-proj--"),
+        (r"\\?\unc\server\share\proj", "---server-share-proj--"),
+        (r"\\server\share\proj", "---server-share-proj--"),
+        (r"/\?/tmp", "---?-tmp--"),
+        ("//?/tmp", "---?-tmp--"),
+        ("/tmp", "--tmp--"),
+    ] {
+        assert_eq!(encoded_cwd(cwd), key, "{cwd}");
+    }
+}

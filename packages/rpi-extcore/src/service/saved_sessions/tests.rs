@@ -4,9 +4,7 @@ use serde_json::json;
 use std::{fs, path::Path};
 
 fn save(root: &Path, directory_for: &Path, recorded: &Path, created_at: i64) -> (String, PathBuf) {
-    let cwd = directory_for.to_str().unwrap().trim_start_matches(r"\\?\");
-    let cwd = cwd.strip_prefix(['/', '\\']).unwrap_or(cwd);
-    let directory = root.join(format!("--{}--", cwd.replace(['/', '\\', ':'], "-")));
+    let directory = root.join(crate::history::encoded_cwd(directory_for.to_str().unwrap()));
     fs::create_dir_all(&directory).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let path = directory.join(format!("fixture_{id}.jsonl"));
