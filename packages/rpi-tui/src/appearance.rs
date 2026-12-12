@@ -164,9 +164,14 @@ const FIELDS: &[(&str, &str)] = &[
     ("scopedModels", "scopedModels"),
 ];
 
-/// Only configured provider names and model counts are shown in the local
-/// removal list. All mutations go through the native configuration RPC.
-pub(crate) fn configured_providers() -> Result<Vec<(String, usize)>, String> {
+/// Keep only the fields needed by the local provider selectors, never API keys.
+pub(crate) struct ConfiguredProvider {
+    pub id: String,
+    pub count: usize,
+    pub api: Option<String>,
+}
+
+pub(crate) fn configured_providers() -> Result<Vec<ConfiguredProvider>, String> {
     let dir = agent_dir().ok_or("Missing native agent directory")?;
     let config = document(&dir.join("models.json"))?;
     Ok(config
@@ -174,11 +179,10 @@ pub(crate) fn configured_providers() -> Result<Vec<(String, usize)>, String> {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(id, provider)| {
-            (
-                id.clone(),
-                provider["models"].as_array().map_or(0, Vec::len),
-            )
+        .map(|(id, provider)| ConfiguredProvider {
+            id: id.clone(),
+            count: provider["models"].as_array().map_or(0, Vec::len),
+            api: provider["api"].as_str().map(str::to_owned),
         })
         .collect())
 }
@@ -295,6 +299,48 @@ impl Preferences {
     }
 
     fn update_at(dir: &Path, update: impl FnOnce(&mut Self)) -> Result<(), String> {
+        Self::edit_settings(dir, |native| {
+            let legacy = document(&dir.join("tui-settings.json"))?;
+            let mut prefs = preferences(native, &legacy)?;
+            let before = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
+            update(&mut prefs);
+            let after = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
+            let mut changed = false;
+            for &(old, key) in FIELDS {
+                if before[old] != after[old]
+                    || (native_value(native, key).is_none()
+                        && legacy.get(old).is_some_and(|v| !v.is_null()))
+                {
+                    native.insert(key.to_owned(), after[old].clone());
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })
+    }
+
+    /// The host's delete_provider_config removes the models.json entry only.
+    /// Re-read under the settings lock so a different default survives.
+    pub(crate) fn clear_provider_default(provider: &str) -> Result<(), String> {
+        let dir = agent_dir().ok_or("Cannot locate the local agent settings directory")?;
+        Self::clear_provider_default_at(&dir, provider)
+    }
+
+    fn clear_provider_default_at(dir: &Path, provider: &str) -> Result<(), String> {
+        Self::edit_settings(dir, |native| {
+            if native.get("defaultProvider").and_then(Value::as_str) != Some(provider) {
+                return Ok(false);
+            }
+            native.remove("defaultProvider");
+            native.remove("defaultModel");
+            Ok(true)
+        })
+    }
+
+    fn edit_settings(
+        dir: &Path,
+        edit: impl FnOnce(&mut Map<String, Value>) -> Result<bool, String>,
+    ) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         // Same sidecar and locking API as rpi-cli's AgentHome::save_default_fields.
         let lock = fs::OpenOptions::new()
@@ -308,22 +354,7 @@ impl Preferences {
             .map_err(|e| format!("Settings file is unavailable: {e}"))?;
         let path = dir.join("settings.json");
         let mut native = document(&path)?;
-        let legacy = document(&dir.join("tui-settings.json"))?;
-        let mut prefs = preferences(&native, &legacy)?;
-        let before = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
-        update(&mut prefs);
-        let after = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
-        let mut changed = false;
-        for &(old, key) in FIELDS {
-            if before[old] != after[old]
-                || (native_value(&native, key).is_none()
-                    && legacy.get(old).is_some_and(|v| !v.is_null()))
-            {
-                native.insert(key.to_owned(), after[old].clone());
-                changed = true;
-            }
-        }
-        if !changed {
+        if !edit(&mut native)? {
             return Ok(());
         }
         let bytes = serde_json::to_vec_pretty(&native).map_err(|e| e.to_string())?;
@@ -341,6 +372,21 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removing_a_provider_clears_only_a_matching_default_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings =
+            r#"{"defaultProvider":"one","defaultModel":"m","defaultThinkingLevel":"high"}"#;
+        fs::write(&path, settings).unwrap();
+        Preferences::clear_provider_default_at(dir.path(), "other").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), settings);
+        Preferences::clear_provider_default_at(dir.path(), "one").unwrap();
+        let saved = document(&path).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved["defaultThinkingLevel"], "high");
+    }
+
     #[test]
     fn migrate_known_fields_without_losing_native_settings() {
         let dir = tempfile::tempdir().unwrap();

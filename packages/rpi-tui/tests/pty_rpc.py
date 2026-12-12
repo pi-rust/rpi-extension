@@ -886,8 +886,8 @@ def verify_editor_and_provider_management(host, tui, root, env, server):
             terminal.send(value + b"\r")
             terminal.wait_screen(next_field.decode())
         terminal.send(b"Extra fixture model\r")
-        terminal.wait_for(b"Added provider extra-fixture", offset=mark)
-        terminal.wait_for(b"loaded ", offset=mark, timeout=45)
+        terminal.wait_screen('Added provider "extra-fixture"')
+        terminal.wait_screen("restart rpi to use it.")
         models = root / "agent/models.json"
         added = json.loads(models.read_text())["providers"]["extra-fixture"]
         assert added["models"][0]["id"] == "extra-model"
@@ -899,8 +899,8 @@ def verify_editor_and_provider_management(host, tui, root, env, server):
         terminal.send(b"remove\r")
         terminal.wait_screen("Enter deletes")
         terminal.send(b"extra-fixture\r")
-        terminal.wait_for(b"moved provider extra-fixture", offset=offset)
-        terminal.wait_for(b"loaded ", offset=offset, timeout=45)
+        terminal.wait_screen('Removed models.json configuration for provider "extra-fixture"')
+        assert b"Reloading extensions" not in terminal.output[offset:]
         assert "extra-fixture" not in json.loads(models.read_text())["providers"]
         terminal.quit()
 

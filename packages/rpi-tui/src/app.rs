@@ -1799,15 +1799,27 @@ impl ViewState {
                 }
                 Input::Submit { text, .. } => {
                     screen.clear_dialog_input();
-                    if text.trim().is_empty() && form.required() {
+                    if text.trim().is_empty() {
                         screen.notice("Provider add cancelled.");
                         self.provider_form = None;
-                    } else if let Some(request) = form.submit(&text)? {
-                        let result = session.command(request).await?;
-                        let provider = result["provider"].as_str().unwrap_or("provider");
-                        screen.notice(&format!("Added provider {provider}"));
-                        self.provider_form = None;
-                        reload_resources(commands, session, screen);
+                    } else {
+                        match form.submit(&text) {
+                            Err(error) => screen.error(&error),
+                            Ok(None) => {}
+                            Ok(Some(request)) => {
+                                let note = format!(
+                                    "Added provider \"{}\" ({} · {} model) — restart rpi to use it.",
+                                    request["provider"].as_str().unwrap_or_default(),
+                                    request["api"].as_str().unwrap_or_default(),
+                                    request["modelId"].as_str().unwrap_or_default(),
+                                );
+                                self.provider_form = None;
+                                match session.command(request).await {
+                                    Ok(_) => screen.notice(&note),
+                                    Err(error) => screen.error(&error),
+                                }
+                            }
+                        }
                     }
                 }
                 Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
@@ -3061,12 +3073,24 @@ impl ViewState {
         provider: &str,
     ) -> Result<(), String> {
         self.check_provider_configuration(session, commands, "delete_provider_config")?;
-        session
-            .command(json!({"type":"delete_provider_config","provider":provider}))
-            .await?;
         self.options = None;
-        screen.notice(&format!("Removed provider {provider}"));
-        reload_resources(commands, session, screen);
+        let result = session
+            .command(json!({"type":"delete_provider_config","provider":provider}))
+            .await;
+        match result {
+            Ok(_) => {
+                screen.notice(&format!("Removed models.json configuration for provider \"{provider}\" — restart rpi to apply. Installed provider packages remain available; use rpi package unlink to remove a package."));
+                if session.supports("set_model_defaults") {
+                    if let Err(error) = Preferences::clear_provider_default(provider) {
+                        screen.error(&format!("Could not clear the default provider: {error}"));
+                    }
+                }
+            }
+            Err(error) if error.contains("has no models.json configuration") => {
+                screen.error(&format!("Provider \"{provider}\" has no models.json configuration to remove. To remove an installed package, use rpi package unlink <name>."));
+            }
+            Err(error) => screen.error(&error),
+        }
         Ok(())
     }
 
@@ -3150,14 +3174,21 @@ impl ViewState {
             Some(Pick::AddProvider) => self.open_provider_form(session, screen, commands)?,
             Some(Pick::RemoveProvider) => {
                 self.check_provider_configuration(session, commands, "delete_provider_config")?;
-                let rows = appearance::configured_providers()?
+                let rows: Vec<_> = appearance::configured_providers()?
                     .into_iter()
-                    .map(|(id, count)| OptionRow {
-                        label: id.clone(),
-                        pick: Pick::DeleteProvider { id, count },
-                    })
+                    .map(
+                        |appearance::ConfiguredProvider { id, count, .. }| OptionRow {
+                            label: id.clone(),
+                            pick: Pick::DeleteProvider { id, count },
+                        },
+                    )
                     .collect();
-                self.options = Some(OptionsPicker::new("Remove provider", rows)?);
+                if rows.is_empty() {
+                    self.options = None;
+                    screen.notice("No removable providers. Only providers defined in ~/.rpi/agent/models.json can be removed.");
+                } else {
+                    self.options = Some(OptionsPicker::new("Remove provider", rows)?);
+                }
             }
             Some(Pick::DeleteProvider { id, .. }) => {
                 self.remove_provider(session, screen, commands, &id).await?

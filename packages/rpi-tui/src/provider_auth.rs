@@ -143,7 +143,7 @@ impl ProviderForm {
         Self::FIELDS[self.step].0 == "apiKey"
     }
 
-    pub(crate) fn required(&self) -> bool {
+    fn has_next_step(&self) -> bool {
         self.step + 1 < Self::FIELDS.len()
     }
 
@@ -157,7 +157,7 @@ impl ProviderForm {
             "provider"
                 if crate::appearance::configured_providers()?
                     .iter()
-                    .any(|(name, _)| name == input) =>
+                    .any(|p| p.id == input) =>
             {
                 return Err(format!(
                     "Provider \"{input}\" already exists. Choose another id."
@@ -170,12 +170,14 @@ impl ProviderForm {
                 _ => return Err("Choose a provider protocol by number".into()),
             },
             "baseUrl" if !(input.starts_with("http://") || input.starts_with("https://")) => {
-                return Err("Base URL must start with http:// or https://".into());
+                return Err(format!(
+                    "Invalid URL \"{input}\". It must start with http:// or https://."
+                ));
             }
             _ => input,
         };
         self.fields.insert(field.into(), json!(value));
-        if self.required() {
+        if self.has_next_step() {
             self.step += 1;
             Ok(None)
         } else {

@@ -480,6 +480,54 @@ def compare_notices(host, frontend, port):
                 (project / name).unlink()
 
 
+def compare_providers(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        models = root / "agent/models.json"
+        prefs = root / "agent/settings.json"
+        saved = [(path, path.read_bytes()) for path in (models, prefs)]
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            for path, contents in saved:
+                path.write_bytes(contents)
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(38, 116)
+                terminal.wait_screen("(fixture) parity-model")
+
+                def check(name, keys, marker):
+                    check_frame(reference, label, terminal, name, keys, marker)
+
+                check("add", b"/provider add\r", "step 1/6")
+                check("duplicate", b"fixture\r", "already exists")
+                check("recovered id", b"second\r", "step 2/6")
+                check("default protocol", b"\r", "step 3/6")
+                check("bad endpoint", b"no-scheme\r", "Invalid URL")
+                check("endpoint", b"http://127.0.0.1:1234/v1\r", "step 4/6")
+                check("model id", b"$TEST_MODEL_KEY\r", "step 5/6")
+                check("model label", b"test-1\r", "step 6/6")
+                check("committed", b"Test One\r", 'Added provider "second"')
+                added = json.loads(models.read_text())["providers"]["second"]
+                assert added["models"][0]["id"] == "test-1"
+                assert added["models"][0]["name"] == "Test One"
+                assert added["apiKey"] == "$TEST_MODEL_KEY"
+                check("provider menu", b"/provider\r", "- Remove provider")
+                check("remove list", b"remove\r", "Enter deletes")
+                check("remove provider", b"second\r", 'configuration for provider "second"')
+                assert "second" not in json.loads(models.read_text())["providers"]
+                assert json.loads(prefs.read_text())["defaultProvider"] == "fixture"
+                check("unknown removal", b"/provider remove absent\r", "has no models.json configuration")
+                check("remove default", b"/provider remove fixture\r", 'configuration for provider "fixture"')
+                remaining = json.loads(prefs.read_text())
+                assert not remaining.get("defaultProvider") and not remaining.get("defaultModel")
+                terminal.quit()
+
+
 def compare_interactions(host, frontend, port, sessions):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -575,6 +623,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_history(host, frontend, server.server_port)
             elif suite == "notices":
                 compare_notices(host, frontend, server.server_port)
+            elif suite == "providers":
+                compare_providers(host, frontend, server.server_port)
             elif suite == "tools":
                 compare_tools(host, frontend, server.server_port)
             elif suite in ("sessions", "controls"):
@@ -605,6 +655,8 @@ if __name__ == "__main__":
                         help="compare release notes, resume and export notices on a matching host")
     suites.add_argument("--tools", action="store_true",
                         help="compare read, edit and bash cards and history with a matching host")
+    suites.add_argument("--providers", action="store_true",
+                        help="compare provider creation, validation, removal, and default cleanup")
     suites.add_argument("--controls", action="store_true",
                         help="compare provider dialogs, keyboard shortcuts and help on a matching host")
     suites.add_argument("--sessions", action="store_true",
@@ -618,7 +670,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "notices", "tools", "ask_user")
+    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "providers", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in choices[1:] if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user)

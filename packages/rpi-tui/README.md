@@ -183,7 +183,9 @@ and saves the default through the host. The local native catalog includes
 providers without credentials. Only authenticated models loaded by the session
 can be selected.
 `/provider add` opens the provider form and `/provider remove ID`
-removes a saved provider configuration. `/trust [yes|no|clear]` updates the native
+removes a saved provider configuration. Restart rpi after adding or removing
+a provider. Removing the default provider also clears its saved default model.
+`/trust [yes|no|clear]` updates the native
 project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
 The terminal asks the native host to refresh providers after a credential change.
@@ -254,6 +256,8 @@ opens independent copies of the same journal. It checks the restored history,
 tree navigation and filtering, session discovery, model switching, fork and
 rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
+Use `--providers` for all six form steps, validation errors, protocol labels,
+removal, and cleanup of the default provider and model.
 Use `--tools` to run read, edit and bash against a temporary file. It checks
 collapsed and expanded tool cards after a turn and after reopening the journal.
 Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an

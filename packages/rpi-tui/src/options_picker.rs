@@ -196,11 +196,12 @@ fn item(index: usize, row: &OptionRow) -> SelectItem {
                 .with_search_text("remove delete provider")
         }
         Pick::DeleteProvider { id, count } => {
-            return SelectItem::new(&key, &clean(id))
+            let display = clean(crate::provider_menu::display_name(id));
+            return SelectItem::new(&key, &display)
                 .with_description(&format!(
                     "{count} model(s) · will be removed from models.json"
                 ))
-                .with_search_text(&clean(&format!("{id} remove delete")))
+                .with_search_text(&clean(&format!("{display} {id} remove delete")));
         }
         Pick::Provider { id, description } => {
             let display = clean(crate::provider_menu::display_name(id));

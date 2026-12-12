@@ -76,7 +76,13 @@ pub(crate) async fn provider_rows(
     }
     let local = editable && session.supports("set_provider_config");
     let mut declarations = BTreeMap::new();
+    // RPC has no model rows for a provider that is awaiting a credential or a restart.
+    let configured;
     if local {
+        configured = appearance::configured_providers().unwrap_or_default();
+        for provider in &configured {
+            apis.insert(&provider.id, provider.api.as_deref());
+        }
         if let Session::Local { service, id, .. } = session {
             declarations = service.local_provider_counts(id).await.unwrap_or_default();
             for (provider, count) in &declarations {
