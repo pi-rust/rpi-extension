@@ -100,7 +100,9 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
     choosing = live and any("Enter select · Esc cancel" in line or
                             "Space toggle · Enter submit" in line for line in lines)
     startup_list = any("Tab: all projects · Enter to resume" in line for line in lines)
-    if not visible and (cursor[1] == size[1] or choosing or startup_list):
+    protocol_list = ("Add provider · step 2/6" in lines and
+                     "Enter selects · Esc cancels" in lines)
+    if not visible and (cursor[1] == size[1] or choosing or startup_list or protocol_list):
         cursor = None
     return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
