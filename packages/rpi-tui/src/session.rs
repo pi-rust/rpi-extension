@@ -31,6 +31,15 @@ impl Session {
         }
     }
 
+    pub async fn available_tools(&self) -> Result<Value, String> {
+        let mut data = self.command(json!({"type":"get_available_tools"})).await?;
+        if let Self::Local { host, .. } = self {
+            let ready = host.ready();
+            apply_legacy_tool_policy(&mut data, &ready["resourceState"]["setActiveTools"]);
+        }
+        Ok(data)
+    }
+
     pub async fn command(&self, mut request: Value) -> Result<Value, String> {
         let kind = request["type"]
             .as_str()
@@ -183,5 +192,40 @@ impl Session {
                 return Err("Invalid recalled draft cursor".into());
             }
         }
+    }
+}
+
+// Older local hosts report only the raw override. Expand an empty override
+// only when the host explicitly advertises legacy tool-selection semantics.
+fn apply_legacy_tool_policy(data: &mut Value, policy: &Value) {
+    if !data.is_object() || !data["effectiveActiveTools"].is_null() {
+        return;
+    }
+    if policy == "unsupported" {
+        data["toolsEditable"] = json!(false);
+    } else if policy == "legacy" && data["activeTools"].as_array().is_some_and(Vec::is_empty) {
+        data["effectiveActiveTools"] = data["tools"].clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_overrides_only_expand_for_explicit_legacy_hosts() {
+        let original = json!({"tools":["read","edit"],"activeTools":[]});
+        let mut data = original.clone();
+        apply_legacy_tool_policy(&mut data, &Value::Null);
+        assert_eq!(data, original);
+        apply_legacy_tool_policy(&mut data, &json!("legacy"));
+        assert_eq!(data["effectiveActiveTools"], original["tools"]);
+        let mut fixed = original.clone();
+        apply_legacy_tool_policy(&mut fixed, &json!("unsupported"));
+        assert_eq!(fixed["toolsEditable"], false);
+        assert_eq!(fixed["activeTools"], json!([]));
+        let mut new_host = json!({"tools":["read"],"activeTools":[],"effectiveActiveTools":[]});
+        apply_legacy_tool_policy(&mut new_host, &json!("legacy"));
+        assert_eq!(new_host["effectiveActiveTools"], json!([]));
     }
 }
