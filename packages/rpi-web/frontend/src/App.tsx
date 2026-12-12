@@ -647,12 +647,18 @@ function ReadCode({
   );
 }
 
-/** 1234 -> 1.2k, 1234567 -> 1.2M. */
+function formatTokenDecimal(value: number) {
+  // Match Rust's ties-to-even rounding for the exact .25 tie.
+  if (value % 1 === 0.25) return `${Math.floor(value)}.2`;
+  return value.toFixed(1);
+}
+
 function formatTokens(value: number) {
   if (!Number.isFinite(value) || value <= 0) return "0";
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000)
-    return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  if (value >= 10_000_000) return `${Math.round(value / 1_000_000)}M`;
+  if (value >= 1_000_000) return `${formatTokenDecimal(value / 1_000_000)}M`;
+  if (value >= 10_000) return `${Math.round(value / 1_000)}k`;
+  if (value >= 1_000) return `${formatTokenDecimal(value / 1_000)}k`;
   return String(Math.round(value));
 }
 
@@ -1326,6 +1332,7 @@ export default function App() {
   const rowsSessionRef = useRef(sessionId);
   const earlierPage = useRef<EarlierTranscriptPage | null>(null);
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
+  const [branchOutput, setBranchOutput] = useState<number | null>(null);
   const [messageStats, setMessageStats] = useState<{
     sessionId: string;
     stats: RuntimeState["stats"];
@@ -1884,6 +1891,17 @@ export default function App() {
       messageStats?.sessionId === sessionId ? messageStats.stats : null,
       activeModel?.contextWindow ?? null,
     );
+  const sessionStats = runtimeSessionId === sessionId ? runtime?.stats : null;
+  const legacyOutput = outputTokenCount(sessionStats);
+  // A zeroed legacy ledger does not establish branch usage.
+  const cumulativeLegacyOutput =
+    (legacyOutput ?? 0) > 0 || (totalTokenCount(sessionStats) ?? 0) > 0
+      ? legacyOutput
+      : null;
+  const cumulativeBranchOutput =
+    runtimeSessionId === sessionId && hostCommands?.has("get_branch_overview")
+      ? branchOutput
+      : null;
   const footerCacheHit = cacheHitRatio(displayStats);
   const operationCounts = displayStats?.operationCounts;
   const footerValues: Record<FooterMetric, string> = {
@@ -1893,7 +1911,7 @@ export default function App() {
       : "—",
     work: "—",
     input: formatFooterTokens(inputTokenCount(displayStats)),
-    output: formatFooterTokens(outputTokenCount(displayStats)),
+    output: formatFooterTokens(cumulativeBranchOutput ?? cumulativeLegacyOutput),
     total: formatFooterTokens(totalTokenCount(displayStats)),
     cached: formatFooterTokens(cachedTokenCount(displayStats)),
     tools: loadedToolCallCount == null ? "—" : String(loadedToolCallCount),
@@ -2426,6 +2444,10 @@ export default function App() {
     (command: string) => (hostCommands ?? supported).has(command),
     [hostCommands, supported],
   );
+  const readBranchOutput =
+    footerMetrics.includes("output") &&
+    supported.has("get_branch_overview") &&
+    hostCommands?.has("get_branch_overview") === true;
   // Stop preserves the queue only on a host that advertises `stop_run`.
   const stopPreservesQueue = hostSupports("stop_run");
   const canStopRun = stopPreservesQueue || hostSupports("abort");
@@ -3201,6 +3223,7 @@ export default function App() {
     resolveTextRequest(null);
     setAutomaticOAuth(null);
     setRuntime(null);
+    setBranchOutput(null);
     patchCompacting(false);
     setModels([]);
     credentialRevision.current++;
@@ -3809,6 +3832,7 @@ export default function App() {
     earlierPage.current = null;
     setRows(cachedTranscript?.rows ?? []);
     setRuntime(null);
+    setBranchOutput(null);
     setRuntimeSessionId(sessionId);
     setQueueItems([]);
     setQueueDraft("");
@@ -4610,6 +4634,25 @@ export default function App() {
             );
         });
       }
+      if (readBranchOutput) {
+        jobs.push(async () => {
+          const { output } = await api
+            .branchOverview(id, controller.signal)
+            .catch((cause) => {
+              if (current()) setBranchOutput(null);
+              throw cause;
+            });
+          if (current()) {
+            setBranchOutput(
+              typeof output === "number" &&
+                Number.isSafeInteger(output) &&
+                output >= 0
+                ? output
+                : null,
+            );
+          }
+        });
+      }
       // `openOperations` only feeds the live work clock, so the history read
       // runs only while a run is in flight. An idle session never gains an
       // extra diagnostics read just because the session work readout is
@@ -4666,6 +4709,7 @@ export default function App() {
       actions,
       clearAccess,
       refreshQueue,
+      readBranchOutput,
       runActive,
       runClockBinding,
       sessionWorkEnabled,

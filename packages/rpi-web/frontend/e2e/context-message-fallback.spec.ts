@@ -15,7 +15,21 @@ const usage = {
   cost: { total: 0.05 },
 };
 
-async function mockHostWithoutContext(page: Page) {
+const zeroStats = {
+  messageCount: 0,
+  cachedTokens: 0,
+  uncachedTokens: 0,
+  totalTokens: 0,
+  costTotal: 0,
+};
+
+async function mockHostWithoutContext(
+  page: Page,
+  {
+    stats = zeroStats,
+    branch,
+  }: { stats?: typeof zeroStats; branch?: { output: number } } = {},
+) {
   await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -32,6 +46,7 @@ async function mockHostWithoutContext(page: Page) {
           "get_state",
           "get_messages",
           "get_stats",
+          "get_branch_overview",
           "get_available_models",
           "get_available_thinking_levels",
         ],
@@ -70,6 +85,7 @@ async function mockHostWithoutContext(page: Page) {
       return json({
         sessionId,
         status: "ready",
+        supportedCommands: branch ? ["get_branch_overview"] : [],
         messages: [
           {
             role: "user",
@@ -144,14 +160,12 @@ async function mockHostWithoutContext(page: Page) {
           type: "response",
           command,
           success: true,
-          data: {
-            messageCount: 0,
-            cachedTokens: 0,
-            uncachedTokens: 0,
-            totalTokens: 0,
-            costTotal: 0,
-          },
+          data: stats,
         });
+      if (command === "get_branch_overview") {
+        expect(branch).toBeDefined();
+        return json({ type: "response", command, success: true, data: branch });
+      }
       return json({ type: "response", command, success: true, data: {} });
     }
     return json({});
@@ -180,6 +194,75 @@ test("footer context falls back to the last assistant message usage", async ({
     page.locator(".composer-metric", { hasText: "0%" }),
   ).toBeVisible();
 });
+
+test("mobile output uses the TUI branch total and rounding", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.addInitScript(() => {
+    localStorage.setItem("rpi-web-language", "zh");
+    localStorage.setItem(
+      "rpi-web-footer-metrics",
+      JSON.stringify(["input", "output", "cached", "cache", "context"]),
+    );
+  });
+  const branch = { output: 321_522 };
+  await mockHostWithoutContext(page, { branch });
+  await page.goto(`/?session=${sessionId}`);
+  await expect(
+    page.getByLabel("输出 Token: 322k", { exact: true }),
+  ).toBeVisible();
+  const footer = page.locator(".composer-metrics");
+  expect(
+    await footer.evaluate((node) => node.scrollWidth <= node.clientWidth),
+  ).toBe(true);
+
+  branch.output = 2_250_000;
+  await page.reload();
+  await expect(
+    page.getByLabel("输出 Token: 2.2M", { exact: true }),
+  ).toBeVisible();
+
+  branch.output = 0;
+  await page.reload();
+  await expect(page.getByLabel("输出 Token: 0", { exact: true })).toBeVisible();
+});
+
+for (const [name, stats, expected] of [
+  [
+    "keeps usable legacy totals",
+    {
+      ...zeroStats,
+      totalTokens: 155_000,
+      cachedTokens: 100_000,
+      uncachedTokens: 25_000,
+    },
+    "30k",
+  ],
+  ["does not treat message usage as cumulative", zeroStats, "—"],
+] as const) {
+  test(`output ${name}`, async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("rpi-web-language", "en");
+      localStorage.setItem(
+        "rpi-web-footer-metrics",
+        JSON.stringify(["output"]),
+      );
+    });
+    await mockHostWithoutContext(page, { stats });
+    const diagnostics = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().endsWith("/commands") &&
+        response.request().postDataJSON()?.type === "get_stats",
+    );
+    await page.goto(`/?session=${sessionId}`);
+    await diagnostics;
+    await expect(
+      page.getByLabel(`Output tokens: ${expected}`, { exact: true }),
+    ).toBeVisible();
+  });
+}
 
 // `readRuntime` runs on every open and merges into the state the page already
 // has. Only missing fields used to be copied, so a `context` from the previous

@@ -681,6 +681,7 @@ export function sendCommand<T = Record<string, unknown>>(
 const REPLAY_SAFE_COMMANDS = new Set([
   "get_state",
   "get_stats",
+  "get_branch_overview",
   "get_messages",
   "get_history",
   "get_message_summaries",
@@ -1515,6 +1516,8 @@ export const api = {
     commandData<RuntimeState>(id, "get_state", {}, signal),
   stats: (id: string, signal?: AbortSignal) =>
     commandData<unknown>(id, "get_stats", {}, signal),
+  branchOverview: (id: string, signal?: AbortSignal) =>
+    commandData<{ output?: number }>(id, "get_branch_overview", {}, signal),
   models: (id: string, signal?: AbortSignal) =>
     commandData<{ models: ModelDescriptor[] }>(
       id,
