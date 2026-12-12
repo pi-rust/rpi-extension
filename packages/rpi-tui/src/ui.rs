@@ -47,9 +47,16 @@ pub enum Input {
     Submit { text: String, follow_up: bool },
     Interrupt,
     Escape,
-    Older,
+    History(HistoryStep),
     Dequeue,
     Shortcut(Shortcut),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryStep {
+    Older,
+    Newer,
+    Latest,
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +459,25 @@ impl Screen {
             ))
         });
         terminal.set_main_screen_mode(!fullscreen);
+        let shortcut = bindings
+            .get_keys(keys::BOTTOM)
+            .iter()
+            .map(|combo| combo.display())
+            .collect::<Vec<_>>()
+            .join("/");
+        let jump = if shortcut.is_empty() {
+            " ↓ Jump to latest message ".to_owned()
+        } else {
+            format!(" ↓ Jump to latest message · {shortcut} ")
+        };
+        terminal.set_scroll_to_end_indicator(Some(Arc::new(move || {
+            let colors = theme().colors;
+            format!(
+                "{}{}{jump}\x1b[39m\x1b[49m",
+                colors.selection.to_bg(),
+                colors.text.to_fg()
+            )
+        })));
         terminal.set_layout_root(Some(root));
         terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
@@ -1017,26 +1043,18 @@ impl Screen {
         self.setup.clear();
     }
 
-    pub fn append_older_to_scrollback(&mut self, messages: &[Value]) -> bool {
-        if self.fullscreen {
-            return false;
+    pub(crate) fn position_history(&self, step: HistoryStep) {
+        self.terminal.clear_selection();
+        self.search.activate();
+        self.close_search();
+        if let Some(scroll) = self.terminal.get_primary_scroll_view() {
+            scroll.invalidate();
         }
-        // The terminal controls regular-mode scrollback. Previously printed
-        // lines cannot be prepended, so print the fetched page at the cursor.
-        let active_assistant = self.assistant.take();
-        let current_cards = std::mem::take(&mut self.state_cards);
-        self.notice("Earlier messages");
-        for message in messages {
-            self.message(message, true);
+        if step == HistoryStep::Newer {
+            self.terminal.scroll_to_top();
+        } else {
+            self.terminal.scroll_to_bottom();
         }
-        self.assistant = active_assistant;
-        self.state_cards = current_cards;
-        self.terminal.request_render(false);
-        true
-    }
-
-    pub fn scroll_to_oldest(&self) {
-        self.terminal.scroll_to_top();
         self.terminal.request_render(true);
     }
 
@@ -1118,24 +1136,14 @@ impl Screen {
         }
     }
 
-    pub fn scroll_up(&self) {
-        self.terminal.scroll_by(-12);
-        self.terminal.request_render(false);
-    }
-
-    pub fn scroll_toward_latest(&self, latest: bool) -> bool {
-        if !self.fullscreen {
-            return false;
-        }
-        if latest {
-            self.terminal.scroll_to_bottom();
-        } else {
-            self.terminal.scroll_by(12);
-        }
-        true
-    }
-
     pub fn snapshot(&mut self, messages: &[Value]) {
+        let terminal = self.terminal.clone();
+        terminal.update_components(|| self.replace_messages(messages));
+        // A forced render acquires the same lock as update_components.
+        terminal.request_render(true);
+    }
+
+    fn replace_messages(&mut self, messages: &[Value]) {
         self.rows.clear();
         self.has_notices.store(false, Ordering::Relaxed);
         self.assistant = None;
@@ -1150,7 +1158,6 @@ impl Screen {
         if let Some(panel) = &self.user_shell {
             self.rows.add_child(panel.clone());
         }
-        self.terminal.request_render(true);
     }
 
     pub fn start_user_shell(&mut self, command: &str, excluded: bool) {
@@ -1608,8 +1615,21 @@ impl Screen {
     }
 
     fn app_key(&self, key: &KeyEvent) -> Option<Input> {
-        if self.bound(key, keys::PAGE_UP) {
-            return Some(Input::Older);
+        if !self.has_prompt_draft() {
+            let view = self.terminal.get_primary_scroll_view();
+            if self.bound(key, keys::PAGE_UP) && view.as_ref().is_none_or(|v| v.scroll_top() == 0) {
+                return Some(Input::History(HistoryStep::Older));
+            }
+            if self.bound(key, keys::PAGE_DOWN)
+                && view.as_ref().is_none_or(|v| {
+                    v.scroll_top().saturating_add(v.viewport_height()) >= v.content_height()
+                })
+            {
+                return Some(Input::History(HistoryStep::Newer));
+            }
+            if self.fullscreen && self.bound(key, keys::BOTTOM) {
+                return Some(Input::History(HistoryStep::Latest));
+            }
         }
         if self.bound(key, keys::DEQUEUE) {
             return Some(Input::Dequeue);
@@ -1664,15 +1684,17 @@ impl Screen {
         }
         if self.bound(key, keys::TOP) {
             self.terminal.scroll_to_top();
-        } else if self.bound(key, keys::BOTTOM) {
-            self.terminal.scroll_to_bottom();
-        } else if self.bound(key, keys::PAGE_DOWN) {
+        } else if self.bound(key, keys::PAGE_DOWN) || self.bound(key, keys::PAGE_UP) {
             let height = self
                 .terminal
                 .get_primary_scroll_view()
                 .map_or(1, |view| view.viewport_height());
             let page = height.saturating_sub(4).clamp(1, i32::MAX as usize) as i32;
-            self.terminal.scroll_by(page);
+            self.terminal.scroll_by(if self.bound(key, keys::PAGE_UP) {
+                -page
+            } else {
+                page
+            });
         } else {
             return false;
         }

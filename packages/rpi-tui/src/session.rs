@@ -8,6 +8,10 @@ use serde_json::{json, Value};
 
 use crate::remote::RemoteSession;
 
+// Match the native BranchEntryPageQuery default. Display cursors are native
+// entry sequences, not array indexes (some entries have no visible row).
+pub(crate) const HISTORY_PAGE_SIZE: usize = 50;
+
 pub(crate) const RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -160,17 +164,37 @@ impl Session {
         self.command(request).await
     }
 
-    pub async fn older(&self, before: String) -> Result<(Vec<Value>, Option<String>), String> {
+    pub async fn history_page(
+        &self,
+        before: &str,
+        leaf: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        let check_leaf = |actual: Option<&str>| {
+            if leaf.is_some() && actual != leaf {
+                return Err("Session history changed. Use /history latest to refresh.".to_owned());
+            }
+            Ok(())
+        };
         if matches!(self, Self::Local { host, .. } if host.supports_command("get_display_history"))
         {
             let mut page = self
-                .command(json!({"type":"get_display_history","limit":80,"beforeId":before}))
+                .command(json!({"type":"get_display_history","limit":HISTORY_PAGE_SIZE,"beforeId":before}))
                 .await?;
-            let next = (page["hasMore"] == true)
-                .then(|| page["firstId"].as_str().map(str::to_owned))
-                .flatten();
+            check_leaf(page["leafId"].as_str())?;
+            let next = if page["hasMore"] == true {
+                let next = page["firstId"].as_str().ok_or("missing history sequence")?;
+                let seq =
+                    |value: &str| value.parse::<u64>().map_err(|_| "invalid history sequence");
+                if seq(next)? >= seq(before)? {
+                    return Err("non-advancing display history page".into());
+                }
+                Some(next.to_owned())
+            } else {
+                None
+            };
             let rows = page["messages"]
                 .as_array_mut()
+                .filter(|rows| rows.len() <= HISTORY_PAGE_SIZE)
                 .map(std::mem::take)
                 .ok_or("invalid display history page")?;
             return Ok((rows, next));
@@ -180,7 +204,8 @@ impl Session {
                 service,
                 id,
                 MessagePageQuery {
-                    before_id: Some(before),
+                    before_id: Some(before.to_owned()),
+                    limit: HISTORY_PAGE_SIZE,
                     ..Default::default()
                 },
             )
@@ -192,15 +217,18 @@ impl Session {
                     .to_owned()
             })?;
             let page = result.page;
+            check_leaf(page.anchor.leaf_id.as_deref())?;
             return Ok((
                 page.messages,
                 page.has_more.then_some(page.first_id).flatten(),
             ));
         }
         let data = self
-            .command(json!({"type":"get_messages","beforeId":before,"limit":80}))
+            .command(json!({"type":"get_messages","beforeId":before,"limit":HISTORY_PAGE_SIZE}))
             .await?;
-        let page = rpi_extcore::history::page::validate_page(data, Some(&before), 80, None)?;
+        let page =
+            rpi_extcore::history::page::validate_page(data, Some(before), HISTORY_PAGE_SIZE, None)?;
+        check_leaf(page.anchor.leaf_id.as_deref())?;
         Ok((
             page.messages,
             page.has_more.then_some(page.first_id).flatten(),

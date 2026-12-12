@@ -124,9 +124,12 @@ filter and use ↑/↓ to highlight a row. In `/tools`, Enter toggles the highli
 tool. The session must keep at least one active tool.
 `/models` lists models and `/model [provider/]id` selects one directly.
 `/thinking LEVEL` sets the reasoning level directly. `/quit` and Ctrl+D with an
-empty draft exit. Ctrl+C clears the draft. Press it twice to exit. Use Page Up
-or `/history older` for earlier messages. `/history newer` moves
-toward the newest page and `/history latest` jumps to the latest view.
+empty draft exit. Ctrl+C clears the draft. Press it twice to exit. In fullscreen mode, Page Up and Page Down scroll by
+one viewport with four lines of overlap. At the edge of the viewport they
+switch history pages. End jumps to the latest message. Use `/history older`,
+`/history newer` and `/history latest` for the same page navigation. The
+terminal reads up to 50 native entries at a time and retains cursors for the
+return trip. A reply that arrives while browsing leaves the older page in place.
 `/usage` reads the native session's token totals. `/context` browses loaded
 context files, skills, and prompt templates. The overview previews up to 40
 entries per group. `/context files`, `/context skills` and `/context templates`
@@ -250,6 +253,8 @@ collapsed and expanded tool cards after a turn and after reopening the journal.
 Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an
 interactive question, draft recovery and queued steering and follow-ups.
 Use `--notices` to check deferred release notes, export paths and errors.
+Use `--history` to generate a real three-page native journal and check both
+keyboard and command navigation while a live reply arrives.
 The live comparison ignores spinner phase and elapsed digits only. It still
 compares the status glyph, viewport, styles, token totals and cursor.
 

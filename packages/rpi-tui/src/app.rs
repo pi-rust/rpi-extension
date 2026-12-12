@@ -21,10 +21,11 @@ use crate::provider_menu;
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
+use crate::session::HISTORY_PAGE_SIZE;
 use crate::session_export::Export;
 use crate::session_menu::SessionMenu;
 use crate::tree::Tree;
-use crate::ui::{Draft, Input, Screen, Shortcut};
+use crate::ui::{Draft, HistoryStep, Input, Screen, Shortcut};
 use crate::{Open, Options};
 
 const FRONTEND_COMMANDS: &[(&str, &str)] = &[
@@ -765,6 +766,10 @@ struct ViewState {
     // Count from the end so prepending older pages never shifts this window.
     unsettled_messages: usize,
     before: Option<String>,
+    history_leaf: Option<String>,
+    // Only exclusive page starts, newest first. A return fetches a fresh
+    // bounded page instead of retaining old message bodies and image data.
+    history_starts: Vec<String>,
     live_assistant: Option<Value>,
     command_dialog: Option<CommandDialog>,
     tree: Option<Tree>,
@@ -968,7 +973,7 @@ impl ViewState {
             Session::Local { service, host, id } => self.local_snapshot(service, host, id).await?,
             Session::Remote(_) => {
                 session
-                    .command(json!({"type":"get_messages","limit":80}))
+                    .command(json!({"type":"get_messages","limit":HISTORY_PAGE_SIZE}))
                     .await?
             }
         };
@@ -999,22 +1004,7 @@ impl ViewState {
                 }
             }
         }
-        self.before = page_cursor(&snapshot);
-        if let Some(pending) = snapshot["pendingResume"].as_bool() {
-            self.pending_resume = pending;
-        }
-        self.unsettled_messages = 0;
-        self.messages = snapshot
-            .get_mut("messages")
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-            .unwrap_or_default();
-        self.committed = self
-            .messages
-            .iter()
-            .filter_map(|m| m["entryId"].as_str().map(str::to_owned))
-            .collect();
-        self.repaint(screen);
+        self.install_latest(screen, &mut snapshot);
         if let (Some(id), Session::Local { host, .. }) = (&self.user_shell, session) {
             // A snapshot advances the replay cursor past pending display events.
             let tail = host.history(None).await;
@@ -1037,6 +1027,62 @@ impl ViewState {
         Ok(())
     }
 
+    fn install_latest(&mut self, screen: &mut Screen, snapshot: &mut Value) {
+        self.before = page_cursor(snapshot);
+        self.history_leaf = snapshot["leafId"].as_str().map(str::to_owned);
+        self.history_starts.clear();
+        if let Some(pending) = snapshot["pendingResume"].as_bool() {
+            self.pending_resume = pending;
+        }
+        self.unsettled_messages = 0;
+        self.messages = snapshot
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        self.committed = self
+            .messages
+            .iter()
+            .filter_map(|m| m["entryId"].as_str().map(str::to_owned))
+            .collect();
+        self.repaint(screen);
+    }
+
+    // Read only the visible transcript. Neither navigating nor retiring an
+    // active turn may consume pending host events or replace the run state.
+    async fn latest_history(
+        &mut self,
+        session: &Session,
+        screen: &mut Screen,
+    ) -> Result<(), String> {
+        if self.running {
+            if !self.history_starts.is_empty() {
+                self.before = self.history_starts.first().cloned();
+                self.history_starts.clear();
+                self.repaint(screen);
+            }
+            return Ok(());
+        }
+        let display = matches!(session, Session::Local { host, .. } if host.supports_command("get_display_history"));
+        let kind = if display {
+            "get_display_history"
+        } else {
+            "get_messages"
+        };
+        let mut page = session
+            .command(json!({"type":kind, "limit":HISTORY_PAGE_SIZE}))
+            .await?;
+        if !page["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= HISTORY_PAGE_SIZE)
+            || (page["hasMore"] == true && page_cursor(&page).is_none())
+        {
+            return Err("invalid native transcript page".to_owned());
+        }
+        self.install_latest(screen, &mut page);
+        Ok(())
+    }
+
     async fn local_snapshot(
         &mut self,
         service: &Service,
@@ -1044,6 +1090,7 @@ impl ViewState {
         id: &str,
     ) -> Result<Value, String> {
         let options = service::SnapshotOptions {
+            limit: Some(HISTORY_PAGE_SIZE),
             include_history: Some(false),
             ..Default::default()
         };
@@ -1104,9 +1151,6 @@ impl ViewState {
             ));
         } else if self.pending_resume && !self.running {
             status.push_str(" · interrupted · /resume-pending");
-        }
-        if self.before.is_some() {
-            status.push_str(" · PgUp loads older messages");
         }
         screen.session_footer(
             &self.footer_metrics,
@@ -1281,8 +1325,29 @@ impl ViewState {
                     None
                 };
             self.on_event(screen, display_event.as_ref().unwrap_or(event));
-            if event["type"] == "agent_settled" && self.update_model(session).await.is_ok() {
-                self.render_status(screen);
+            if event["type"] == "agent_settled" {
+                // Refresh the native cut only after a run. Never advance the
+                // replay cursor from a history page or a partial tool event.
+                if event["error"].is_null()
+                    && self.history_starts.is_empty()
+                    && (self.before.is_some() || self.messages.len() >= HISTORY_PAGE_SIZE)
+                {
+                    if let Err(error) = self.latest_history(session, screen).await {
+                        screen.error(&error);
+                    }
+                } else if !self.history_starts.is_empty() && self.messages.len() > HISTORY_PAGE_SIZE
+                {
+                    let count = self.messages.len() - HISTORY_PAGE_SIZE;
+                    self.messages.drain(..count);
+                    self.committed = self
+                        .messages
+                        .iter()
+                        .filter_map(|row| row["entryId"].as_str().map(str::to_owned))
+                        .collect();
+                }
+                if self.update_model(session).await.is_ok() {
+                    self.render_status(screen);
+                }
             }
         }
         Ok(())
@@ -1333,7 +1398,9 @@ impl ViewState {
         if let Some(id) = id {
             message["entryId"] = json!(id);
         }
-        screen.message(&message, true);
+        if self.history_starts.is_empty() {
+            screen.message(&message, true);
+        }
         self.messages.push(message);
         self.unsettled_messages += 1;
     }
@@ -1402,7 +1469,9 @@ impl ViewState {
             }
             Some("message_start" | "message_update") if event["message"]["role"] == "assistant" => {
                 let message = event["message"].clone();
-                screen.message(&message, false);
+                if self.history_starts.is_empty() {
+                    screen.message(&message, false);
+                }
                 self.live_assistant = Some(message);
             }
             Some("user_shell_progress")
@@ -1430,14 +1499,18 @@ impl ViewState {
                 );
             }
             Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
-                screen.tool_event(event)
+                if self.history_starts.is_empty() {
+                    screen.tool_event(event);
+                }
             }
             Some("agent_settled") => {
                 let start = self.messages.len().saturating_sub(self.unsettled_messages);
                 if self.unsettled_messages > 0 && !event["error"].is_string() {
                     screen.retire_notices();
                 }
-                screen.settle_tools(&self.messages[start..]);
+                if self.history_starts.is_empty() {
+                    screen.settle_tools(&self.messages[start..]);
+                }
                 self.unsettled_messages = 0;
                 self.queue_visible = false;
                 screen.pending_queue(&Value::Null);
@@ -1490,29 +1563,45 @@ impl ViewState {
         }
     }
 
-    async fn older(&mut self, session: &Session, screen: &mut Screen) -> Result<(), String> {
-        let Some(cursor) = self.before.clone() else {
-            screen.scroll_up();
-            return Ok(());
+    async fn history_step(
+        &mut self,
+        session: &Session,
+        screen: &mut Screen,
+        step: HistoryStep,
+    ) -> Result<(), String> {
+        let depth = self.history_starts.len();
+        let cursor = match step {
+            HistoryStep::Older => {
+                let Some(before) = &self.before else {
+                    return Ok(());
+                };
+                before
+            }
+            HistoryStep::Newer if depth == 0 => return Ok(()),
+            HistoryStep::Newer if depth > 1 => &self.history_starts[depth - 2],
+            HistoryStep::Newer | HistoryStep::Latest => {
+                self.latest_history(session, screen).await?;
+                screen.position_history(step);
+                self.render_status(screen);
+                return Ok(());
+            }
         };
-        let (mut messages, next) = session.older(cursor.clone()).await?;
-        if next.as_ref() == Some(&cursor) {
+        let (messages, next) = session
+            .history_page(cursor, self.history_leaf.as_deref())
+            .await?;
+        if next.as_ref() == Some(cursor) {
             return Err("native history cursor did not advance".into());
         }
-        messages.retain(|message| {
-            message["entryId"]
-                .as_str()
-                .is_none_or(|id| self.committed.insert(id.to_owned()))
-        });
-        let appended = screen.append_older_to_scrollback(&messages);
-        messages.append(&mut self.messages);
-        self.messages = messages;
-        self.before = next;
-        if !appended {
-            self.repaint(screen);
-            screen.scroll_to_oldest();
+        // Publish only after a successful read. Failed retries keep both the
+        // old page and the path back to the latest snapshot intact.
+        if step == HistoryStep::Older {
+            self.history_starts.push(cursor.clone());
+        } else {
+            self.history_starts.pop();
         }
-        self.render_status(screen);
+        self.before = next;
+        screen.snapshot(&messages);
+        screen.position_history(step);
         Ok(())
     }
 
@@ -1614,8 +1703,12 @@ impl ViewState {
             }
             return Ok(false);
         }
-        if matches!(input, Input::Older) {
-            self.older(session, screen).await?;
+        if let Input::History(step) = input {
+            if step == HistoryStep::Latest && self.history_starts.is_empty() {
+                screen.position_history(step);
+                return Ok(false);
+            }
+            self.history_step(session, screen, step).await?;
             return Ok(false);
         }
         if matches!(input, Input::Dequeue) {
@@ -1655,7 +1748,7 @@ impl ViewState {
                         reload_provider_catalog(commands, session, screen);
                     }
                 }
-                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+                Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -1679,7 +1772,7 @@ impl ViewState {
                         reload_provider_catalog(commands, session, screen);
                     }
                 }
-                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+                Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -1719,7 +1812,7 @@ impl ViewState {
                         resources.turn(session, true).await?;
                     }
                 }
-                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+                Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -1746,7 +1839,7 @@ impl ViewState {
                         tree.turn(session, true).await?;
                     }
                 }
-                Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+                Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
             return Ok(false);
@@ -1821,7 +1914,7 @@ impl ViewState {
                 return Ok(false);
             }
             Input::Submit { text, follow_up } => (text, follow_up),
-            Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+            Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
         let trimmed = text.trim();
         if let Some(command) = trimmed.strip_prefix('!') {
@@ -1995,13 +2088,18 @@ impl ViewState {
             }
             "/hotkeys" => screen.hotkeys(args == "all"),
             "/find" => screen.open_search(args),
-            "/older" => self.older(session, screen).await?,
-            "/history" => match args {
-                "" | "older" => self.older(session, screen).await?,
-                "newer" | "latest" => {
-                    if !screen.scroll_toward_latest(args == "latest") {
-                        self.refresh_snapshot(session, screen).await?;
-                    }
+            "/older" | "/history" => match args {
+                "" | "older" => {
+                    self.history_step(session, screen, HistoryStep::Older)
+                        .await?
+                }
+                "newer" => {
+                    self.history_step(session, screen, HistoryStep::Newer)
+                        .await?
+                }
+                "latest" => {
+                    self.history_step(session, screen, HistoryStep::Latest)
+                        .await?
                 }
                 _ => screen.error("Usage: /history [older|newer|latest]"),
             },
@@ -3010,7 +3108,7 @@ impl ViewState {
                 None
             }
             Input::Submit { .. } => self.options.as_ref().and_then(OptionsPicker::selected),
-            Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
+            Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
         let cycle = setting_index.filter(|_| !matches!(pick, None | Some(Pick::Settings(_))));
         match pick {

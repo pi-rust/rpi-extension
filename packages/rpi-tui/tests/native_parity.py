@@ -300,6 +300,59 @@ def compare_tools(host, frontend, port):
                     terminal.quit()
 
 
+def compare_history(host, frontend, port):
+    """Real native journal spanning three 50-entry windows, including progress."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        seed = root / "seed"
+        with Terminal([*native, "--session-dir", seed], root / "project", env) as terminal:
+            terminal.wait_screen("(fixture) parity-model")
+            for i in range(54):
+                offset = len(terminal.output)
+                terminal.send(f"tree fixture page {i:02d}\r".encode())
+                terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+            terminal.quit()
+        [journal] = [p.relative_to(seed) for p in seed.rglob("*_*.jsonl")
+                     if not p.name.endswith(".progress.jsonl")]
+        reference = {}
+        for label, command in [("native", native), ("extension", frontend)]:
+            session_dir = root / label
+            shutil.copytree(seed, session_dir)
+            argv = [*command, "--session-dir", session_dir, "--session", session_dir / journal]
+            with Terminal(argv, root / "project", env) as terminal:
+                for name, keys, marker in [
+                    ("latest", b"", "Native branch response tree fixture page 53"),
+                    ("back one", b"/history older\r", "Native branch response tree fixture page 28"),
+                    ("back two", b"/history\r", "Native branch response tree fixture page 03"),
+                    ("forward one", b"/history newer\r", "tree fixture page 04"),
+                    ("jump latest", b"/history latest\r", "Native branch response tree fixture page 53"),
+                    ("page up", b"\x1b[5~", "Jump to latest message"),
+                    ("end", b"\x1b[F", "Native branch response tree fixture page 53"),
+                    ("home", b"\x1b[H", "tree fixture page 29"),
+                    ("page up at start", b"\x1b[5~", "Native branch response tree fixture page 28"),
+                    ("page down at end", b"\x1b[6~", "tree fixture page 29"),
+                    ("previous again", b"/history older\r", "Native branch response tree fixture page 28"),
+                    ("end across pages", b"\x1b[F", "Native branch response tree fixture page 53"),
+                    ("before live reply", b"/history older\r", "Native branch response tree fixture page 28"),
+                    ("pinned during reply", b"tree fixture live reply\r", "↑550 ↓275"),
+                    ("latest live reply", b"/history latest\r", "Native branch response tree fixture live reply"),
+                    ("updated boundary", b"/history older\r", "Native branch response tree fixture page 29"),
+                ]:
+                    if name == "pinned during reply":
+                        offset = len(terminal.output)
+                        terminal.send(keys)
+                        state = b"done" if label == "native" else b"idle"
+                        terminal.wait_for(b"\x1b]7501;state=" + state + b":", offset=offset, visible=False)
+                        keys = b""
+                    check_frame(reference, label, terminal, name, keys, marker)
+                terminal.quit()
+
+
 def compare_notices(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -425,6 +478,8 @@ if __name__ == "__main__":
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--history", action="store_true",
+                        help="compare navigation through three native transcript pages")
     suites.add_argument("--notices", action="store_true",
                         help="compare release notes, resume and export notices on a matching host")
     suites.add_argument("--tools", action="store_true",
@@ -454,6 +509,8 @@ if __name__ == "__main__":
         try:
             if args.ask_user:
                 compare_streaming(host, frontend, server, args.ask_user)
+            elif args.history:
+                compare_history(host, frontend, server.server_port)
             elif args.notices:
                 compare_notices(host, frontend, server.server_port)
             elif args.tools:
