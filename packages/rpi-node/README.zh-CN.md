@@ -29,9 +29,9 @@ Rust 嵌入方可以用 `NodeHost` 管理节点，并把实例交给协议适配
 
 ## EasyTier 转发
 
-通过 `--features easy-tier` 构建后，可用 `rpi --node=service --node-easytier` 或 `RPI_NODE_EASYTIER=1` 启用 EasyTier。独立启动时默认关闭。`RPI_NODE_EASYTIER_RELAY` 可在构建或启动时指定组网中继，例如 `tcp://relay.example:11010`。未配置中继时继续使用局域网连接。
+通过 `--features easy-tier` 构建后，可用 `rpi --node=service --node-easytier` 或 `RPI_NODE_EASYTIER=1` 启用 EasyTier。启动时通过 `RPI_NODE_EASYTIER_PEERS` 传入 1 至 16 个不同的安全模式入口，例如 `["wss://one.example/mesh","tcp://two.example:11010"]`。扩展在同一私网内加入这些入口，在私有控制目录的 `peers.json` 记录已接受的地址列表。默认地址、拨号顺序、打洞与中继策略及客户端更新都由调用方负责。
 
-配置主入口后，启动时还可以指定独立打洞入口 `RPI_NODE_EASYTIER_PRIVATE_PEER` 和最终中继 `RPI_NODE_EASYTIER_OFFICIAL_RELAY`。两项均可省略，没有内置地址。各入口应使用不同地址并支持安全模式。使用设备凭据时，节点在同一个 SDK 实例内加入同一私网的多个入口。旧版配置继续只用主入口。
+地址列表优先于旧版构建或启动变量 `RPI_NODE_EASYTIER_RELAY`。列表无效时不启动隧道。两者均未配置时继续使用局域网。旧版配对配置只用首个入口。
 
 用 `RPI_NODE_BUILTIN_EASYTIER` 指定构建时嵌入的 FFI 动态库，或在运行时用 `RPI_NODE_EASYTIER_LIBRARY` 指定替换库的绝对路径。受管服务通过扩展提供的私有目录提交 WorkrPi 配对配置。关闭共享或退出宿主会停止转发实例。SDK 代码会保留到进程退出，以便其后台任务可以安全结束。Windows 将嵌入的 DLL 缓存在节点身份目录旁，配对控制目录仍随服务清理。Windows SDK 使用 TCP 和 UDP，无需安装抓包驱动。
 

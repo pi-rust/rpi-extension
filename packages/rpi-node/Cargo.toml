@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["plugin"]
-easy-tier = ["plugin", "dep:libloading", "dep:same-file", "dep:sha2"]
+easy-tier = ["plugin", "dep:url", "dep:libloading", "dep:same-file", "dep:sha2"]
 plugin = ["dep:futures-util", "dep:rpi-plugin-sdk", "dep:rpi-stdio", "tokio/macros", "tokio/net", "tokio/process"]
 
 [package.metadata.rpi.prebuilt]
@@ -30,6 +30,7 @@ supported-targets = [
 ]
 
 [dependencies]
+url = { workspace = true, optional = true }
 futures-core = "0.3"
 libloading = { version = "0.8.9", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }

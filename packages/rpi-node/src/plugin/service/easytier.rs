@@ -25,34 +25,32 @@ pub(super) struct Supervisor {
 
 impl Supervisor {
     pub(super) fn configured() -> Result<Option<Self>, String> {
-        let relay = std::env::var("RPI_NODE_EASYTIER_RELAY")
-            .ok()
-            .or_else(|| option_env!("RPI_NODE_EASYTIER_RELAY").map(str::to_owned));
-        let Some(relay) = relay.filter(|value| !value.is_empty()) else {
-            return Ok(None);
+        let contacts = match std::env::var("RPI_NODE_EASYTIER_PEERS") {
+            Ok(value) => parse_peers(&value)?,
+            Err(std::env::VarError::NotPresent) => {
+                let relay = std::env::var("RPI_NODE_EASYTIER_RELAY")
+                    .ok()
+                    .or_else(|| option_env!("RPI_NODE_EASYTIER_RELAY").map(str::to_owned));
+                let Some(relay) = relay.filter(|value| !value.is_empty()) else {
+                    return Ok(None);
+                };
+                if relay.len() > 512 || relay.chars().any(char::is_control) {
+                    return Err("Invalid EasyTier relay address".into());
+                }
+                vec![relay]
+            }
+            Err(_) => return Err("Invalid EasyTier peers".into()),
         };
-        if relay.len() > 512 || relay.chars().any(char::is_control) {
-            return Err("Invalid EasyTier relay address".into());
-        }
-        let peers = additional_peers(
-            &relay,
-            [
-                std::env::var("RPI_NODE_EASYTIER_PRIVATE_PEER").ok(),
-                std::env::var("RPI_NODE_EASYTIER_OFFICIAL_RELAY").ok(),
-            ],
-        )?;
+        let (relay, peers) = contacts.split_first().expect("non-empty peer list");
         let directory = control_directory().map_err(|error| error.to_string())?;
-        std::fs::write(directory.path().join("relay"), &relay)
-            .map_err(|error| error.to_string())?;
+        std::fs::write(directory.path().join("relay"), relay).map_err(|error| error.to_string())?;
         let sdk = sdk::Library::open(&library_path(directory.path())?)?;
         if sdk.supports_credentials() {
-            if !peers.is_empty() {
-                fs::write(
-                    directory.path().join("roaming-peers.json"),
-                    json!(peers).to_string(),
-                )
-                .map_err(|e| e.to_string())?;
-            }
+            fs::write(
+                directory.path().join("peers.json"),
+                json!(contacts).to_string(),
+            )
+            .map_err(|e| e.to_string())?;
             // An explicit capability lets newer hosts refuse older supervisors
             // without changing the credential format used by existing clients.
             fs::write(directory.path().join("isolation"), "app-tls-only-v1")
@@ -63,8 +61,8 @@ impl Supervisor {
         Ok(Some(Self {
             sdk,
             directory,
-            relay,
-            peers,
+            relay: relay.clone(),
+            peers: peers.to_vec(),
         }))
     }
 
@@ -344,38 +342,56 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<(), &'static str> {
     Ok(())
 }
 
-// Optional additional contacts for the same private network, never
-// independent credential issuers. The old single-peer wire format is unchanged.
-fn additional_peers(primary: &str, values: [Option<String>; 2]) -> Result<Vec<String>, String> {
-    let mut peers = Vec::new();
-    for peer in values.into_iter().flatten() {
+// Bootstrap contacts are transport addresses. The caller owns client routing
+// policy and can change providers without changing this extension.
+fn parse_peers(value: &str) -> Result<Vec<String>, String> {
+    const INVALID: &str = "Expected 1 to 16 distinct EasyTier peer URLs";
+    let peers: Vec<String> = serde_json::from_str(value).map_err(|_| INVALID)?;
+    if !(1..=16).contains(&peers.len()) {
+        return Err(INVALID.into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for peer in &peers {
+        let url = url::Url::parse(peer).map_err(|_| INVALID)?;
         if peer.len() > 512
             || peer.chars().any(|c| c.is_control() || c.is_whitespace())
             || peer.contains(['@', '#', '?', '\\', '"'])
-            || !["wss://", "tcp://", "udp://"].iter().any(|prefix| {
-                peer.strip_prefix(prefix)
-                    .is_some_and(|s| !s.is_empty() && !s.starts_with('/'))
-            })
-            || peer == primary
-            || peers.contains(&peer)
+            || !peer
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.starts_with('/'))
+            || !url.has_host()
+            || url.port_or_known_default().is_none_or(|p| p == 0)
+            || !matches!(url.scheme(), "wss" | "tcp" | "udp")
+            || (url.scheme() != "wss" && !url.path().is_empty())
+            || !seen.insert(url)
         {
-            return Err("Invalid or duplicate EasyTier fallback address".into());
+            return Err(INVALID.into());
         }
-        peers.push(peer);
     }
     Ok(peers)
 }
 
 #[test]
-fn additional_contacts_are_opt_in_and_distinct() {
-    let primary = "wss://main.example";
-    assert!(additional_peers(primary, [None, None]).unwrap().is_empty());
-    assert!(additional_peers(primary, [None, Some(primary.into())]).is_err());
-    assert!(additional_peers(primary, [Some("tcp://user@host:1".into()), None]).is_err());
-    assert_eq!(
-        additional_peers(primary, [Some("wss://second.example".into()), None]).unwrap(),
-        ["wss://second.example"]
-    );
+fn peers_are_provider_neutral_and_ordered() {
+    let peers = [
+        "wss://one.example/signal",
+        "tcp://two.example:11010",
+        "udp://three.example:11010",
+        "wss://four.example",
+    ];
+    assert_eq!(parse_peers(&json!(peers).to_string()).unwrap(), peers);
+    for bad in [
+        json!([]),
+        json!(["tcp://host"]),
+        json!(["wss://first", "wss://FIRST/"]),
+        json!(["wss://user@host"]),
+        json!(["udp://host:0"]),
+        json!(["wss://host?secret=x"]),
+        json!([{"mode":"p2p","url":"wss://host"}]),
+        json!(["ws://host"]),
+    ] {
+        assert!(parse_peers(&bad.to_string()).is_err());
+    }
 }
 
 fn instance_config(

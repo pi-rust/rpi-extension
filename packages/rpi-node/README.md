@@ -129,14 +129,16 @@ relay and cleanup. [Rust tests](src/lib.rs) · [Native smoke](tests/native_smoke
 ## EasyTier forwarding
 
 Build with `--features easy-tier` and opt in with `rpi --node=service --node-easytier`
-or `RPI_NODE_EASYTIER=1`. Set `RPI_NODE_EASYTIER_RELAY` at build or run time (for
-example, `tcp://relay.example:11010`). With no relay, the service uses its LAN path.
+or `RPI_NODE_EASYTIER=1`. Set `RPI_NODE_EASYTIER_PEERS` at runtime to a JSON
+array of 1 to 16 distinct Secure Mode addresses. For example, a deployment can
+supply `["wss://one.example/mesh","tcp://two.example:11010"]`. The extension
+joins the contacts in one private network and records the accepted list in
+`peers.json` in its private control directory. The calling application owns
+default addresses, dialing order, P2P and relay policy, and client updates.
 
-For device credentials, the supervisor can join two more contacts in the same
-private network. Set `RPI_NODE_EASYTIER_PRIVATE_PEER` for independent P2P
-discovery and `RPI_NODE_EASYTIER_OFFICIAL_RELAY` for the final relay at runtime.
-Both are optional and require the primary address. Use distinct Secure Mode
-endpoints. Legacy profiles continue to use the primary address alone.
+The array takes precedence over the legacy `RPI_NODE_EASYTIER_RELAY` build or
+runtime setting. An invalid array disables the tunnel. Without either setting,
+the service uses its LAN path. Legacy profiles use the first contact only.
 
 Set `RPI_NODE_BUILTIN_EASYTIER` at build time to embed the SDK, or set
 `RPI_NODE_EASYTIER_LIBRARY` to an absolute path to load a local replacement.
