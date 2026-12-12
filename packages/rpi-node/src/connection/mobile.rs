@@ -1,9 +1,11 @@
 //! Bounded, synchronous mobile API. No network handles or credentials retained.
 //! The caller owns the buffers and treats the returned schedule as opaque.
-use crate::{
-    dial::{Event, Schedule, DIRECT_MS, ROAM_MS},
-    local_forward, Forward,
+use super::{
+    binding::Binding,
+    easytier::{local_forward, Forward},
+    routing::{Event, Schedule, DIRECT_MS, ROAM_MS},
 };
+use rpi_node_discovery::RemoteRoute;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -16,6 +18,11 @@ use serde_json::json;
 )]
 enum Request {
     Defaults,
+    Discover {
+        binding: Binding,
+        directory_id: String,
+        routes: Vec<RemoteRoute>,
+    },
     Next {
         schedule: Schedule,
         event: Event,
@@ -33,6 +40,18 @@ enum Request {
 fn respond(input: &[u8]) -> Option<String> {
     match serde_json::from_slice(input).ok()? {
         Request::Defaults => Some(json!({"directMs":DIRECT_MS, "roamMs":ROAM_MS}).to_string()),
+        Request::Discover {
+            binding,
+            directory_id,
+            routes,
+        } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            let resolved = binding.discover(&directory_id, &routes, now).ok()?;
+            serde_json::to_string(resolved).ok()
+        }
         Request::Next {
             mut schedule,
             event,
@@ -50,13 +69,13 @@ fn respond(input: &[u8]) -> Option<String> {
 /// The caller must provide non-overlapping, valid input and writable output
 /// buffers of the specified byte lengths, alive until this call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rpi_node_network_v1(
+pub unsafe extern "C" fn rpi_node_mobile_v1(
     input: *const u8,
     len: usize,
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if input.is_null() || output.is_null() || !(1..=8192).contains(&len) {
+    if input.is_null() || output.is_null() || !(1..=16384).contains(&len) {
         return 0;
     }
     // SAFETY: The caller keeps this buffer alive for the call.
@@ -80,7 +99,7 @@ mod tests {
             // SAFETY: Both buffers have the stated lengths.
             assert_eq!(
                 unsafe {
-                    rpi_node_network_v1(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len())
+                    rpi_node_mobile_v1(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len())
                 },
                 0
             );

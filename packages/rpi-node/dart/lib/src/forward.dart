@@ -1,17 +1,6 @@
-part of '../rpi_node_network.dart';
+part of '../rpi_node.dart';
 
-typedef PeerRoute = ({Uri url, String mode});
-
-/// An expired or revoked binding must expose an empty list. The application
-/// remains responsible for authorizing and persisting changes to a binding.
-abstract interface class MeshBinding {
-  String get network;
-  String get credential;
-  int get port;
-  List<PeerRoute> get routes;
-}
-
-final class EasyTierLink<T extends MeshBinding> {
+final class EasyTierLink<T extends DeviceBinding> {
   EasyTierLink(this.profile);
   final T profile;
   _Forward? _active;
@@ -43,7 +32,8 @@ final class EasyTierLink<T extends MeshBinding> {
   List<ForwardRoute> routes() {
     if (_closed) return const [];
     return [
-      for (final (index, route) in profile.routes.indexed) _route(index, route),
+      for (final (index, route) in profile.discover().indexed)
+        _route(index, route),
     ];
   }
 
@@ -56,7 +46,7 @@ final class EasyTierLink<T extends MeshBinding> {
 /// Owns one userspace EasyTier forward. Only the App's loopback port is bound.
 final class _Forward {
   _Forward(this.profile, this.route);
-  final MeshBinding profile;
+  final DeviceBinding profile;
   final PeerRoute route;
   Future<int>? _starting;
   String? _instance;

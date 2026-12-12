@@ -40,7 +40,6 @@ members = [
     "packages/rpi-host",
     "packages/rpi-node-core",
     "packages/rpi-node-discovery",
-    "packages/rpi-node-network",
     "packages/rpi-node",
     "packages/rpi-httpcore",
     "packages/rpi-http",

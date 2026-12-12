@@ -12,5 +12,6 @@ import 'package:crypto/crypto.dart';
 import 'package:ffi/ffi.dart';
 
 part 'src/native.dart';
+part 'src/binding.dart';
 part 'src/forward.dart';
 part 'src/transport.dart';

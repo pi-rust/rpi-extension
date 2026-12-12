@@ -1,4 +1,4 @@
-part of '../rpi_node_network.dart';
+part of '../rpi_node.dart';
 
 /// Android loads the packaged libraries by name. Other embedders can install
 /// trusted process-local handles before creating their first connection.
@@ -8,7 +8,7 @@ final class NodeNetwork {
         .lookupFunction<
           Size Function(Pointer<Uint8>, Size, Pointer<Uint8>, Size),
           int Function(Pointer<Uint8>, int, Pointer<Uint8>, int)
-        >('rpi_node_network_v1');
+        >('rpi_node_mobile_v1');
     final defaults = jsonDecode(_request({'op': 'defaults'}));
     directTimeout = Duration(milliseconds: defaults['directMs'] as int);
     roamTimeout = Duration(milliseconds: defaults['roamMs'] as int);
@@ -22,7 +22,7 @@ final class NodeNetwork {
   static NodeNetwork? get current {
     if (_instance == null && Platform.isAndroid) {
       try {
-        initialize(DynamicLibrary.open('librpi_node_network.so'));
+        initialize(DynamicLibrary.open('librpi_node.so'));
       } on ArgumentError {
         // Local development builds without the optional runtime stay direct.
         return null;

@@ -56,7 +56,10 @@ impl Schedule {
     /// Start after a failed direct dial. A TLS identity error or cancellation
     /// must terminate the dial, even when other routes are still available.
     pub fn next(&mut self, event: Event, elapsed_ms: u32) -> Action {
-        if matches!(event, Event::Abort) || self.routes > 16 || elapsed_ms >= self.budget_ms {
+        if matches!(event, Event::Abort)
+            || usize::from(self.routes) > rpi_node_discovery::MAX_CONTACTS
+            || elapsed_ms >= self.budget_ms
+        {
             self.attempted = self.routes;
             self.until = 0;
             return Action::Stop;

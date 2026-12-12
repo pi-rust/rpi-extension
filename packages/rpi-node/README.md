@@ -126,6 +126,14 @@ host to check flag handling, readiness, stable identity and EOF shutdown. On
 Unix it also uses a fixture executable to exercise service handoff, readiness
 relay and cleanup. [Rust tests](src/lib.rs) · [Native smoke](tests/native_smoke.py)
 
+## Mobile client
+
+Build `rpi-node` with `--no-default-features --features mobile` to export
+`rpi_node_mobile_v1` without the desktop plugin. The [Dart bindings](dart/README.md)
+use this ABI for bound discovery, route scheduling and isolated forwarding.
+`rpi-node-discovery` resolves private endpoint updates by binding ID. Device
+credentials remain in `rpi-node` and the embedding application's secure store.
+
 ## EasyTier forwarding
 
 Build with `--features easy-tier` and opt in with `rpi --node=service --node-easytier`
@@ -136,7 +144,7 @@ joins the contacts in one private network and records the accepted list in
 `peers.json` in its private control directory. The application supplies ordered endpoints and
 permitted modes, authenticates devices and distributes configuration updates.
 
-The [network library](../rpi-node-network/README.md) builds isolated host and
+The [rpi-node connection module](dart/README.md) builds isolated host and
 client configurations. Its Dart SDK dials direct first and uses the shared Rust
 schedule to try P2P, relay or automatic transports within one budget. Reconnects
 prefer the last verified endpoint and mode if still configured. A TLS pin

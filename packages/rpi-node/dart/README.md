@@ -1,11 +1,11 @@
-# rpi-node-network
+# rpi-node mobile bindings
 
-The Rust library builds the isolated EasyTier host and client configurations
-and schedules bounded route attempts. It has no plugin, UI, service domains,
-login, or persistent credential storage. The supervisor calls the Rust API.
+The rpi-node connection module generates isolated EasyTier configurations
+and schedules bounded route attempts. It has no desktop plugin, UI, hardcoded
+service addresses, login or persistent credential storage. The supervisor calls the Rust API.
 The Dart companion package uses the same library built with the mobile feature.
 
-An app implements MeshBinding, passes its enabled endpoints to EasyTierLink,
+An app supplies a DeviceBinding, passes its enabled endpoints to EasyTierLink,
 and uses pinnedNodeClient with the link's routes. Close the HTTP client before
 closing the link. The application validates enrollment, authenticates the node,
 persists bindings and decides when a credential is no longer valid.
@@ -16,10 +16,17 @@ client, retains the last successful endpoint by identity and discards a failed
 instance before opening the next. HTTP requests are never replayed here.
 Diagnostics describe the selected mode and position, not measured transit.
 
-On Android bundle librpi_node_network.so and libeasytier_ffi.so for the same ABI.
+On Android bundle librpi_node.so and libeasytier_ffi.so for the same ABI.
 Other hosts may initialize NodeNetwork with trusted dynamic library handles.
 The SDK must be the sole owner of the EasyTier instance registry in its isolate.
 The native v1 call is synchronous and retains no pointers. Never log its input
 or output, which can include the device credential.
 
-Run cargo test -p rpi-node-network --features mobile from the extension workspace.
+Build the existing node library with the mobile ABI from the extension workspace.
+
+    cargo build --locked -p rpi-node --no-default-features --features mobile
+    cargo test --locked -p rpi-node --no-default-features --features mobile
+
+The mobile source snapshot needs only rpi-node/src/connection, the Dart
+bindings here and the remote module of rpi-node-discovery. No desktop
+plugin or mDNS daemon is needed to resolve a bound directory.

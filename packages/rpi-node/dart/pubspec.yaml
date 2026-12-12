@@ -1,6 +1,6 @@
-name: rpi_node_network
+name: rpi_node
 description: rpi-node pinned connections and isolated EasyTier forwards.
-version: 0.1.0
+version: 0.1.6
 publish_to: none
 
 environment:

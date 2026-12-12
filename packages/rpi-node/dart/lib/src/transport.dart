@@ -1,4 +1,4 @@
-part of '../rpi_node_network.dart';
+part of '../rpi_node.dart';
 
 /// Includes a small allowance for aborting the final socket.
 Duration? get pairedConnectionTimeout {

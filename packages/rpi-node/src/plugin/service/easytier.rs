@@ -1,5 +1,5 @@
 //! Optional userspace mesh inside the rpi-node extension.
-use rpi_node_network::{host_config as instance_config, parse_peers};
+use crate::connection::easytier::{host_config as instance_config, parse_peers};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{

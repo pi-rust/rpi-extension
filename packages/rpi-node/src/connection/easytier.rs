@@ -2,10 +2,8 @@
 use serde::Deserialize;
 use std::{ffi::CString, path::Path};
 
-pub mod dial;
-#[cfg(feature = "mobile")]
-#[allow(unsafe_code)]
-mod mobile;
+use rpi_node_discovery::validate_contacts;
+pub use rpi_node_discovery::RemoteMode as Mode;
 
 const HOST: &str = "10.201.17.2";
 const FLAGS: &str = "[flags]
@@ -23,34 +21,8 @@ fn quote(value: &str) -> Result<String, &'static str> {
 pub fn parse_peers(value: &str) -> Result<Vec<String>, String> {
     const INVALID: &str = "Expected 1 to 16 distinct EasyTier peer URLs";
     let peers: Vec<String> = serde_json::from_str(value).map_err(|_| INVALID)?;
-    validate_peers(&peers)?;
+    validate_contacts(peers.iter().map(String::as_str))?;
     Ok(peers)
-}
-
-fn validate_peers(peers: &[String]) -> Result<(), &'static str> {
-    const INVALID: &str = "Expected 1 to 16 distinct EasyTier peer URLs";
-    if !(1..=16).contains(&peers.len()) {
-        return Err(INVALID);
-    }
-    let mut seen = std::collections::HashSet::new();
-    for peer in peers {
-        let url = url::Url::parse(peer).map_err(|_| INVALID)?;
-        if peer.len() > 512
-            || peer.chars().any(|c| c.is_control() || c.is_whitespace())
-            || peer.contains(['@', '#', '?', '\\', '"'])
-            || !peer
-                .split_once("://")
-                .is_some_and(|(_, rest)| !rest.starts_with('/'))
-            || !url.has_host()
-            || url.port_or_known_default().is_none_or(|p| p == 0)
-            || !matches!(url.scheme(), "wss" | "tcp" | "udp")
-            || (url.scheme() != "wss" && !url.path().is_empty())
-            || !seen.insert(url)
-        {
-            return Err(INVALID);
-        }
-    }
-    Ok(())
 }
 
 /// Build a host limited to a single TCP port. The optional storage directory
@@ -67,6 +39,7 @@ pub fn host_config(
     if port == 0 {
         return Err("Invalid EasyTier service port");
     }
+    validate_contacts(std::iter::once(relay).chain(peers.iter().map(String::as_str)))?;
     let instance = quote(instance)?;
     let (credential_file, secure_mode) = if let Some(storage) = storage {
         let path = storage.join("credentials.json");
@@ -104,14 +77,6 @@ encryption_algorithm = "aes-gcm"
     CString::new(config).map_err(|_| "Invalid EasyTier configuration")
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Auto,
-    Relay,
-    P2p,
-}
-
 /// One isolated loopback listener. Never derive addresses or ports from a
 /// discovery response apart from the authenticated service port and peer URL.
 #[derive(Deserialize)]
@@ -128,18 +93,12 @@ pub struct Forward {
 
 impl Forward {
     pub fn config(&self) -> Result<String, &'static str> {
-        validate_peers(std::slice::from_ref(&self.url))?;
+        validate_contacts([self.url.as_str()])?;
         if self.instance.is_empty()
             || self.instance.len() > 128
             || self.network.is_empty()
             || self.network.len() > 256
-            || self.credential.len() != 44
-            || !self.credential.ends_with('=')
-            || !self
-                .credential
-                .bytes()
-                .take(43)
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            || !super::binding::valid_device_key(&self.credential)
         {
             return Err("Invalid device profile");
         }
