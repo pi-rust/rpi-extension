@@ -1,4 +1,4 @@
-"""Read the fixed-size fullscreen frames emitted by rpi's diff renderer."""
+"""Read the fixed-size terminal frames emitted by rpi's diff renderer."""
 
 import re
 import unicodedata

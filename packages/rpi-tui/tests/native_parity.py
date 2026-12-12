@@ -1,4 +1,4 @@
-"""Compare fullscreen cells and cursor placement with the built-in TUI."""
+"""Compare terminal cells and cursor placement with the built-in TUI."""
 
 import argparse
 import base64
@@ -12,7 +12,7 @@ import time
 import threading
 from http.server import ThreadingHTTPServer
 
-from pty_rpc import Model, TAIL, Terminal, configure
+from pty_rpc import ALT_ENTER, ALT_EXIT, Model, TAIL, Terminal, configure
 from tui_screen import screen
 
 
@@ -79,6 +79,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = (ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
                      and not any("cache hit ratio" in line or "no entries to navigate" in line
                                  for line in lines))
+        if name == "regular recall":
+            ready = ready and sum("tree fixture second" in line for line in lines) >= 3
         if name == "resume clear filter":
             ready = ready and "  Filter:" in lines
         if name == "unregistered command":
@@ -206,8 +208,13 @@ def seeded_session(host, root, env):
     return shared, path.relative_to(shared)
 
 
-def check_frame(reference, label, terminal, name, keys, marker, *, live=False):
+def check_frame(reference, label, terminal, name, keys, marker, *, live=False, leaf=None):
     lines, cursor, styles = capture_frame(terminal, name, keys, marker, live=live)
+    if leaf is not None:
+        # Independent journals assign different entry UUIDs. Check the real
+        # value first, then compare its width, location and styles.
+        assert len(leaf) == 36 and any(line.endswith(leaf) for line in lines), (leaf, lines)
+        lines = [line.replace(leaf, "0" * len(leaf)) for line in lines]
     if label == "native":
         reference[name] = lines, cursor, styles
         return
@@ -220,6 +227,53 @@ def check_frame(reference, label, terminal, name, keys, marker, *, live=False):
             for j, (old, new) in enumerate(zip(row, styles[i])) if old != new]
     assert not diff, (name, "style", diff[:5])
     print("PASS", terminal.size, name)
+
+
+def compare_regular(host, frontend, port):
+    # The regular renderer leaves the prompt immediately below the transcript.
+    # Keep these interactions within one viewport so every changed row can be
+    # replayed without assuming a particular terminal scrollback policy.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        reference = {}
+        regular = [*frontend[:-1], "regular" if frontend[-1] == "fullscreen" else "--tui-screen=regular"]
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "regular"]),
+                ("extension", regular)]:
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(50, 100)
+                for name, keys, marker in [
+                        ("regular header", b"", "parity-model"),
+                        ("regular completion", b"/m", "Choose a model"),
+                        ("regular models", b"odel\r", "Select model"),
+                        ("regular filter", b"alternate", "> alternate"),
+                        ("regular settings", b"\x03/settings\r", "Cycle scope"),
+                        ("regular theme", b"\x03/theme\r", "Monochrome"),
+                        ("regular draft", b"\x03tree fixture hello", "tree fixture hello"),
+                        ("regular reply", b"\r", "↑10 ↓5"),
+                        ("regular context", b"/context\r", "Prompt templates:"),
+                        ("regular usage", b"\x03/usage\r", "cache hit ratio"),
+                        ("regular follow-up", b"tree fixture second\r", "↑20 ↓10"),
+                        ("regular recall", b"\x1b[A", "tree fixture second")]:
+                    if name in ("regular reply", "regular follow-up"):
+                        offset = len(terminal.output)
+                        terminal.send(keys)
+                        terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+                        keys = b""
+                    leaf = None
+                    if name == "regular usage":
+                        [journal] = [p for p in (root / label).rglob("*_*.jsonl")
+                                     if not p.name.endswith(".progress.jsonl")]
+                        entries = map(json.loads, reversed(journal.read_text().splitlines()))
+                        leaf = next(row["id"] for row in entries if row.get("type") == "message")
+                    check_frame(reference, label, terminal, name, keys, marker, leaf=leaf)
+                terminal.send(b"\x03")
+                terminal.quit()
+                assert ALT_ENTER not in terminal.output and ALT_EXIT not in terminal.output
 
 
 def compare_questions(command, label, root, env, server, reference):
@@ -824,6 +878,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "regular":
+                compare_regular(host, frontend, server.server_port)
             elif suite == "narrow":
                 compare(host, frontend, (24, 42), server.server_port)
             elif suite == "startup":
@@ -859,6 +915,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--regular", action="store_true",
+                        help="compare the main-screen renderer without entering the alternate buffer")
     suites.add_argument("--narrow", action="store_true",
                         help="compare a compact 42-column viewport on a matching host")
     suites.add_argument("--startup", action="store_true",
@@ -890,7 +948,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)
