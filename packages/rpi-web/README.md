@@ -573,6 +573,11 @@ takes precedence over an in-flight message refresh. When the host omits the
 estimate, Web can use the latest assistant message's usage with a known model
 window.
 
+The optional **Output tokens** readout uses the same current-branch total and
+compact formatting as the TUI when the native host supports `get_branch_overview`.
+Web reads that summary only when the readout is visible. With older hosts, it
+uses available cumulative stats or shows **—** when no total is available.
+
 Open **details** for usage and model settings. Expand the diagnostics sections
 to see resources, queue and operation counts.
 Use the actions on eligible message rows to rewind or fork where the host

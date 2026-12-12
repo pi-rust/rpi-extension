@@ -10,6 +10,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_session_branch",
     "append_entry",
     "get_stats",
+    "get_branch_overview",
     "get_queue",
     "queue_message",
     "cancel_queued",
@@ -54,7 +55,7 @@ pub fn capabilities() -> Value {
         "protocol": "rpi",
         "piCompatibilityTarget": "1.2.0",
         "supportedCommands": SUPPORTED_COMMANDS,
-        "optionalCommands": ["get_session_branch", "append_entry"],
+        "optionalCommands": ["get_session_branch", "append_entry", "get_branch_overview"],
         "supportedActions": ["history", "queue", "queue_status", "fork", "clone", "stats", "stats_breakdown", "history_mutation", "provider_auth", "oauth", "session_metadata", "session_bulk_metadata", "projects", "create_project", "session_organization", "files", "git_diff"],
         "optionalActions": [],
         "semantics": {
