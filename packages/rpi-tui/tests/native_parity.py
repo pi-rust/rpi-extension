@@ -986,6 +986,60 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
+def compare_widgets(host, frontend, port, fixture):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        plugins = root / "agent/extensions"
+        plugins.mkdir(exist_ok=True)
+        shutil.copyfile(fixture, plugins / fixture.name)
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        for label, command in [("native", native), ("extension", frontend)]:
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(38, 116)
+                terminal.wait_screen("(fixture) parity-model")
+
+                def check(name, marker):
+                    keys = f"/rpc_ui_fixture {name}\r".encode()
+                    check_frame(reference, label, terminal, f"widget {name}", keys, marker)
+
+                check("panels", "Native passive panel contents")
+                check("pet", "Native stage")
+                check("pet-work", "Native work")
+                check("pet-off", "Restored transcript")
+                check("rails", "Right monitor")
+                check("move", "Left monitor")
+                check("clear", "Removed panels")
+                check("side", "Enter ask")
+                check_frame(reference, label, terminal, "side draft", b"separate", "separate")
+                check_frame(reference, label, terminal, "main draft", b"\x1b[<0;18;35Mmain-only", "main-only")
+                check_frame(reference, label, terminal, "side paste", b"\x1b[<0;92;35M\x1b[200~ paste\x1b[201~", "separate paste")
+                check_frame(reference, label, terminal, "side hidden", b"\x1b", "Esc abort · /help")
+                check_frame(reference, label, terminal, "side restored", b"\x15/rpc_ui_fixture side\r", "separate paste")
+                check_frame(reference, label, terminal, "side reply",
+                            b"\x15tree fixture independent side turn\r", "Independent side reply")
+                terminal.resize(34, 90)
+                check_frame(reference, label, terminal, "side narrow", b"", "Ctrl+C cancel")
+                check_frame(reference, label, terminal, "side scroll", b"\x1b[5~\x1b[1;5F", "Independent side reply")
+                check_frame(reference, label, terminal, "side close", b"\x1b", "Esc abort · /help")
+                terminal.quit()
+
+        regular = [*frontend[:-1], "regular" if frontend[-1] == "fullscreen" else "--tui-screen=regular"]
+        for label, command in [("native", [*native[:-1], "regular"]), ("extension", regular)]:
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(38, 116)
+                terminal.wait_screen("(fixture) parity-model")
+                check_frame(reference, label, terminal, "regular side", b"/rpc_ui_fixture side\r", "Enter ask")
+                check_frame(reference, label, terminal, "regular draft", b"side only", "side only")
+                terminal.send(b"\x1b")
+                terminal.wait_screen("Esc abort · /help")
+                terminal.quit()
+
+
 def compare_footer(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1530,6 +1584,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_streaming(host, frontend, server, ask_user)
             elif suite == "durable":
                 compare_durable(host, frontend, server.server_port)
+            elif suite == "widgets":
+                compare_widgets(host, frontend, server.server_port, ask_user)
             elif suite == "footer":
                 compare_footer(host, frontend, server.server_port)
             elif suite == "shell":
@@ -1581,7 +1637,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", type=Path, required=True)
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--all", type=Path, metavar="ASK_USER_LIBRARY",
-                        help="run every comparison, including dialogs with this ask_user library")
+                        help="run the main comparisons, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
     suites.add_argument("--fork", action="store_true",
@@ -1612,6 +1668,8 @@ if __name__ == "__main__":
                         help="compare a complete offline OAuth login and revocation")
     suites.add_argument("--durable", action="store_true",
                         help="compare native queue, receipts, runs, and view-entry notices")
+    suites.add_argument("--widgets", type=Path, metavar="UI_FIXTURE",
+                        help="compare extension panel layouts, voice stage and side conversations")
     suites.add_argument("--footer", action="store_true",
                         help="compare all four footer modes and unbracketed input bursts")
     suites.add_argument("--shell", action="store_true",
@@ -1636,6 +1694,6 @@ if __name__ == "__main__":
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
     choices = ("default", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
-    selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
+    selected = choices if args.all else [next((key for key in (*choices[1:], "oauth", "widgets") if getattr(args, key)), "default")]
     for suite in selected:
-        run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)
+        run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth or args.widgets)

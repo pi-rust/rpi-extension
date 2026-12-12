@@ -3,12 +3,14 @@
 mod ask;
 mod brand;
 mod completion;
+mod document;
 mod file_theme;
 mod help;
 mod images;
 mod keybindings;
 mod panels;
 mod provider;
+mod side;
 mod tools;
 mod welcome;
 #[cfg(any(windows, test))]
@@ -66,7 +68,6 @@ pub(crate) enum Shortcut {
     Thinking,
     CompleteCommand,
     ExtensionKey(KeyEvent),
-    SideFocus,
     ChooseModel,
     BrowsePage {
         older: bool,
@@ -157,7 +158,8 @@ pub struct Screen {
     auto_copy: AtomicBool,
     terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
-    session_layout: Arc<VStack>,
+    session_layout: Arc<rpi_tui::HStack>,
+    side: Mutex<side::Side>,
     editor: Arc<Editor>,
     bindings: Arc<Keybindings>,
     prompt_recall: Mutex<PromptRecall>,
@@ -172,6 +174,7 @@ pub struct Screen {
     search: AltScreenSearch,
     completion: completion::Completion,
     panels: Mutex<panels::Panels>,
+    document: Arc<document::Document>,
     shortcut_names: Mutex<std::collections::HashSet<String>>,
     claimed_keys: Mutex<std::collections::HashSet<KeyCode>>,
     replay_key: Mutex<Option<KeyEvent>>,
@@ -497,8 +500,9 @@ impl Screen {
         let durable_notice = Arc::new(Container::new());
         document.add_child(durable_notice.clone());
         document.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        let document = Arc::new(document::Document::new(document));
         let scroll = Arc::new(ScrollView::new(
-            document,
+            document.clone(),
             rpi_tui::scroll_view::ScrollViewOptions {
                 follow: rpi_tui::FollowMode::End,
                 primary: true,
@@ -558,7 +562,8 @@ impl Screen {
                 colors.text.to_fg()
             )
         })));
-        terminal.set_layout_root(Some(root.clone()));
+        let side = side::Side::new(root, &panels, footer.clone(), bindings.clone());
+        terminal.set_layout_root(Some(side.workspace.clone()));
         terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
         let mut screen = Self {
@@ -575,7 +580,8 @@ impl Screen {
             auto_copy: AtomicBool::new(true),
             terminal_progress,
             terminal,
-            session_layout: root,
+            session_layout: side.workspace.clone(),
+            side: Mutex::new(side),
             editor,
             bindings,
             prompt_recall: Mutex::default(),
@@ -590,6 +596,7 @@ impl Screen {
             search: AltScreenSearch::new(),
             completion,
             panels: Mutex::new(panels),
+            document,
             shortcut_names: Mutex::default(),
             claimed_keys: Mutex::default(),
             replay_key: Mutex::default(),
@@ -713,7 +720,12 @@ impl Screen {
     }
 
     pub(crate) fn tick_working(&self) {
-        if self.editor.working().is_some() {
+        self.panels
+            .lock()
+            .unwrap()
+            .reflow(&self.terminal, self.fullscreen);
+        self.sync_side();
+        if self.editor.working().is_some() || self.side.lock().unwrap().animating() {
             self.terminal.request_render(false);
         }
     }
@@ -1841,24 +1853,31 @@ impl Screen {
         )
     }
     pub(crate) fn document(&self, frame: &Value) {
-        self.panels
-            .lock()
-            .unwrap()
-            .document(frame, &self.terminal, self.fullscreen);
+        self.document.update(frame, self.document_size().1);
+        self.terminal.request_render(false);
+    }
+    pub(crate) fn reset_side_view(&self) {
+        self.side.lock().unwrap().reset();
+        self.sync_side();
     }
     pub(crate) fn set_side_view(&self, view: &Value) {
-        self.panels
+        self.side
             .lock()
             .unwrap()
-            .side(view, &self.terminal, self.fullscreen);
+            .update(view, self.terminal_progress);
+        self.sync_side();
+        self.terminal.request_render(false);
     }
-    pub(crate) fn side_draft(&self) -> Option<String> {
-        self.question
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|q| q.id.starts_with("side:"))
-            .map(|q| q.editor.value())
+    pub(crate) fn sync_side(&self) {
+        let suspended = self.dialog_open();
+        self.side.lock().unwrap().sync(self, suspended);
+    }
+    pub(crate) fn side_focused(&self) -> bool {
+        self.side.lock().unwrap().focused()
+    }
+    pub(crate) fn side_result(&self, question: &str, result: Result<Value, String>) {
+        self.side.lock().unwrap().result(question, result);
+        self.terminal.request_render(false);
     }
     pub(crate) fn set_panels(&self, panels: Value) {
         self.panels
@@ -1943,6 +1962,11 @@ impl Screen {
         event: Event,
         replay: bool,
     ) -> Result<Option<Input>, String> {
+        if !picker {
+            if let Some(action) = self.side.lock().unwrap().input(self, &event) {
+                return Ok(action);
+            }
+        }
         if let Event::Key(key) = &event {
             if !self.dialog_open() && !self.search.is_active() && key.kind != KeyEventKind::Release
             {
@@ -1981,27 +2005,6 @@ impl Screen {
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
-                let side_editor = question.as_ref().is_some_and(|q| q.id.starts_with("side:"));
-                if self.panels.lock().unwrap().has_side
-                    && (side_editor || question.is_none())
-                    && key.modifiers.is_empty()
-                    && key.code == KeyCode::Tab
-                {
-                    return Ok(Some(Input::Shortcut(Shortcut::SideFocus)));
-                }
-                if side_editor && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
-                    let panels = self.panels.lock().unwrap();
-                    let page = panels.side_scroll.viewport_height().max(1) as i32;
-                    panels
-                        .side_scroll
-                        .scroll_by(if key.code == KeyCode::PageUp {
-                            -page
-                        } else {
-                            page
-                        });
-                    self.terminal.request_render(false);
-                    return Ok(None);
-                }
                 if question.is_none() {
                     if self.completion_key(&key) {
                         self.terminal.request_render(false);

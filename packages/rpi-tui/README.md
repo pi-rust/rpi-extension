@@ -264,8 +264,12 @@ Supporting local RPC sessions expose extension footer text, notifications and
 editor edits through an explicit UI subscription. The main editor publishes its
 draft to that local session. Owned sessions support registered shortcuts,
 file and extension completions, editor and sidebar panels, and separate side
-questions. Tab changes editor focus while a side thread is open. Esc hides
-that thread and Ctrl+C cancels its active question. Remote TCP sessions can display extension status
+questions. In fullscreen at 100 columns or more, click either editor or
+use Tab to switch focus. Narrow screens and regular mode show just the side
+thread while it is open. PgUp, PgDn and Ctrl+End navigate side history.
+Esc hides the thread and Ctrl+C cancels its active question. The main draft
+stays separate. Voice extensions can replace the transcript with a themed
+stage or display it next to the latest chat rows. Remote TCP sessions can display extension status
 without transmitting unsent text. Named Host owns its UI dialog mailbox.
 
 On a local host with native durable v1 enabled, `/durable` shows the workflow
@@ -318,7 +322,7 @@ python3 packages/rpi-tui/tests/native_parity.py \
 ```
 
 For a matching native build, add `--all target/debug/librpi_ask_user.dylib`
-to either command to run every suite. This includes a 42×24 comparison
+to either command to run the main suites. This includes a 42×24 comparison
 of the compact logo, wrapped notices, selectors, and footer, which can also
 be run separately with `--narrow`. Use `--regular` to compare 100×50
 main-screen rendering through menus, two replies, usage and recall. It checks
@@ -368,6 +372,11 @@ conflicts, help, and the notice on reopening the session.
 Use `--history` to check run pagination and an explicit run ID in a
 three-page native journal. It also tests keyboard and command navigation
 while a live reply arrives.
+Build the `rpc_ui_fixture` example and use
+`--widgets target/debug/examples/librpc_ui_fixture.dylib` separately for
+docked panels, highlighted sidebars, both voice layouts and a loopback side
+conversation. This includes mouse focus, draft restoration, scrolling, and
+switching between split and single-pane rendering.
 The live comparison ignores spinner phase and elapsed digits. It compares
 the status glyph, viewport, styles, token totals, cursor visibility and editor
 caret. A hidden terminal pen in a selection-only list has no visible position.

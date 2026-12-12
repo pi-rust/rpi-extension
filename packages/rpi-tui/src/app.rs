@@ -356,7 +356,7 @@ async fn run_session(
     state.refresh_snapshot(session, screen).await?;
     screen.durable_notice(crate::durable::notice::read(session).await.as_deref());
     screen.document(&Value::Null);
-    screen.set_side_view(&Value::Null);
+    screen.reset_side_view();
     screen.set_panels(Value::Null);
     state.configure_extension_ui(session, screen).await;
     state.render_status(screen);
@@ -511,7 +511,7 @@ async fn run_session(
     };
     commands.shutdown().await;
     screen.document(&Value::Null);
-    screen.set_side_view(&Value::Null);
+    screen.reset_side_view();
     screen.set_panels(Value::Null);
     screen.clear_user_shell();
     screen.clear_completion();
@@ -888,10 +888,8 @@ struct ViewState {
     share_editor: bool,
     markdown_transform: bool,
     side_thread: Value,
-    side_focused: bool,
     document_active: bool,
     document_refresh: Option<tokio::time::Instant>,
-    side_draft: String,
     extension_prompt_open: bool,
     completion_retries: u8,
     last_editor: Option<(String, usize)>,
@@ -1407,14 +1405,10 @@ impl ViewState {
             screen.options(&resources.view);
         } else if let Some(tree) = &self.tree {
             screen.options(&tree.view);
-        } else if let Some(thread) = self.side_thread["threadId"]
-            .as_str()
-            .filter(|_| self.side_focused)
-        {
-            screen.dialog(Some(&format!("side:{thread}")), &format!("BTW · {} queued · Enter asks · Esc hides · Ctrl+C cancels · Tab switches editor",self.side_thread["queued"].as_u64().unwrap_or(0)),Some(&self.side_draft));
         } else {
             screen.dialog(None, "", None);
         }
+        screen.sync_side();
     }
 
     fn command_result(&mut self, screen: &Screen, name: String, result: Value) {
@@ -1623,13 +1617,6 @@ impl ViewState {
             }
             Some("side_question_view") if self.share_editor => {
                 let view = &event["view"];
-                if self.side_thread["threadId"] != view["threadId"] {
-                    self.side_draft.clear();
-                    self.side_focused = view.is_object();
-                }
-                if self.side_thread["focusRevision"] != view["focusRevision"] && view.is_object() {
-                    self.side_focused = true;
-                }
                 self.side_thread = view.clone();
                 screen.set_side_view(view);
             }
@@ -1868,13 +1855,6 @@ impl ViewState {
                     }
                 }
                 Shortcut::CompleteCommand => self.complete_command(session, screen).await?,
-                Shortcut::SideFocus => {
-                    if let Some(draft) = screen.side_draft() {
-                        self.side_draft = draft;
-                    }
-                    self.side_focused = !self.side_focused;
-                    self.render_status(screen);
-                }
                 Shortcut::ExtensionKey(key) => {
                     let claimed = self.share_editor
                         && session
@@ -2117,7 +2097,7 @@ impl ViewState {
         }
         if let Some(thread) = self.side_thread["threadId"]
             .as_str()
-            .filter(|_| self.side_focused)
+            .filter(|_| screen.side_focused())
         {
             let (op, question) = match input {
                 Input::Escape => ("hide", String::new()),
@@ -2125,14 +2105,13 @@ impl ViewState {
                 Input::Submit { text, .. } if !text.trim().is_empty() => ("start", text),
                 _ => return Ok(false),
             };
-            session.command(json!({"type":"side_question_action","owner":self.side_thread["owner"],"threadId":thread,"op":op,"question":question})).await?;
-            if op == "start" {
-                screen.clear_dialog_input();
-            }
-            if op == "hide" {
+            let result=session.command(json!({"type":"side_question_action","owner":self.side_thread["owner"],"threadId":thread,"op":op,"question":question})).await;
+            if op == "hide" && result.is_ok() {
                 self.side_thread = Value::Null;
+                screen.set_side_view(&Value::Null);
                 self.render_status(screen);
             }
+            screen.side_result(&question, result);
             return Ok(false);
         }
         if !matches!(input, Input::Escape) {

@@ -1374,7 +1374,7 @@ def verify_extension_ui(host, tui, extension, root, env, server):
             terminal.send(b"/rpc_ui_fixture pet-off\r")
             terminal.wait_for(b"Restored transcript",timeout=30)
             terminal.send(b"/rpc_ui_fixture side\r")
-            terminal.wait_for(b"Enter asks", timeout=30)
+            terminal.wait_for(b"Enter ask", timeout=30)
             offset = len(terminal.output)
             terminal.send(b"tree fixture independent side turn\r")
             terminal.wait_for(b"Independent side reply from loopback model", offset=offset, timeout=40)

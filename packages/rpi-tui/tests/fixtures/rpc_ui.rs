@@ -74,8 +74,9 @@ rpi_plugin_sdk::string_handler! {
                 if !action(RuntimeActionId::AppendEntry as u32,json!({"customType":"rpc.fixture.display","data":{"summary":"Original native entry fixture"}})){return 1;}
                 json!({"kind":"message","text":"Entry saved"})
             }
-            ("pet",_)=>{
-                let state=json!({"version":1,"name":"Pet-Acceptance","animal":"cat","mood":"happy","caption":"Native stage","speaker":"pet","hint":"Example","auto":false});
+            ("pet"|"pet-work",_)=>{
+                let work = args == "pet-work";
+                let state=json!({"version":1,"name":"Pet-Acceptance","animal":"cat","mood":"happy","layout":if work {"work"}else{""},"caption":if work{"Native work"}else{"Native stage"},"speaker":"pet","hint":"Example","auto":false});
                 if !action(RuntimeActionId::SetStatus as u32,json!({"key":"rpi.pet","value":state.to_string()})){return 1;}
                 json!({"kind":"message","text":"Activated stage"})
             }
@@ -86,6 +87,21 @@ rpi_plugin_sdk::string_handler! {
             ("panels", _) => {
                 if !action(22,json!({"id":"fixture-panel","op":"register","type":"text","slot":"editor.above","border":false})) || !action(22,json!({"id":"fixture-panel","op":"update","text":"Native passive panel contents"})) {return 1;}
                 json!({"kind":"message","text":"Registered panel"})
+            }
+            ("rails", _) => {
+                if !action(22,json!({"id":"fixture-panel","op":"configure","slot":"editor.below","anchor":"top-center"}))
+                    || !action(22,json!({"id":"monitor","op":"register","slot":"sidebar.right","anchor":"right-center","width":25,"border":true}))
+                    || !action(22,json!({"id":"monitor","op":"update","title":"Right monitor","text":"Total 余额 90%","highlights":[{"text":"90%","color":"warning"}]})){return 1;}
+                json!({"kind":"message","text":"Added monitor"})
+            }
+            ("move", _) => {
+                if !action(22,json!({"id":"monitor","op":"configure","slot":"sidebar.left","anchor":"bottom-left","offsetY":-1}))
+                    || !action(22,json!({"id":"monitor","op":"update","title":"Left monitor"})){return 1;}
+                json!({"kind":"message","text":"Moved monitor"})
+            }
+            ("clear", _) => {
+                if !action(22,json!({"id":"monitor","op":"hide"})) || !action(22,json!({"id":"fixture-panel","op":"hide"})){return 1;}
+                json!({"kind":"message","text":"Removed panels"})
             }
             ("side", _) => {
                 if !action(25,json!({"op":"show"})) {return 1;}
