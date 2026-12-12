@@ -647,19 +647,24 @@ function ReadCode({
   );
 }
 
-function formatTokenDecimal(value: number) {
-  // Match Rust's ties-to-even rounding for the exact .25 tie.
-  if (value % 1 === 0.25) return `${Math.floor(value)}.2`;
-  return value.toFixed(1);
-}
-
+/** 1234 -> 1.2k, 1234567 -> 1.2M. */
 function formatTokens(value: number) {
   if (!Number.isFinite(value) || value <= 0) return "0";
-  if (value >= 10_000_000) return `${Math.round(value / 1_000_000)}M`;
-  if (value >= 1_000_000) return `${formatTokenDecimal(value / 1_000_000)}M`;
-  if (value >= 10_000) return `${Math.round(value / 1_000)}k`;
-  if (value >= 1_000) return `${formatTokenDecimal(value / 1_000)}k`;
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000)
+    return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
   return String(Math.round(value));
+}
+
+function formatOutputTokens(value: number | null) {
+  if (value == null) return "—";
+  if (value >= 10_000_000) return `${Math.round(value / 1_000_000)}M`;
+  // The TUI rounds the exact .25 tie to even. Both formatters round .75 up.
+  if (value >= 1_000_000 && value % 1_000_000 === 250_000)
+    return `${Math.floor(value / 1_000_000)}.2M`;
+  if (value >= 1_000 && value < 10_000 && value % 1_000 === 250)
+    return `${Math.floor(value / 1_000)}.2k`;
+  return formatTokens(value);
 }
 
 const FOOTER_METRIC_ICONS: Partial<Record<FooterMetric, LucideIcon>> = {
@@ -1911,7 +1916,7 @@ export default function App() {
       : "—",
     work: "—",
     input: formatFooterTokens(inputTokenCount(displayStats)),
-    output: formatFooterTokens(cumulativeBranchOutput ?? cumulativeLegacyOutput),
+    output: formatOutputTokens(cumulativeBranchOutput ?? cumulativeLegacyOutput),
     total: formatFooterTokens(totalTokenCount(displayStats)),
     cached: formatFooterTokens(cachedTokenCount(displayStats)),
     tools: loadedToolCallCount == null ? "—" : String(loadedToolCallCount),
