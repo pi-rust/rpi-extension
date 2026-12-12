@@ -37,7 +37,7 @@ use rpi_tui::{
 };
 use serde_json::Value;
 
-use crate::appearance::{resolve_theme, Preferences};
+use crate::appearance::{resolve_theme, themes, Preferences, ThemeChoice};
 use crate::options_picker::PickerView;
 use images::{ImageBudget, StagedImages};
 use tools::{safe_excerpt, ToolRow};
@@ -147,6 +147,10 @@ pub struct Screen {
     fullscreen: bool,
     active_theme: Mutex<file_theme::Active>,
     discover_themes: bool,
+    launch_theme: Option<String>,
+    theme_choices: Vec<ThemeChoice>,
+    editor_padding: usize,
+    verbose: bool,
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
     tool_outputs_expanded: bool,
@@ -386,6 +390,77 @@ impl AssistantRow {
 }
 
 impl Screen {
+    fn make_editor(
+        bindings: &Arc<Keybindings>,
+        editor_padding: usize,
+    ) -> (Arc<Editor>, mpsc::Receiver<String>) {
+        let editor = Arc::new(Editor::new(
+            EditorOptions {
+                padding_x: editor_padding,
+                ..Default::default()
+            },
+            EditorStyle::default(),
+            bindings.clone(),
+        ));
+        let weak_editor = Arc::downgrade(&editor);
+        editor.on_change(Arc::new(move |text| {
+            if let Some(editor) = weak_editor.upgrade() {
+                editor.set_border_color(
+                    text.trim_start()
+                        .starts_with('!')
+                        .then(|| rpi_tui::theme().colors.bash_mode),
+                );
+            }
+        }));
+        let (submit, submissions) = mpsc::channel();
+        editor.on_submit(Arc::new(move |text| {
+            let _ = submit.send(text.to_owned());
+        }));
+        (editor, submissions)
+    }
+
+    pub(crate) fn theme_choices(&self) -> &[ThemeChoice] {
+        &self.theme_choices
+    }
+
+    pub(crate) fn configure_project(
+        &mut self,
+        directory: Option<std::path::PathBuf>,
+    ) -> Preferences {
+        let mut prefs = Preferences::startup(directory.as_deref());
+        prefs.quiet_startup &= !self.verbose;
+        let padding = prefs.editor_padding.min(16);
+        if padding != self.editor_padding {
+            let (editor, submissions) = Self::make_editor(&self.bindings, padding);
+            self.editor.set_focused(false);
+            editor.set_focused(true);
+            self.editor_slot.replace_children(vec![editor.clone()]);
+            self.terminal.set_focus(Some(editor.clone()));
+            self.editor = editor;
+            self.editor_padding = padding;
+            self.submissions = submissions;
+        }
+        self.completion.set_visible(prefs.autocomplete_items);
+        self.terminal_progress = prefs.terminal_progress;
+        self.set_image_visibility(prefs.show_images);
+        if self.discover_themes {
+            self.theme_choices = themes(true, directory.as_deref());
+            let spec = self.launch_theme.as_deref().unwrap_or(&prefs.theme);
+            if let Err(error) = resolve_theme(spec, self.theme_choices())
+                .and_then(|choice| self.apply_theme(&choice, spec))
+            {
+                // A failed project theme must never retain the previous
+                // project's live palette or file watch.
+                let _ = self.apply_theme(
+                    &crate::appearance::ThemeChoice::Preset("dark", theme::ThemePreset::Dark),
+                    "dark",
+                );
+                self.error(&error);
+            }
+        }
+        prefs
+    }
+
     pub(crate) fn discover_themes(&self) -> bool {
         self.discover_themes
     }
@@ -408,24 +483,7 @@ impl Screen {
             .map(|value| value.editor_padding.min(16))
             .unwrap_or_default();
         let bindings = Arc::new(keybindings::load());
-        let editor = Arc::new(Editor::new(
-            EditorOptions {
-                padding_x: editor_padding,
-                ..Default::default()
-            },
-            EditorStyle::default(),
-            bindings.clone(),
-        ));
-        let weak_editor = Arc::downgrade(&editor);
-        editor.on_change(Arc::new(move |text| {
-            if let Some(editor) = weak_editor.upgrade() {
-                editor.set_border_color(
-                    text.trim_start()
-                        .starts_with('!')
-                        .then(|| rpi_tui::theme().colors.bash_mode),
-                );
-            }
-        }));
+        let (editor, submissions) = Self::make_editor(&bindings, editor_padding);
         let editor_slot = Arc::new(Container::new());
         editor_slot.add_child(editor.clone());
         let attachment_status = Arc::new(Container::new());
@@ -500,15 +558,15 @@ impl Screen {
         terminal.set_layout_root(Some(root.clone()));
         terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
-        let (submit, submissions) = mpsc::channel();
-        editor.on_submit(Arc::new(move |text| {
-            let _ = submit.send(text.to_owned());
-        }));
         let mut screen = Self {
             fullscreen,
             show_images: AtomicBool::new(true),
             active_theme: Mutex::default(),
             discover_themes: !launch.no_themes,
+            launch_theme: launch.theme.clone(),
+            theme_choices: themes(!launch.no_themes, None),
+            editor_padding,
+            verbose: launch.verbose,
             hide_thinking: AtomicBool::new(false),
             tool_outputs_expanded: false,
             auto_copy: AtomicBool::new(true),
@@ -564,7 +622,7 @@ impl Screen {
                 screen.set_image_visibility(preferences.show_images);
                 if screen.discover_themes() {
                     let spec = launch.theme.as_deref().unwrap_or(&preferences.theme);
-                    if let Err(error) = resolve_theme(spec, true)
+                    if let Err(error) = resolve_theme(spec, screen.theme_choices())
                         .and_then(|choice| screen.apply_theme(&choice, spec))
                     {
                         screen.notice(&format!("Could not load the terminal theme: {error}"));

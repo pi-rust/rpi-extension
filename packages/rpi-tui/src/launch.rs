@@ -11,6 +11,7 @@ pub(crate) struct LaunchOptions {
     pub(crate) footer: crate::footer::Mode,
     pub(crate) theme: Option<String>,
     pub(crate) no_themes: bool,
+    pub(crate) verbose: bool,
     pub(crate) session_dir: Option<PathBuf>,
     pub(crate) native: NativeStartupOptions,
     pub(crate) resource_config: Option<PathBuf>,
@@ -96,6 +97,7 @@ impl LaunchOptions {
             }
             "--theme" => self.theme = Some(text()?),
             "--no-themes" => self.no_themes = true,
+            "--verbose" => self.verbose = true,
             "--tui-footer" => self.footer = crate::footer::Mode::parse(&text()?)?,
             "--session-dir" => {
                 let path = value()?;

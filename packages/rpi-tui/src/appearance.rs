@@ -39,7 +39,7 @@ impl ThemeChoice {
 
 pub(crate) use rpi_extcore::service::native_agent_dir as agent_dir;
 
-pub(crate) fn themes(discover: bool) -> Vec<ThemeChoice> {
+pub(crate) fn themes(discover: bool, project: Option<&Path>) -> Vec<ThemeChoice> {
     let mut choices: Vec<_> = PRESETS
         .into_iter()
         .map(|(name, preset)| ThemeChoice::Preset(name, preset))
@@ -47,25 +47,30 @@ pub(crate) fn themes(discover: bool) -> Vec<ThemeChoice> {
     if !discover {
         return choices;
     }
-    let Some(dir) = agent_dir() else {
-        return choices;
-    };
-    let Ok(entries) = fs::read_dir(dir.join("themes")) else {
-        return choices;
-    };
-    let mut files = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_stem()?.to_str()?.to_owned();
-            (path
+    let mut files = std::collections::BTreeMap::new();
+    let agent = agent_dir();
+    for dir in agent.as_deref().into_iter().chain(project) {
+        let Ok(entries) = fs::read_dir(dir.join("themes")) else {
+            continue;
+        };
+        let mut paths = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
+            if path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                && path.is_file())
-            .then_some((name, path))
-        })
-        .collect::<Vec<_>>();
-    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                && path.is_file()
+            {
+                if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
+                    if Some(dir) == project {
+                        files.insert(name.to_owned(), path);
+                    } else {
+                        files.entry(name.to_owned()).or_insert(path);
+                    }
+                }
+            }
+        }
+    }
     choices.extend(
         files
             .into_iter()
@@ -74,17 +79,26 @@ pub(crate) fn themes(discover: bool) -> Vec<ThemeChoice> {
     choices
 }
 
-pub(crate) fn resolve_theme(name: &str, discover: bool) -> Result<ThemeChoice, String> {
-    if let Some(choice) = themes(discover).into_iter().find(|choice| match choice {
-        ThemeChoice::Preset(label, _) => label.eq_ignore_ascii_case(name),
-        ThemeChoice::File(label, _) => label == name,
-    }) {
-        return Ok(choice);
-    }
-    if !discover {
-        return Err(format!(
-            "Unknown theme \"{name}\". Valid: dark, light, monochrome, or a discovered theme."
-        ));
+/// The slash command accepts only presets and names in the live catalog.
+/// A saved setting or explicit launch flag may instead name a JSON file.
+pub(crate) fn command_theme(name: &str, choices: &[ThemeChoice]) -> Result<ThemeChoice, String> {
+    choices
+        .iter()
+        .find(|choice| match choice {
+            ThemeChoice::Preset(label, _) => label.eq_ignore_ascii_case(name),
+            ThemeChoice::File(label, _) => label == name,
+        })
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Unknown theme \"{name}\". Valid: dark, light, monochrome, or a discovered theme."
+            )
+        })
+}
+
+pub(crate) fn resolve_theme(name: &str, choices: &[ThemeChoice]) -> Result<ThemeChoice, String> {
+    if let Some(choice) = choices.iter().find(|choice| choice.label() == name) {
+        return Ok(choice.clone());
     }
     let expanded = name
         .strip_prefix("~/")
@@ -299,6 +313,43 @@ impl Preferences {
             &document(&dir.join("settings.json"))?,
             &document(&dir.join("tui-settings.json"))?,
         )
+    }
+
+    /// Only appearance fields used by the native startup path are allowed
+    /// here. Writes and the settings menu continue to use global defaults.
+    pub(crate) fn startup(project: Option<&Path>) -> Self {
+        let global = Self::load().unwrap_or_default();
+        let Some(path) = project
+            .map(|dir| dir.join("settings.json"))
+            .filter(|p| p.is_file())
+        else {
+            return global;
+        };
+        let Ok(project) = document(&path) else {
+            return global;
+        };
+        let Ok(mut values) = serde_json::to_value(&global) else {
+            return global;
+        };
+        for &(old, key) in FIELDS {
+            if matches!(
+                key,
+                "theme"
+                    | "hideThinkingBlock"
+                    | "showImages"
+                    | "quietStartup"
+                    | "showTerminalProgress"
+                    | "showCacheMissNotices"
+                    | "collapseChangelog"
+                    | "editorPaddingX"
+                    | "autocompleteMaxVisible"
+            ) {
+                if let Some(value) = native_value(&project, key) {
+                    values[old] = value.clone();
+                }
+            }
+        }
+        serde_json::from_value(values).unwrap_or(global)
     }
 
     pub(crate) fn update(update: impl FnOnce(&mut Self)) -> Result<(), String> {

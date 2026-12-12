@@ -58,6 +58,9 @@ scrollable viewport.
 newest empty session if necessary. `--session` and `--fork` accept a native
 ID, an unambiguous ID prefix or filename fragment, or a native transcript path. `--no-session`
 and `--mini` use an in-memory native session and a temporary frontend index.
+Local sessions use the active project’s trusted `.rpi/settings.json` for startup
+appearance, editor padding and the maximum number of completion rows.
+Use `--verbose` to show startup details even with quiet startup enabled.
 Use `--thinking`, `--system-prompt`, repeated `--append-system-prompt` and
 `--base-url` to configure the local RPC child. When `--api-key` is supplied,
 the frontend hands the override to a supporting child through its stdin pipe.
@@ -174,12 +177,16 @@ local HTTP idle timeout setting applies to future native sessions.
 shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
 
 `/theme` selects a preset or a theme installed in the local agent `themes`
-directory. `/theme NAME` applies one directly. For a single launch,
+directory. On owned local sessions with standard resource discovery, trusted
+projects also contribute `.rpi/themes`. Project files take priority over global
+files with the same name. A successful `/reload` checks project trust again,
+rebuilds the list and redirects the file watch. `/theme NAME` applies a
+preset or discovered theme directly. For a single launch,
 `--theme NAME_OR_FILE` selects a built-in preset, discovered theme or JSON
 file. `--no-themes` skips the saved theme and custom theme discovery.
-Neither startup option changes the saved choice. The terminal checks the
+Startup leaves the saved choice intact. The terminal checks the
 active theme file once a second. A failed edit keeps the previous palette
-and reports the error. Saving a corrected file restores live updates.
+and reports the error. A successful edit reapplies the palette and saves the active theme.
 Switching to a preset stops the watch. After the active file is deleted,
 `/reload` falls back to dark. `/images [on|off]` controls inline
 image rendering, including images already in the transcript. The frontend saves
@@ -289,6 +296,7 @@ rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
 Use `--settings` for live changes, restart-only settings, timeout labels,
 theme switching and a second launch with the saved preferences.
+Use `--project` to check project preferences, trust overrides and revocation.
 Use `--themes` to compare custom palette selection, replacement, error
 recovery, switching away, deletion and fallback after a reload.
 Use `--auth` to compare masked key login, validation, logout and cancellation.

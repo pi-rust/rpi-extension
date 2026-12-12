@@ -27,7 +27,7 @@ const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir
     \x20              [--resume | --continue | --session ID_OR_FILE | --session-id ID | --fork ID_OR_FILE]\n\
     \x20              [--host-area NAME | --connect ADDRESS] [--mini | --no-session]\n\
     \x20              [--host-socket PATH] [--token TOKEN] [--tui-mode regular|fullscreen]\n\
-    \x20              [--theme NAME_OR_FILE] [--no-themes]\n\
+    \x20              [--theme NAME_OR_FILE] [--no-themes] [--verbose]\n\
     \x20              [--provider NAME] [--model MODEL] [--models PATTERNS] [--base-url URL] [--api-key KEY]\n\
     \x20              [--thinking LEVEL] [--system-prompt TEXT] [--append-system-prompt TEXT]...\n\
     \x20              [--resource-config FILE | --resource-transition FILE] [--tui-footer full|context|hidden|auto]\n\

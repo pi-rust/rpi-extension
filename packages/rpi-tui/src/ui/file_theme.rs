@@ -73,6 +73,14 @@ impl Screen {
         Ok(())
     }
 
+    pub(crate) fn save_theme(&self, label: &str) {
+        let spec = self.active_theme_spec();
+        match super::Preferences::update(|prefs| prefs.theme = spec) {
+            Ok(()) => self.notice(&format!("Theme set to {label} (saved)")),
+            Err(error) => self.error(&format!("Theme set to {label}. Could not save: {error}")),
+        }
+    }
+
     pub(crate) fn poll_theme_file(&self) {
         let path = {
             let mut active = self.active_theme.lock().unwrap();
@@ -91,20 +99,29 @@ impl Screen {
         match apply_file(&path) {
             Ok(()) => {
                 let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("theme");
-                self.notice(&format!("Theme set to {label} (saved)"));
+                self.save_theme(label);
             }
             Err(error) => self.error(&error),
         }
         self.terminal.request_render(true);
     }
 
-    pub(crate) fn reconcile_theme(&self) {
+    pub(crate) fn reconcile_theme(&mut self, project: Option<PathBuf>) {
+        self.theme_choices = super::themes(true, project.as_deref());
         let mut active = self.active_theme.lock().unwrap();
-        if active
-            .watch
-            .as_ref()
-            .is_some_and(|watch| !watch.path.is_file())
-        {
+        if active.watch.is_none() {
+            return;
+        }
+        // Discovery can now resolve the same name in a different directory,
+        // including after a project trust change. Retarget the watch while
+        // keeping the last applied palette until the next file update.
+        let spec = active.spec.as_deref().unwrap_or_default();
+        if let Ok(ThemeChoice::File(_, path)) = super::resolve_theme(spec, &self.theme_choices) {
+            active.watch = Some(Watch {
+                modified: modified(&path),
+                path,
+            });
+        } else {
             let spec = active.spec.take().unwrap_or_default();
             active.watch = None;
             theme::apply_theme_preset(theme::ThemePreset::Dark);

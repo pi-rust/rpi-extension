@@ -283,6 +283,7 @@ async fn run_session(
         ..Default::default()
     };
     screen.reset_prompt_history();
+    state.startup = screen.configure_project(session.local_resources().await);
     let display = if matches!(session, Session::Local { host, .. } if host.supports_command("get_session_display"))
     {
         session
@@ -295,7 +296,7 @@ async fn run_session(
     screen.set_hide_thinking(
         display["hideThinking"]
             .as_bool()
-            .unwrap_or_else(|| Preferences::load().unwrap_or_default().hide_thinking),
+            .unwrap_or(state.startup.hide_thinking),
     );
     screen.set_tool_outputs_expanded(display["toolOutputsExpanded"] == true);
     screen.reset_header();
@@ -365,7 +366,9 @@ async fn run_session(
                         state.oauth_result(session, screen, commands, result);
                     }
                     Some(Ok((name, Ok(result)))) if name == "/reload" => {
-                        if result["hadErrors"] != true { screen.reconcile_theme(); }
+                        if result["hadErrors"] != true && screen.discover_themes() {
+                            screen.reconcile_theme(session.local_resources().await);
+                        }
                         screen.notice(result["summary"].as_str().unwrap_or("Resource reload finished"));
                         for detail in result["details"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                             screen.notice(detail);
@@ -719,10 +722,7 @@ fn apply_theme(screen: &Screen, choice: &ThemeChoice, spec: &str) {
         ThemeChoice::Preset(_, preset) => format!("{preset:?}"),
         ThemeChoice::File(label, _) => label.clone(),
     };
-    match Preferences::update(|preferences| preferences.theme = spec.to_owned()) {
-        Ok(()) => screen.notice(&format!("Theme set to {label} (saved)")),
-        Err(error) => screen.error(&format!("Theme set to {label}. Could not save: {error}")),
-    }
+    screen.save_theme(&label);
 }
 
 fn apply_images(screen: &Screen, visible: bool) {
@@ -781,6 +781,7 @@ struct ViewState {
     git_branch: Option<String>,
     footer_visibility: crate::footer::AutoVisibility,
     cache_miss_notices: bool,
+    startup: Preferences,
     share_editor: bool,
     markdown_transform: bool,
     side_thread: Value,
@@ -924,7 +925,7 @@ impl ViewState {
     }
 
     async fn refresh_header(&self, session: &Session, screen: &Screen) {
-        if !Preferences::load().unwrap_or_default().quiet_startup {
+        if !self.startup.quiet_startup {
             screen.welcome(session, self.active_tools.as_deref()).await;
         }
     }
@@ -1029,7 +1030,8 @@ impl ViewState {
                 self.refresh_queue(session, screen).await;
             }
             self.refresh_header(session, screen).await;
-            if let Ok(preferences) = Preferences::load() {
+            {
+                let preferences = &self.startup;
                 self.cache_miss_notices = preferences.cache_miss_notices;
                 if self.can_switch && matches!(session, Session::Local { .. }) {
                     let resumed = snapshot["messages"]
@@ -1039,7 +1041,7 @@ impl ViewState {
                     crate::changelog::startup(
                         session,
                         screen,
-                        &preferences,
+                        preferences,
                         self.native_version.as_deref(),
                         resumed,
                     )
@@ -2467,7 +2469,7 @@ impl ViewState {
                 self.open_settings_page(session, screen, SettingsPage::Theme)
                     .await?;
             }
-            "/theme" => match appearance::resolve_theme(args, screen.discover_themes()) {
+            "/theme" => match appearance::command_theme(args, screen.theme_choices()) {
                 Ok(choice) => apply_theme(screen, &choice, &choice.setting()),
                 Err(error) => screen.error(&error),
             },
@@ -2868,8 +2870,10 @@ impl ViewState {
                 let current = screen.active_theme_spec();
                 (
                     "Themes",
-                    appearance::themes(screen.discover_themes())
-                        .into_iter()
+                    screen
+                        .theme_choices()
+                        .iter()
+                        .cloned()
                         .map(|choice| OptionRow {
                             label: option_label(
                                 choice.label(),

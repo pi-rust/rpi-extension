@@ -49,8 +49,13 @@ impl Completion {
             slot: Arc::new(Container::new()),
             menu: Mutex::default(),
             accepted_command: Mutex::default(),
-            visible: visible.clamp(3, 20),
+            visible: visible.clamp(1, 20),
         }
+    }
+
+    pub fn set_visible(&mut self, count: usize) {
+        self.visible = count.clamp(1, 20);
+        self.clear();
     }
 
     // The editor still publishes the completed draft to extensions. Do not

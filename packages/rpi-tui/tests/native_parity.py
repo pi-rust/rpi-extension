@@ -622,6 +622,76 @@ def compare_resources(host, frontend, server):
                 terminal.quit()
 
 
+def compare_project(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        config = project / ".rpi"
+        for folder, color in [(root / "agent", "#1155aa"), (config, "#39cba4")]:
+            (folder / "themes").mkdir(parents=True)
+            data = {"name": "Ocean", "colors": {"accent": color, "muted": color}}
+            (folder / "themes/Ocean.json").write_text(json.dumps(data))
+        (config / "themes/Project.json").write_text(json.dumps({"name": "Project"}))
+        prefs = root / "agent/settings.json"
+        original = json.loads(prefs.read_text())
+        overrides = {"editorPaddingX": 3, "autocompleteMaxVisible": 2,
+                     "hideThinkingBlock": True, "quietStartup": True,
+                     "terminal": {"showImages": False}, "showCacheMissNotices": True,
+                     "theme": "Ocean"}
+        (config / "settings.json").write_text(json.dumps(overrides))
+        reference = {}
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        if "--extension" in frontend:
+            native += ["--extension", frontend[frontend.index("--extension") + 1]]
+        for label, command in [("native", native), ("extension", frontend)]:
+            for case, trusted, args in [
+                    ("untrusted", False, []), ("trusted", True, []),
+                    ("denied", True, ["--no-approve"]),
+                    ("approved verbose", False, ["--approve", "--verbose"])]:
+                (root / "agent/trust.json").write_text(json.dumps({str(project): trusted}))
+                argv = [*command, *args, "--session-dir", root / f"{label}-{case}"]
+                with Terminal(argv, project, env) as terminal:
+                    terminal.resize(38, 116)
+                    for name, keys, marker in [
+                            ("header", b"", "(fixture) parity-model"),
+                            ("padding", b"hello", "hello"),
+                            ("suggestions", b"\x15/", "/help"),
+                            ("themes", b"theme\r", "Monochrome"),
+                            ("settings", b"\x03/settings\r", "Cycle scope")]:
+                        check_frame(reference, label, terminal, f"{case} {name}", keys, marker)
+                    terminal.send(b"\x03")
+                    if case == "trusted":
+                        # Reload re-evaluates trust. The selected name now
+                        # resolves to the global file and its watch follows.
+                        local = config / "themes/Ocean.json"
+                        global_file = root / "agent/themes/Ocean.json"
+                        old_local, old_global = local.read_bytes(), global_file.read_bytes()
+                        check_frame(reference, label, terminal, "revoke trust", b"/trust no\r",
+                                    "Current project marked untrusted.")
+                        check_frame(reference, label, terminal, "reload trust", b"/reload\r", "Reloaded ")
+                        check_frame(reference, label, terminal, "revoked themes", b"/theme\r",
+                                    "Monochrome")
+                        assert not any("Project " in line for line in screen(terminal.output, *terminal.size)[0])
+                        terminal.send(b"\x03")
+                        local.write_text("{")
+                        global_file.write_text(json.dumps({"name": "Ocean", "colors": {"accent": "#ee7733"}}))
+                        check_frame(reference, label, terminal, "retarget theme watch", b"",
+                                    "Theme set to Ocean (saved)")
+                        assert b"cannot load theme" not in terminal.output
+                        local.write_bytes(old_local)
+                        global_file.write_bytes(old_global)
+                    terminal.quit()
+                # A successful live file update persists the active spec.
+                expected = dict(original, theme="Ocean") if case == "trusted" else original
+                assert json.loads(prefs.read_text()) == expected, (label, case, json.loads(prefs.read_text()))
+                prefs.write_text(json.dumps(original))
+                assert json.loads((config / "settings.json").read_text()) == overrides
+
+
 def compare_file_theme(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1030,6 +1100,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "project":
+                compare_project(host, frontend, server.server_port)
             elif suite == "themes":
                 compare_file_theme(host, frontend, server.server_port)
             elif suite == "settings":
@@ -1071,6 +1143,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--project", action="store_true",
+                        help="compare trusted project settings and theme discovery")
     suites.add_argument("--themes", action="store_true",
                         help="compare file themes, live replacement, failure and recovery")
     suites.add_argument("--settings", action="store_true",
@@ -1108,7 +1182,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

@@ -1399,7 +1399,8 @@ def verify_launch_and_scope(host, tui, root, env, server, extension=None):
     shared = root / "parity-shared-history"
     registry = root / "parity-scope-index.json"
     projects = [root / "project", root / "catalog project two"]
-    projects[1].mkdir(exist_ok=True)
+    (projects[1] / ".rpi").mkdir(parents=True, exist_ok=True)
+    (projects[1] / ".rpi/settings.json").write_text(json.dumps({"editorPaddingX": 3}))
     server.prompt_reply_release.set()
     server.finish_response.set()
     command = [tui, "--rpi", host, "--registry", registry, "--session-dir", shared]
@@ -1423,9 +1424,19 @@ def verify_launch_and_scope(host, tui, root, env, server, extension=None):
         terminal.wait_screen("tree fixture scoped workspace 1")
         terminal.send(ids[1].encode() + b"\r")
         terminal.wait_for(b"Native branch response tree fixture scoped workspace 1", timeout=60)
-        terminal.send(b"/trust no\r")
+        terminal.send(b"workspace-padding")
+        terminal.wait_screen("   workspace-padding")
+        terminal.send(b"\x15/trust no\r")
         terminal.wait_for(b"Current project marked untrusted")
         assert json.loads((root / "agent/trust.json").read_text())[str(projects[1].resolve())] is False
+        terminal.quit()
+    with Terminal([*command, "--session", ids[1]], projects[0], env) as terminal:
+        terminal.wait_for(b"Native branch response tree fixture scoped workspace 1", timeout=60)
+        terminal.send(b"denied-padding")
+        terminal.wait_screen("denied-padding")
+        from tui_screen import screen
+        assert " denied-padding" in screen(terminal.output, *terminal.size)[0]
+        terminal.send(b"\x15")
         terminal.quit()
     if extension is not None:
         # The stdio launcher must release the target writer before its RPC

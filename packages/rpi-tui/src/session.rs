@@ -29,6 +29,15 @@ impl Session {
         matches!(self, Self::Local {host, ..} if host.ready()["sharedHostArea"].is_null())
     }
 
+    pub(crate) async fn local_resources(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Local { service, id, .. } if self.is_local_terminal() => {
+                service::local_session_resource_dir(service, id).await
+            }
+            _ => None,
+        }
+    }
+
     pub fn supports(&self, kind: &str) -> bool {
         match self {
             Self::Local { host, .. } => {
