@@ -132,6 +132,30 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn release_notes(&self, version: &str, markdown: &str, collapsed: bool) {
+        self.setup.add_child(Arc::new(DynamicBorder::new()));
+        if collapsed {
+            self.setup.add_child(Arc::new(Text::new(
+                format!("Updated to v{version}. Use /changelog to view release notes."),
+                1,
+                0,
+            )));
+        } else {
+            let heading = theme()
+                .colors
+                .md_heading
+                .fg(&rpi_tui::ansi::bold("What's New"));
+            self.setup.add_child(Arc::new(Text::new(heading, 1, 0)));
+            self.setup.add_child(Arc::new(Spacer::new(1)));
+            self.setup
+                .add_child(Arc::new(rpi_tui::Markdown::new(safe_text(markdown), 1, 0)));
+            self.setup.add_child(Arc::new(Spacer::new(1)));
+        }
+        self.setup.add_child(Arc::new(DynamicBorder::new()));
+        self.setup.add_child(Arc::new(Spacer::new(1)));
+        self.terminal.request_render(false);
+    }
+
     pub(crate) fn first_launch(&self) {
         let Some(dir) = crate::appearance::agent_dir() else {
             return;

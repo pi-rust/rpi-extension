@@ -48,7 +48,7 @@ impl Component for CommandRows {
 }
 
 impl Screen {
-    fn heading(&self, title: &str) {
+    pub(crate) fn heading(&self, title: &str) {
         let heading = rpi_tui::theme()
             .colors
             .md_heading
@@ -151,10 +151,15 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn rows_text(&self, line: &str) {
+        self.rows
+            .add_child(Arc::new(Text::new(safe_text(line), 1, 0)));
+        self.terminal.request_render(false);
+    }
+
     pub(crate) fn note_lines(&self, lines: &[String]) {
         for line in lines {
-            self.rows
-                .add_child(Arc::new(Text::new(safe_text(line), 1, 0)));
+            self.rows_text(line);
         }
         self.rows.add_child(Arc::new(Spacer::new(1)));
         self.terminal.request_render(false);

@@ -259,6 +259,14 @@ pub(crate) fn provider_default(provider: &str) -> Option<String> {
     settings.get("defaultModel")?.as_str().map(str::to_owned)
 }
 
+pub(crate) fn legacy_changelog_version() -> Option<String> {
+    let native = document(&agent_dir()?.join("settings.json")).ok()?;
+    native
+        .get("lastChangelogVersion")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 pub(crate) fn model_defaults() -> Result<(Option<String>, Option<String>), String> {
     let Some(dir) = agent_dir() else {
         return Ok((None, None));

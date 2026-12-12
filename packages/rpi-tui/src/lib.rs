@@ -2,6 +2,7 @@
 
 mod app;
 mod appearance;
+mod changelog;
 mod footer;
 mod launch;
 mod options_picker;

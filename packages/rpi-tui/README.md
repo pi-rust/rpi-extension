@@ -163,7 +163,10 @@ image rendering, including images already in the transcript. The frontend saves
 these choices in the native agent’s `settings.json`. Existing `tui-settings.json` preferences supply defaults for unset fields.
 
 `/name NAME` saves a display name in the native transcript. `/export [md|html|jsonl]`
-writes the native export into the frontend's working directory. `/share` attempts to publish a Gist with the local `gh` CLI and falls back
+writes the native export into the frontend's working directory.
+Local exports use a portable session name, the active entry ID or `session`.
+Unsafe names and remote exports use the validated RPC filename. Existing
+files are preserved by appending a numeric suffix. `/share` attempts to publish a Gist with the local `gh` CLI and falls back
 to the clipboard on failure. `/share clipboard` always copies locally.
 `/share gist` reports publication failures directly. `/import PATH` validates and copies a native session
 file into the current project's session directory, then opens it. It is
@@ -244,6 +247,7 @@ Use `--tools` to run read, edit and bash against a temporary file. It checks
 collapsed and expanded tool cards after a turn and after reopening the journal.
 Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an
 interactive question, draft recovery and queued steering and follow-ups.
+Use `--notices` to check deferred release notes, export paths and errors.
 The live comparison ignores spinner phase and elapsed digits only. It still
 compares the status glyph, viewport, styles, token totals and cursor.
 

@@ -290,7 +290,6 @@ async fn run_session(
     screen.set_panels(Value::Null);
     state.configure_extension_ui(session, screen).await;
     state.render_status(screen);
-    state.show_startup(session, screen).await;
     if let Some(notice) = notice {
         screen.notice(&notice);
     }
@@ -708,31 +707,6 @@ fn apply_images(screen: &Screen, visible: bool) {
     screen.notice(note);
 }
 
-async fn changelog(session: &Session, all: bool) -> Result<String, String> {
-    let mut markdown = String::new();
-    loop {
-        let offset = markdown.len();
-        let reply = session
-            .command(json!({"type":"get_changelog","all":all,"offset":offset}))
-            .await?;
-        let page = reply["markdown"]
-            .as_str()
-            .filter(|page| page.len() <= 16 * 1024)
-            .ok_or("Invalid native changelog page")?;
-        markdown.push_str(page);
-        if reply["nextOffset"].is_null() {
-            break;
-        }
-        if page.is_empty() || reply["nextOffset"] != markdown.len() {
-            return Err("Invalid native changelog cursor".into());
-        }
-    }
-    if markdown.is_empty() {
-        markdown = "No changelog entries found.".into();
-    }
-    Ok(markdown)
-}
-
 fn display_name(name: &Value) -> String {
     name.as_str()
         .unwrap_or_default()
@@ -901,34 +875,6 @@ impl ViewState {
         }
     }
 
-    async fn show_startup(&mut self, session: &Session, screen: &Screen) {
-        let Ok(preferences) = Preferences::load() else {
-            return;
-        };
-        self.cache_miss_notices = preferences.cache_miss_notices;
-        if !self.can_switch || !matches!(session, Session::Local { .. }) {
-            return;
-        }
-        let Some(version) = &self.native_version else {
-            return;
-        };
-        if preferences.last_host_version.as_deref() == Some(version) {
-            return;
-        }
-        if preferences.last_host_version.is_some() {
-            if preferences.collapse_changelog {
-                screen.notice(&format!(
-                    "Updated to rpi {version}. Use /changelog to view release notes."
-                ));
-            } else if let Ok(notes) = changelog(session, false).await {
-                screen.markdown(&notes);
-            }
-        }
-        let _ = Preferences::update(|preferences| {
-            preferences.last_host_version = Some(version.clone())
-        });
-    }
-
     async fn refresh_queue(&mut self, session: &Session, screen: &Screen) {
         if let Ok(state) = session.command(json!({"type":"get_state"})).await {
             let queue = &state["queue"];
@@ -1030,8 +976,22 @@ impl ViewState {
                 self.refresh_queue(session, screen).await;
             }
             self.refresh_header(session, screen).await;
-            if self.can_switch && matches!(session, Session::Local { .. }) {
-                screen.first_launch();
+            if let Ok(preferences) = Preferences::load() {
+                self.cache_miss_notices = preferences.cache_miss_notices;
+                if self.can_switch && matches!(session, Session::Local { .. }) {
+                    let resumed = snapshot["messages"]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty())
+                        || page_cursor(&snapshot).is_some();
+                    crate::changelog::startup(
+                        session,
+                        screen,
+                        &preferences,
+                        self.native_version.as_deref(),
+                        resumed,
+                    )
+                    .await;
+                }
             }
         }
         self.before = page_cursor(&snapshot);
@@ -2012,9 +1972,15 @@ impl ViewState {
             }
             "/changelog" => {
                 if !matches!(args, "" | "all") {
-                    return Err("Use /changelog [all]".into());
+                    screen.rows_text("Usage: /changelog [all]");
+                    return Ok(false);
                 }
-                let markdown = changelog(session, args == "all").await?;
+                let markdown = crate::changelog::load(session, args == "all").await?;
+                screen.heading(if args == "all" {
+                    "Full Changelog"
+                } else {
+                    "Recent Changes"
+                });
                 screen.markdown(&markdown);
             }
             "/hotkeys" => screen.hotkeys(args == "all"),
@@ -2038,11 +2004,20 @@ impl ViewState {
                     "" | "md" | "markdown" => "md",
                     "html" => "html",
                     "jsonl" => "jsonl",
-                    _ => return Err("Use /export [md|html|jsonl]".into()),
+                    _ => {
+                        screen.error(&format!(
+                            "Unknown export format: {args}. Supported: md, html, jsonl"
+                        ));
+                        return Ok(false);
+                    }
                 };
-                let export = Export::download(session, format, true).await?;
-                let path = export.save()?;
-                screen.notice(&format!("Exported session to {}", path.display()));
+                match Export::download(session, format, true)
+                    .await
+                    .and_then(Export::save)
+                {
+                    Ok(path) => screen.notice(&format!("Exported session to {}", path.display())),
+                    Err(error) => screen.error(&format!("Could not write export: {error}")),
+                }
             }
             "/share" => {
                 if !matches!(args, "" | "clipboard" | "gist") {

@@ -293,6 +293,57 @@ def compare_tools(host, frontend, port):
                     terminal.quit()
 
 
+def compare_notices(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        project = root / "project"
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        settings = root / "agent/settings.json"
+        prefs = json.loads(settings.read_text())
+        seed, journal = seeded_session(host, root, env)
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            sessions = root / label
+            shutil.copytree(seed, sessions)
+            argv = [*command, "--session-dir", sessions]
+            prefs["lastRpiChangelogVersion"] = "1.1.0"
+            prefs["collapseChangelog"] = False
+            settings.write_text(json.dumps(prefs))
+            with Terminal([*argv, "--session", sessions / journal], project, env) as terminal:
+                check_frame(reference, label, terminal, "defer update", b"",
+                            "Native branch response tree fixture branch fork")
+                terminal.quit()
+            assert json.loads(settings.read_text())["lastRpiChangelogVersion"] == "1.1.0"
+            with Terminal(argv, project, env) as terminal:
+                terminal.resize(64, 116)
+                check_frame(reference, label, terminal, "expanded update", b"", "What's New")
+                terminal.quit()
+            assert json.loads(settings.read_text())["lastRpiChangelogVersion"] == version
+            prefs["collapseChangelog"] = True
+            settings.write_text(json.dumps(prefs))
+            with Terminal(argv, project, env) as terminal:
+                check_frame(reference, label, terminal, "collapsed update", b"", "Use /changelog")
+                check_frame(reference, label, terminal, "empty export", b"/export\r", "/session.md")
+                assert (project / "session.md").is_file()
+                check_frame(reference, label, terminal, "invalid export", b"/export xml\r",
+                            "Unknown export format: xml")
+                check_frame(reference, label, terminal, "name export", b"/name Demo\r", "Session renamed")
+                check_frame(reference, label, terminal, "html export", b"/export html\r", "/Demo.html")
+                check_frame(reference, label, terminal, "jsonl export", b"/export jsonl\r", "/Demo.jsonl")
+                check_frame(reference, label, terminal, "bad changelog", b"/changelog bad\r",
+                            "Usage: /changelog [all]")
+                check_frame(reference, label, terminal, "release notes", b"/changelog\r",
+                            "Recent Changes")
+                terminal.quit()
+            for name in ("session.md", "Demo.html", "Demo.jsonl"):
+                (project / name).unlink()
+
+
 def compare_interactions(host, frontend, port, sessions):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -357,6 +408,8 @@ if __name__ == "__main__":
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--notices", action="store_true",
+                        help="compare release notes, resume and export notices on a matching host")
     suites.add_argument("--tools", action="store_true",
                         help="compare read, edit and bash cards and history with a matching host")
     suites.add_argument("--controls", action="store_true",
@@ -384,6 +437,8 @@ if __name__ == "__main__":
         try:
             if args.ask_user:
                 compare_streaming(host, frontend, server, args.ask_user)
+            elif args.notices:
+                compare_notices(host, frontend, server.server_port)
             elif args.tools:
                 compare_tools(host, frontend, server.server_port)
             elif args.sessions or args.controls:

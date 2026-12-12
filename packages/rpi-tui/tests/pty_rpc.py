@@ -607,10 +607,10 @@ def verify_session_switch(host, tui, root, env, server):
             terminal.send(f"/export {format}\r".encode())
             terminal.wait_for(b"Exported session to", offset=offset, timeout=30)
         for extension in ("md", "html", "jsonl"):
-            artifact = project / f"rpi-Original fixture session.{extension}"
+            artifact = project / f"Original fixture session.{extension}"
             assert original_reply in artifact.read_bytes(), artifact
-        markdown = (project / "rpi-Original fixture session.md").read_bytes()
-        assert (project / "rpi-Original fixture session-2.md").read_bytes() == markdown
+        markdown = (project / "Original fixture session.md").read_bytes()
+        assert (project / "Original fixture session-2.md").read_bytes() == markdown
         offset = len(terminal.output)
         terminal.send(b"/share clipboard\r")
         terminal.wait_for(b"Session transcript copied to the clipboard", offset=offset, timeout=30)
@@ -1092,9 +1092,9 @@ def verify_loaded_resources(host, tui, root, env, server):
         terminal.wait_for(b"ture", offset=complete_at, timeout=25)
         submit(b'"two words" last\r')
         terminal.send(b"/prompts\r")
-        terminal.wait_for(b"Greeting template fixture")
+        terminal.wait_screen("Greeting template fixture")
         terminal.send(b"\r")
-        terminal.wait_for(b"/template:greet-fixture")
+        terminal.wait_screen("/template:greet-fixture")
         submit(b'"another phrase" tail\r')
         assert "Private skill marker SNAPSHOT" in server.resource_prompts[0]
         assert "first instructions" in server.resource_prompts[0]
