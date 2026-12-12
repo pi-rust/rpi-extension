@@ -26,8 +26,8 @@ mod retirement;
 mod saved_sessions;
 pub use saved_sessions::{
     import_into_project, import_saved_session, list_local_catalog, list_saved_sessions,
-    open_local_catalog_entry, open_local_session_file, open_saved_session, set_project_trust,
-    set_workspace_trust,
+    local_session_index, open_local_catalog_entry, open_local_session_file, open_saved_session,
+    set_project_trust, set_workspace_trust, LocalSessionIndex, LocalSessionSummary,
 };
 #[cfg(test)]
 #[path = "service_retirement_tests.rs"]
