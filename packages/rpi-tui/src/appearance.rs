@@ -95,7 +95,9 @@ pub(crate) fn resolve_theme(name: &str) -> Result<ThemeChoice, String> {
             .to_owned();
         return Ok(ThemeChoice::File(label, path));
     }
-    Err("Unknown theme. Use /theme to list presets and installed themes".into())
+    Err(format!(
+        "Unknown theme \"{name}\". Valid: dark, light, monochrome, or a discovered theme."
+    ))
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]

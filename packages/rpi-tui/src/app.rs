@@ -176,6 +176,12 @@ async fn run_local(
     }
 }
 
+enum SlashTarget {
+    Command,
+    Template,
+    Prompt,
+}
+
 enum SessionAction {
     New,
     Resume(String),
@@ -934,8 +940,7 @@ impl ViewState {
             self.cwd = native["cwd"].as_str().unwrap_or_default().to_owned();
             self.git_branch = native["gitBranch"].as_str().map(str::to_owned);
         }
-        self.ephemeral = matches!(session,Session::Local{host,..} if host.ready()["sharedHostArea"].is_null())
-            && native["sessionId"] == "ephemeral";
+        self.ephemeral = session.is_local_terminal() && native["sessionId"] == "ephemeral";
         self.session_name = display_name(&native["sessionName"]);
         self.native_version = native["rpiVersion"].as_str().map(str::to_owned);
         self.thinking = native["thinkingLevel"].as_str().map(str::to_owned);
@@ -1429,6 +1434,9 @@ impl ViewState {
             }
             Some("agent_settled") => {
                 let start = self.messages.len().saturating_sub(self.unsettled_messages);
+                if self.unsettled_messages > 0 && !event["error"].is_string() {
+                    screen.retire_notices();
+                }
                 screen.settle_tools(&self.messages[start..]);
                 self.unsettled_messages = 0;
                 self.queue_visible = false;
@@ -1910,7 +1918,9 @@ impl ViewState {
                 self.next_session = Some(match word {
                     "/new" | "/clear" => SessionAction::New,
                     "/session" | "/resume" => {
-                        if let Some(id) = arg {
+                        // A complete ID is the RPC frontend's direct-open shortcut.
+                        // Otherwise the native /session command opens the picker.
+                        if let Some(id) = arg.filter(|id| id.len() == 36) {
                             SessionAction::Resume(id)
                         } else {
                             if let Session::Local { service, id, .. } = session {
@@ -1924,7 +1934,7 @@ impl ViewState {
                         }
                     }
                     "/clone" => SessionAction::Fork(None),
-                    "/import" => SessionAction::Import(arg.ok_or("Use /import <session.jsonl>")?),
+                    "/import" => SessionAction::Import(arg.ok_or("Usage: /import <path-to-session.jsonl> — copies the file into the session dir and switches to it.")?),
                     _ => SessionAction::Fork(arg),
                 });
                 return Ok(true);
@@ -1993,7 +2003,7 @@ impl ViewState {
                         self.refresh_snapshot(session, screen).await?;
                     }
                 }
-                _ => return Err("Use /history [older|newer|latest]".into()),
+                _ => screen.error("Usage: /history [older|newer|latest]"),
             },
             "/copy" => {
                 screen.copy_last_reply(&self.messages)?;
@@ -2132,6 +2142,11 @@ impl ViewState {
                     .collect();
                 if logout && args.is_empty() && rows.is_empty() {
                     screen.notice("No saved provider credentials found.");
+                } else if logout
+                    && !args.is_empty()
+                    && !rows.iter().any(|row| row.label.eq_ignore_ascii_case(args))
+                {
+                    screen.notice(&format!("No saved credentials found for {args}."));
                 } else if args.is_empty() {
                     self.options = Some(OptionsPicker::new(
                         if logout {
@@ -2163,7 +2178,7 @@ impl ViewState {
                     "" | "yes" | "y" | "true" => Some(true),
                     "no" | "n" | "false" => Some(false),
                     "clear" | "reset" | "none" => None,
-                    _ => return Err("Use /trust [yes|no|clear]".into()),
+                    _ => return Err("Usage: /trust [yes|no|clear]".into()),
                 };
                 service::set_project_trust(
                     service,
@@ -2214,21 +2229,18 @@ impl ViewState {
                 self.open_settings_page(session, screen, SettingsPage::Theme)
                     .await?;
             }
-            "/theme" => {
-                apply_theme(screen, &appearance::resolve_theme(args)?)?;
-            }
-            "/images" if args.is_empty() => {
-                self.open_settings_page(session, screen, SettingsPage::Images)
-                    .await?;
-            }
-            "/images" => {
-                let visible = match args.to_ascii_lowercase().as_str() {
-                    "on" | "yes" => true,
-                    "off" | "no" => false,
-                    _ => return Err("Use /images [on|off]".into()),
-                };
-                apply_images(screen, visible);
-            }
+            "/theme" => match appearance::resolve_theme(args) {
+                Ok(choice) => apply_theme(screen, &choice)?,
+                Err(error) => screen.error(&error),
+            },
+            "/images" => match args.to_ascii_lowercase().as_str() {
+                "on" | "yes" => apply_images(screen, true),
+                "off" | "no" => apply_images(screen, false),
+                _ => {
+                    self.open_settings_page(session, screen, SettingsPage::Images)
+                        .await?
+                }
+            },
             "/detach-images" => screen.clear_attachments(),
             "/provider" if matches!(args, "add" | "new") => {
                 self.open_provider_form(session, screen, commands)?;
@@ -2289,12 +2301,18 @@ impl ViewState {
                     .await?;
             }
             "/thinking" => {
-                let reply = session
+                match session
                     .command(json!({"type":"set_thinking_level","level":args}))
-                    .await?;
-                self.thinking = reply["thinkingLevel"].as_str().map(str::to_owned);
-                screen.notice(&format!("Thinking set to {args}."));
-                self.render_status(screen);
+                    .await
+                {
+                    Ok(reply) => {
+                        self.thinking = reply["thinkingLevel"].as_str().map(str::to_owned);
+                        let level = self.thinking.as_deref().unwrap_or(args);
+                        screen.notice(&format!("Thinking set to {level}."));
+                        self.render_status(screen);
+                    }
+                    Err(error) => screen.error(&error),
+                }
             }
             "/tools" => {
                 if session.supports("get_available_tools") {
@@ -2320,16 +2338,21 @@ impl ViewState {
                     return Err("An extension command is already running".into());
                 }
                 let name = word.trim_start_matches('/');
-                if self.is_template_command(session, name).await? {
-                    self.submit_prompt_or_restore(
-                        session,
-                        screen,
-                        &format!("/template:{name} {args}"),
-                        follow_up,
-                    )
-                    .await?;
-                } else {
-                    spawn_command(commands, session, word, args);
+                match self.slash_target(session, name).await? {
+                    SlashTarget::Template => {
+                        self.submit_prompt_or_restore(
+                            session,
+                            screen,
+                            &format!("/template:{name} {args}"),
+                            follow_up,
+                        )
+                        .await?
+                    }
+                    SlashTarget::Prompt => {
+                        self.submit_prompt_or_restore(session, screen, trimmed, follow_up)
+                            .await?
+                    }
+                    SlashTarget::Command => spawn_command(commands, session, word, args),
                 }
             }
             _ => {
@@ -2384,6 +2407,12 @@ impl ViewState {
         }
         if session.supports("get_context_inventory") {
             if !ResourceBrowser::contains(session, group, name).await? {
+                if matches!(group, Group::Skills) {
+                    screen.error(&format!(
+                        "Unknown skill \"{name}\". Use /skills to list available skills."
+                    ));
+                    return Ok(());
+                }
                 return Err(format!("No loaded resource named {name}"));
             }
         } else if !prompt.starts_with("/skill:") {
@@ -2393,25 +2422,37 @@ impl ViewState {
             .await
     }
 
-    async fn is_template_command(&self, session: &Session, name: &str) -> Result<bool, String> {
+    async fn slash_target(&self, session: &Session, name: &str) -> Result<SlashTarget, String> {
         if name.is_empty() || !session.supports("get_context_inventory") {
-            return Ok(false);
+            return Ok(SlashTarget::Command);
         }
-        // The native interactive registry gives extension slash commands
-        // precedence over prompt templates with the same name.
+        // Only treat an unregistered slash line as chat when the owned native
+        // host has explicitly identified both commands and loaded templates.
+        // An absent catalog or RPC error must never turn a command into chat.
+        let mut known_catalog = false;
         if session.supports("get_commands") {
-            let data = session.command(json!({"type":"get_commands"})).await?;
-            let commands = data["commands"].as_array().into_iter().flatten();
-            if commands
-                .filter_map(|command| command["name"].as_str())
-                .any(|command| command.trim_start_matches('/') == name)
-            {
-                return Ok(false);
+            let data = session
+                .command(json!({"type":"get_commands","includeBuiltins":true}))
+                .await?;
+            known_catalog = data["commands"].is_array() && data["builtins"].is_array();
+            for group in ["commands", "builtins"] {
+                if data[group]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|command| command["name"].as_str())
+                    .any(|command| command.trim_start_matches('/') == name)
+                {
+                    return Ok(SlashTarget::Command);
+                }
             }
         }
         match ResourceBrowser::contains(session, Group::Templates, name).await {
-            Err(error) if error.contains("unknown command type") => Ok(false),
-            result => result,
+            Err(error) if error.contains("unknown command type") => Ok(SlashTarget::Command),
+            Err(error) => Err(error),
+            Ok(true) => Ok(SlashTarget::Template),
+            Ok(false) if known_catalog && session.is_local_terminal() => Ok(SlashTarget::Prompt),
+            Ok(false) => Ok(SlashTarget::Command),
         }
     }
 

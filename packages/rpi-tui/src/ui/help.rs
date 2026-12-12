@@ -53,13 +53,13 @@ impl Screen {
             .colors
             .md_heading
             .fg(&rpi_tui::ansi::bold(title));
-        self.rows.add_child(Arc::new(Text::new(heading, 1, 0)));
-        self.rows.add_child(Arc::new(Spacer::new(1)));
+        self.add_notice_row(Arc::new(Text::new(heading, 1, 0)));
+        self.add_notice_row(Arc::new(Spacer::new(1)));
     }
     pub(crate) fn version(&self, version: &str) {
         self.heading("📦 Version Information");
         let colors = rpi_tui::theme().colors;
-        self.rows.add_child(Arc::new(Text::new(
+        self.add_notice_row(Arc::new(Text::new(
             format!(
                 "  {} {}",
                 colors.muted.fg("rpi-cli"),
@@ -68,7 +68,7 @@ impl Screen {
             1,
             0,
         )));
-        self.rows.add_child(Arc::new(Text::new(
+        self.add_notice_row(Arc::new(Text::new(
             format!(
                 "  {}",
                 colors.dim.fg("Rust implementation of pi coding agent TUI")
@@ -76,7 +76,7 @@ impl Screen {
             1,
             0,
         )));
-        self.rows.add_child(Arc::new(Spacer::new(1)));
+        self.add_notice_row(Arc::new(Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
@@ -142,18 +142,17 @@ impl Screen {
         if all && cfg!(unix) {
             rows.push((label(keys::SUSPEND), "Suspend the terminal job"));
         }
-        self.rows.add_child(Arc::new(CommandRows(
+        self.add_notice_row(Arc::new(CommandRows(
             rows.into_iter()
                 .map(|(key, desc)| (key, desc.to_owned()))
                 .collect(),
         )));
-        self.rows.add_child(Arc::new(Spacer::new(1)));
+        self.add_notice_row(Arc::new(Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
     pub(crate) fn rows_text(&self, line: &str) {
-        self.rows
-            .add_child(Arc::new(Text::new(safe_text(line), 1, 0)));
+        self.add_notice_row(Arc::new(Text::new(safe_text(line), 1, 0)));
         self.terminal.request_render(false);
     }
 
@@ -161,7 +160,7 @@ impl Screen {
         for line in lines {
             self.rows_text(line);
         }
-        self.rows.add_child(Arc::new(Spacer::new(1)));
+        self.add_notice_row(Arc::new(Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
@@ -176,8 +175,8 @@ impl Screen {
                 )
             })
             .collect();
-        self.rows.add_child(Arc::new(CommandRows(rows)));
-        self.rows.add_child(Arc::new(Spacer::new(1)));
+        self.add_notice_row(Arc::new(CommandRows(rows)));
+        self.add_notice_row(Arc::new(Spacer::new(1)));
         self.terminal.request_render(false);
     }
 }

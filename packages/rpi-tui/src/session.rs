@@ -21,6 +21,10 @@ pub enum Session {
 }
 
 impl Session {
+    pub(crate) fn is_local_terminal(&self) -> bool {
+        matches!(self, Self::Local {host, ..} if host.ready()["sharedHostArea"].is_null())
+    }
+
     pub fn supports(&self, kind: &str) -> bool {
         match self {
             Self::Local { host, .. } => {

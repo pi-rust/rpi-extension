@@ -134,7 +134,9 @@ open paged lists. Type to filter the current page. Page Down applies a new
 query across pages, then Page Down and Page Up browse the results. `/skills` lists skill descriptions and `/skills NAME` invokes a loaded
 skill with optional instructions, while `/skill:NAME` uses native live-file
 behavior when the resource is not pinned. `/prompts` lists templates, and
-`/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
+`/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. On owned local sessions with a complete native command and resource catalog,
+an unregistered slash line is sent to the model as chat. Registered commands take
+precedence over templates of the same name. Commands that return a
 selector or editor can continue through the TUI. User questions use a separate
 input area, preserving the current chat draft. Use ↑/↓ and Enter to select,
 Space to toggle multiple answers, or choose “Type another answer…” when
@@ -165,7 +167,7 @@ these choices in the native agent’s `settings.json`. Existing `tui-settings.js
 `/name NAME` saves a display name in the native transcript. `/export [md|html|jsonl]`
 writes the native export into the frontend's working directory.
 Local exports use a portable session name, the active entry ID or `session`.
-Unsafe names and remote exports use the validated RPC filename. Existing
+Unsafe names, named Host and remote exports use the validated RPC filename. Existing
 files are preserved by appending a numeric suffix. `/share` attempts to publish a Gist with the local `gh` CLI and falls back
 to the clipboard on failure. `/share clipboard` always copies locally.
 `/share gist` reports publication failures directly. `/import PATH` validates and copies a native session

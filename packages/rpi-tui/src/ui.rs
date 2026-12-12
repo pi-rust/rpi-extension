@@ -108,6 +108,22 @@ impl Component for StartupLogo {
     }
 }
 
+/// A command's transient rows retire together when the native run settles.
+/// Never mark committed custom messages, even when styled like a notice.
+struct NoticeRow(Arc<dyn Component>);
+
+impl Component for NoticeRow {
+    fn render(&self, width: usize) -> Vec<String> {
+        self.0.render(width)
+    }
+    fn invalidate(&self) {
+        self.0.invalidate();
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub struct Screen {
     fullscreen: bool,
     display: Arc<DisplayContext>,
@@ -125,6 +141,7 @@ pub struct Screen {
     header: Arc<Container>,
     setup: Arc<Container>,
     rows: Arc<Container>,
+    has_notices: AtomicBool,
     search: AltScreenSearch,
     completion: completion::Completion,
     panels: Mutex<panels::Panels>,
@@ -459,6 +476,7 @@ impl Screen {
             header,
             setup,
             rows,
+            has_notices: AtomicBool::new(false),
             search: AltScreenSearch::new(),
             completion,
             panels: Mutex::new(panels),
@@ -855,15 +873,40 @@ impl Screen {
         }
     }
 
+    fn add_notice_row(&self, row: Arc<dyn Component>) {
+        self.has_notices.store(true, Ordering::Relaxed);
+        self.rows.add_child(Arc::new(NoticeRow(row)));
+    }
+
+    pub(crate) fn retire_notices(&self) {
+        if self.has_notices.swap(false, Ordering::Relaxed) {
+            let mut rows = self.rows.get_children();
+            rows.retain(|row| !row.as_any().is::<NoticeRow>());
+            self.rows.replace_children(rows);
+            self.terminal.request_render(false);
+        }
+    }
+
     pub fn error(&self, text: &str) {
         let color = theme().colors.error;
         let message = format!("  {} {}", color.fg("✗"), color.fg(&safe_text(text)));
-        self.rows.add_child(Arc::new(Text::new(message, 1, 0)));
-        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        self.add_notice_row(Arc::new(Text::new(message, 1, 0)));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
     pub fn notice(&self, text: &str) {
+        self.add_notice_row(Self::note_text(text));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
+        self.terminal.request_render(false);
+    }
+
+    fn history_note(&self, text: &str) {
+        self.rows.add_child(Self::note_text(text));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+    }
+
+    fn note_text(text: &str) -> Arc<Text> {
         let c = theme().colors;
         let text = safe_text(text);
         let mut lines = text.split('\n');
@@ -879,9 +922,7 @@ impl Screen {
                 formatted.push_str(&c.muted.fg(line));
             }
         }
-        self.rows.add_child(Arc::new(Text::new(formatted, 1, 0)));
-        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
-        self.terminal.request_render(false);
+        Arc::new(Text::new(formatted, 1, 0))
     }
 
     pub(crate) fn apply_theme(&self, choice: &ThemeChoice) -> Result<(), String> {
@@ -966,9 +1007,8 @@ impl Screen {
     }
 
     pub(crate) fn markdown(&self, text: &str) {
-        self.rows
-            .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
-        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        self.add_notice_row(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
@@ -1097,6 +1137,7 @@ impl Screen {
 
     pub fn snapshot(&mut self, messages: &[Value]) {
         self.rows.clear();
+        self.has_notices.store(false, Ordering::Relaxed);
         self.assistant = None;
         self.assistants.clear();
         self.tools.clear();
@@ -1234,7 +1275,7 @@ impl Screen {
                         self.history_tool(id, message, None);
                     }
                 } else {
-                    self.notice(&format!(
+                    self.history_note(&format!(
                         "{}: {}",
                         message["toolName"].as_str().unwrap_or("Tool"),
                         text_content(&message["content"])
@@ -1285,9 +1326,11 @@ impl Screen {
             Some("entry") if finished => {
                 let text = message["content"].as_str().unwrap_or_default();
                 if message["markdown"] == true {
-                    self.markdown(text);
+                    self.rows
+                        .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+                    self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
                 } else {
-                    self.notice(text);
+                    self.history_note(text);
                 }
             }
             Some(role) if finished => {
@@ -1302,7 +1345,7 @@ impl Screen {
                 } else {
                     details.to_string()
                 };
-                self.notice(&format!("{role}: {body}"));
+                self.history_note(&format!("{role}: {body}"));
             }
             _ => return,
         }

@@ -70,6 +70,9 @@ class Model(BaseHTTPRequestHandler):
                 return
             deltas = [{"content": "Native model received the resource fixture."}]
             reason = "stop"
+        elif content == "/unregistered fixture":
+            deltas = [{"content": "Unregistered slash line reached the model."}]
+            reason = "stop"
         elif content == "draft-must-survive":
             deltas = [{"content": "Native model received the preserved draft."}]
             reason = "stop"
@@ -1364,10 +1367,12 @@ def verify_extension_ui(host, tui, extension, root, env, server):
             terminal.send(b"\x1b")
             # The side conversation must not end up in the main session.
             time.sleep(.2)
+            before = set((root / "project").glob("*.md"))
+            offset = len(terminal.output)
             terminal.send(b"/export md\r")
             terminal.wait_for(b"Exported session to", offset=offset)
-            exports = sorted((root / "project").glob("rpi-*.md"), key=lambda path: path.stat().st_mtime_ns)
-            saved = exports[-1].read_bytes()
+            [export] = set((root / "project").glob("*.md")) - before
+            saved = export.read_bytes()
             assert b"independent side turn" not in saved
             assert b"Native branch response tree fixture transform" in saved and b"Display-only fixture transformation" not in saved
             terminal.send(b"/rpc_ui_fixture status-clear\r")

@@ -41,7 +41,7 @@ impl Export {
         format: &str,
         save: bool,
     ) -> Result<Self, String> {
-        let local_name = if save && matches!(session, Session::Local { .. }) {
+        let local_name = if save && session.is_local_terminal() {
             session
                 .command(json!({"type":"get_state"}))
                 .await

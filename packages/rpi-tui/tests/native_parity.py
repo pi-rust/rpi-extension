@@ -73,7 +73,14 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         else:
             ready = any(marker in line for line in lines)
         if name == "reply":
-            ready = ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
+            # The host publishes the completed reply before swapping the
+            # page. Wait for the temporary /usage and /tree notices to retire.
+            ready = (ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
+                     and not any("cache hit ratio" in line or "no entries to navigate" in line
+                                 for line in lines))
+        if name == "unregistered command":
+            ready = (ready and "↑10 ↓5" in lines[-1]
+                     and not any("Working…" in line or "Unknown theme" in line for line in lines))
         if name == "settled question":
             ready = ready and "↑20 ↓10" in lines[-1] and any('✓ ask_user "' in line for line in lines)
         if name in ("settled question", "draft sent", "queue complete"):
@@ -368,6 +375,16 @@ def compare_interactions(host, frontend, port, sessions):
             steps = [
                 ("startup", b"", "(fixture) parity-model"),
                 ("empty copy", b"/copy\r", "Nothing to copy yet"),
+                ("invalid history", b"/history invalid\r", "Usage: /history"),
+                ("invalid trust", b"/trust invalid\r", "Usage: /trust"),
+                ("invalid thinking", b"/thinking invalid\r", "unsupported for fixture"),
+                ("invalid theme", b"/theme missing\r", "Unknown theme"),
+                ("missing skill", b"/skills missing\r", "Unknown skill"),
+                ("missing import", b"/import\r", "Usage: /import"),
+                ("missing credential", b"/logout missing\r", "No saved credentials found for missing"),
+                ("image selector", b"/images other\r", "Placeholder only"),
+                ("session selector", b"\x03/session other\r", "Resume session"),
+                ("unregistered command", b"\x03/unregistered fixture\r", "Unregistered slash line reached the model."),
                 ("empty skills", b"/skills\r", "none discovered"),
                 ("version", b"/version\r", "Rust implementation"),
                 ("empty logout", b"/logout\r", "No saved provider credentials"),
