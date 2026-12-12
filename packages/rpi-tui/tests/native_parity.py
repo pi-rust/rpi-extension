@@ -55,6 +55,7 @@ def normalized_time(line):
     # PTYs don't share a clock. Keep status glyphs, titles, units, widths,
     # alignment, styles and cursor, ignoring only animation phase and digits.
     line = re.sub(r"^─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working… \d(?=s )", "─ ⠋ Working… 0", line)
+    line = re.sub(r"^  ● \d\.\ds$", "  ● 0.0s", line)
     return re.sub(r"^(  ✓ ASK USER )\d\.\d(?=s [▸▾])", r"\g<1>0.0", line)
 
 
@@ -985,6 +986,41 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
+def compare_shell(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        for label, command in [("native", native), ("extension", frontend)]:
+            with Terminal([*command, "--session-dir", root / label], project, env) as terminal:
+                terminal.resize(54, 116)
+                terminal.wait_screen("(fixture) parity-model")
+
+                def check(name, keys, marker):
+                    check_frame(reference, label, terminal, f"shell {name}", keys, marker, live=True)
+
+                # A burst of unbracketed input should reach the same command as
+                # a pasted line. Hold it open until both card views are captured.
+                keys = (b"!!i=0; while [ $i -lt 25 ]; do i=$((i+1)); printf 'probe-%s\\n' \"$i\"; done; "
+                        b"i=0; while [ ! -f release ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\r")
+                check("live", keys, "probe-25")
+                check("expanded", b"\x0f", "probe-11")
+                check("busy", b"!echo blocked\r", "A bash command is already running")
+                check("busy new", b"/new\r", "before starting a new session")
+                check("busy fork", b"/clone\r", "before forking a session")
+                (project / "release").touch()
+                check("recorded", b"", "bashExecution:")
+                (project / "release").rename(root / f"{label}-release")
+                check("cancel target", b"!printf 'shell-%s\\n' stop; sleep 20\r", "shell-stop")
+                check("cancelled", b"\x1b", '"cancelled":true')
+                terminal.quit()
+
+
 def compare_durable(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1468,6 +1504,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_streaming(host, frontend, server, ask_user)
             elif suite == "durable":
                 compare_durable(host, frontend, server.server_port)
+            elif suite == "shell":
+                compare_shell(host, frontend, server.server_port)
             elif suite == "ephemeral":
                 compare_ephemeral(host, frontend, server.server_port)
             elif suite == "fork":
@@ -1546,6 +1584,8 @@ if __name__ == "__main__":
                         help="compare a complete offline OAuth login and revocation")
     suites.add_argument("--durable", action="store_true",
                         help="compare native queue, receipts, runs, and view-entry notices")
+    suites.add_argument("--shell", action="store_true",
+                        help="compare running shell cards, input, commands and cancellation")
     suites.add_argument("--ephemeral", action="store_true",
                         help="compare in-memory session controls, storage, and exports")
     suites.add_argument("--resources", action="store_true",
@@ -1565,7 +1605,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

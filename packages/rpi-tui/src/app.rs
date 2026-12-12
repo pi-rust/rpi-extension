@@ -6,10 +6,7 @@ use std::time::Duration;
 use rpi_extcore::host::HostSession;
 use rpi_extcore::reply::ReplyKind;
 use rpi_extcore::service::{self, BackendConfig, Service};
-use rpi_tui::{
-    keybindings::keys,
-    program_status::{BlockedKind, ProgramState},
-};
+use rpi_tui::program_status::{BlockedKind, ProgramState};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
@@ -1034,6 +1031,7 @@ impl ViewState {
     fn reject_fork(&self, screen: &Screen) -> bool {
         match self.mode {
             SessionMode::Mini => screen.error(MINI_RESTRICTION),
+            _ if self.user_shell.is_some() => screen.notice("Wait for the !command to finish before forking a session, or press Esc to cancel it."),
             SessionMode::Ephemeral => {
                 screen.error("Could not fork session: current session ephemeral not found on disk")
             }
@@ -1211,6 +1209,19 @@ impl ViewState {
             .and_then(Value::as_array_mut)
             .map(std::mem::take)
             .unwrap_or_default();
+        // The native journal append can precede user_shell_finished. A
+        // snapshot in that interval must not mount the live card a second
+        // time alongside its recorded result. Keep the slot until its event.
+        if self.user_shell.is_some()
+            && self.messages.iter().any(|message| {
+                message["role"] == "bashExecution"
+                    && message["entryId"]
+                        .as_str()
+                        .is_some_and(|id| !self.committed.contains(id))
+            })
+        {
+            screen.clear_user_shell();
+        }
         self.committed = self
             .messages
             .iter()
@@ -1315,12 +1326,7 @@ impl ViewState {
 
     fn render_status(&self, screen: &Screen) {
         let mut status = crate::footer::model_label(&self.model);
-        if self.user_shell.is_some() {
-            status.push_str(&format!(
-                " · shell running · {} cancels",
-                screen.binding_label(keys::INTERRUPT)
-            ));
-        } else if self.pending_resume && !self.running {
+        if self.pending_resume && !self.running && self.user_shell.is_none() {
             status.push_str(" · interrupted · /resume-pending");
         }
         screen.session_footer(
@@ -1368,11 +1374,9 @@ impl ViewState {
             }
             _ => None,
         };
-        screen.program_status(
-            program_state,
-            self.running || self.user_shell.is_some(),
-            message,
-        );
+        // A user shell owns its elapsed-time card. Only an agent turn
+        // drives the working editor border and busy window title.
+        screen.program_status(program_state, self.running, message);
         if let Some(dialog) = self.dialogs.front() {
             screen.ask(
                 dialog["requestId"].as_str().unwrap_or_default(),
@@ -1581,6 +1585,9 @@ impl ViewState {
         if id.is_some_and(|id| !self.committed.insert(id.to_owned())) {
             return;
         }
+        if message["role"] == "bashExecution" && self.user_shell.is_some() {
+            screen.clear_user_shell();
+        }
         if message["role"] == "assistant" {
             self.live_assistant = None;
             self.footer_metrics.record_assistant(&message);
@@ -1693,7 +1700,9 @@ impl ViewState {
                 self.settled_error = None;
                 screen.clear_user_shell();
                 if let Some(error) = event["error"].as_str() {
-                    screen.notice(error);
+                    screen.error(&format!("Could not record bash result: {error}"));
+                } else if !self.running && self.history_starts.is_empty() {
+                    screen.retire_notices();
                 }
                 self.commit_message(screen, event["entryId"].as_str(), event["message"].clone());
             }
@@ -2041,6 +2050,8 @@ impl ViewState {
                         self.sessions = None;
                         if self.mode == SessionMode::Mini {
                             screen.error(MINI_RESTRICTION);
+                        } else if self.user_shell.is_some() {
+                            screen.notice("Wait for the !command to finish before switching sessions, or press Esc to cancel it.");
                         } else if !matches!(session,Session::Local{id,..} if id==&selected) {
                             self.next_session = Some(SessionAction::Selected(selected, cwd, path));
                             return Ok(true);
@@ -2274,9 +2285,6 @@ impl ViewState {
                 if !self.mode.can_switch() {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
                 }
-                if self.user_shell.is_some() {
-                    return Err("Wait for the !command to finish before switching sessions, or press Esc to cancel it.".into());
-                }
                 if self.running || !commands.is_empty() {
                     return Err("Wait for active operations before switching sessions".into());
                 }
@@ -2301,6 +2309,17 @@ impl ViewState {
                             screen.error("Import source must be a .jsonl session file.");
                             return Ok(false);
                         }
+                    }
+                }
+                if self.user_shell.is_some() {
+                    let action = match word {
+                        "/new" | "/clear" => Some("starting a new session"),
+                        "/import" if !args.is_empty() => Some("importing a session"),
+                        "/session" | "/resume" if args.len() == 36 => Some("switching sessions"),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        return Err(format!("Wait for the !command to finish before {action}, or press Esc to cancel it."));
                     }
                 }
                 let arg = (!args.is_empty()).then(|| args.to_owned());
@@ -3730,7 +3749,8 @@ impl ViewState {
         excluded: bool,
     ) -> Result<(), String> {
         if self.user_shell.is_some() {
-            return Err("A shell command is already running. Press Esc to cancel it first.".into());
+            screen.error("A bash command is already running. Press Esc to cancel it first.");
+            return Ok(());
         }
         if !matches!(session, Session::Local { host, .. } if host.supports_command("run_user_shell"))
         {

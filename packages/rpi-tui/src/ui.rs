@@ -1908,19 +1908,37 @@ impl Screen {
     }
     fn poll_input(&self, picker: bool) -> Result<Option<Input>, String> {
         self.terminal.ensure_size();
-        let replay = self.replay_key.lock().unwrap().take();
         let input = self.input.as_ref().ok_or("terminal input is unavailable")?;
-        let event = if let Some(key) = replay {
-            Event::Key(key)
-        } else {
-            match input.events.as_ref().expect("live input reader").try_recv() {
-                Ok(event) => event.map_err(|error| error.to_string())?,
-                Err(mpsc::TryRecvError::Empty) => return Ok(None),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("terminal input reader closed".into())
+        let events = input.events.as_ref().expect("live input reader");
+        // Drain a bounded burst of queued edits per tick. Stop at the first
+        // action so a submit, dialog transition or shortcut is handled before
+        // the next key. Never wait for more input or starve the RPC stream.
+        for _ in 0..32 {
+            let replay = self.replay_key.lock().unwrap().take();
+            let event = if let Some(key) = replay {
+                Event::Key(key)
+            } else {
+                match events.try_recv() {
+                    Ok(event) => event.map_err(|error| error.to_string())?,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("terminal input reader closed".into())
+                    }
                 }
+            };
+            if let Some(action) = self.handle_terminal_event(picker, event, replay.is_some())? {
+                return Ok(Some(action));
             }
-        };
+        }
+        Ok(None)
+    }
+
+    fn handle_terminal_event(
+        &self,
+        picker: bool,
+        event: Event,
+        replay: bool,
+    ) -> Result<Option<Input>, String> {
         if let Event::Key(key) = &event {
             if !self.dialog_open() && !self.search.is_active() && key.kind != KeyEventKind::Release
             {
@@ -1928,7 +1946,7 @@ impl Screen {
                     return Ok(result);
                 }
             }
-            if replay.is_none() && !self.shortcut_names.lock().unwrap().is_empty() {
+            if !replay && !self.shortcut_names.lock().unwrap().is_empty() {
                 let release = key.kind == KeyEventKind::Release
                     && self.claimed_keys.lock().unwrap().remove(&key.code);
                 if release

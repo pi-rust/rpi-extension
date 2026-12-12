@@ -796,22 +796,24 @@ def verify_user_shell(host, tui, root, env, server):
         for keys, output in (
             (b"!printf 'rpc-%s-shell\\n' visible; sleep 0.3\r", b"rpc-visible-shell"),
             (b"!!printf 'rpc-%s-shell\\n' private; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; "
-             b"do printf 'rpc-hidden-%s\\n' \"$n\"; done; sleep 1.5\r", b"rpc-hidden-24"),
+             b"do printf 'rpc-hidden-%s\\n' \"$n\"; done; "
+             b"i=0; while [ ! -f shell-continue ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\r", b"rpc-hidden-24"),
         ):
             mark = len(terminal.output)
             terminal.send(keys)
-            terminal.wait_for(output, offset=mark)
-            terminal.wait_for(b"Esc cancels", offset=mark)
+            terminal.wait_for(b"\x1b]7501;state=working:", offset=mark, visible=False)
+            terminal.wait_screen(output.decode())
             if output == b"rpc-hidden-24":
                 from tui_screen import screen
                 # The running card displays only the tail. Ctrl+O must expose
                 # the first line before the final journal record arrives.
-                terminal.wait_screen("rpc-hidden-24")
                 lines, _ = screen(terminal.output, *terminal.size)
                 assert not any("rpc-private-shell" in line for line in lines), lines
                 terminal.send(b"\x0f")
                 terminal.wait_screen("rpc-private-shell")
-                terminal.wait_screen("Esc cancels")
+                # Release the child only after both live render states have
+                # been checked, even under load or when a diff reuses cells.
+                (project / "shell-continue").touch()
             terminal.wait_settled(offset=mark, state=b"idle")
             terminal.wait_screen("bashExecution:")
         terminal.send(b"\x14")
@@ -821,7 +823,7 @@ def verify_user_shell(host, tui, root, env, server):
         mark = len(terminal.output)
         terminal.send(b"!printf 'rpc-%s-shell\\n' running; sleep 30\r")
         terminal.wait_for(b"rpc-running-shell", offset=mark)
-        terminal.wait_for(b"Esc cancels", offset=mark)
+        terminal.wait_for(b"\x1b]7501;state=working:", offset=mark, visible=False)
         terminal.send(b"\x1b")
         terminal.wait_settled(offset=mark, state=b"idle")
         # The compact JSON record may wrap inside a field name. The persisted
