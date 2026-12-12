@@ -580,27 +580,28 @@ async fn picker(
         .as_str()
         .ok_or("Missing session project")?;
     let mut menu = SessionMenu::open(service, project.to_owned(), launcher, true).await?;
-    screen.options(&menu.view);
+    screen.resume_picker(&menu.view);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         match screen.poll_picker()? {
+            Some(Input::Escape) if screen.clear_resume_filter(&menu.view) => {}
             Some(Input::Escape | Input::Interrupt) => {
-                screen.dialog(None, "", None);
+                screen.close_resume_picker();
                 return Ok(None);
             }
             Some(Input::Shortcut(Shortcut::CompleteCommand)) => {
                 menu.toggle(service).await?;
-                screen.options(&menu.view);
+                screen.resume_picker(&menu.view);
             }
             Some(Input::Submit { .. }) => {
                 if let Some((id, cwd)) = menu.selected() {
-                    screen.dialog(None, "", None);
+                    screen.close_resume_picker();
                     return open_selected(service, id, &cwd).await.map(Some);
                 }
             }
-            _ if menu.has_more() && menu.load_more().await? => screen.options(&menu.view),
+            _ if menu.has_more() && menu.load_more().await? => screen.resume_picker(&menu.view),
             _ => {}
         }
     }

@@ -1414,7 +1414,7 @@ def verify_launch_and_scope(host, tui, root, env, server, extension=None):
     with Terminal([*command, "--resume"], projects[0], env) as terminal:
         terminal.wait_for(b"Tab: all projects")
         terminal.send(b"\t")
-        terminal.wait_for(b"Tab: this project")
+        terminal.wait_screen("tree fixture scoped workspace 1")
         terminal.send(ids[1].encode() + b"\r")
         terminal.wait_for(b"Native branch response tree fixture scoped workspace 1", timeout=60)
         terminal.send(b"/trust no\r")

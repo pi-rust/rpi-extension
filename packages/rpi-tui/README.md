@@ -45,7 +45,7 @@ cargo build --locked --manifest-path packages/rpi-tui/Cargo.toml
 Run from the project directory with a model configured in rpi. `--rpi` defaults
 to `rpi` on `PATH`. Use `--resume` to choose a saved session in the current
 project. Tab switches between this project and all workspaces in the native session directory. Type a title or ID fragment to filter, move with the arrow keys and press Enter
-to resume. Esc returns without opening a session. `--session-id ID` opens a native transcript
+to resume. Esc clears the filter, then exits when the filter is empty. `--session-id ID` opens a native transcript
 in the current project, including one created outside the TUI index. `--session-dir`
 overrides the native transcript directory. `--registry` overrides the TUI index at
 `~/.rpi-tui/sessions.json`. The default index has one writer. Another local window
@@ -242,6 +242,10 @@ python3 packages/rpi-tui/tests/native_parity.py \
   --host /path/to/rpi --extension target/debug/librpi_tui_extension.dylib
 ```
 
+For a matching native build, add `--all target/debug/librpi_ask_user.dylib`
+to either command to run every suite. Use `--startup` for the launch-time
+resume list, project scope, filtering, cancellation and restored transcript.
+
 Add `--sessions` to either command to compare a persisted journal against a
 matching native build. This creates a branch in a temporary directory and
 opens independent copies of the same journal. It checks the restored history,
@@ -255,8 +259,11 @@ interactive question, draft recovery and queued steering and follow-ups.
 Use `--notices` to check deferred release notes, export paths and errors.
 Use `--history` to generate a real three-page native journal and check both
 keyboard and command navigation while a live reply arrives.
-The live comparison ignores spinner phase and elapsed digits only. It still
-compares the status glyph, viewport, styles, token totals and cursor.
+The live comparison ignores spinner phase and elapsed digits. It compares
+the status glyph, viewport, styles, token totals, cursor visibility and editor
+caret. A hidden terminal pen in a selection-only list has no visible position.
+The extension uses its own `rpi-tui` identifier for OSC 7501. Successful
+turns report `done`, cancellations report `idle` and failures report `error`.
 
 ## Verify with a pseudo-terminal
 

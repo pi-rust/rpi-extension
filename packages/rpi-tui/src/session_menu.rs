@@ -107,6 +107,16 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn modified_age(now: i64, modified: i64) -> String {
+    let seconds = now.saturating_sub(modified).max(0) / 1000;
+    match seconds {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
+
 fn selector(
     rows: &[LocalSessionSummary],
     all: bool,
@@ -114,6 +124,11 @@ fn selector(
     initial_empty: bool,
     previous: Option<(&str, Option<usize>)>,
 ) -> Arc<PickerView> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
     let items = rows
         .iter()
         .enumerate()
@@ -128,12 +143,32 @@ fn selector(
             let id = &row.session.id;
             let short = id.chars().take(8).collect::<String>();
             let mut description = format!("{} · {short}", format_bytes(row.bytes));
-            if all {
-                description = format!("{} · {description}", clean(&row.directory));
+            if startup {
+                let time = row
+                    .session
+                    .modified_at_ms
+                    .unwrap_or(row.session.created_at_ms);
+                description = format!("{} · {description}", modified_age(now, time));
             }
+            if all {
+                let project = if startup {
+                    row.session
+                        .cwd
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_else(|| row.session.cwd.to_str().unwrap_or(&row.directory))
+                } else {
+                    &row.directory
+                };
+                description = format!("{} · {description}", clean(project));
+            }
+            let extension = if startup { ".jsonl" } else { "" };
             SelectItem::new(&index.to_string(), &title)
                 .with_description(&description)
-                .with_search_text(&clean(&format!("{title} {short} {}", row.file_stem)))
+                .with_search_text(&clean(&format!(
+                    "{title} {short} {}{extension}",
+                    row.file_stem
+                )))
         })
         .collect::<Vec<_>>();
     let (query, old) = previous.unwrap_or_default();
@@ -146,15 +181,13 @@ fn selector(
             .iter()
             .position(|item| item.value == id)
     });
-    let mut list = SelectList::new(items, 10);
+    let mut list = SelectList::new(items, if startup { 12 } else { 10 });
     list.set_layout(SelectListLayoutOptions {
         min_primary_column_width: Some(28),
         max_primary_column_width: Some(72),
         truncate_primary: None,
     });
-    let hint = if all && startup {
-        "All projects · Type to filter · Tab: this project"
-    } else if initial_empty {
+    let hint = if initial_empty {
         "No sessions for this project · Tab: all projects"
     } else {
         "Type to filter · Tab: all projects"

@@ -79,6 +79,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = (ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
                      and not any("cache hit ratio" in line or "no entries to navigate" in line
                                  for line in lines))
+        if name == "resume clear filter":
+            ready = ready and "  Filter:" in lines
         if name == "unregistered command":
             ready = (ready and "↑10 ↓5" in lines[-1]
                      and not any("Working…" in line or "Unknown theme" in line for line in lines))
@@ -97,7 +99,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
     # Keep checking the focus arrow, checkbox, SGR and hardware visibility.
     choosing = live and any("Enter select · Esc cancel" in line or
                             "Space toggle · Enter submit" in line for line in lines)
-    if not visible and (cursor[1] == size[1] or choosing):
+    startup_list = any("Tab: all projects · Enter to resume" in line for line in lines)
+    if not visible and (cursor[1] == size[1] or choosing or startup_list):
         cursor = None
     return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
@@ -341,6 +344,36 @@ def compare_tools(host, frontend, port):
                     terminal.quit()
 
 
+def compare_startup(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        seed, _ = seeded_session(host, root, env)
+        reference = {}
+        if "--tui" in frontend:
+            frontend = ["--tui=resume" if arg == "--tui" else arg for arg in frontend]
+        else:
+            frontend = [*frontend, "--resume"]
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen", "--resume"]),
+                ("extension", frontend)]:
+            sessions = root / label
+            shutil.copytree(seed, sessions)
+            with Terminal([*command, "--session-dir", sessions], root / "project", env) as terminal:
+                for name, keys, marker in [
+                    ("resume startup", b"", "tree fixture probe 0"),
+                    ("resume filter", b"probe", "Filter: probe"),
+                    ("resume all", b"\t", "project · "),
+                    ("resume clear filter", b"\x1b", "tree fixture probe 0"),
+                    ("resume selected", b"\r", "Native branch response tree fixture branch fork"),
+                ]:
+                    check_frame(reference, label, terminal, name, keys, marker)
+                terminal.quit()
+
+
 def compare_history(host, frontend, port):
     """Real native journal spanning three 50-entry windows, including progress."""
     with tempfile.TemporaryDirectory() as directory:
@@ -512,12 +545,49 @@ def compare_interactions(host, frontend, port, sessions):
                 terminal.quit()
 
 
+def run_suite(host, frontend, suite, ask_user):
+    # Each scenario owns its model gates. A failed dialog must not leave
+    # another scenario waiting on the same request.
+    with ThreadingHTTPServer(("127.0.0.1", 0), ToolModel if suite == "tools" else Model) as server:
+        server.prompts = []
+        server.tree_requests = []
+        server.finish_response = threading.Event()
+        server.prompt_reply_release = threading.Event()
+        server.finish_response.set()
+        server.prompt_reply_release.set()
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            if suite == "ask_user":
+                compare_streaming(host, frontend, server, ask_user)
+            elif suite == "startup":
+                compare_startup(host, frontend, server.server_port)
+            elif suite == "history":
+                compare_history(host, frontend, server.server_port)
+            elif suite == "notices":
+                compare_notices(host, frontend, server.server_port)
+            elif suite == "tools":
+                compare_tools(host, frontend, server.server_port)
+            elif suite in ("sessions", "controls"):
+                compare_interactions(host, frontend, server.server_port, suite == "sessions")
+            else:
+                for dimensions in ((38, 116), (32, 80), (24, 80)):
+                    compare(host, frontend, dimensions, server.server_port)
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
     suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--all", type=Path, metavar="ASK_USER_LIBRARY",
+                        help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--startup", action="store_true",
+                        help="compare the launch-time resume picker and selection")
     suites.add_argument("--history", action="store_true",
                         help="compare navigation through three native transcript pages")
     suites.add_argument("--notices", action="store_true",
@@ -537,29 +607,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    with ThreadingHTTPServer(("127.0.0.1", 0), ToolModel if args.tools else Model) as server:
-        server.prompts = []
-        server.tree_requests = []
-        server.finish_response = threading.Event()
-        server.prompt_reply_release = threading.Event()
-        server.finish_response.set()
-        server.prompt_reply_release.set()
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
-            if args.ask_user:
-                compare_streaming(host, frontend, server, args.ask_user)
-            elif args.history:
-                compare_history(host, frontend, server.server_port)
-            elif args.notices:
-                compare_notices(host, frontend, server.server_port)
-            elif args.tools:
-                compare_tools(host, frontend, server.server_port)
-            elif args.sessions or args.controls:
-                compare_interactions(host, frontend, server.server_port, args.sessions)
-            else:
-                for dimensions in ((38, 116), (32, 80), (24, 80)):
-                    compare(host, frontend, dimensions, server.server_port)
-        finally:
-            server.shutdown()
-            worker.join()
+    choices = ("default", "startup", "sessions", "history", "controls", "notices", "tools", "ask_user")
+    selected = choices if args.all else [next((key for key in choices[1:] if getattr(args, key)), "default")]
+    for suite in selected:
+        run_suite(host, frontend, suite, args.all or args.ask_user)

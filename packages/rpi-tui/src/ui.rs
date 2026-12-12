@@ -131,6 +131,19 @@ impl Component for NoticeRow {
     }
 }
 
+// The pre-session picker has no chat pane, footer or text-input caret.
+// It shares the same selection and filter as the in-session /session menu.
+struct ResumeFilter(Arc<PickerView>);
+impl Component for ResumeFilter {
+    fn render(&self, width: usize) -> Vec<String> {
+        Text::new(format!("  Filter: {}", safe_text(&self.0.query())), 0, 0).render(width)
+    }
+    fn invalidate(&self) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub struct Screen {
     fullscreen: bool,
     display: Arc<DisplayContext>,
@@ -140,6 +153,7 @@ pub struct Screen {
     auto_copy: AtomicBool,
     terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
+    session_layout: Arc<VStack>,
     editor: Arc<Editor>,
     bindings: Arc<Keybindings>,
     prompt_recall: Mutex<PromptRecall>,
@@ -478,7 +492,7 @@ impl Screen {
                 colors.text.to_fg()
             )
         })));
-        terminal.set_layout_root(Some(root));
+        terminal.set_layout_root(Some(root.clone()));
         terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
         let (submit, submissions) = mpsc::channel();
@@ -494,6 +508,7 @@ impl Screen {
             auto_copy: AtomicBool::new(true),
             terminal_progress,
             terminal,
+            session_layout: root,
             editor,
             bindings,
             prompt_recall: Mutex::default(),
@@ -653,6 +668,42 @@ impl Screen {
                 message: message.and_then(|text| text.lines().next()),
             });
         }
+    }
+
+    pub(crate) fn resume_picker(&self, view: &Arc<PickerView>) {
+        let PickerView::Search(search) = view.as_ref() else {
+            return;
+        };
+        self.options(view);
+        let root = Arc::new(Container::new());
+        root.add_child(Arc::new(Text::new("Resume session", 2, 1)));
+        root.add_child(Arc::new(Text::new(
+            "  Type to filter · Tab: all projects · Enter to resume · Esc to cancel",
+            0,
+            0,
+        )));
+        root.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        root.add_child(Arc::new(ResumeFilter(view.clone())));
+        root.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        root.add_child(search.list().clone());
+        self.terminal.set_layout_root(Some(root));
+    }
+
+    pub(crate) fn clear_resume_filter(&self, view: &PickerView) -> bool {
+        if let PickerView::Search(search) = view {
+            if !view.query().is_empty() {
+                search.set_search_text("");
+                self.terminal.request_render(false);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn close_resume_picker(&self) {
+        self.dialog(None, "", None);
+        self.terminal
+            .set_layout_root(Some(self.session_layout.clone()));
     }
 
     pub(crate) fn options(&self, view: &Arc<PickerView>) {
@@ -1951,6 +2002,23 @@ impl Screen {
                     .lock()
                     .unwrap()
                     .reflow(&self.terminal, self.fullscreen);
+            }
+            Event::Mouse(mouse)
+                if picker
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
+            {
+                let code = if mouse.kind == MouseEventKind::ScrollUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                };
+                if let Some(q) = self.question.lock().expect("question editor").as_ref() {
+                    q.editor.key(KeyEvent::new(code, KeyModifiers::NONE));
+                    self.terminal.request_render(false);
+                }
             }
             Event::Mouse(mouse) => self.mouse(mouse),
             _ => return Ok(None),
