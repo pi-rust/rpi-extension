@@ -622,6 +622,58 @@ def compare_resources(host, frontend, server):
                 terminal.quit()
 
 
+def compare_initial(host, frontend, server):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, server.server_port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        note = project / "startup note.txt"
+        note.write_text("Private skill marker 文件\n")
+        models_path = root / "agent/models.json"
+        models = json.loads(models_path.read_text())
+        models["providers"]["fixture"]["models"][0]["input"] = ["text", "image"]
+        models_path.write_text(json.dumps(models))
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        (project / "sample.bin").write_bytes(base64.b64decode(png))
+        attached = f'<file name="{note}">\n{note.read_text()}\n</file>\nfirst turn'
+        server.resource_prompts = []
+        reference = {}
+        for label, command in [("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                               ("extension", frontend)]:
+            for mode, args, expected in [
+                    ("positional", ["tree fixture one", "tree fixture two"],
+                     ["tree fixture one", "tree fixture two"]),
+                    ("image", ["@sample.bin", "tree fixture image", "tree fixture plain"],
+                     ["tree fixture image", "tree fixture plain"]),
+                    ("file", ["first turn", "@" + note.name, "tree fixture after file"],
+                     [attached, "tree fixture after file"])]:
+                start = len(server.prompts)
+                folder = root / f"{label}-{mode}"
+                with Terminal([*command, "--session-dir", folder, *args], project, env) as terminal:
+                    terminal.resize(38, 116)
+                    check_frame(reference, label, terminal, f"{mode} startup turns", b"", "↑20 ↓10")
+                    assert server.prompts[start:] == expected, server.prompts[start:]
+                    if mode == "image":
+                        first, second = server.tree_requests[-2:]
+                        image_turn = [m for m in first if m["role"] == "user"][-1]
+                        urls = [p["image_url"]["url"] for p in image_turn["content"] if p["type"] == "image_url"]
+                        assert urls == ["data:image/png;base64," + png]
+                        assert png not in str([m for m in second if m["role"] == "user"][-1])
+                    check_frame(reference, label, terminal, f"{mode} draft", b"one more", "one more")
+                    check_frame(reference, label, terminal, f"{mode} manual", b"\x15tree fixture manual\r",
+                                "↑30 ↓15")
+                    terminal.quit()
+                    assert server.prompts[start:] == [*expected, "tree fixture manual"]
+                with Terminal([*command, "--session-dir", folder, "--continue"], project, env) as terminal:
+                    check_frame(reference, label, terminal, f"{mode} restored", b"",
+                                "Native branch response tree fixture manual")
+                    terminal.quit()
+                    assert server.prompts[start:] == [*expected, "tree fixture manual"]
+
+
 def compare_project(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1100,6 +1152,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "initial":
+                compare_initial(host, frontend, server)
             elif suite == "project":
                 compare_project(host, frontend, server.server_port)
             elif suite == "themes":
@@ -1143,6 +1197,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--initial", action="store_true",
+                        help="compare command line prompts and file arguments")
     suites.add_argument("--project", action="store_true",
                         help="compare trusted project settings and theme discovery")
     suites.add_argument("--themes", action="store_true",
@@ -1182,7 +1238,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

@@ -51,6 +51,16 @@ overrides the native transcript directory. `--registry` overrides the TUI index 
 `~/.rpi-tui/sessions.json`. The default index has one writer. Another local window
 can run with a private temporary index, and its transcripts remain discoverable
 in native storage. Explicitly configured index paths require one writer each.
+To send prompts on launch, pass one argument per turn. For example,
+`rpi-tui @notes.md "Review the notes" "List the next steps"` sends two
+requests in order. With the plugin, use `rpi --tui=true "Review the notes"`
+to keep the first prompt separate from the optional flag value.
+The frontend resolves `@FILE` arguments in the launch directory. It attaches
+UTF-8 text and PNG or JPEG images to the first turn. The RPC limits are
+32 KiB of text per turn and up to four images, 1 MiB each and 2 MiB combined.
+Esc cancels the active run and drops remaining launch prompts. Session
+switches do not repeat these prompts.
+
 Use `--tui-mode regular` for terminal scrollback or `fullscreen` for the default
 scrollable viewport.
 
@@ -287,6 +297,8 @@ main-screen rendering through menus, two replies, usage and recall. It checks
 the displayed leaf UUID against each journal and verifies that neither frontend
 opens the alternate screen. Use `--startup` for the launch-time
 resume list, project scope, filtering, cancellation and restored transcript.
+Use `--initial` to check startup prompts, text attachments, images, and
+subsequent interactive turns against both the provider input and history.
 
 Add `--sessions` to either command to compare a persisted journal against a
 matching native build. This creates a branch in a temporary directory and

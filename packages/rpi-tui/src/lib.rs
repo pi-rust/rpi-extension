@@ -4,6 +4,7 @@ mod app;
 mod appearance;
 mod changelog;
 mod footer;
+mod initial;
 mod launch;
 mod options_picker;
 mod plugin;
@@ -31,6 +32,7 @@ const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir
     \x20              [--provider NAME] [--model MODEL] [--models PATTERNS] [--base-url URL] [--api-key KEY]\n\
     \x20              [--thinking LEVEL] [--system-prompt TEXT] [--append-system-prompt TEXT]...\n\
     \x20              [--resource-config FILE | --resource-transition FILE] [--tui-footer full|context|hidden|auto]\n\
+    \x20              [@FILE ...] [MESSAGE ...]\n\
     Run in the project directory. Use /help inside the terminal.";
 
 #[derive(Default)]
@@ -133,7 +135,9 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
                     .into(),
             ),
             Some("--host-socket") => options.host_socket = Some(value()?.into()),
-            Some("--tui-mode") => options.fullscreen = fullscreen(&option_text(value()?)?)?,
+            _ if !arg.as_encoded_bytes().starts_with(b"-") || arg == "-" => {
+                options.launch.initial.push(arg)?
+            }
             _ => {
                 return Err(format!(
                     "unknown option {}; use --help",
@@ -168,6 +172,9 @@ impl Options {
     }
 
     fn finish_launch(&mut self) -> Result<(), String> {
+        if let Some(fullscreen) = self.launch.fullscreen {
+            self.fullscreen = fullscreen;
+        }
         if let Some(selected) = self.launch.selection.take() {
             self.set_open(selected)?;
         }

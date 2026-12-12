@@ -53,7 +53,8 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
     rpi_tui::display_context::scope(Some(display), run_terminal(options, stop)).await
 }
 
-async fn run_terminal(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
+async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
+    let initial = std::mem::take(&mut options.launch.initial).prepare(&options.project_dir()?)?;
     let mut screen = Screen::open(options.fullscreen, &options.launch)?;
     tokio::pin!(stop);
     if let Open::Remote(address) = &options.open {
@@ -70,7 +71,7 @@ async fn run_terminal(options: Options, stop: impl Future<Output = ()>) -> Resul
         let mut projection = rpi_extcore::message::LiveMessageProjection::default();
         let mut commands = JoinSet::new();
         let result = tokio::select! {
-            result = run_session(&session, &mut screen, &mut commands, false, None, async || {
+            result = run_session(&session, &mut screen, &mut commands, false, None, initial, async || {
                 match events.recv().await? {
                     RemoteEvent::Native(mut value) => {
                         projection.project(&mut value);
@@ -115,7 +116,7 @@ async fn run_terminal(options: Options, stop: impl Future<Output = ()>) -> Resul
     }
     .map_err(|error| error.to_string())?;
     let result = tokio::select! {
-        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), ephemeral) => result,
+        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), ephemeral, initial) => result,
         _ = &mut stop => Ok(()),
     };
     drop(screen);
@@ -129,6 +130,7 @@ async fn run_local(
     open: Open,
     launcher: Option<&str>,
     ephemeral: bool,
+    mut initial: VecDeque<Value>,
 ) -> Result<(), String> {
     let can_switch = !ephemeral && !matches!(open, Open::Area(_) | Open::SelectedArea { .. });
     let Some(mut id) = open_session(&service, screen, open, launcher).await? else {
@@ -151,7 +153,7 @@ async fn run_local(
             host,
             id: id.clone(),
         };
-        let action = run_session(&session, screen, &mut JoinSet::new(), can_switch, notice.take(), async || {
+        let action = run_session(&session, screen, &mut JoinSet::new(), can_switch, notice.take(), std::mem::take(&mut initial), async || {
             tokio::select! {
                 _ = closed.wait_for(|closed| *closed) => Err("native RPC session closed".into()),
                 update = events.recv() => match update {
@@ -276,6 +278,7 @@ async fn run_session(
     commands: &mut JoinSet<(String, Result<Value, String>)>,
     can_switch: bool,
     notice: Option<String>,
+    mut initial: VecDeque<Value>,
     mut next: impl AsyncFnMut() -> Result<Update, String>,
 ) -> Result<Option<SessionAction>, String> {
     let mut state = ViewState {
@@ -312,7 +315,12 @@ async fn run_session(
     }
     // The owned local child is subscribed and its transcript is visible.
     // Shared Host and remote sessions keep control of their own runs.
-    if can_switch && state.pending_resume && !state.running && session.supports("resume_pending") {
+    if initial.is_empty()
+        && can_switch
+        && state.pending_resume
+        && !state.running
+        && session.supports("resume_pending")
+    {
         if let Err(error) = state
             .start_operation(session, screen, json!({"type":"resume_pending"}))
             .await
@@ -329,6 +337,22 @@ async fn run_session(
     let mut git_tick = tokio::time::interval(Duration::from_secs(2));
     git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
+        // Follow the native startup order, waiting for each run to settle
+        // without blocking the event pump or sending an interactive draft.
+        if !state.running && state.dialogs.is_empty() {
+            if let Some(request) = initial.pop_front() {
+                match session.submit_prompt(request, None).await {
+                    Ok(_) => {
+                        state.running = true;
+                        state.render_status(screen);
+                    }
+                    Err(error) => {
+                        initial.clear();
+                        screen.error(&error);
+                    }
+                }
+            }
+        }
         tokio::select! {
             _ = theme_tick.tick() => screen.poll_theme_file(),
             _=git_tick.tick(), if can_switch && matches!(session,Session::Local{..}) => {
@@ -346,6 +370,11 @@ async fn run_session(
                     state.load_session_rows(screen).await;
                 }
                 if let Some(input) = input {
+                    if matches!(input, Input::Escape | Input::Interrupt)
+                        || matches!(&input, Input::Submit { text, .. } if text.trim() == "/abort")
+                    {
+                        initial.clear();
+                    }
                     if matches!(input, Input::Submit { .. } | Input::Interrupt | Input::Escape) {
                         state.auto_submit = None;
                     }

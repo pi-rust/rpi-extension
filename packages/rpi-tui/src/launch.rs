@@ -8,6 +8,8 @@ use rpi_extcore::host::NativeStartupOptions;
 
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
+    pub(crate) initial: crate::initial::Arguments,
+    pub(crate) fullscreen: Option<bool>,
     pub(crate) footer: crate::footer::Mode,
     pub(crate) theme: Option<String>,
     pub(crate) no_themes: bool,
@@ -24,18 +26,49 @@ impl LaunchOptions {
     /// such as `--permission-gate` and `--bypass` come from the SDK instead.
     pub(crate) fn from_host_args(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut options = Self::default();
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             if arg == "--" {
-                // Native currently continues recognizing flags after `--`.
-                // Refuse an ambiguous tail instead of losing a host restriction
-                // or treating a flag-shaped prompt as a child option.
-                if args.any(|arg| is_flag_shaped(&arg)) {
-                    return Err("flags after -- are ambiguous with --tui".into());
+                // The native parser can still interpret flags in the tail.
+                // Do not allow an option or a credential to become a prompt.
+                for value in args {
+                    if is_flag_shaped(&value) {
+                        return Err("flags after -- are ambiguous with --tui".into());
+                    }
+                    options.initial.push(value)?;
                 }
                 break;
             }
-            options.parse_builtin(&arg, &mut args)?;
+            if options.parse_builtin(&arg, &mut args)? {
+                continue;
+            }
+            if !is_flag_shaped(&arg) {
+                options.initial.push(arg)?;
+                continue;
+            }
+            // Native extension flags consume an optional separated value.
+            // Never treat that value as user input, even for a plugin whose
+            // flags this frontend doesn't know about.
+            let (flag, inline) = split_option(&arg)?;
+            if inline.is_none()
+                && args.peek().is_some_and(|value| {
+                    !is_flag_shaped(value)
+                        && (!value.as_encoded_bytes().starts_with(b"@")
+                            || matches!(
+                                flag.to_str(),
+                                Some(
+                                    "--name"
+                                        | "-n"
+                                        | "--fork-entry"
+                                        | "--fork-position"
+                                        | "--timeout"
+                                        | "--stream-idle-timeout"
+                                )
+                            ))
+                })
+            {
+                args.next();
+            }
         }
         Ok(options)
     }
@@ -94,6 +127,9 @@ impl LaunchOptions {
                     "--fork" => crate::Open::Fork(text()?),
                     _ => crate::Open::Picker,
                 });
+            }
+            "--tui-mode" => {
+                self.fullscreen = Some(crate::fullscreen(&text()?.to_ascii_lowercase())?)
             }
             "--theme" => self.theme = Some(text()?),
             "--no-themes" => self.no_themes = true,
@@ -196,6 +232,36 @@ fn split_option(arg: &OsStr) -> Result<(&OsStr, Option<&OsStr>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_messages_exclude_launcher_flags_and_credential_values() {
+        let options = LaunchOptions::from_host_args(
+            [
+                "--tui",
+                "--tui-screen",
+                "regular",
+                "--extension",
+                "plugin.dylib",
+                "--vendor-token",
+                "private",
+                "--other=private",
+                "--api-key",
+                "secret",
+                "--model",
+                "test",
+                "--tui-mode=regular",
+                "first",
+                "second",
+            ]
+            .map(Into::into),
+        )
+        .unwrap();
+        assert_eq!(options.fullscreen, Some(false));
+        let messages = options.initial.prepare(Path::new(".")).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["message"], "first");
+        assert_eq!(messages[1]["message"], "second");
+    }
 
     #[test]
     fn theme_flags_do_not_change_native_session_options() {
