@@ -1341,6 +1341,8 @@ impl ViewState {
             } else {
                 BlockedKind::Question
             })
+        } else if self.command_dialog.is_some() {
+            ProgramState::Blocked(BlockedKind::Question)
         } else if self.login.is_some()
             || self
                 .provider_form
@@ -1356,8 +1358,10 @@ impl ViewState {
         let message = match program_state {
             ProgramState::Working | ProgramState::Done => Some(self.session_name.as_str()),
             ProgramState::Error => self.settled_error.as_deref(),
-            ProgramState::Blocked(BlockedKind::Permission | BlockedKind::Question) => {
-                self.dialogs.front().and_then(|dialog| {
+            ProgramState::Blocked(BlockedKind::Permission | BlockedKind::Question) => self
+                .dialogs
+                .front()
+                .and_then(|dialog| {
                     let ui = &dialog["ui"];
                     let q = &ui["questions"][0];
                     [
@@ -1369,7 +1373,7 @@ impl ViewState {
                     .into_iter()
                     .find_map(Value::as_str)
                 })
-            }
+                .or_else(|| self.command_dialog.as_ref().map(CommandDialog::title)),
             _ => None,
         };
         // A user shell owns its elapsed-time card. Only an agent turn
@@ -1381,18 +1385,7 @@ impl ViewState {
                 &dialog_ui(&dialog["ui"]),
             );
         } else if let Some(dialog) = &self.command_dialog {
-            if let Some(view) = &dialog.selector {
-                screen.options(view)
-            } else {
-                screen.dialog(
-                    Some("command-dialog"),
-                    &format!(
-                        "{}\nEnter submits, Esc cancels",
-                        dialog.value["title"].as_str().unwrap_or(&dialog.name)
-                    ),
-                    dialog.value["initialText"].as_str(),
-                );
-            }
+            screen.command_dialog(dialog.title(), &dialog.value, dialog.selector.as_ref());
         } else if let Some(login) = &self.login {
             screen.provider_login(login);
         } else if let Some(form) = &self.provider_form {
@@ -1406,7 +1399,7 @@ impl ViewState {
         } else if let Some(tree) = &self.tree {
             screen.options(&tree.view);
         } else {
-            screen.dialog(None, "", None);
+            screen.close_dialog();
         }
         screen.sync_side();
     }
@@ -1414,15 +1407,29 @@ impl ViewState {
     fn command_result(&mut self, screen: &Screen, name: String, result: Value) {
         let kind = result["kind"].as_str();
         if matches!(kind, Some("selector" | "editor" | "input")) {
+            let selector = if kind == Some("selector") {
+                let Some(list) = crate::options_picker::command(&result) else {
+                    screen.error("Extension selector has no items.");
+                    return;
+                };
+                Some(list)
+            } else {
+                None
+            };
             self.command_dialog = Some(CommandDialog {
-                selector: (kind == Some("selector"))
-                    .then(|| crate::options_picker::command(&name, &result)),
+                selector,
                 name,
                 value: result,
             });
             self.render_status(screen);
+        } else if let Some(other) = kind.filter(|kind| *kind != "message") {
+            screen.error(&format!("Unsupported extension UI: {other}"));
+        } else if result["markdown"] == true {
+            screen.command_markdown(&result);
         } else if let Some(text) = result.as_str().or_else(|| result["text"].as_str()) {
-            screen.notice(text);
+            if !text.is_empty() {
+                screen.notice(text);
+            }
         } else if !result.is_null() {
             screen.notice(&result.to_string());
         }
@@ -4088,6 +4095,16 @@ struct CommandDialog {
 }
 
 impl CommandDialog {
+    fn title(&self) -> &str {
+        self.value["title"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(match self.value["kind"].as_str() {
+                Some("selector") => "Select",
+                Some("editor") => "Editor",
+                _ => "Input",
+            })
+    }
     fn answer(&self, input: Input) -> Result<Value, String> {
         let Input::Submit { text, .. } = input else {
             return Ok(json!({"action":"cancel"}));
@@ -4099,7 +4116,7 @@ impl CommandDialog {
                     .as_ref()
                     .and_then(|view| view.index())
                     .and_then(|index| self.value["items"].get(index))
-                    .and_then(|item| item.get("value"))
+                    .and_then(|item| item.as_str().or_else(|| item["value"].as_str()))
                     .ok_or("Choose a listed option")?;
                 Ok(json!({"action":"select","value":choice}))
             }

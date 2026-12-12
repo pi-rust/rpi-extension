@@ -2,6 +2,7 @@
 
 mod ask;
 mod brand;
+mod command;
 mod completion;
 mod document;
 mod file_theme;
@@ -785,7 +786,7 @@ impl Screen {
     }
 
     pub(crate) fn close_resume_picker(&self) {
-        self.dialog(None, "", None);
+        self.close_dialog();
         self.terminal
             .set_layout_root(Some(self.session_layout.clone()));
     }
@@ -810,44 +811,6 @@ impl Screen {
             id: "native-options".into(),
             editor: DialogEditor::Picker(view.clone()),
         });
-        self.terminal.request_render(false);
-    }
-
-    pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
-        if text.is_empty() {
-            self.dialog.clear();
-        } else {
-            self.dialog
-                .replace_children(vec![Arc::new(Text::new(safe_text(text), 1, 0))]);
-            self.terminal.request_render(false);
-        }
-        let mut question = self.question.lock().expect("question editor");
-        if question.as_ref().map(|q| q.id.as_str()) == request_id {
-            return;
-        }
-        if let Some(previous) = question.take() {
-            previous.editor.focus(false);
-        }
-        if let Some(id) = request_id {
-            self.editor.set_focused(false);
-            let editor = Arc::new(Editor::simple());
-            if let Some(initial) = initial {
-                editor.set_text(&safe_text(initial));
-            }
-            let editor = DialogEditor::Text(editor);
-            editor.focus(true);
-            let component = editor.component();
-            self.editor_slot.replace_children(vec![component.clone()]);
-            self.terminal.set_focus(Some(component));
-            *question = Some(Question {
-                id: id.to_owned(),
-                editor,
-            });
-        } else {
-            self.editor_slot.replace_children(vec![self.editor.clone()]);
-            self.terminal.set_focus(Some(self.editor.clone()));
-            self.editor.set_focused(true);
-        }
         self.terminal.request_render(false);
     }
 

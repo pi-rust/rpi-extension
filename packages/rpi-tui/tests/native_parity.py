@@ -1028,6 +1028,29 @@ def compare_widgets(host, frontend, port, fixture):
                 check_frame(reference, label, terminal, "side close", b"\x1b", "Esc abort · /help")
                 terminal.quit()
 
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(38, 116)
+                terminal.wait_screen("(fixture) parity-model")
+                steps = [
+                    ("single line", b"/rpc_ui_fixture input\r", "Fixture input"),
+                    ("input", b"single value", "single value"),
+                    ("accepted", b"\r", "Fixture accepted single value"),
+                    ("multiline", b"/rpc_ui_fixture editor\r", "prefilled editor fixture"),
+                    ("edited", b"\r", "Fixture accepted prefilled editor fixture"),
+                    ("selector", b"/rpc_ui_fixture select\r", "Select a fixture"),
+                    ("object", b"\x1b[B", "→ Structured row"),
+                    ("object value", b"\r", "Fixture selected item-2"),
+                    ("again", b"/rpc_ui_fixture select\r", "Select a fixture"),
+                    ("string value", b"\r", "Fixture selected Plain row"),
+                    ("empty", b"/rpc_ui_fixture empty\r", "Extension selector has no items"),
+                    ("reopen", b"/rpc_ui_fixture input\r", "Fixture input"),
+                    ("cancel", b"\x1b", "Fixture cancelled"),
+                    ("markdown", b"/rpc_ui_fixture markdown\r", "Fixture heading"),
+                ]
+                for name, keys, marker in steps:
+                    check_frame(reference, label, terminal, f"command {name}", keys, marker)
+                terminal.quit()
+
         regular = [*frontend[:-1], "regular" if frontend[-1] == "fullscreen" else "--tui-screen=regular"]
         for label, command in [("native", [*native[:-1], "regular"]), ("extension", regular)]:
             with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:

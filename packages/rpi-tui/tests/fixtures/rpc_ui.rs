@@ -108,7 +108,12 @@ rpi_plugin_sdk::string_handler! {
                 json!({"kind":"message","text":"Opened side thread"})
             }
             ("editor", _) => json!({"kind":"editor","title":"Fixture editor","initialText":"prefilled editor fixture"}),
-            ("input", _) => json!({"kind":"input","title":"Fixture input"}),
+            ("input", _) => json!({"kind":"input","title":"Fixture input","placeholder":"Value for the fixture"}),
+            ("select",_) => json!({"kind":"selector","title":"Select a fixture","items":["Plain row",{"value":"item-2","label":"Structured row","description":"With a description"}]}),
+            ("empty",_) => json!({"kind":"selector","items":[]}),
+            ("markdown",_)=>json!({"kind":"message","markdown":true,"text":"### Fixture heading\n\n**Important** text with `code`."}),
+            (_,Some("select"))=>json!({"kind":"message","text":format!("Fixture selected {}",value["value"].as_str().unwrap_or_default())}),
+            (_,Some("cancel"))=>json!({"kind":"message","text":"Fixture cancelled"}),
             (_, Some("edit" | "input")) => json!({"kind":"message","text":format!("Fixture accepted {}", value["text"].as_str().unwrap_or_default())}),
             ("status-clear", _) => {
                 if !action(RuntimeActionId::SetStatus as u32, json!({"key":"fixture-ui","value":""})) { return 1; }

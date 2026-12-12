@@ -612,32 +612,22 @@ pub(crate) fn settings_menu(
     OptionsPicker::settings(items, index)
 }
 
-pub(crate) fn command(name: &str, value: &Value) -> Arc<PickerView> {
-    let items = value["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
+pub(crate) fn command(value: &Value) -> Option<Arc<PickerView>> {
+    let items: Vec<_> = value["items"]
+        .as_array()?
+        .iter()
         .enumerate()
-        .map(|(i, item)| {
-            let label = clean(
-                item["label"]
-                    .as_str()
-                    .or_else(|| item["value"].as_str())
-                    .unwrap_or_default(),
-            );
-            let mut row = SelectItem::new(&i.to_string(), &label).with_search_text(&label);
+        .filter_map(|(i, item)| {
+            let value = item.as_str().or_else(|| item["value"].as_str())?;
+            let label = clean(item["label"].as_str().unwrap_or(value));
+            let mut row = SelectItem::new(&i.to_string(), &label);
             if let Some(desc) = item["description"].as_str() {
-                row = row.with_description(&clean(desc))
+                row = row.with_description(&clean(desc));
             }
-            row
+            Some(row)
         })
         .collect();
-    let title = clean(value["title"].as_str().unwrap_or(name));
-    Arc::new(PickerView::Search(Arc::new(SearchableSelectList::new(
-        Some(&title),
-        Some("Enter selects · Esc cancels"),
-        Arc::new(SelectList::new(items, 10)),
-    ))))
+    (!items.is_empty()).then(|| Arc::new(PickerView::List(Arc::new(SelectList::new(items, 10)))))
 }
 
 pub(crate) fn page(
