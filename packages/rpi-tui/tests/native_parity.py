@@ -567,6 +567,40 @@ def compare_resources(host, frontend, server):
                 terminal.quit()
 
 
+def compare_large_inventory(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        (root / "agent/prompts").mkdir()
+        for i in range(165):
+            name = f"case-{i:03d}"
+            skill = root / "agent/skills" / name / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(f"---\nname: {name}\ndescription: Fixture {i:03d}\n---\nBody stays private.\n")
+        for i in range(48):
+            prompt = root / f"agent/prompts/card-{i:03d}.md"
+            prompt.write_text(f"---\ndescription: Fixture template {i:03d}\n---\nHello $1\n")
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                terminal.resize(52, 116)
+                for name, keys, marker in [
+                        ("large inventory", b"", "Skills (165)"),
+                        ("large skills list", b"/skills\r", "Invoke with:"),
+                        ("large context", b"/context\r", "Context — loaded resources"),
+                        ("filter later skill", b"case-164", "Fixture 164"),
+                        ("filter later template", b"\x15card-047", "Fixture template 047"),
+                        ("close large context", b"\r", "Invoke with:")]:
+                    check_frame(reference, label, terminal, name, keys, marker)
+                assert b"Body stays private." not in terminal.output
+                terminal.quit()
+
+
 def compare_auth(host, frontend, port, oauth):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -801,6 +835,7 @@ def run_suite(host, frontend, suite, ask_user):
             elif suite in ("auth", "oauth"):
                 compare_auth(host, frontend, server.server_port, ask_user if suite == "oauth" else None)
             elif suite == "resources":
+                compare_large_inventory(host, frontend, server.server_port)
                 compare_resources(host, frontend, server)
             elif suite == "providers":
                 compare_providers(host, frontend, server.server_port)

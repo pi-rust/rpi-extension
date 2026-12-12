@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::options_picker::{self, clean, PickerView};
 use crate::session::Session;
@@ -7,6 +7,10 @@ use rpi_tui::SelectItem;
 use std::sync::Arc;
 
 const PAGE_SIZE: usize = 8;
+const INVENTORY_PAGE_SIZE: usize = 40;
+// Each native page is at most 32 KiB. A selector can still browse beyond
+// the preview budget using the host cursor without loading every entry.
+const INVENTORY_PAGES: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Group {
@@ -52,9 +56,73 @@ struct Page {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Item {
     name: String,
     description: Option<String>,
+    #[serde(default)]
+    disable_model_invocation: bool,
+}
+
+impl Item {
+    fn summary(&self, group: Group) -> String {
+        let hidden = if self.disable_model_invocation {
+            " [hidden]"
+        } else {
+            ""
+        };
+        let description = self
+            .description
+            .as_deref()
+            .unwrap_or("(no description)")
+            .chars()
+            .take(72)
+            .collect::<String>();
+        match group {
+            Group::Files => self.name.clone(),
+            Group::Skills => format!("{}{hidden} — {description}", self.name),
+            Group::Templates => format!("/{} — {description}", self.name),
+        }
+    }
+}
+
+impl Page {
+    fn validate(&self, offset: usize, limit: usize, revision: Option<&str>) -> Result<(), String> {
+        let end = offset
+            .checked_add(self.items.len())
+            .ok_or("Invalid native resource offset")?;
+        if self.items.len() > limit
+            || end > self.total
+            || self.revision.is_empty()
+            || revision.is_some_and(|expected| expected != self.revision)
+            || (end < self.total && self.items.is_empty())
+            || self.next_offset != (end < self.total).then_some(end)
+        {
+            return Err("Invalid native resource page".into());
+        }
+        Ok(())
+    }
+
+    // Exact profiles expose model visibility separately. When read is
+    // unavailable, all skills are invisible, so it says nothing about the flag.
+    fn apply_visibility(&mut self, state: &Value) {
+        if !state["modelEffectiveTools"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == "read"))
+        {
+            return;
+        }
+        let hidden: std::collections::HashSet<_> = state["loadedSkills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["modelVisible"] == false)
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        for item in &mut self.items {
+            item.disable_model_invocation |= hidden.contains(item.name.as_str());
+        }
+    }
 }
 
 pub(crate) struct ResourceBrowser {
@@ -71,7 +139,7 @@ struct Browse {
 
 impl ResourceBrowser {
     pub async fn open(session: &Session, group: Group) -> Result<Self, String> {
-        let page = Self::read(session, group, "", 0, None).await?;
+        let page = Self::read(session, group, "", 0, None, PAGE_SIZE).await?;
         Ok(Self {
             view: selector(group, &page, ""),
             browse: Some(Browse {
@@ -89,19 +157,66 @@ impl ResourceBrowser {
         query: &str,
         offset: usize,
         revision: Option<&str>,
+        limit: usize,
     ) -> Result<Page, String> {
         let reply = session
             .command(json!({"type":"get_context_inventory","group":group.wire(),
-            "query":query,"offset":offset,"revision":revision,"limit":PAGE_SIZE}))
+            "query":query,"offset":offset,"revision":revision,"limit":limit}))
             .await?;
         let page: Page = serde_json::from_value(reply).map_err(|error| error.to_string())?;
-        if page.items.len() > PAGE_SIZE
-            || page.revision.is_empty()
-            || page
-                .next_offset
-                .is_some_and(|next| next <= offset || next > page.total)
+        page.validate(offset, limit, revision)?;
+        Ok(page)
+    }
+
+    async fn inventory(session: &Session, group: Group) -> Result<Page, String> {
+        let mut page = Self::read(session, group, "", 0, None, INVENTORY_PAGE_SIZE).await?;
+        let budget = if session.is_local_terminal() {
+            INVENTORY_PAGES
+        } else {
+            4
+        };
+        for _ in 1..budget {
+            let Some(offset) = page.next_offset else {
+                break;
+            };
+            let next = Self::read(
+                session,
+                group,
+                "",
+                offset,
+                Some(&page.revision),
+                INVENTORY_PAGE_SIZE,
+            )
+            .await?;
+            if next.total != page.total {
+                return Err("The loaded resource inventory changed. Reopen it to continue.".into());
+            }
+            page.items.extend(next.items);
+            page.next_offset = next.next_offset;
+        }
+        Ok(page)
+    }
+
+    pub(crate) async fn names(
+        session: &Session,
+        group: Group,
+    ) -> Result<(usize, Vec<String>), String> {
+        let page = Self::inventory(session, group).await?;
+        Ok((
+            page.total,
+            page.items.into_iter().map(|item| item.name).collect(),
+        ))
+    }
+
+    async fn summaries(session: &Session, group: Group) -> Result<Page, String> {
+        let mut page = Self::inventory(session, group).await?;
+        if matches!(group, Group::Skills)
+            && !page.items.is_empty()
+            && matches!(session, Session::Local { host, .. } if host.ready()["resourceState"]["enabled"] == true)
         {
-            return Err("Invalid native resource page".into());
+            if let Ok(state) = session.command(json!({"type":"get_resource_state"})).await {
+                page.apply_visibility(&state);
+            }
         }
         Ok(page)
     }
@@ -121,28 +236,16 @@ impl ResourceBrowser {
 
     pub async fn skills(session: &Session) -> Result<Vec<String>, String> {
         let mut lines = vec!["🧩 Skills available in this session:".to_owned()];
-        let mut page = Self::read(session, Group::Skills, "", 0, None).await?;
+        let page = Self::summaries(session, Group::Skills).await?;
         if page.total == 0 {
             lines.push("  (none discovered — create .rpi/skills/ or ~/.rpi/agent/skills/)".into());
             return Ok(lines);
         }
-        for batch in 0..5 {
-            for item in &page.items {
-                let description: String = item
-                    .description
-                    .as_deref()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(72)
-                    .collect();
-                lines.push(format!("  • {} — {description}", item.name));
-            }
-            let Some(next) = page.next_offset else { break };
-            if batch == 4 {
-                lines.push("  … /context skills".into());
-                break;
-            }
-            page = Self::read(session, Group::Skills, "", next, Some(&page.revision)).await?;
+        for item in &page.items {
+            lines.push(format!("  • {}", item.summary(Group::Skills)));
+        }
+        if page.next_offset.is_some() {
+            lines.push("  … /context skills".into());
         }
         lines.push("  Invoke with: /skill:<name> [instructions]".into());
         lines.push("  Compatibility: /skills <name> [instructions]".into());
@@ -164,33 +267,17 @@ impl ResourceBrowser {
                 "(none — create .rpi/prompts/ or ~/.rpi/agent/prompts/)",
             ),
         ] {
-            let mut page = Self::read(session, group, "", 0, None).await?;
+            let page = Self::summaries(session, group).await?;
             if page.total == 0 {
                 lines.push(format!("  {label}: {empty}"));
                 continue;
             }
             lines.push(format!("  {label} ({}):", page.total));
-            for batch in 0..5 {
-                for item in &page.items {
-                    let desc = item
-                        .description
-                        .as_deref()
-                        .unwrap_or("(no description)")
-                        .chars()
-                        .take(72)
-                        .collect::<String>();
-                    lines.push(match group {
-                        Group::Files => format!("    • {}", item.name),
-                        Group::Skills => format!("    • {} — {desc}", item.name),
-                        Group::Templates => format!("    • /{} — {desc}", item.name),
-                    })
-                }
-                let Some(next) = page.next_offset else { break };
-                if batch == 4 {
-                    lines.push(format!("    … /context {}", group.wire()));
-                    break;
-                }
-                page = Self::read(session, group, "", next, Some(&page.revision)).await?;
+            for item in &page.items {
+                lines.push(format!("    • {}", item.summary(group)));
+            }
+            if page.next_offset.is_some() {
+                lines.push(format!("    … /context {}", group.wire()));
             }
         }
         lines.push(
@@ -222,7 +309,7 @@ impl ResourceBrowser {
         };
         let query = self.view.query();
         if browse.query != query {
-            browse.page = Self::read(session, browse.group, &query, 0, None).await?;
+            browse.page = Self::read(session, browse.group, &query, 0, None, PAGE_SIZE).await?;
             browse.query = query;
             browse.cursors.truncate(1);
         } else if older {
@@ -235,6 +322,7 @@ impl ResourceBrowser {
                 &query,
                 next,
                 Some(&browse.page.revision),
+                PAGE_SIZE,
             )
             .await?;
             browse.cursors.push(next);
@@ -246,6 +334,7 @@ impl ResourceBrowser {
                 &query,
                 offset,
                 Some(&browse.page.revision),
+                PAGE_SIZE,
             )
             .await?;
             browse.cursors.pop();
@@ -287,4 +376,51 @@ fn selector(group: Group, page: &Page, query: &str) -> Arc<PickerView> {
         query,
         0,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> Page {
+        serde_json::from_value(json!({
+            "revision":"current", "total":2, "nextOffset":1,
+            "items":[{"name":"sample","description":"Fixture"}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cursor_must_match_consumed_rows_and_the_inventory_revision() {
+        let mut page = page();
+        assert!(page.validate(0, 40, None).is_ok());
+        assert!(page.validate(0, 40, Some("stale")).is_err());
+        assert!(page.validate(0, 0, None).is_err());
+        assert!(page.validate(usize::MAX, 40, None).is_err());
+        page.next_offset = Some(2);
+        assert!(page.validate(0, 40, None).is_err());
+        page.next_offset = None;
+        assert!(page.validate(0, 40, None).is_err());
+        assert!(page.validate(1, 40, Some("current")).is_ok());
+        page.items.clear();
+        page.next_offset = Some(1);
+        assert!(page.validate(1, 40, None).is_err());
+    }
+
+    #[test]
+    fn an_exact_profile_without_read_does_not_mark_every_skill_hidden() {
+        let mut page = page();
+        let mut state = json!({
+            "modelEffectiveTools":["edit"],
+            "loadedSkills":[{"name":"sample","modelVisible":false}]
+        });
+        page.apply_visibility(&state);
+        assert_eq!(page.items[0].summary(Group::Skills), "sample — Fixture");
+        state["modelEffectiveTools"] = json!(["read"]);
+        page.apply_visibility(&state);
+        assert_eq!(
+            page.items[0].summary(Group::Skills),
+            "sample [hidden] — Fixture"
+        );
+    }
 }

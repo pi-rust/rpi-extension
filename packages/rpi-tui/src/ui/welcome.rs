@@ -1,8 +1,8 @@
 //! Retained session header with the native responsive brand and live inventory.
 use super::{safe_text, Screen};
+use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
 use rpi_tui::{theme, Container, DynamicBorder, Spacer, Text, TUI};
-use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn label(text: &str) -> String {
@@ -19,38 +19,12 @@ struct Listing {
 }
 
 impl Listing {
-    async fn load(session: &Session, group: &str) -> Option<Self> {
-        let mut result = Self::default();
-        let mut revision = Value::Null;
-        // Keep the startup preview bounded even for remote registries. The
-        // resource browser provides full pagination for longer inventories.
-        for _ in 0..4 {
-            let page = session
-                .command(json!({"type":"get_context_inventory","group":group,
-                "limit":40,"offset":result.names.len(),"revision":revision}))
-                .await
-                .ok()?;
-            let total = usize::try_from(page["total"].as_u64()?).ok()?;
-            if !revision.is_null() && (revision != page["revision"] || result.total != total) {
-                return None;
-            }
-            revision = page["revision"].as_str()?.into();
-            result.total = total;
-            let items = page["items"].as_array()?;
-            if items.len() > 40 || (items.is_empty() && total > 0) {
-                return None;
-            }
-            for item in items {
-                result.names.push(label(item["name"].as_str()?));
-            }
-            if result.names.len() == total {
-                break;
-            }
-            if page["nextOffset"].as_u64()? != result.names.len() as u64 {
-                return None;
-            }
-        }
-        Some(result)
+    async fn load(session: &Session, group: Group) -> Option<Self> {
+        let (total, names) = ResourceBrowser::names(session, group).await.ok()?;
+        Some(Self {
+            total,
+            names: names.iter().map(|name| label(name)).collect(),
+        })
     }
 
     fn row(&self, name: &str) -> Arc<Text> {
@@ -124,8 +98,8 @@ impl Screen {
             names: names.iter().map(|v| label(v)).collect(),
         });
         let (skills, files) = tokio::join!(
-            Listing::load(session, "skills"),
-            Listing::load(session, "files")
+            Listing::load(session, Group::Skills),
+            Listing::load(session, Group::Files)
         );
         self.header
             .replace_children(vec![welcome(tools, skills, files)]);

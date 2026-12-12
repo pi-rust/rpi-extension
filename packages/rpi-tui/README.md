@@ -131,8 +131,11 @@ switch history pages. End jumps to the latest message. Use `/history older`,
 terminal reads up to 50 native entries at a time and retains cursors for the
 return trip. A reply that arrives while browsing leaves the older page in place.
 `/usage` reads the native session's token totals. `/context` browses loaded
-context files, skills, and prompt templates. The overview previews up to 40
-entries per group. `/context files`, `/context skills` and `/context templates`
+context files, skills, and prompt templates. The header and overview use the same
+resource inventory. Each group previews up to 16 native pages locally or
+4 on shared connections. Each page holds up to 40 rows or 32 KiB.
+A continuation mark indicates more entries. The hidden skill marker
+requires visibility metadata from the host. `/context files`, `/context skills` and `/context templates`
 open paged lists. Type to filter the current page. Page Down applies a new
 query across pages, then Page Down and Page Up browse the results.
 
