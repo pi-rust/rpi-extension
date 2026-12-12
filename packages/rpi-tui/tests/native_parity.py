@@ -112,7 +112,7 @@ def capture(command, root, env, size):
     with Terminal(command, root / "project", env) as terminal:
         terminal.resize(*size)
         for name, keys, marker in [
-            ("welcome", b"", "(fixture) parity-model"),
+            ("welcome", b"", "parity-model"),
             ("completion", b"/m", "Choose a model"),
             ("models", b"odel\r", "Select model"),
             ("filter", b"alternate", "> alternate"),
@@ -124,10 +124,10 @@ def capture(command, root, env, size):
             ("tools", b"\x03/tools\r", "[x] read"),
             ("scope", b"\x03/scoped-models\r", "Enter toggles"),
             ("usage", b"\x03/usage\r", "cache hit ratio"),
-            ("tree", b"/tree\r", "no entries to navigate"),
+            ("tree", b"/tree\r", "session has no entries"),
             ("context", b"\x03/context\r", "Prompt templates:"),
             ("draft", b"\x03tree fixture hello", "tree fixture hello"),
-            ("reply", b"\r", "Native branch response tree fixture hello"),
+            ("reply", b"\r", "Native branch response tree fixture"),
         ]:
             frames[name] = capture_frame(terminal, name, keys, marker)
         terminal.quit()
@@ -171,7 +171,8 @@ def compare(host, frontend, size, port):
                 assert expected[ref:ref+length] == actual[got:got+length], name
                 assert native_styles[ref:ref+length] == extension_styles[got:got+length], name
             assert actual[-depth:] == expected[-depth:], (name, expected[-depth:], actual[-depth:])
-            if name in ("welcome", "completion", "models", "filter", "editor", "draft", "reply"):
+            assert position[0] == cursor[0], (name, cursor, position)
+            if cursor[0]:
                 assert position == cursor, (name, cursor, position)
             rows = list(range(size[0] - depth, size[0]))
             differences = [(row, col, native_styles[row][col], extension_styles[row][col])
@@ -566,6 +567,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "narrow":
+                compare(host, frontend, (24, 42), server.server_port)
             elif suite == "startup":
                 compare_startup(host, frontend, server.server_port)
             elif suite == "history":
@@ -592,6 +595,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--narrow", action="store_true",
+                        help="compare a compact 42-column viewport on a matching host")
     suites.add_argument("--startup", action="store_true",
                         help="compare the launch-time resume picker and selection")
     suites.add_argument("--history", action="store_true",
@@ -613,7 +618,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "startup", "sessions", "history", "controls", "notices", "tools", "ask_user")
+    choices = ("default", "narrow", "startup", "sessions", "history", "controls", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in choices[1:] if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user)

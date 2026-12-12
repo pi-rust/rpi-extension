@@ -243,7 +243,9 @@ python3 packages/rpi-tui/tests/native_parity.py \
 ```
 
 For a matching native build, add `--all target/debug/librpi_ask_user.dylib`
-to either command to run every suite. Use `--startup` for the launch-time
+to either command to run every suite. This includes a 42×24 comparison
+of the compact logo, wrapped notices, selectors, and footer, which can also
+be run separately with `--narrow`. Use `--startup` for the launch-time
 resume list, project scope, filtering, cancellation and restored transcript.
 
 Add `--sessions` to either command to compare a persisted journal against a
