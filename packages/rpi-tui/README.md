@@ -98,7 +98,10 @@ exact resource profile. `--tui-footer` accepts `full`, `context`, `hidden` or `a
 
 In a locally owned session, `/session` opens the saved-session picker and
 `/resume ID` opens a known session directly. `/new` starts a session and keeps
-the previous transcript. `/clone` duplicates the current branch and `/fork ID`
+the previous transcript. During a reply, a session switch waits for the
+current turn to settle. Unsent editor text stays in the editor. A running
+`!` shell command must finish or be cancelled before a switch.
+`/clone` duplicates the current branch and `/fork ID`
 starts a new session at the specified entry. `/name TITLE` names the current
 session in the local index.
 
@@ -184,10 +187,17 @@ commands. Commands that return a
 selector or editor can continue through the TUI. User questions use a separate
 input area, preserving the current chat draft. Use ↑/↓ and Enter to select,
 Space to toggle multiple answers, or choose “Type another answer…” when
-offered. Esc cancels the question. Paste a PNG or JPEG path to stage an
-image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/detach-images` to remove staged images. Fullscreen selection
-can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
-support depend on the native model and transport capabilities.
+offered. Esc cancels the question. Paste explicit local PNG or JPEG paths to
+stage images. Separate paths with newlines or use quotes and escaped spaces.
+Ctrl+V accepts local bitmaps and file lists from Finder or Explorer.
+Use `/detach-images` to remove staged images. Click reasoning to expand or
+collapse it. Images and commands depend on the model and transport capabilities.
+
+SSH and Mosh clients copy via OSC 52. Paste from the client terminal in
+these sessions. Set `PI_CLIPBOARD_OSC52=1` to prefer OSC 52 locally. The
+`RPI_OSC52_MAX_ENCODED_LENGTH` setting limits the Base64 payload to 100,000
+bytes by default. Zero removes that limit. If copying fails, `/copy` displays
+the first 200 characters of the reply for manual selection.
 
 `/settings` opens the terminal settings. Use ↑/↓ to move, Enter or Space to
 change a setting or open a submenu, and Esc to close. `/scoped-models` chooses the local
@@ -307,6 +317,11 @@ Exact resource profiles retain their pinned resources and owner-managed settings
 
 ## Compare with the built-in terminal
 
+The full-screen reference is [pi-rust f1ebb788](https://github.com/bigfish1913/pi-rust/tree/f1ebb7886eb4e5cde5cc992238e39963fef4472a)
+with `--native-tui`. The same executable serves the extension's RPC session.
+Use the source revision to identify the reference because different builds
+can report the same rpi version.
+
 The screen comparison runs both frontends in temporary agent directories with
 the same loopback model. It replays terminal output at 116×38, 80×32 and 80×24,
 checking text, color, emphasis and editor cursor placement. For a native host
@@ -356,6 +371,8 @@ removal, and cleanup of the default provider and model.
 Use `--resources` to check hidden flags across reloads, search, completion, and skill
 activation during a turn. The loopback model checks the received text
 after a skill file changes and for both forms of a template name.
+Use `--clipboard` for two pasted images, OSC 52 payload bytes and size limits.
+This uses a pseudo-terminal and leaves the system clipboard alone.
 Use `--turns` for `/new` during generation, checking both journals and the
 draft after the switch. It also covers search, navigation and exit.
 Use `--footer` to check all four footer modes, wrapped Unicode input and
@@ -383,6 +400,27 @@ selectors, single-line input, multiline editing, cancellation and Markdown.
 Use `--tasks target/debug/librpi_plan_mode.dylib target/debug/librpi_todo.dylib`
 after building `rpi-plan-mode` and `rpi-todo`. The test exercises repeated
 updates to both panels, Ctrl+O, `/plan show`, `/plan status` and journal restore.
+To reproduce the complete screen checks on macOS, build the fixtures in
+this checkout and set `HOST` to the reference executable. On Linux change
+the library suffix to `.so`.
+
+```sh
+set -e
+cargo build --locked -p rpi-tui@0.23.2 --lib --bins --examples
+cargo build --locked -p rpi-plan-mode -p rpi-todo -p rpi-ask-user --lib
+compare_terminal() {
+  python3 packages/rpi-tui/tests/native_parity.py --host "$HOST" "$@"
+}
+for mode in --tui --extension; do
+  frontend=target/debug/rpi-tui
+  if [ "$mode" = --extension ]; then frontend=target/debug/librpi_tui_extension.dylib; fi
+  compare_terminal "$mode" "$frontend" --all target/debug/librpi_ask_user.dylib
+  compare_terminal "$mode" "$frontend" --oauth target/debug/examples/liboauth_fixture.dylib
+  compare_terminal "$mode" "$frontend" --widgets target/debug/examples/librpc_ui_fixture.dylib
+  compare_terminal "$mode" "$frontend" --tasks target/debug/librpi_plan_mode.dylib target/debug/librpi_todo.dylib
+done
+```
+
 The live comparison ignores spinner phase and elapsed digits. It compares
 the status glyph, viewport, styles, token totals, cursor visibility and editor
 caret. A hidden terminal pen in a selection-only list has no visible position.

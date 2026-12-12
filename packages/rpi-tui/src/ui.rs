@@ -1605,7 +1605,15 @@ impl Screen {
             .map(|message| text_content(&message["content"]))
             .find(|text| !text.trim().is_empty())
             .ok_or("Nothing to copy yet — no assistant reply captured.")?;
-        self.copy_text(&text)
+        self.copy_text(&text).map_err(|_| {
+            let preview: String = text.chars().take(200).collect();
+            let suffix = if text.len() > preview.len() {
+                "…"
+            } else {
+                ""
+            };
+            format!("Clipboard unavailable. Last reply: {preview}{suffix}")
+        })
     }
 
     pub(crate) fn copy_selected_text(&self) -> bool {
@@ -1626,26 +1634,45 @@ impl Screen {
     }
 
     pub(crate) fn copy_text(&self, text: &str) -> Result<(), String> {
+        let remote =
+            remote_terminal() || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|v| v == "1");
+        let headless = cfg!(target_os = "linux")
+            && ["DISPLAY", "WAYLAND_DISPLAY", "TERMUX_VERSION"]
+                .iter()
+                .all(|k| std::env::var_os(k).is_none());
+        if remote || headless {
+            let configured = std::env::var("RPI_OSC52_MAX_ENCODED_LENGTH").ok();
+            let result = osc52_sequence(text, configured.as_deref())
+                .ok_or_else(|| "Text is too large for the terminal clipboard".to_owned())
+                .and_then(|sequence| {
+                    self.terminal
+                        .terminal()
+                        .write_and_flush(&sequence)
+                        .map_err(|error| {
+                            format!("Could not write to the terminal clipboard: {error}")
+                        })
+                });
+            if remote || result.is_ok() {
+                return result;
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if std::env::var_os("SSH_CONNECTION").is_none()
-            && self
-                .clipboard(|clipboard| clipboard.set_text(text.to_owned()).is_ok())
-                .unwrap_or(false)
+        if self
+            .clipboard(|clipboard| clipboard.set_text(text.to_owned()).is_ok())
+            .unwrap_or(false)
         {
             return Ok(());
         }
-        if text.len() > 75_000 {
-            return Err("Text is too large for the terminal clipboard".into());
-        }
-        use std::io::Write;
-        let mut output = io::stdout().lock();
-        write!(output, "\x1b]52;c;{}\x07", STANDARD.encode(text))
-            .and_then(|()| output.flush())
-            .map_err(|error| format!("Could not write to the terminal clipboard: {error}"))
+        Err("Clipboard unavailable".into())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn clipboard<T>(&self, read: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+        // A remote client supplies its own bracketed paste. Do not read the
+        // server desktop's clipboard, including in selectors and login inputs.
+        if remote_terminal() {
+            return None;
+        }
         let mut clipboard = self.clipboard.lock().ok()?;
         if clipboard.is_none() {
             *clipboard = arboard::Clipboard::new().ok();
@@ -1656,13 +1683,36 @@ impl Screen {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn paste_clipboard(&self, editor: &Editor, allow_images: bool) -> bool {
         if allow_images {
+            #[cfg(any(target_os = "macos", windows))]
+            if let Some(paths) = self
+                .clipboard(|clipboard| clipboard.get().file_list().ok())
+                .flatten()
+                .filter(|paths| !paths.is_empty())
+            {
+                let text = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let staged = self
+                    .attachments
+                    .lock()
+                    .expect("image attachments")
+                    .stage(&text);
+                match staged {
+                    Some(Ok(())) => self.notice("Clipboard images attached to the next prompt."),
+                    Some(Err(error)) => self.notice(&error),
+                    None => editor.handle_paste(&safe_text(&text)),
+                }
+                return true;
+            }
             if let Some(bitmap) = self
                 .clipboard(|clipboard| clipboard.get_image().ok())
                 .flatten()
             {
                 let mut attachments = self.attachments.lock().expect("image attachments");
                 match attachments.stage_bitmap(bitmap) {
-                    Ok(()) => self.show_attachment_count(attachments.len()),
+                    Ok(()) => self.notice("Clipboard image attached to the next prompt."),
                     Err(error) => self.notice(&error),
                 }
                 return true;
@@ -1673,7 +1723,7 @@ impl Screen {
             .flatten()
         {
             if allow_images {
-                self.paste(&text);
+                self.paste(&text, true);
             } else {
                 editor.handle_paste(&safe_text(&text));
             }
@@ -1692,13 +1742,20 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    fn paste(&self, text: &str) {
+    fn paste(&self, text: &str, clipboard: bool) {
         if self.paste_login(text) {
             return;
         }
         let mut attachments = self.attachments.lock().expect("image attachments");
+        let before = attachments.len();
         match attachments.stage(text) {
-            Some(Ok(())) => self.show_attachment_count(attachments.len()),
+            Some(Ok(())) if !clipboard => {
+                self.notice("Dropped images attached to the next prompt.")
+            }
+            Some(Ok(())) => self.notice(&format!(
+                "Attached {} image(s) to the next prompt.",
+                attachments.len() - before
+            )),
             Some(Err(error)) => self.notice(&error),
             None => self.editor.handle_paste(&safe_text(text)),
         }
@@ -2117,7 +2174,7 @@ impl Screen {
                     query.push_str(&text);
                     self.set_search_query(&query);
                 } else {
-                    self.paste(&text);
+                    self.paste(&text, false);
                 }
             }
 
@@ -2252,6 +2309,25 @@ impl Drop for TerminalInput {
     }
 }
 
+fn remote_terminal() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+}
+
+fn osc52_sequence(text: &str, configured: Option<&str>) -> Option<String> {
+    let limit = configured
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(100_000);
+    if limit != 0 && base64::encoded_len(text.len(), true)? > limit {
+        return None;
+    }
+    let mut sequence = String::from("\x1b]52;c;");
+    STANDARD.encode_string(text, &mut sequence);
+    sequence.push('\x07');
+    Some(sequence)
+}
+
 fn task_role(name: Option<&str>) -> Option<&'static str> {
     match name? {
         "todo" => Some("todo"),
@@ -2283,6 +2359,20 @@ fn safe_text(value: &str) -> String {
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    fn osc52_limit_counts_encoded_bytes_including_padding() {
+        assert_eq!(
+            osc52_sequence("甲", Some(" 4 ")).as_deref(),
+            Some("\x1b]52;c;55Sy\x07")
+        );
+        assert!(osc52_sequence("a", Some("3")).is_none());
+        assert!(osc52_sequence("abcd", Some("4")).is_none());
+        let text = "a".repeat(75_001);
+        assert!(osc52_sequence(&text, None).is_none());
+        assert!(osc52_sequence(&text, Some("invalid")).is_none());
+        assert!(osc52_sequence(&text, Some("0")).is_some());
+    }
 
     #[test]
     fn recall_preserves_a_multiline_draft_and_cursor() {

@@ -1110,6 +1110,52 @@ def compare_widgets(host, frontend, port, fixture):
                 terminal.quit()
 
 
+def compare_clipboard(host, frontend, server):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, server.server_port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        models = root / "agent/models.json"
+        catalog = json.loads(models.read_text())
+        catalog["providers"]["fixture"]["models"][0]["input"] = ["text", "image"]
+        models.write_text(json.dumps(catalog))
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        for path in ("file one.png", "file two.png"):
+            (project / path).write_bytes(base64.b64decode(png))
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        for label, command in [("native", native), ("extension", frontend)]:
+            for limit in ("0", "12"):
+                # OSC output goes only to our isolated PTY, never the desktop.
+                settings = dict(env, PI_CLIPBOARD_OSC52="1", RPI_OSC52_MAX_ENCODED_LENGTH=limit)
+                with Terminal([*command, "--no-session"], project, settings) as terminal:
+                    terminal.resize(38, 116)
+                    terminal.wait_screen("(fixture) parity-model")
+                    if limit == "0":
+                        keys = b'\x1b[200~"./file one.png" ./file\\ two.png\x1b[201~'
+                        check_frame(reference, label, terminal, "attachment stage", keys, "Dropped images attached to the next prompt.")
+                    terminal.send(b"tree fixture clipboard\r")
+                    answer = "Native branch response tree fixture clipboard"
+                    terminal.wait_screen(answer)
+                    terminal.wait_screen("↑10 ↓5")
+                    if limit == "0":
+                        user = [m for m in server.tree_requests[-1] if m["role"] == "user"][-1]
+                        urls = [p["image_url"]["url"] for p in user["content"] if p["type"] == "image_url"]
+                        assert urls == ["data:image/png;base64," + png] * 2
+                    before = len(terminal.output)
+                    marker = "Copied last reply" if limit == "0" else "Clipboard unavailable"
+                    check_frame(reference, label, terminal, f"clipboard {limit}", b"/copy\r", marker)
+                    output = terminal.output[before:]
+                    if limit == "0":
+                        assert b"\x1b]52;c;" + base64.b64encode(answer.encode()) + b"\x07" in output
+                    else:
+                        assert b"\x1b]52;" not in output
+                    terminal.quit()
+
+
 def compare_turns(host, frontend, server):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1715,6 +1761,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_widgets(host, frontend, server.server_port, ask_user)
             elif suite == "tasks":
                 compare_tasks(host, frontend, server.server_port, ask_user)
+            elif suite == "clipboard":
+                compare_clipboard(host, frontend, server)
             elif suite == "turns":
                 compare_turns(host, frontend, server)
             elif suite == "footer":
@@ -1803,6 +1851,8 @@ if __name__ == "__main__":
                         help="compare extension panel layouts, voice stage and side conversations")
     suites.add_argument("--tasks", nargs=2, type=Path, metavar=("PLAN", "TODO"),
                         help="compare plan and todo tools, commands and journal restore")
+    suites.add_argument("--clipboard", action="store_true",
+                        help="compare OSC 52, fallback and multi-file image pastes")
     suites.add_argument("--turns", action="store_true",
                         help="compare session commands during generation and transcript search")
     suites.add_argument("--footer", action="store_true",
@@ -1828,7 +1878,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "turns", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "clipboard", "turns", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth", "widgets", "tasks") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth or args.widgets or args.tasks)

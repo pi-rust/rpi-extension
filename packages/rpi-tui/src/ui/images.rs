@@ -28,11 +28,7 @@ impl StagedImages {
         if text.len() > MAX_PATH_PASTE_BYTES {
             return None;
         }
-        let paths = text
-            .trim()
-            .lines()
-            .map(image_path)
-            .collect::<Option<Vec<_>>>()?;
+        let paths = pasted_paths(text)?;
         if paths.is_empty() {
             return None;
         }
@@ -137,6 +133,60 @@ impl StagedImages {
         let blocks = PromptContent::new(blocks)?;
         Ok(json!({"type":"prompt", "contentBlocks":blocks}))
     }
+}
+
+// Support terminal drops with Finder escapes and quoted path lists.
+// Only interpret the paste as attachments if every token is an explicit
+// local path to a regular file. Preserve other text in the editor.
+fn pasted_paths(text: &str) -> Option<Vec<(PathBuf, &'static str)>> {
+    let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
+    if let Some(single) = image_path(text).filter(|(path, _)| regular(path)) {
+        return Some(vec![single]);
+    }
+    let paths = split_paths(text)?;
+    paths
+        .iter()
+        .map(|path| image_path(path).filter(|(p, _)| regular(p)))
+        .collect()
+}
+
+fn split_paths(text: &str) -> Option<Vec<String>> {
+    if text.contains('\n') {
+        return Some(
+            text.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    let mut paths = Vec::new();
+    let mut path = String::new();
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '\\' if quote != Some('\'')
+                && chars.peek().is_some_and(|next| {
+                    next.is_whitespace() || matches!(next, '\'' | '"' | '\\')
+                }) =>
+            {
+                path.push(chars.next()?)
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if !path.is_empty() {
+                    paths.push(std::mem::take(&mut path));
+                }
+            }
+            _ => path.push(ch),
+        }
+    }
+    if !path.is_empty() {
+        paths.push(path);
+    }
+    quote.is_none().then_some(paths)
 }
 
 fn image_path(line: &str) -> Option<(PathBuf, &'static str)> {
@@ -327,6 +377,20 @@ mod tests {
         assert!(dimensions_fit(&png, "image/png", 3, 6));
         assert!(jpeg_preview(&data, 12).is_none());
         assert!(jpeg_preview(&data[..4], 4096).is_none());
+    }
+
+    #[test]
+    fn native_multi_file_drop_quotes_and_escapes() {
+        assert_eq!(
+            split_paths(r#"'/tmp/1 a.png' "/tmp/2 b.jpg" /tmp/3\ c.png"#).unwrap(),
+            ["/tmp/1 a.png", "/tmp/2 b.jpg", "/tmp/3 c.png"]
+        );
+        assert!(split_paths("'/tmp/not closed.png").is_none());
+        assert_eq!(
+            split_paths("/tmp/1 a.png\n\n/tmp/2 b.jpg\n").unwrap(),
+            ["/tmp/1 a.png", "/tmp/2 b.jpg"]
+        );
+        assert!(pasted_paths("write /tmp/new.png").is_none());
     }
 
     #[test]
