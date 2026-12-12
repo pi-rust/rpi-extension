@@ -1,5 +1,6 @@
 //! Terminal presentation and input. Native session state lives in extcore.
 
+mod brand;
 mod completion;
 mod images;
 mod keybindings;
@@ -82,6 +83,20 @@ impl Draft {
             text: text.to_owned(),
             attachments: StagedImages::from_reclaimed(images)?,
         })
+    }
+}
+
+struct StartupLogo;
+
+impl Component for StartupLogo {
+    fn render(&self, width: usize) -> Vec<String> {
+        brand::lockup(width)
+    }
+
+    fn invalidate(&self) {}
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -694,6 +709,11 @@ impl Screen {
             question.editor.clear();
             self.terminal.request_render(false);
         }
+    }
+
+    pub(crate) fn startup_logo(&self) {
+        self.rows.add_child(Arc::new(StartupLogo));
+        self.terminal.request_render(false);
     }
 
     pub fn notice(&self, text: &str) {

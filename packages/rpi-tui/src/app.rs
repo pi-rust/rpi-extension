@@ -962,6 +962,7 @@ impl ViewState {
         };
         self.cache_miss_notices = preferences.cache_miss_notices;
         if !preferences.quiet_startup {
+            screen.startup_logo();
             screen.notice(&format!("Model · {}", self.model));
             if let Ok(state) = session.command(json!({"type":"get_state"})).await {
                 let tools = state["activeTools"]
