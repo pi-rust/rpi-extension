@@ -1360,6 +1360,14 @@ impl Screen {
             // panel is removed at completion and the ordinary fallback below
             // renders the journal record (and its context exclusion flag).
             Some("toolResult") if finished => {
+                // Successful task tools are restored through their native
+                // custom entries, never as a second ordinary tool row.
+                if task_role(message["toolName"].as_str()).is_some() && message["isError"] != true {
+                    if let Some(id) = message["toolCallId"].as_str() {
+                        self.tool_args.remove(id);
+                    }
+                    return;
+                }
                 if let Some(id) = message["toolCallId"].as_str() {
                     if let Some(row) = self.tools.get_mut(id) {
                         if !row.finished {
@@ -1384,45 +1392,7 @@ impl Screen {
                 }
             }
             Some(role @ ("plan-mode" | "todo" | "todo-state")) if finished => {
-                let data = &message["data"];
-                let key = if role == "plan-mode" {
-                    "plan-mode"
-                } else {
-                    "todo"
-                };
-                let card = self.state_cards.entry(key).or_insert_with(|| {
-                    let card = Arc::new(rpi_tui::ToolExecutionComponent::new(key, ""));
-                    self.rows.add_child(card.clone());
-                    card
-                });
-                if role == "plan-mode" {
-                    card.set_plan_state(
-                        safe_text(data["plan"].as_str().unwrap_or_default()),
-                        data["active"] == true,
-                    );
-                } else {
-                    let items = data["todos"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|item| {
-                            let text = safe_text(item["text"].as_str()?);
-                            let status = if item["done"] == true {
-                                "completed"
-                            } else {
-                                item["status"].as_str().unwrap_or("pending")
-                            };
-                            Some((text, safe_text(status)))
-                        })
-                        .collect();
-                    card.set_todo_state(items);
-                }
-                card.set_expanded(
-                    data["expanded"]
-                        .as_bool()
-                        .unwrap_or(self.tool_outputs_expanded),
-                );
-                card.set_result("", false);
+                self.update_state_card(role, &message["data"], "");
             }
             Some("entry") if finished => {
                 let text = message["content"].as_str().unwrap_or_default();
@@ -1491,6 +1461,67 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn command_plan(&mut self, details: &Value) -> bool {
+        details["kind"] == "plan" && self.update_state_card("plan-mode", details, "")
+    }
+
+    fn update_state_card(&mut self, role: &str, data: &Value, text: &str) -> bool {
+        if data.get("error").is_some() {
+            return false;
+        }
+        let mut panel = |key: &'static str| {
+            self.state_cards
+                .entry(key)
+                .or_insert_with(|| {
+                    let card = Arc::new(rpi_tui::ToolExecutionComponent::new(key, ""));
+                    card.set_expanded(self.tool_outputs_expanded);
+                    self.rows.add_child(card.clone());
+                    card
+                })
+                .clone()
+        };
+        if role == "plan-mode" {
+            let Some(active) = data["active"].as_bool() else {
+                return false;
+            };
+            let plan = match &data["plan"] {
+                Value::Null => String::new(),
+                Value::String(s) => safe_text(s),
+                _ => return false,
+            };
+            let card = panel("plan_mode_complete");
+            card.set_plan_state(plan, active);
+            card.set_result("", false);
+            if let Some(expanded) = data["expanded"].as_bool() {
+                card.set_expanded(expanded);
+            }
+        } else {
+            let Some(items) = data["todos"].as_array() else {
+                return false;
+            };
+            let Some(items) = items
+                .iter()
+                .map(|item| {
+                    let text = safe_text(item["text"].as_str()?);
+                    let status = if item["done"] == true {
+                        "completed"
+                    } else {
+                        item["status"].as_str().unwrap_or("pending")
+                    };
+                    Some((text, safe_text(status)))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            let card = panel("todo");
+            card.set_todo_state(items);
+            card.set_result(&safe_text(text), false);
+        }
+        self.terminal.request_render(false);
+        true
+    }
+
     pub fn tool_event(&mut self, event: &Value) {
         let show_images = self.images_visible();
         let Some(id) = event["toolCallId"].as_str() else {
@@ -1505,6 +1536,22 @@ impl Screen {
                 tool.set_args(&args)
             }
             self.tool_args.insert(id.to_owned(), args);
+        }
+        if let Some(role) = task_role(event["toolName"].as_str()) {
+            if event["type"] != "tool_execution_end" {
+                return;
+            }
+            let output = &event["result"];
+            if event["isError"] != true
+                && self.update_state_card(
+                    role,
+                    &output["details"],
+                    &text_content(&output["content"]),
+                )
+            {
+                self.tool_args.remove(id);
+                return;
+            }
         }
         let row = self.tools.entry(id.into()).or_insert_with(|| {
             ToolRow::new(
@@ -2197,6 +2244,14 @@ impl Drop for TerminalInput {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+fn task_role(name: Option<&str>) -> Option<&'static str> {
+    match name? {
+        "todo" => Some("todo"),
+        "plan_mode_start" | "plan_mode_complete" => Some("plan-mode"),
+        _ => None,
     }
 }
 

@@ -51,6 +51,17 @@ class ToolModel(Model):
         self.send_frame({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
 
 
+class TaskModel(ToolModel):
+    calls = [
+        ("todo", {"action": "add", "text": "Check all panels"}),
+        ("todo", {"action": "update", "id": 0, "status": "in_progress"}),
+        ("plan_mode_start", {}),
+        ("plan_mode_complete", {"plan": "## Terminal checklist\n\n1. Verify width\n2. Verify focus"}),
+        ("todo", {"action": "update", "id": 0, "status": "completed"}),
+        ("todo", {"action": "add", "text": "Reopen this session"}),
+    ]
+
+
 def normalized_time(line):
     # PTYs don't share a clock. Keep status glyphs, titles, units, widths,
     # alignment, styles and cursor, ignoring only animation phase and digits.
@@ -80,7 +91,7 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = (ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
                      and not any("cache hit ratio" in line or "no entries to navigate" in line
                                  for line in lines))
-        if name.endswith((" startup turns", " manual", " fork reply")):
+        if name.endswith((" startup turns", " manual", " fork reply", " tasks")):
             ready = ready and not any("Working…" in row for row in lines)
         if name == "durable continued page":
             ready = sum("Scanned raw records:" in line for line in lines) == 2
@@ -388,6 +399,39 @@ def compare_streaming(host, frontend, server, ask_user):
                                                 "queue fixture followup"]
                 terminal.quit()
             compare_questions(command, label, root, env, server, reference)
+
+
+def compare_tasks(host, frontend, port, plugins):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        extensions = root / "agent/extensions"
+        extensions.mkdir(exist_ok=True)
+        for plugin in plugins:
+            shutil.copyfile(plugin, extensions / plugin.name)
+        reference = {}
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        for label, command in [("native", native), ("extension", frontend)]:
+            for restore in (False, True):
+                argv = [*command, "--session-dir", root / label]
+                if restore:
+                    argv.append("--continue")
+                with Terminal(argv, root / "project", env) as terminal:
+                    terminal.resize(60, 116)
+                    terminal.wait_screen("(fixture) parity-model")
+                    if not restore:
+                        terminal.send(b"task example\r")
+                    terminal.wait_screen("Finished tool example.")
+                    prefix = "reopened" if restore else "settled"
+                    check_frame(reference, label, terminal, f"{prefix} tasks", b"", "Plan · Ready")
+                    check_frame(reference, label, terminal, f"{prefix} expand", b"\x0f", "Terminal checklist")
+                    check_frame(reference, label, terminal, f"{prefix} collapse", b"\x0f", "Ctrl+O or /plan show")
+                    check_frame(reference, label, terminal, f"{prefix} show", b"/plan show\r", "Plan · Ready")
+                    check_frame(reference, label, terminal, f"{prefix} status", b"/plan status\r", "Ctrl+O or /plan show")
+                    terminal.quit()
 
 
 def compare_tools(host, frontend, port):
@@ -1593,7 +1637,8 @@ def compare_interactions(host, frontend, port, sessions):
 def run_suite(host, frontend, suite, ask_user):
     # Each scenario owns its model gates. A failed dialog must not leave
     # another scenario waiting on the same request.
-    with ThreadingHTTPServer(("127.0.0.1", 0), ToolModel if suite == "tools" else Model) as server:
+    model = {"tools": ToolModel, "tasks": TaskModel}.get(suite, Model)
+    with ThreadingHTTPServer(("127.0.0.1", 0), model) as server:
         server.prompts = []
         server.tree_requests = []
         server.finish_response = threading.Event()
@@ -1609,6 +1654,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_durable(host, frontend, server.server_port)
             elif suite == "widgets":
                 compare_widgets(host, frontend, server.server_port, ask_user)
+            elif suite == "tasks":
+                compare_tasks(host, frontend, server.server_port, ask_user)
             elif suite == "footer":
                 compare_footer(host, frontend, server.server_port)
             elif suite == "shell":
@@ -1693,6 +1740,8 @@ if __name__ == "__main__":
                         help="compare native queue, receipts, runs, and view-entry notices")
     suites.add_argument("--widgets", type=Path, metavar="UI_FIXTURE",
                         help="compare extension panel layouts, voice stage and side conversations")
+    suites.add_argument("--tasks", nargs=2, type=Path, metavar=("PLAN", "TODO"),
+                        help="compare plan and todo tools, commands and journal restore")
     suites.add_argument("--footer", action="store_true",
                         help="compare all four footer modes and unbracketed input bursts")
     suites.add_argument("--shell", action="store_true",
@@ -1717,6 +1766,6 @@ if __name__ == "__main__":
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
     choices = ("default", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
-    selected = choices if args.all else [next((key for key in (*choices[1:], "oauth", "widgets") if getattr(args, key)), "default")]
+    selected = choices if args.all else [next((key for key in (*choices[1:], "oauth", "widgets", "tasks") if getattr(args, key)), "default")]
     for suite in selected:
-        run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth or args.widgets)
+        run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth or args.widgets or args.tasks)

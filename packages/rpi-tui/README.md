@@ -376,7 +376,11 @@ Build the `rpc_ui_fixture` example and use
 `--widgets target/debug/examples/librpc_ui_fixture.dylib` separately for
 docked panels, highlighted sidebars, both voice layouts and a loopback side
 conversation. This includes mouse focus, draft restoration, scrolling, and
-switching between split and single-pane rendering.
+switching between split and single-pane rendering. It also checks command
+selectors, single-line input, multiline editing, cancellation and Markdown.
+Use `--tasks target/debug/librpi_plan_mode.dylib target/debug/librpi_todo.dylib`
+after building `rpi-plan-mode` and `rpi-todo`. The test exercises repeated
+updates to both panels, Ctrl+O, `/plan show`, `/plan status` and journal restore.
 The live comparison ignores spinner phase and elapsed digits. It compares
 the status glyph, viewport, styles, token totals, cursor visibility and editor
 caret. A hidden terminal pen in a selection-only list has no visible position.

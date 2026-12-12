@@ -1404,8 +1404,11 @@ impl ViewState {
         screen.sync_side();
     }
 
-    fn command_result(&mut self, screen: &Screen, name: String, result: Value) {
+    fn command_result(&mut self, screen: &mut Screen, name: String, result: Value) {
         let kind = result["kind"].as_str();
+        if matches!(kind, None | Some("message")) && screen.command_plan(&result["details"]) {
+            return;
+        }
         if matches!(kind, Some("selector" | "editor" | "input")) {
             let selector = if kind == Some("selector") {
                 let Some(list) = crate::options_picker::command(&result) else {
