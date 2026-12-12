@@ -146,6 +146,12 @@ exit so its background tasks can finish safely. On Windows the bundled DLL is
 cached alongside the node identity, outside the temporary control directory. The
 Windows SDK uses TCP and UDP without requiring a packet capture driver.
 
+The node permits only TCP to its App TLS endpoint and disables peer data relay
+and subnet forwarding. Credential-capable builds write `app-tls-only-v1` to the
+private control directory's `isolation` file. Update every Android client to
+reject unsolicited inbound connections and restrict outbound traffic to the
+paired desktop's App TLS endpoint.
+
 WorkrPi can issue a separate EasyTier credential for each authorized Android device.
 Use a relay with EasyTier secure mode enabled. WorkrPi can revoke an individual
 credential from its collaboration settings.

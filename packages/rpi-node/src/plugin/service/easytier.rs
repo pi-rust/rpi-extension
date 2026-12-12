@@ -53,6 +53,10 @@ impl Supervisor {
                 )
                 .map_err(|e| e.to_string())?;
             }
+            // An explicit capability lets newer hosts refuse older supervisors
+            // without changing the credential format used by existing clients.
+            fs::write(directory.path().join("isolation"), "app-tls-only-v1")
+                .map_err(|error| error.to_string())?;
             fs::write(directory.path().join("protocol"), PROTOCOL)
                 .map_err(|error| error.to_string())?;
         }
@@ -402,6 +406,9 @@ fn instance_config(
     }
     let name = quote(name)?;
     let secret = quote(secret)?;
+    // Peer-to-peer transit and subnet proxying take different paths in
+    // EasyTier. Disable data relay and drop Forward traffic independently.
+    // Inbound (1) permits just TCP (1) to App TLS. Drop is action 2.
     let config = format!(
         r#"instance_name = "work-node"
 ipv4 = "10.201.17.2"
@@ -414,6 +421,7 @@ network_secret = {secret}
 {secure_mode}
 [flags]
 no_tun = true
+disable_relay_data = true
 encryption_algorithm = "aes-gcm"
 enable_ipv6 = false
 disable_kcp_input = true
@@ -431,9 +439,16 @@ default_action = 2
 name = "allow_workrpi_app"
 priority = 1000
 protocol = 1
+destination_ips = ["10.201.17.2/32"]
 ports = ["{port}"]
 action = 1
 enabled = true
+
+[[acl.acl_v1.chains]]
+name = "no_subnets"
+chain_type = 3
+enabled = true
+default_action = 2
 "#,
     );
     CString::new(config).map_err(|_| "Invalid EasyTier configuration")
@@ -567,8 +582,18 @@ mod tests {
         );
         assert!(config.contains("no_tun = true"));
         assert!(config.contains("listeners = []"));
-        assert!(config.contains("default_action = 2"));
-        assert!(config.contains("ports = [\"13033\"]"));
+        assert!(config.contains("disable_relay_data = true"));
+        let chains: Vec<_> = config.split("[[acl.acl_v1.chains]]").skip(1).collect();
+        assert_eq!(chains.len(), 2);
+        for chain in &chains {
+            assert!(chain.contains("enabled = true\ndefault_action = 2"));
+        }
+        assert!(chains[0].contains("chain_type = 1"));
+        assert!(chains[0].contains("protocol = 1\ndestination_ips = [\"10.201.17.2/32\"]"));
+        assert!(chains[0].contains("ports = [\"13033\"]"));
+        assert!(chains[1].contains("chain_type = 3"));
+        assert!(!chains[1].contains("rules"));
+        assert_eq!(config.matches("[[acl.acl_v1.chains.rules]]").count(), 1);
     }
 
     #[test]
@@ -595,6 +620,8 @@ mod tests {
         assert!(!text.contains("secure_mode"));
         assert!(!text.contains("credential_file"));
         assert!(text.contains("no_tun = true"));
+        assert!(text.contains("disable_relay_data = true"));
+        assert!(text.contains("chain_type = 3\nenabled = true\ndefault_action = 2"));
         assert!(text.contains("listeners = []"));
         assert!(text.contains("default_action = 2"));
         assert!(text.contains("ports = [\"13033\"]"));
