@@ -222,10 +222,10 @@ class Terminal:
             self.receive(0.1)
         raise AssertionError(f"missing {text!r} on screen: {lines!r}")
 
-    def wait_idle(self, *, offset, timeout=30):
+    def wait_settled(self, *, offset, timeout=30, state=b"done"):
         # The terminal can emit the status before drawing the final text frame.
         working = self.output.rfind(b"\x1b]7501;state=working", 0, offset)
-        self.wait_for(b"\x1b]7501;state=idle:app=rpi-tui", visible=False,
+        self.wait_for(b"\x1b]7501;state=" + state + b":app=rpi-tui", visible=False,
                       offset=working if working >= 0 else offset, timeout=timeout)
 
     def verify_current_model(self, model, *, shortcut=False):
@@ -302,7 +302,7 @@ def verify_transcript(terminal, server):
     assert TAIL.encode() not in terminal.output, "fixture tail displayed before release"
     server.finish_response.set()
     terminal.wait_for(TAIL.encode(), timeout=30)
-    terminal.wait_idle(offset=terminal.output.find(TAIL.encode()), timeout=30)
+    terminal.wait_settled(offset=terminal.output.find(TAIL.encode()), timeout=30)
     assert server.prompts == [PROMPT, PROMPT], server.prompts
     assert any("First fixture" in answer for answer in server.answers), server.answers
     # Submit the restored editor, since a diff renderer may keep existing
@@ -411,13 +411,13 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
             else:
                 terminal.send(b"\x1b")
                 terminal.wait_for(b"Recovered 2 queued draft(s)", timeout=35)
-            terminal.wait_idle(offset=abort_at, timeout=30)
+            terminal.wait_settled(offset=abort_at, state=b"idle", timeout=30)
             server.queue_release.set()
             for text in expected:
                 offset = submit_running_prompt(terminal, server, b"\r")
                 reply = f"Native answer for {text}".encode()
                 terminal.wait_screen(reply.decode(), timeout=40)
-                terminal.wait_idle(offset=len(terminal.output))
+                terminal.wait_settled(offset=len(terminal.output))
             assert server.recovered_images == expected, "recovered prompts did not retain their original image pairings"
             if dequeue:
                 terminal.wait_for(b"[Image]")
@@ -465,7 +465,7 @@ def verify_pending_resume(host, tui, root, env, server, *, installed=False):
         terminal.wait_for(answer, timeout=45)
         assert server.resume_context, "resumed model call did not retain the interrupted prompt"
         if installed:
-            terminal.wait_idle(offset=terminal.output.find(answer))
+            terminal.wait_settled(offset=terminal.output.find(answer))
         terminal.quit()
 
 
@@ -485,7 +485,7 @@ def verify_compaction(host, tui, root, env, server):
                 offset = submit_running_prompt(terminal, server, b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
                 reply = f"Native branch response {text}".encode()
                 terminal.wait_for(reply, offset=offset, timeout=40)
-                terminal.wait_idle(offset=terminal.output.find(reply, offset), timeout=30)
+                terminal.wait_settled(offset=terminal.output.find(reply, offset), timeout=30)
             focus = "Retain native fixture progress"
             first_call = len(server.compaction_requests)
             terminal.send(f"/compact {focus}\r".encode())
@@ -562,7 +562,7 @@ def verify_session_switch(host, tui, root, env, server):
         submit_running_prompt(terminal, server, b"\x1b[200~tree fixture switch origin\x1b[201~\r")
         original_reply = b"Native branch response tree fixture switch origin"
         terminal.wait_for(original_reply, timeout=45)
-        terminal.wait_idle(offset=terminal.output.find(original_reply), timeout=30)
+        terminal.wait_settled(offset=terminal.output.find(original_reply), timeout=30)
 
         def wait_sessions(count):
             deadline = time.monotonic() + 45
@@ -672,7 +672,9 @@ def verify_prompt_recall(host, tui, root, env, server):
         for keys in (prompt.encode() + b"\r", b"\x1b[A\r"):
             offset = submit_running_prompt(terminal, server, keys)
             terminal.wait_for(answer, offset=offset, timeout=45)
-            terminal.wait_idle(offset=terminal.output.find(answer, offset), timeout=30)
+            # Recall redisplays the previous identical reply before the second
+            # answer arrives. Correlate completion with this submission only.
+            terminal.wait_for(b"\x1b]7501;state=done:app=rpi-tui", offset=offset, visible=False)
         assert server.prompts[-2:] == [prompt, prompt], server.prompts[-2:]
         start = len(terminal.output)
         terminal.send("/find recall 输入\r".encode())
@@ -801,7 +803,7 @@ def verify_user_shell(host, tui, root, env, server):
                 terminal.send(b"\x0f")
                 terminal.wait_screen("rpc-private-shell")
                 terminal.wait_screen("Esc cancels")
-            terminal.wait_idle(offset=mark)
+            terminal.wait_settled(offset=mark, state=b"idle")
             terminal.wait_screen("bashExecution:")
         terminal.send(b"\x14")
         terminal.send(b"/settings\r")
@@ -812,7 +814,7 @@ def verify_user_shell(host, tui, root, env, server):
         terminal.wait_for(b"rpc-running-shell", offset=mark)
         terminal.wait_for(b"Esc cancels", offset=mark)
         terminal.send(b"\x1b")
-        terminal.wait_idle(offset=mark)
+        terminal.wait_settled(offset=mark, state=b"idle")
         # The compact JSON record may wrap inside a field name. The persisted
         # cancellation flag is checked below after the session shuts down.
         terminal.wait_screen("rpc-running-shell")
@@ -820,7 +822,7 @@ def verify_user_shell(host, tui, root, env, server):
         offset = submit_running_prompt(terminal, server, b"tree fixture shell context\r")
         answer = b"Native branch response tree fixture shell context"
         terminal.wait_for(answer, offset=offset)
-        terminal.wait_idle(offset=terminal.output.find(answer, offset))
+        terminal.wait_settled(offset=terminal.output.find(answer, offset))
         terminal.send(b"\x18")
         terminal.wait_for(b"\x1b]52;c;" + base64.b64encode(answer) + b"\x07", visible=False, offset=offset)
         context = str(server.tree_requests[-1])
@@ -868,7 +870,7 @@ def verify_editor_and_provider_management(host, tui, root, env, server):
         offset = submit_running_prompt(terminal, server, b"\r")
         answer = b"Native branch response tree fixture external editor saved"
         terminal.wait_for(answer, offset=offset, timeout=30)
-        terminal.wait_idle(offset=terminal.output.find(answer, offset), timeout=30)
+        terminal.wait_settled(offset=terminal.output.find(answer, offset), timeout=30)
 
         mark = len(terminal.output)
         terminal.send(b"/provider add\r")
@@ -962,7 +964,7 @@ def verify_control_options(host, tui, root, env, server):
         assert server.selected_controls is not None, "native provider never received the prompt"
         model, tools = server.selected_controls
         assert model == "alternate-model" and "read" not in tools, server.selected_controls
-        terminal.wait_idle(offset=terminal.output.find(b"Native branch response tree fixture tools changed", offset), timeout=30)
+        terminal.wait_settled(offset=terminal.output.find(b"Native branch response tree fixture tools changed", offset), timeout=30)
         settings = root / "agent/settings.json"
 
         def set_default(row, choice, field, value):
@@ -996,7 +998,7 @@ def verify_control_options(host, tui, root, env, server):
             offset = submit_running_prompt(terminal, server, content + b"\r")
             answer = b"Native branch response " + content
             terminal.wait_for(answer, offset=offset, timeout=30)
-            terminal.wait_idle(offset=terminal.output.find(answer, offset), timeout=30)
+            terminal.wait_settled(offset=terminal.output.find(answer, offset), timeout=30)
         terminal.wait_for(b"Cache miss: 4096 tokens re-billed", offset=start, timeout=30)
         terminal.quit()
 
@@ -1070,7 +1072,7 @@ def verify_loaded_resources(host, tui, root, env, server):
             offset = submit_running_prompt(terminal, server, data)
             reply = b"Native model received the resource fixture."
             terminal.wait_for(reply, offset=offset, timeout=40)
-            terminal.wait_idle(offset=terminal.output.find(reply, offset), timeout=30)
+            terminal.wait_settled(offset=terminal.output.find(reply, offset), timeout=30)
 
         terminal.send(b"/skills\r")
         terminal.wait_for(b"Native fixture skill")
@@ -1138,7 +1140,7 @@ def verify_loaded_resources(host, tui, root, env, server):
                 terminal.send(answer + b"\r")
             terminal.wait_for(TAIL.encode(), offset=start, timeout=40)
             end = terminal.output.find(TAIL.encode(), start)
-            terminal.wait_idle(offset=end, timeout=30)
+            terminal.wait_settled(offset=end, timeout=30)
             assert all(value in server.answers[-1] for value in expected), server.answers[-1]
         terminal.quit()
 
@@ -1155,7 +1157,7 @@ def verify_tree_reload(host, tui, root, env, server):
             offset = submit_running_prompt(terminal, server, b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
             answer = f"Native branch response {text}".encode()
             terminal.wait_screen(answer.decode(), timeout=40)
-            terminal.wait_idle(offset=len(terminal.output))
+            terminal.wait_settled(offset=len(terminal.output))
 
         prompt("initial history")
         assert not any(marker in str(message["content"]) for message in server.tree_requests[-1])
@@ -1280,7 +1282,7 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False, installe
             terminal.wait_for(TAIL.encode(), timeout=40)
             if tree:
                 answer_at = terminal.output.find(TAIL.encode())
-                terminal.wait_idle(offset=answer_at, timeout=30)
+                terminal.wait_settled(offset=answer_at, timeout=30)
                 chooser_at = len(terminal.output)
                 terminal.send(b"/tree\r")
                 terminal.wait_for(b"named Host question fixture", offset=chooser_at, timeout=30)
@@ -1322,7 +1324,7 @@ def verify_extension_ui(host, tui, extension, root, env, server):
             server.prompt_reply_release.set()
             reply = b"Native branch response tree fixture editor bridge"
             terminal.wait_for(reply, timeout=35)
-            terminal.wait_idle(offset=terminal.output.find(reply), timeout=30)
+            terminal.wait_settled(offset=terminal.output.find(reply), timeout=30)
             terminal.send(b"/rpc_ui_fixture editor\r")
             terminal.wait_for(b"prefilled editor fixture", timeout=30)
             terminal.send(b"\r")
@@ -1623,7 +1625,7 @@ def verify_installed_default(host, tui, extension, root, server, version, instal
         assert (ALT_ENTER in terminal.output) == (sys.platform != "darwin")
         server.finish_response.set()
         working = b"\x1b]7501;state=working:app=rpi-tui\x1b\\"
-        idle = b"\x1b]7501;state=idle:app=rpi-tui\x1b\\"
+        done = b"\x1b]7501;state=done:app=rpi-tui\x1b\\"
         offset = len(terminal.output)
         server.prompt_reply_release.clear()
         try:
@@ -1634,7 +1636,7 @@ def verify_installed_default(host, tui, extension, root, server, version, instal
             server.prompt_reply_release.set()
         # The status report and transcript may appear in either order.
         terminal.wait_for(b"Native branch response tree fixture installed default", offset=offset, timeout=40)
-        terminal.wait_for(idle, offset=offset, visible=False, timeout=30)
+        terminal.wait_for(done, offset=offset, visible=False, timeout=30)
         terminal.quit()
     saved = set(sessions.rglob("*.jsonl"))
     histories = {path for path in saved if not path.name.endswith(".progress.jsonl")}

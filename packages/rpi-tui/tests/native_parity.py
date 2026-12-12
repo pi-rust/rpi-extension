@@ -346,8 +346,7 @@ def compare_history(host, frontend, port):
                     if name == "pinned during reply":
                         offset = len(terminal.output)
                         terminal.send(keys)
-                        state = b"done" if label == "native" else b"idle"
-                        terminal.wait_for(b"\x1b]7501;state=" + state + b":", offset=offset, visible=False)
+                        terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
                         keys = b""
                     check_frame(reference, label, terminal, name, keys, marker)
                 terminal.quit()

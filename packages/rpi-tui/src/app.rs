@@ -731,6 +731,8 @@ struct ViewState {
     previous_interrupt: Option<tokio::time::Instant>,
     next_session: Option<SessionAction>,
     running: bool,
+    settled_status: ProgramState,
+    settled_error: Option<String>,
     ephemeral: bool,
     pending_resume: bool,
     user_shell: Option<String>,
@@ -1176,9 +1178,32 @@ impl ViewState {
         } else if self.running || self.user_shell.is_some() {
             ProgramState::Working
         } else {
-            ProgramState::Idle
+            self.settled_status
         };
-        screen.program_status(program_state, self.running || self.user_shell.is_some());
+        let message = match program_state {
+            ProgramState::Working | ProgramState::Done => Some(self.session_name.as_str()),
+            ProgramState::Error => self.settled_error.as_deref(),
+            ProgramState::Blocked(BlockedKind::Permission | BlockedKind::Question) => {
+                self.dialogs.front().and_then(|dialog| {
+                    let ui = &dialog["ui"];
+                    let q = &ui["questions"][0];
+                    [
+                        &q["question"],
+                        &ui["question"],
+                        &ui["title"],
+                        &ui["summary"],
+                    ]
+                    .into_iter()
+                    .find_map(Value::as_str)
+                })
+            }
+            _ => None,
+        };
+        screen.program_status(
+            program_state,
+            self.running || self.user_shell.is_some(),
+            message,
+        );
         if let Some(dialog) = self.dialogs.front() {
             screen.ask(
                 dialog["requestId"].as_str().unwrap_or_default(),
@@ -1485,6 +1510,8 @@ impl ViewState {
                     && self.user_shell.is_some() =>
             {
                 self.user_shell = None;
+                self.settled_status = ProgramState::Idle;
+                self.settled_error = None;
                 screen.clear_user_shell();
                 if let Some(error) = event["error"].as_str() {
                     screen.notice(error);
@@ -1554,6 +1581,16 @@ impl ViewState {
                 .retain(|dialog| dialog["requestId"] != event["requestId"]),
             Some("agent_settled") => {
                 self.running = false;
+                self.settled_status = settled_status(event);
+                self.settled_error = (self.settled_status == ProgramState::Error).then(|| {
+                    event["error"]
+                        .as_str()
+                        .and_then(|e| e.lines().next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Error")
+                        .to_owned()
+                });
                 if let Some(pending) = event["pendingResume"].as_bool() {
                     self.pending_resume = pending;
                 }
@@ -3547,6 +3584,17 @@ fn option_label(name: &str, current: bool) -> String {
     }
 }
 
+fn settled_status(event: &Value) -> ProgramState {
+    match event["outcome"].as_str() {
+        Some("aborted" | "suspended") => ProgramState::Idle,
+        _ if event["aborted"] == true => ProgramState::Idle,
+        Some("failed") => ProgramState::Error,
+        _ if event["error"].is_string() => ProgramState::Error,
+        Some("completed") => ProgramState::Done,
+        _ => ProgramState::Idle,
+    }
+}
+
 fn page_cursor(data: &Value) -> Option<String> {
     (data["hasMore"] == true)
         .then(|| data["firstId"].as_str().map(str::to_owned))
@@ -3700,7 +3748,27 @@ fn dialog_response(dialog: &Value, input: Input, freeform: bool) -> Result<Value
 
 #[cfg(test)]
 mod command_tests {
-    use super::ranked_commands;
+    use super::{json, ranked_commands, settled_status, ProgramState};
+
+    #[test]
+    fn terminal_outcomes_distinguish_completion_from_cancellation_and_failure() {
+        assert_eq!(
+            settled_status(&json!({"outcome":"completed"})),
+            ProgramState::Done
+        );
+        assert_eq!(
+            settled_status(&json!({"outcome":"aborted", "error":"cancelled"})),
+            ProgramState::Idle
+        );
+        assert_eq!(
+            settled_status(&json!({"outcome":"suspended"})),
+            ProgramState::Idle
+        );
+        assert_eq!(
+            settled_status(&json!({"outcome":"failed"})),
+            ProgramState::Error
+        );
+    }
 
     #[test]
     fn skill_short_names_and_explicit_commands_share_the_host_matcher() {

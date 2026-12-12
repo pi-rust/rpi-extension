@@ -631,7 +631,7 @@ impl Screen {
         }
     }
 
-    pub(crate) fn program_status(&self, state: ProgramState, running: bool) {
+    pub(crate) fn program_status(&self, state: ProgramState, running: bool, message: Option<&str>) {
         // The question overlay blocks input but does not restart the run clock.
         let working = running && self.terminal_progress;
         if working != self.editor.working().is_some() {
@@ -650,7 +650,7 @@ impl Screen {
             self.terminal.set_program_status(&ProgramStatus {
                 state,
                 app: Some("rpi-tui"),
-                message: None,
+                message: message.and_then(|text| text.lines().next()),
             });
         }
     }
