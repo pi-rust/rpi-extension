@@ -80,11 +80,7 @@ const messages = {
     runtimeSettings: "Runtime settings",
     providerAuth: "Provider auth",
     notConfigured: "not configured",
-    refresh: "Refresh",
-    refreshResources: "Refresh resources",
     resources: "Resources",
-    resourcesRestartHint:
-      "Changing skills, prompts or context files requires restarting the native host to take effect.",
     resourceGlobal: "Global",
     resourceProject: "Project",
     resourcesEmpty: "No resources found.",
@@ -180,7 +176,6 @@ const messages = {
     editQueued: "Edit queued message",
     cancelQueueEdit: "Cancel editing",
     saveQueueEdit: "Update queued message",
-    queuePlaceholder: "Queue a follow-up…",
     queueKindNotResubmittable:
       "This {kind} queued message cannot be re-queued; copy its text before cancelling it.",
     queueRestored: "Restored {count} queued message(s) to the composer",
@@ -601,11 +596,7 @@ const messages = {
     runtimeSettings: "运行时设置",
     providerAuth: "服务商授权",
     notConfigured: "未配置",
-    refresh: "刷新",
-    refreshResources: "刷新资源",
     resources: "资源",
-    resourcesRestartHint:
-      "修改 skills、提示词或 context 文件后，需要重启原生主机才会生效。",
     resourceGlobal: "全局",
     resourceProject: "项目",
     resourcesEmpty: "未找到资源。",
@@ -693,7 +684,6 @@ const messages = {
     editQueued: "编辑排队消息",
     cancelQueueEdit: "取消编辑",
     saveQueueEdit: "更新排队消息",
-    queuePlaceholder: "添加后续消息…",
     queueKindNotResubmittable:
       "这条{kind}排队消息无法重新入队；请先复制内容再取消。",
     queueRestored: "已将 {count} 条排队消息恢复到输入框",
