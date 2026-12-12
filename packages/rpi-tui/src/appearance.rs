@@ -250,6 +250,15 @@ fn preferences(
         .map_err(|_| "Invalid terminal appearance preference".into())
 }
 
+pub(crate) fn provider_default(provider: &str) -> Option<String> {
+    let dir = agent_dir()?;
+    let settings = document(&dir.join("settings.json")).ok()?;
+    if settings.get("defaultProvider")?.as_str()? != provider {
+        return None;
+    }
+    settings.get("defaultModel")?.as_str().map(str::to_owned)
+}
+
 pub(crate) fn model_defaults() -> Result<(Option<String>, Option<String>), String> {
     let Some(dir) = agent_dir() else {
         return Ok((None, None));

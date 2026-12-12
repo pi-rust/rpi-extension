@@ -107,7 +107,7 @@ Ctrl+G edits the draft with `RPI_EXTERNAL_EDITOR`, `VISUAL` or `EDITOR` when the
 session is idle. Ctrl+Shift+F or `/find QUERY` searches loaded transcript rows.
 Enter and Shift+Enter move through matches. Esc closes search.
 The terminal reads the native agent's `settings.json` keybindings. `/hotkeys`
-shows the active bindings. On Unix, Ctrl+Z hands the terminal back to the shell.
+shows the active bindings. Use `/hotkeys all` for the additional terminal shortcuts. On Unix, Ctrl+Z hands the terminal back to the shell.
 Run `fg` to return to the same draft and session.
 During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
@@ -131,7 +131,7 @@ toward the newest page and `/history latest` jumps to the latest view.
 context files, skills, and prompt templates. The overview previews up to 40
 entries per group. `/context files`, `/context skills` and `/context templates`
 open paged lists. Type to filter the current page. Page Down applies a new
-query across pages, then Page Down and Page Up browse the results. `/skills NAME` invokes a loaded
+query across pages, then Page Down and Page Up browse the results. `/skills` lists skill descriptions and `/skills NAME` invokes a loaded
 skill with optional instructions, while `/skill:NAME` uses native live-file
 behavior when the resource is not pinned. `/prompts` lists templates, and
 `/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
@@ -154,7 +154,7 @@ progress, double-Escape actions, startup details, upgrade notes, cache miss
 notices and the suggestion count for Tab completion of slash commands. The
 local HTTP idle timeout setting applies to future native sessions.
 
-`/version` displays the frontend and native host versions. `/changelog [all]`
+`/version` displays the native host version. `/changelog [all]`
 shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
 
 `/theme` selects a preset or a theme installed in the local agent `themes`
@@ -170,6 +170,10 @@ file into the current project's session directory, then opens it. It is
 available on local connections that can switch sessions.
 
 On editable local sessions the provider picker includes add and remove actions.
+Choosing a provider switches to its current, saved or first available model
+and saves the default through the host. The local native catalog includes
+providers without credentials. Only authenticated models loaded by the session
+can be selected.
 `/provider add` opens the provider form and `/provider remove ID`
 removes a saved provider configuration. `/trust [yes|no|clear]` updates the native
 project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
@@ -234,7 +238,8 @@ Add `--sessions` to either command to compare a persisted journal against a
 matching native build. This creates a branch in a temporary directory and
 opens independent copies of the same journal. It checks the restored history,
 tree navigation and filtering, session discovery, model switching, fork and
-rename across the complete viewport.
+rename across the complete viewport. Use `--controls` for the provider list,
+protocol selection, masked login, cancellation, help and shortcut views.
 
 ## Verify with a pseudo-terminal
 

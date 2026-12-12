@@ -7,6 +7,7 @@ mod help;
 mod images;
 mod keybindings;
 mod panels;
+mod provider;
 mod tools;
 mod welcome;
 #[cfg(any(windows, test))]
@@ -242,7 +243,8 @@ enum DialogEditor {
     Ask(Arc<ask::Answer>),
     Picker(Arc<PickerView>),
     Text(Arc<Editor>),
-    Secret(Arc<rpi_tui::Input>),
+    SingleLine(Arc<rpi_tui::Input>),
+    Protocol(Arc<rpi_tui::SelectList>),
 }
 
 impl DialogEditor {
@@ -250,7 +252,8 @@ impl DialogEditor {
         match self {
             Self::Picker(view) => view.component(),
             Self::Text(editor) => editor.clone(),
-            Self::Secret(editor) => editor.clone(),
+            Self::SingleLine(editor) => editor.clone(),
+            Self::Protocol(list) => list.clone(),
             Self::Ask(answer) => answer.clone(),
         }
     }
@@ -259,7 +262,8 @@ impl DialogEditor {
         match self {
             Self::Picker(view) => view.focus(focused),
             Self::Text(editor) => editor.set_focused(focused),
-            Self::Secret(editor) => editor.set_focused(focused),
+            Self::SingleLine(editor) => editor.set_focused(focused),
+            Self::Protocol(_) => {}
             Self::Ask(answer) => answer.focus(focused),
         }
     }
@@ -268,7 +272,11 @@ impl DialogEditor {
         match self {
             Self::Picker(_) => String::new(),
             Self::Text(editor) => editor.get_expanded_text(),
-            Self::Secret(editor) => editor.get_value(),
+            Self::SingleLine(editor) => editor.get_value(),
+            Self::Protocol(list) => list
+                .get_selected_item()
+                .map(|item| item.value)
+                .unwrap_or_default(),
             Self::Ask(answer) => answer.value(),
         }
     }
@@ -277,7 +285,8 @@ impl DialogEditor {
         match self {
             Self::Picker(_) => {}
             Self::Text(editor) => editor.set_text(""),
-            Self::Secret(editor) => editor.clear(),
+            Self::SingleLine(editor) => editor.clear(),
+            Self::Protocol(_) => {}
             Self::Ask(answer) => answer.clear(),
         }
     }
@@ -288,7 +297,13 @@ impl DialogEditor {
             Self::Text(editor) => {
                 editor.handle_key(key);
             }
-            Self::Secret(editor) => editor.handle_key(key),
+            Self::SingleLine(editor) => editor.handle_key(key),
+            Self::Protocol(list) => match key.code {
+                KeyCode::Char(number @ '1'..='3') => {
+                    list.set_selected_index((number as usize) - ('1' as usize))
+                }
+                _ => list.handle_key(key),
+            },
             Self::Ask(answer) => answer.key(key),
         }
     }
@@ -298,7 +313,8 @@ impl DialogEditor {
         match self {
             Self::Picker(view) => view.paste(&text),
             Self::Text(editor) => editor.handle_paste(&text),
-            Self::Secret(editor) => editor.handle_paste(&text),
+            Self::SingleLine(editor) => editor.handle_paste(&text),
+            Self::Protocol(_) => {}
             Self::Ask(answer) => answer.paste(&text),
         }
     }
@@ -649,7 +665,7 @@ impl Screen {
             let editor = if masked {
                 let input = Arc::new(rpi_tui::Input::new());
                 input.set_masked(true);
-                DialogEditor::Secret(input)
+                DialogEditor::SingleLine(input)
             } else {
                 let editor = Arc::new(Editor::simple());
                 if let Some(initial) = initial {
@@ -834,6 +850,14 @@ impl Screen {
             question.editor.clear();
             self.terminal.request_render(false);
         }
+    }
+
+    pub fn error(&self, text: &str) {
+        let color = theme().colors.error;
+        let message = format!("  {} {}", color.fg("✗"), color.fg(&safe_text(text)));
+        self.rows.add_child(Arc::new(Text::new(message, 1, 0)));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        self.terminal.request_render(false);
     }
 
     pub fn notice(&self, text: &str) {
@@ -1365,7 +1389,7 @@ impl Screen {
             .filter(|message| message["role"] == "assistant")
             .map(|message| text_content(&message["content"]))
             .find(|text| !text.trim().is_empty())
-            .ok_or("No assistant reply to copy")?;
+            .ok_or("Nothing to copy yet — no assistant reply captured.")?;
         self.copy_text(&text)
     }
 
@@ -1765,7 +1789,8 @@ impl Screen {
                                 editor.paste(&text);
                                 true
                             }),
-                        Some(DialogEditor::Secret(editor)) => self
+                        Some(DialogEditor::Protocol(_)) => true,
+                        Some(DialogEditor::SingleLine(editor)) => self
                             .clipboard(|clipboard| clipboard.get_text().ok())
                             .flatten()
                             .is_some_and(|text| {

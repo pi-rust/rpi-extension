@@ -25,6 +25,10 @@ impl Login {
         Ok(Some(login))
     }
 
+    pub(crate) fn is_oauth(&self) -> bool {
+        self.oauth
+    }
+
     pub(crate) fn text(&self) -> String {
         let input = if self.oauth {
             "OAuth response"
@@ -93,25 +97,46 @@ pub(crate) struct ProviderForm {
 }
 
 impl ProviderForm {
-    const FIELDS: [(&str, &str); 6] = [
-        ("provider", "Provider ID"),
+    const FIELDS: [(&str, &str, &str); 6] = [
         (
-            "api",
-            "1. OpenAI Completions · 2. Anthropic Messages · 3. OpenAI Responses",
+            "provider",
+            "Provider id — a short unique name, e.g. openrouter.",
+            "openrouter",
         ),
-        ("baseUrl", "Base URL (http:// or https://)"),
-        ("apiKey", "API key or $ENV reference"),
-        ("modelId", "Model ID"),
-        ("modelName", "Model name (optional)"),
+        ("api", "Protocol — choose one with ↑/↓ and Enter", ""),
+        (
+            "baseUrl",
+            "Base URL — OpenAI-compatible endpoints usually end in /v1.",
+            "https://api.example.com/v1",
+        ),
+        (
+            "apiKey",
+            "API key — a literal sk-… or an env reference like $SOME_API_KEY.",
+            "$SOME_API_KEY",
+        ),
+        ("modelId", "Model id — at least one.", "my-model"),
+        (
+            "modelName",
+            "Model name — optional, empty keeps the id.",
+            "My Model",
+        ),
     ];
 
-    pub(crate) fn text(&self) -> String {
-        format!(
-            "Add provider · {}/{}\n{} · Esc cancels",
-            self.step + 1,
-            Self::FIELDS.len(),
-            Self::FIELDS[self.step].1
+    pub(crate) fn prompt(&self) -> (String, &'static str, &'static str) {
+        let (_, question, placeholder) = Self::FIELDS[self.step];
+        (
+            format!(
+                "Add provider · step {}/{}",
+                self.step + 1,
+                Self::FIELDS.len()
+            ),
+            question,
+            placeholder,
         )
+    }
+
+    pub(crate) fn protocol(&self) -> bool {
+        Self::FIELDS[self.step].0 == "api"
     }
 
     pub(crate) fn masked(&self) -> bool {
@@ -127,8 +152,17 @@ impl ProviderForm {
         if input.len() > 4096 || input.chars().any(char::is_control) {
             return Err("Enter a single line of at most 4096 bytes".into());
         }
-        let (field, _) = Self::FIELDS[self.step];
+        let (field, _, _) = Self::FIELDS[self.step];
         let value = match field {
+            "provider"
+                if crate::appearance::configured_providers()?
+                    .iter()
+                    .any(|(name, _)| name == input) =>
+            {
+                return Err(format!(
+                    "Provider \"{input}\" already exists. Choose another id."
+                ));
+            }
             "api" => match input {
                 "1" => "openai-completions",
                 "2" => "anthropic-messages",

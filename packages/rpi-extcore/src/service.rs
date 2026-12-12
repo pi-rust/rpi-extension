@@ -18,6 +18,7 @@ pub use tool_program_snapshot::{
     child_snapshot, child_snapshot_for_host, ChildSnapshot, ChildSnapshotQuery,
 };
 mod preview;
+mod provider_catalog;
 mod related_files;
 mod resources;
 pub use preview::session_preview;

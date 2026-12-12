@@ -20,10 +20,19 @@ pub(crate) enum SettingsPage {
 #[derive(Clone)]
 pub(crate) enum Pick {
     Set(Value),
-    Model { request: Value, display: String },
-    Provider { id: String, description: String },
+    Model {
+        request: Value,
+        display: String,
+    },
+    Provider {
+        id: String,
+        description: String,
+    },
     RemoveProvider,
-    DeleteProvider { id: String, count: usize },
+    DeleteProvider {
+        id: String,
+        count: usize,
+    },
     AddProvider,
     ToggleTool(String),
     Theme(crate::appearance::ThemeChoice),
@@ -37,10 +46,20 @@ pub(crate) enum Pick {
     CollapseChangelog(bool),
     CacheMissNotices(bool),
     AutocompleteItems(usize),
-    ToggleScopedModel { name: String, enabled: bool },
+    ToggleScopedModel {
+        name: String,
+        enabled: bool,
+    },
     Settings(SettingsPage),
-    Login { provider: String, oauth: bool },
-    Logout(String),
+    Login {
+        provider: String,
+        oauth: bool,
+        description: String,
+    },
+    Logout {
+        provider: String,
+        oauth: bool,
+    },
 }
 
 pub(crate) struct OptionRow {
@@ -184,16 +203,29 @@ fn item(index: usize, row: &OptionRow) -> SelectItem {
                 .with_search_text(&clean(&format!("{id} remove delete")))
         }
         Pick::Provider { id, description } => {
-            let display = match id.to_ascii_lowercase().as_str() {
-                "anthropic" => "Anthropic",
-                "openai" => "OpenAI",
-                "openai-completions" => "OpenAI Completions",
-                "openai-responses" => "OpenAI Responses",
-                _ => name,
-            };
-            return SelectItem::new(&key, display)
+            let display = clean(crate::provider_menu::display_name(id));
+            return SelectItem::new(&key, &display)
                 .with_description(&clean(&format!("{description}{selected}")))
                 .with_search_text(&clean(&format!("{display} {id} {description}")));
+        }
+        Pick::Login {
+            provider,
+            description,
+            ..
+        } => {
+            let display = clean(crate::provider_menu::display_name(provider));
+            return SelectItem::new(&key, &display)
+                .with_description(&clean(description))
+                .with_search_text(&clean(&format!(
+                    "{display} {provider} {description} login oauth"
+                )));
+        }
+        Pick::Logout { provider, oauth } => {
+            let display = clean(crate::provider_menu::display_name(provider));
+            let kind = if *oauth { "OAuth" } else { "API key" };
+            return SelectItem::new(&key, &display)
+                .with_description(&format!("{kind} · remove saved credentials"))
+                .with_search_text(&clean(&format!("{display} {provider} {kind} logout")));
         }
         Pick::ToggleTool(name) => {
             return SelectItem::new(&key, &label)

@@ -7,6 +7,7 @@ mod launch;
 mod options_picker;
 mod plugin;
 mod provider_auth;
+mod provider_menu;
 mod registry_owner;
 mod remote;
 mod resource_browser;

@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 use crate::appearance::{self, DoubleEscape, Preferences, ThemeChoice};
 use crate::options_picker::{OptionRow, OptionsPicker, Pick, SettingsPage};
 use crate::provider_auth::{Login, ProviderForm};
+use crate::provider_menu;
 use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
@@ -1185,13 +1186,13 @@ impl ViewState {
                 );
             }
         } else if let Some(login) = &self.login {
-            screen.secret_dialog(&login.text());
-        } else if let Some(form) = &self.provider_form {
-            if form.masked() {
-                screen.secret_dialog(&form.text());
+            if login.is_oauth() {
+                screen.secret_dialog(&login.text());
             } else {
-                screen.dialog(Some("provider-form"), &form.text(), None);
+                screen.provider_login(&login.provider);
             }
+        } else if let Some(form) = &self.provider_form {
+            screen.provider_form(form);
         } else if let Some(menu) = &self.sessions {
             screen.options(&menu.view);
         } else if let Some(options) = &self.options {
@@ -1621,16 +1622,11 @@ impl ViewState {
                     let hidden = !screen.thinking_hidden();
                     self.save_display(session, "hideThinking", hidden).await?;
                     screen.set_hide_thinking(hidden);
-                    screen.notice(if hidden {
-                        "Thinking hidden"
-                    } else {
-                        "Thinking shown"
-                    });
                 }
                 Shortcut::Copy => {
                     if !screen.copy_selected_text() {
                         screen.copy_last_reply(&self.messages)?;
-                        screen.notice("Copied the last assistant reply");
+                        screen.notice("Copied last reply to the clipboard.");
                     }
                 }
                 Shortcut::Model { .. } | Shortcut::Thinking => {
@@ -1667,7 +1663,14 @@ impl ViewState {
         }
         if let Some(login) = &mut self.login {
             match input {
-                Input::Escape | Input::Interrupt => self.login = None,
+                Input::Escape | Input::Interrupt => {
+                    screen.notice(if login.is_oauth() {
+                        "OAuth login cancelled."
+                    } else {
+                        "Provider login cancelled."
+                    });
+                    self.login = None;
+                }
                 Input::Submit { text, .. } => {
                     screen.clear_dialog_input();
                     if login.submit(session, &text).await? {
@@ -1683,10 +1686,14 @@ impl ViewState {
         }
         if let Some(form) = &mut self.provider_form {
             match input {
-                Input::Escape | Input::Interrupt => self.provider_form = None,
+                Input::Escape | Input::Interrupt => {
+                    screen.notice("Provider add cancelled.");
+                    self.provider_form = None;
+                }
                 Input::Submit { text, .. } => {
                     screen.clear_dialog_input();
                     if text.trim().is_empty() && form.required() {
+                        screen.notice("Provider add cancelled.");
                         self.provider_form = None;
                     } else if let Some(request) = form.submit(&text)? {
                         let result = session.command(request).await?;
@@ -1987,7 +1994,7 @@ impl ViewState {
                 self.render_status(screen);
             }
             "/help" | "/commands" => {
-                let commands = Self::commands(session).await;
+                let commands = Self::commands(session, word == "/help").await;
                 screen.help(&commands);
             }
             "/version" | "/v" => {
@@ -2002,7 +2009,7 @@ impl ViewState {
                 let markdown = changelog(session, args == "all").await?;
                 screen.markdown(&markdown);
             }
-            "/hotkeys" => screen.hotkeys(),
+            "/hotkeys" => screen.hotkeys(args == "all"),
             "/find" => screen.open_search(args),
             "/older" => self.older(session, screen).await?,
             "/history" => match args {
@@ -2016,7 +2023,7 @@ impl ViewState {
             },
             "/copy" => {
                 screen.copy_last_reply(&self.messages)?;
-                screen.notice("Copied the last assistant reply");
+                screen.notice("Copied last reply to the clipboard.");
             }
             "/export" => {
                 let format = match args.to_ascii_lowercase().as_str() {
@@ -2063,8 +2070,7 @@ impl ViewState {
                 self.browse_resources(session, screen, group).await?;
             }
             "/skills" if args.is_empty() => {
-                self.browse_resources(session, screen, Group::Skills)
-                    .await?
+                screen.note_lines(&ResourceBrowser::skills(session).await?);
             }
             "/prompts" if args.is_empty() => {
                 self.browse_resources(session, screen, Group::Templates)
@@ -2122,11 +2128,17 @@ impl ViewState {
                         let provider = item["provider"].as_str()?.to_owned();
                         let oauth = item["oauthAvailable"] == true;
                         let pick = if logout {
-                            Pick::Logout(provider.clone())
+                            Pick::Logout {
+                                provider: provider.clone(),
+                                oauth: item["oauth"] == true,
+                            }
+                        } else if item["source"] == "anonymous" && !oauth {
+                            return None;
                         } else {
                             Pick::Login {
                                 provider: provider.clone(),
                                 oauth,
+                                description: provider_menu::login_description(item),
                             }
                         };
                         Some(OptionRow {
@@ -2135,7 +2147,9 @@ impl ViewState {
                         })
                     })
                     .collect();
-                if args.is_empty() {
+                if logout && args.is_empty() && rows.is_empty() {
+                    screen.notice("No saved provider credentials found.");
+                } else if args.is_empty() {
                     self.options = Some(OptionsPicker::new(
                         if logout {
                             "Saved providers"
@@ -2181,9 +2195,9 @@ impl ViewState {
                         .to_owned()
                 })?;
                 screen.notice(match value {
-                    Some(true) => "Current project marked trusted",
-                    Some(false) => "Current project marked untrusted",
-                    None => "Current project trust decision cleared",
+                    Some(true) => "Current project marked trusted.",
+                    Some(false) => "Current project marked untrusted.",
+                    None => "Current project marked trust decision cleared.",
                 });
             }
             "/tree" => {
@@ -2197,7 +2211,7 @@ impl ViewState {
                 if self.running || !commands.is_empty() {
                     return Err("Wait for active operations before reloading resources".into());
                 }
-                screen.notice("Reloading extensions and resources…");
+                screen.notice("Reloading extensions + resources…");
                 spawn_request(
                     commands,
                     session,
@@ -2241,98 +2255,13 @@ impl ViewState {
                     .await?;
             }
             "/provider" if args.is_empty() => {
-                let state = session.command(json!({"type":"get_state"})).await?;
-                let current = state["provider"].as_str();
-                let data = session
-                    .command(json!({"type":"get_available_models"}))
-                    .await?;
-                let editable = self.can_edit_providers(session);
-                let auth = if editable && session.supports("get_auth_status") {
-                    session
-                        .command(json!({"type":"get_auth_status"}))
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Value::Null
-                };
-                let mut counts = std::collections::HashMap::new();
-                let mut providers = Vec::new();
-                for model in data["models"].as_array().into_iter().flatten() {
-                    let Some(id) = model["provider"].as_str() else {
-                        continue;
-                    };
-                    let count = counts.entry(id).or_insert(0usize);
-                    if *count == 0 {
-                        providers.push((id, model["api"].as_str()));
-                    }
-                    *count += 1;
-                }
-                let mut rows: Vec<_> = providers
-                    .into_iter()
-                    .map(|(id, api)| {
-                        let mut description = format!("{} model(s)", counts[id]);
-                        let source = auth["providers"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|p| p["provider"] == id)
-                            .and_then(|p| p["source"].as_str());
-                        match id {
-                            "anthropic" => description.push_str(" · 内置 · Anthropic"),
-                            "openai" => description.push_str(" · 内置 · OpenAI"),
-                            _ => {
-                                if source == Some("models.json") {
-                                    description.push_str(" · 自定义");
-                                }
-                                match api {
-                                    Some("anthropic-messages") => {
-                                        description.push_str(" · Anthropic 兼容")
-                                    }
-                                    Some("openai-completions" | "openai-responses") => {
-                                        description.push_str(" · OpenAI 兼容")
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if let Some(source) = source {
-                            description.push_str(match source {
-                                "anonymous" => " · 无需 key",
-                                "headers" => " · 已配置认证头",
-                                "none" => " · 未配置 key",
-                                _ => " · 已配置 key",
-                            });
-                        }
-                        OptionRow {
-                            label: option_label(
-                                id,
-                                current.is_some_and(|c| c.eq_ignore_ascii_case(id)),
-                            ),
-                            pick: Pick::Provider {
-                                id: id.to_owned(),
-                                description,
-                            },
-                        }
-                    })
-                    .collect();
-                if editable && session.supports("set_provider_config") {
-                    rows.push(OptionRow {
-                        label: "Add provider".into(),
-                        pick: Pick::AddProvider,
-                    });
-                }
-                if editable && session.supports("delete_provider_config") {
-                    rows.push(OptionRow {
-                        label: "Remove provider".into(),
-                        pick: Pick::RemoveProvider,
-                    });
-                }
+                let rows =
+                    provider_menu::provider_rows(session, self.can_edit_providers(session)).await?;
                 self.options = Some(OptionsPicker::new("Providers", rows)?);
                 self.render_status(screen);
             }
             "/provider" => {
-                self.open_model_picker(session, Some(args), false).await?;
-                self.render_status(screen);
+                self.switch_provider(session, screen, args).await?;
             }
             "/model" if args.is_empty() => {
                 self.open_settings_page(session, screen, SettingsPage::Model)
@@ -2682,7 +2611,7 @@ impl ViewState {
         Ok(())
     }
 
-    async fn commands(session: &Session) -> Vec<(String, Option<String>)> {
+    async fn commands(session: &Session, help: bool) -> Vec<(String, Option<String>)> {
         const COMMANDS: &[&str] = &[
             "/changelog",
             "/clear",
@@ -2739,6 +2668,33 @@ impl ViewState {
                 }
             }
         }
+        if help && seen.contains("/help") {
+            // RPC exposes aliases as separate completion candidates and
+            // leaves hidden shortcuts out. The help page groups all aliases.
+            let mut rows = Vec::new();
+            for (name, description) in candidates {
+                let label = match name.as_str() {
+                    "/new" | "/quit" | "/resume" | "/?" | "/m" | "/q" | "/v" | "/think" => continue,
+                    "/help" => "/help, /?",
+                    "/clear" => "/clear, /new",
+                    "/exit" => "/exit, /quit, /q",
+                    "/version" => "/version, /v",
+                    "/model" => "/model, /m",
+                    "/thinking" => "/thinking, /think",
+                    "/session" => "/session, /resume",
+                    "/skills" => {
+                        rows.push((
+                            "/skill:<name>".into(),
+                            Some("Invoke a skill with optional instructions".into()),
+                        ));
+                        "/skills"
+                    }
+                    _ => &name,
+                };
+                rows.push((label.to_owned(), description));
+            }
+            return rows;
+        }
         for (name, description) in COMMANDS
             .iter()
             .map(|&name| (name, ""))
@@ -2752,7 +2708,7 @@ impl ViewState {
     }
 
     async fn command_matches(session: &Session, prefix: &str) -> Vec<(String, Option<String>)> {
-        let mut candidates = Self::commands(session).await;
+        let mut candidates = Self::commands(session, false).await;
         let query = prefix.strip_prefix('/').unwrap_or(prefix);
         if session.supports("get_context_inventory") {
             // Keep the unqualified inventory query compatible with older hosts.
@@ -2917,6 +2873,29 @@ impl ViewState {
         Ok(())
     }
 
+    async fn switch_provider(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        provider: &str,
+    ) -> Result<(), String> {
+        if !self.can_edit_providers(session) || !session.supports("set_model_defaults") {
+            self.open_model_picker(session, Some(provider), false)
+                .await?;
+        } else {
+            self.options = None;
+            match provider_menu::switch(session, provider, &self.model).await {
+                Ok(note) => {
+                    self.update_model(session).await?;
+                    screen.notice(&note);
+                }
+                Err(error) => screen.error(&error),
+            }
+        }
+        self.render_status(screen);
+        Ok(())
+    }
+
     async fn remove_provider(
         &mut self,
         session: &Session,
@@ -2955,14 +2934,16 @@ impl ViewState {
         pick: Pick,
     ) -> Result<(), String> {
         match pick {
-            Pick::Login { provider, oauth } => {
+            Pick::Login {
+                provider, oauth, ..
+            } => {
                 self.login = Login::begin(session, provider.clone(), oauth).await?;
                 if self.login.is_none() {
                     screen.notice(&format!("Saved credentials for {provider}"));
                     reload_provider_catalog(commands, session, screen);
                 }
             }
-            Pick::Logout(provider) => {
+            Pick::Logout { provider, .. } => {
                 let response = session
                     .command(json!({"type":"logout_provider","provider":provider}))
                     .await?;
@@ -3025,8 +3006,7 @@ impl ViewState {
                 self.remove_provider(session, screen, commands, &id).await?
             }
             Some(Pick::Provider { id: provider, .. }) => {
-                self.open_model_picker(session, Some(&provider), false)
-                    .await?
+                self.switch_provider(session, screen, &provider).await?
             }
             Some(Pick::Set(request) | Pick::Model { request, .. }) => {
                 let model = request["modelId"].is_string();
@@ -3049,7 +3029,7 @@ impl ViewState {
                     }
                 }
             }
-            Some(pick @ (Pick::Login { .. } | Pick::Logout(_))) => {
+            Some(pick @ (Pick::Login { .. } | Pick::Logout { .. })) => {
                 self.select_provider_auth(session, screen, commands, pick)
                     .await?;
             }

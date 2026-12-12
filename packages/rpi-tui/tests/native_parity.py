@@ -133,34 +133,60 @@ def seeded_session(host, root, env):
     return shared, path.relative_to(shared)
 
 
-def compare_sessions(host, frontend, port):
+def compare_interactions(host, frontend, port, sessions):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         version = subprocess.check_output([host, "--version"], text=True).split()[-1]
         env = configure(root, port, version)
         env.pop("NO_COLOR", None)
         (root / "agent/.setup_done").touch()
-        seed, journal = seeded_session(host, root, env)
+        if sessions:
+            seed, journal = seeded_session(host, root, env)
+            steps = [
+                ("restore", b"", "Native branch response tree fixture branch fork"),
+                ("tree leaf", b"/tree\r", "(18/18)"),
+                ("tree page", b"\x1b[5~", "(7/18)"),
+                ("tree filter", b"probe 2", "> probe 2"),
+                ("sessions", b"\x03/session\r", "→ tree fixture probe 0"),
+                ("all projects", b"\t", "-project--"),
+                ("change model", b"\x03/model alternate-model\r", "Model set to fixture/alternate-model"),
+                ("fork", b"/fork\r", "Forked into a new session."),
+                ("rename", b"/name Test branch\r", 'Session renamed to "Test branch".'),
+            ]
+        else:
+            steps = [
+                ("startup", b"", "(fixture) parity-model"),
+                ("empty copy", b"/copy\r", "Nothing to copy yet"),
+                ("empty skills", b"/skills\r", "none discovered"),
+                ("version", b"/version\r", "Rust implementation"),
+                ("empty logout", b"/logout\r", "No saved provider credentials"),
+                ("login list", b"/login\r", "Log in to provider"),
+                ("login prompt", b"\r", "API key for anthropic"),
+                ("login cancel", b"\x1b", "Provider login cancelled."),
+                ("providers", b"/provider\r", "Select provider"),
+                ("unavailable provider", b"\x1b[A\r", "has no authenticated model"),
+                ("provider selection", b"/provider fixture\r", "Provider switched to fixture"),
+                ("provider id", b"/provider add\r", "step 1/6"),
+                ("protocol", b"test-provider\r", "step 2/6"),
+                ("protocol selection", b"\x1b[B", "→ Anthropic Messages"),
+                ("base URL", b"\r", "step 3/6"),
+                ("key input", b"http://127.0.0.1:1234/v1\r", "step 4/6"),
+                ("cancel configuration", b"\x1b", "Provider add cancelled."),
+                ("hotkeys", b"/hotkeys\r", "Keyboard Shortcuts"),
+                ("help", b"/help\r", "Exit the application"),
+            ]
         reference = {}
         for label, command in [
                 ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
                 ("extension", frontend)]:
             # Opening a journal may append facts. Each UI gets the same bytes.
             session_dir = root / label
-            shutil.copytree(seed, session_dir)
-            selection = ["--session-dir", session_dir, "--session", session_dir / journal]
+            selection = ["--session-dir", session_dir]
+            if sessions:
+                shutil.copytree(seed, session_dir)
+                selection += ["--session", session_dir / journal]
             with Terminal([*command, *selection], root / "project", env) as terminal:
-                for name, keys, marker in [
-                        ("restore", b"", "Native branch response tree fixture branch fork"),
-                        ("tree leaf", b"/tree\r", "(18/18)"),
-                        ("tree page", b"\x1b[5~", "(7/18)"),
-                        ("tree filter", b"probe 2", "> probe 2"),
-                        ("sessions", b"\x03/session\r", "→ tree fixture probe 0"),
-                        ("all projects", b"\t", "-project--"),
-                        ("change model", b"\x03/model alternate-model\r", "Model set to fixture/alternate-model"),
-                        ("fork", b"/fork\r", "Forked into a new session."),
-                        ("rename", b"/name Test branch\r", 'Session renamed to "Test branch".'),
-                ]:
+                for name, keys, marker in steps:
                     lines, cursor, styles = capture_frame(terminal, name, keys, marker)
                     if label == "native":
                         reference[name] = lines, cursor, styles
@@ -180,7 +206,10 @@ def compare_sessions(host, frontend, port):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
-    parser.add_argument("--sessions", action="store_true",
+    suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--controls", action="store_true",
+                        help="compare provider dialogs, keyboard shortcuts and help on a matching host")
+    suites.add_argument("--sessions", action="store_true",
                         help="compare native persisted branches and session controls on a matching host")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--tui", type=Path)
@@ -201,8 +230,8 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            if args.sessions:
-                compare_sessions(host, frontend, server.server_port)
+            if args.sessions or args.controls:
+                compare_interactions(host, frontend, server.server_port, args.sessions)
             else:
                 for dimensions in ((38, 116), (32, 80), (24, 80)):
                     compare(host, frontend, dimensions, server.server_port)

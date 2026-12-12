@@ -69,9 +69,10 @@ impl Screen {
             0,
         )));
         self.rows.add_child(Arc::new(Text::new(
-            colors
-                .dim
-                .fg(&format!("  rpi-tui v{}", env!("CARGO_PKG_VERSION"))),
+            format!(
+                "  {}",
+                colors.dim.fg("Rust implementation of pi coding agent TUI")
+            ),
             1,
             0,
         )));
@@ -79,7 +80,7 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    pub(crate) fn hotkeys(&self) {
+    pub(crate) fn hotkeys(&self, all: bool) {
         use rpi_tui::keybindings::keys;
         let label = |id| self.binding_label(id);
         self.heading("⌨️  Keyboard Shortcuts");
@@ -112,26 +113,33 @@ impl Screen {
             (label(keys::TOOLS_EXPAND), "Expand/collapse all tool output"),
             (label(keys::THINKING_TOGGLE), "Show/hide reasoning blocks"),
             (
-                format!("{} / {}", label(keys::PAGE_UP), label(keys::PAGE_DOWN)),
+                match (label(keys::PAGE_UP), label(keys::PAGE_DOWN)) {
+                    (up, down) if up == "PageUp" && down == "PageDown" => "PageUp/Down".into(),
+                    (up, down) => format!("{up} / {down}"),
+                },
                 "Scroll transcript by one page",
             ),
             (
                 format!("{} / {}", label(keys::TOP), label(keys::BOTTOM)),
                 "Jump to transcript start / latest output",
             ),
-            (label(keys::MESSAGE_FOLLOW_UP), "Queue a follow-up"),
-            (label(keys::DEQUEUE), "Recall queued drafts"),
-            (
-                label(keys::MODEL_CYCLE_BACKWARD),
-                "Cycle to the previous model",
-            ),
-            (label(keys::THINKING_CYCLE), "Cycle thinking levels"),
-            (label(keys::EXTERNAL_EDITOR), "Open the external editor"),
-            (label(keys::SEARCH), "Search the visible transcript"),
-            (label(keys::PASTE_IMAGE), "Paste a bitmap"),
-            (label(keys::EXIT), "Exit with an empty draft"),
         ];
-        if cfg!(unix) {
+        if all {
+            rows.extend([
+                (label(keys::MESSAGE_FOLLOW_UP), "Queue a follow-up"),
+                (label(keys::DEQUEUE), "Recall queued drafts"),
+                (
+                    label(keys::MODEL_CYCLE_BACKWARD),
+                    "Cycle to the previous model",
+                ),
+                (label(keys::THINKING_CYCLE), "Cycle thinking levels"),
+                (label(keys::EXTERNAL_EDITOR), "Open the external editor"),
+                (label(keys::SEARCH), "Search the visible transcript"),
+                (label(keys::PASTE_IMAGE), "Paste a bitmap"),
+                (label(keys::EXIT), "Exit with an empty draft"),
+            ]);
+        }
+        if all && cfg!(unix) {
             rows.push((label(keys::SUSPEND), "Suspend the terminal job"));
         }
         self.rows.add_child(Arc::new(CommandRows(
@@ -139,6 +147,15 @@ impl Screen {
                 .map(|(key, desc)| (key, desc.to_owned()))
                 .collect(),
         )));
+        self.rows.add_child(Arc::new(Spacer::new(1)));
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn note_lines(&self, lines: &[String]) {
+        for line in lines {
+            self.rows
+                .add_child(Arc::new(Text::new(safe_text(line), 1, 0)));
+        }
         self.rows.add_child(Arc::new(Spacer::new(1)));
         self.terminal.request_render(false);
     }

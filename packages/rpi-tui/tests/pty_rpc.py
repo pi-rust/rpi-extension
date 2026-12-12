@@ -643,7 +643,7 @@ def verify_session_switch(host, tui, root, env, server):
         trust = root / "agent/trust.json"
         assert json.loads(trust.read_text())[str(target.resolve())] is False
         terminal.send(b"/trust clear\r")
-        terminal.wait_for(b"Current project trust decision cleared", timeout=30)
+        terminal.wait_for(b"Current project marked trust decision cleared.", timeout=30)
         assert str(target.resolve()) not in json.loads(trust.read_text())
         terminal.quit()
 
@@ -654,7 +654,9 @@ def verify_prompt_recall(host, tui, root, env, server):
     with Terminal(command, root / "project", env) as terminal:
         terminal.wait_for(b"(fixture) parity-model", timeout=60)
         terminal.send(b"/?\r")
-        terminal.wait_for(b"Search the visible transcript")
+        terminal.wait_screen("/session, /resume")
+        terminal.send(b"/commands\r")
+        terminal.wait_screen("Search the visible transcript")
         terminal.send(b"/m alternate-mod\r")
         terminal.wait_for(b"fixture/alternate-model")
         terminal.send(b"\r")
@@ -792,7 +794,9 @@ def verify_user_shell(host, tui, root, env, server):
         terminal.send(b"\x0f")
         terminal.wait_for(b"rpc-private-shell", offset=mark)
         terminal.send(b"\x14")
-        terminal.wait_for(b"Thinking hidden", offset=mark)
+        terminal.send(b"/settings\r")
+        terminal.wait_screen("true Hide thinking blocks")
+        terminal.send(b"\x03")
         mark = len(terminal.output)
         terminal.send(b"!printf 'rpc-%s-shell\\n' running; sleep 30\r")
         terminal.wait_for(b"rpc-running-shell", offset=mark)
@@ -823,7 +827,9 @@ def verify_user_shell(host, tui, root, env, server):
         terminal.resize(55, 116)
         terminal.wait_for(b"rpc-private-shell", timeout=60)
         terminal.send(b"\x14")
-        terminal.wait_for(b"hinking shown")
+        terminal.send(b"/settings\r")
+        terminal.wait_screen("false Hide thinking blocks")
+        terminal.send(b"\x03")
         terminal.send(b"\x04")
         terminal.finish(0)
         terminal.assert_restored()
@@ -854,17 +860,17 @@ def verify_editor_and_provider_management(host, tui, root, env, server):
 
         mark = len(terminal.output)
         terminal.send(b"/provider add\r")
-        terminal.wait_for(b"Provider ID", offset=mark)
+        terminal.wait_for("Provider id —".encode(), offset=mark)
         fields = [
-            (b"1. OpenAI Completions", b"extra-fixture"),
-            (b"Base URL", b"1"),
-            (b"API key or", f"http://127.0.0.1:{server.server_port}/v1".encode()),
-            (b"Model ID", b"masked-provider-fixture-key"),
-            (b"name (optional)", b"extra-model"),
+            (b"OpenAI Completions", b"extra-fixture"),
+            (b"Base URL", b"\x1b[B\x1b[A"),
+            (b"API key", f"http://127.0.0.1:{server.server_port}/v1".encode()),
+            (b"Model id", b"masked-provider-fixture-key"),
+            (b"Model name", b"extra-model"),
         ]
         for next_field, value in fields:
             terminal.send(value + b"\r")
-            terminal.wait_for(next_field, offset=mark)
+            terminal.wait_screen(next_field.decode())
         terminal.send(b"Extra fixture model\r")
         terminal.wait_for(b"Added provider extra-fixture", offset=mark)
         terminal.wait_for(b"loaded ", offset=mark, timeout=45)
@@ -895,6 +901,9 @@ def verify_control_options(host, tui, root, env, server):
         terminal.wait_screen("2 model(s)")
         terminal.wait_screen("(current)")
         terminal.send(b"fixture\r")
+        terminal.wait_screen("Provider switched to fixture (model parity-model)")
+        terminal.wait_screen("Default saved.")
+        terminal.send(b"/model\r")
         terminal.wait_for(b"Select model")
         terminal.send(b"no-model-with-this-name")
         terminal.wait_for(b"No matching items")
@@ -1018,7 +1027,7 @@ def verify_loaded_resources(host, tui, root, env, server):
         terminal.wait_for(b"(fixture) parity-model", timeout=60)
         terminal.send(b"/version\r")
         terminal.wait_for(b"rpi-cli v", timeout=30)
-        terminal.send(b"/hotkeys\r")
+        terminal.send(b"/hotkeys all\r")
         terminal.wait_screen("Alt+Enter")
         terminal.wait_screen("Queue a follow-up")
         offset = len(terminal.output)
@@ -1054,6 +1063,9 @@ def verify_loaded_resources(host, tui, root, env, server):
         terminal.send(b"/skills\r")
         terminal.wait_for(b"Native fixture skill")
         assert b"Private skill marker" not in terminal.output, "inventory exposed a skill body"
+        terminal.wait_screen("Invoke with: /skill:<name>")
+        terminal.send(b"/context skills\r")
+        terminal.wait_screen("Loaded skills")
         terminal.send(b"\r")
         terminal.wait_for(b"/skills context-check")
         skill.write_text(metadata + "Private skill marker LIVE-EDIT\n")
@@ -1083,7 +1095,7 @@ def verify_loaded_resources(host, tui, root, env, server):
         assert "Fixture rendered another phrase / tail" in server.resource_prompts[3]
         start = len(terminal.output)
         terminal.send(b"/login anthropic\r")
-        terminal.wait_for(b"Enter API key for anthropic", timeout=30)
+        terminal.wait_for(b"API key for anthropic", timeout=30)
         key = b"masked-fixture-value"
         terminal.send(key)
         terminal.receive(.2)

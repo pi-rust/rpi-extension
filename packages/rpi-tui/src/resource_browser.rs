@@ -119,6 +119,36 @@ impl ResourceBrowser {
         Ok(reply["items"][0]["name"].as_str() == Some(name))
     }
 
+    pub async fn skills(session: &Session) -> Result<Vec<String>, String> {
+        let mut lines = vec!["🧩 Skills available in this session:".to_owned()];
+        let mut page = Self::read(session, Group::Skills, "", 0, None).await?;
+        if page.total == 0 {
+            lines.push("  (none discovered — create .rpi/skills/ or ~/.rpi/agent/skills/)".into());
+            return Ok(lines);
+        }
+        for batch in 0..5 {
+            for item in &page.items {
+                let description: String = item
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(72)
+                    .collect();
+                lines.push(format!("  • {} — {description}", item.name));
+            }
+            let Some(next) = page.next_offset else { break };
+            if batch == 4 {
+                lines.push("  … /context skills".into());
+                break;
+            }
+            page = Self::read(session, Group::Skills, "", next, Some(&page.revision)).await?;
+        }
+        lines.push("  Invoke with: /skill:<name> [instructions]".into());
+        lines.push("  Compatibility: /skills <name> [instructions]".into());
+        Ok(lines)
+    }
+
     pub async fn overview(session: &Session) -> Result<Self, String> {
         let mut lines = vec!["📂 Discovered resources for this session:".to_owned()];
         for (group, label, empty) in [
