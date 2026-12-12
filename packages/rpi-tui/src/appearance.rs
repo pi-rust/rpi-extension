@@ -37,17 +37,7 @@ impl ThemeChoice {
     }
 }
 
-pub(crate) fn agent_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("RPI_CODING_AGENT_DIR") {
-        let dir = PathBuf::from(dir);
-        return dir.is_absolute().then_some(dir);
-    }
-    {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|home| PathBuf::from(home).join(".rpi/agent"))
-    }
-}
+pub(crate) use rpi_extcore::service::native_agent_dir as agent_dir;
 
 pub(crate) fn themes(discover: bool) -> Vec<ThemeChoice> {
     let mut choices: Vec<_> = PRESETS

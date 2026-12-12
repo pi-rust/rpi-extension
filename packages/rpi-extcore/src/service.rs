@@ -23,8 +23,10 @@ mod related_files;
 mod resources;
 pub use preview::session_preview;
 pub use related_files::{RelatedFilesPage, RelatedFilesQuery};
+mod project_resources;
 mod retirement;
 mod saved_sessions;
+pub use project_resources::{local_session_resource_dir, native_agent_dir};
 pub use saved_sessions::{
     import_into_project, import_saved_session, list_local_catalog, list_saved_sessions,
     local_session_index, open_local_catalog_entry, open_local_session_file, open_saved_session,
