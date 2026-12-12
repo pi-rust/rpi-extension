@@ -763,7 +763,7 @@ def compare_project(host, frontend, port):
                     for name, keys, marker in [
                             ("header", b"", "(fixture) parity-model"),
                             ("padding", b"hello", "hello"),
-                            ("suggestions", b"\x15/", "/help"),
+                            ("suggestions", b"\x15/", "→ /help Show available commands"),
                             ("themes", b"theme\r", "Monochrome"),
                             ("settings", b"\x03/settings\r", "Cycle scope")]:
                         check_frame(reference, label, terminal, f"{case} {name}", keys, marker)
