@@ -647,6 +647,22 @@ def compare_file_theme(host, frontend, port):
         for label, command in [("native", native), ("extension", frontend)]:
             prefs.write_bytes(original)
             write("#1155aa")
+            prefs.write_text(json.dumps(dict(json.loads(original), theme="monochrome")))
+            for mode, args, marker in [
+                    ("preset", ["--theme=light"], "Light background (current)"),
+                    ("named", ["--theme", "Ocean"], "Custom theme (current)"),
+                    ("file", ["--theme", path], "Ocean"),
+                    ("disabled", ["--no-themes"], "Default dark theme (current)")]:
+                with Terminal([*command, *args, "--session-dir", root / f"{label}-{mode}"],
+                              root / "project", env) as terminal:
+                    check_frame(reference, label, terminal, f"{mode} startup", b"", "(fixture) parity-model")
+                    check_frame(reference, label, terminal, f"{mode} choice", b"/theme\r", marker)
+                    if mode == "disabled":
+                        assert "Ocean" not in str(screen(terminal.output, *terminal.size)[0])
+                    terminal.send(b"\x03")
+                    terminal.quit()
+                    assert json.loads(prefs.read_text())["theme"] == "monochrome"
+            prefs.write_bytes(original)
             with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
                 terminal.resize(46, 116)
                 terminal.wait_screen("(fixture) parity-model")

@@ -9,6 +9,8 @@ use rpi_extcore::host::NativeStartupOptions;
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
     pub(crate) footer: crate::footer::Mode,
+    pub(crate) theme: Option<String>,
+    pub(crate) no_themes: bool,
     pub(crate) session_dir: Option<PathBuf>,
     pub(crate) native: NativeStartupOptions,
     pub(crate) resource_config: Option<PathBuf>,
@@ -92,6 +94,8 @@ impl LaunchOptions {
                     _ => crate::Open::Picker,
                 });
             }
+            "--theme" => self.theme = Some(text()?),
+            "--no-themes" => self.no_themes = true,
             "--tui-footer" => self.footer = crate::footer::Mode::parse(&text()?)?,
             "--session-dir" => {
                 let path = value()?;
@@ -190,6 +194,17 @@ fn split_option(arg: &OsStr) -> Result<(&OsStr, Option<&OsStr>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_flags_do_not_change_native_session_options() {
+        let options =
+            LaunchOptions::from_host_args(["--theme=light", "--no-themes"].map(Into::into))
+                .unwrap();
+        assert_eq!(options.theme.as_deref(), Some("light"));
+        assert!(options.no_themes);
+        assert!(options.native == NativeStartupOptions::default());
+        assert!(LaunchOptions::from_host_args(["--theme", "--offline"].map(Into::into)).is_err());
+    }
 
     #[test]
     fn host_preserves_scope_and_explicit_resource_paths() {

@@ -54,7 +54,7 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(),
 }
 
 async fn run_terminal(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
-    let mut screen = Screen::open(options.fullscreen, options.launch.footer)?;
+    let mut screen = Screen::open(options.fullscreen, &options.launch)?;
     tokio::pin!(stop);
     if let Open::Remote(address) = &options.open {
         let token = options
@@ -2467,7 +2467,7 @@ impl ViewState {
                 self.open_settings_page(session, screen, SettingsPage::Theme)
                     .await?;
             }
-            "/theme" => match appearance::resolve_theme(args) {
+            "/theme" => match appearance::resolve_theme(args, screen.discover_themes()) {
                 Ok(choice) => apply_theme(screen, &choice, &choice.setting()),
                 Err(error) => screen.error(&error),
             },
@@ -2868,7 +2868,7 @@ impl ViewState {
                 let current = screen.active_theme_spec();
                 (
                     "Themes",
-                    appearance::themes()
+                    appearance::themes(screen.discover_themes())
                         .into_iter()
                         .map(|choice| OptionRow {
                             label: option_label(

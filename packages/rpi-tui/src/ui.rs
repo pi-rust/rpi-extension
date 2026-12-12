@@ -146,6 +146,7 @@ impl Component for ResumeFilter {
 pub struct Screen {
     fullscreen: bool,
     active_theme: Mutex<file_theme::Active>,
+    discover_themes: bool,
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
     tool_outputs_expanded: bool,
@@ -385,14 +386,18 @@ impl AssistantRow {
 }
 
 impl Screen {
-    pub fn open(fullscreen: bool, footer_mode: crate::footer::Mode) -> Result<Self, String> {
+    pub(crate) fn discover_themes(&self) -> bool {
+        self.discover_themes
+    }
+
+    pub fn open(fullscreen: bool, launch: &crate::launch::LaunchOptions) -> Result<Self, String> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("rpi-tui requires a terminal on stdin and stdout".into());
         }
         let rows = Arc::new(Container::new());
         let pending = Arc::new(Container::new());
         let status = Arc::new(Container::new());
-        let footer = Arc::new(crate::footer::Footer::new(footer_mode));
+        let footer = Arc::new(crate::footer::Footer::new(launch.footer));
         let dialog = Arc::new(Container::new());
         let preferences = Preferences::load();
         let terminal_progress = preferences
@@ -503,6 +508,7 @@ impl Screen {
             fullscreen,
             show_images: AtomicBool::new(true),
             active_theme: Mutex::default(),
+            discover_themes: !launch.no_themes,
             hide_thinking: AtomicBool::new(false),
             tool_outputs_expanded: false,
             auto_copy: AtomicBool::new(true),
@@ -556,10 +562,13 @@ impl Screen {
                 screen.set_hide_thinking(preferences.hide_thinking);
                 screen.set_copy_on_select(preferences.copy_on_select);
                 screen.set_image_visibility(preferences.show_images);
-                if let Err(error) = resolve_theme(&preferences.theme)
-                    .and_then(|choice| screen.apply_theme(&choice, &preferences.theme))
-                {
-                    screen.notice(&format!("Could not load the terminal theme: {error}"));
+                if screen.discover_themes() {
+                    let spec = launch.theme.as_deref().unwrap_or(&preferences.theme);
+                    if let Err(error) = resolve_theme(spec, true)
+                        .and_then(|choice| screen.apply_theme(&choice, spec))
+                    {
+                        screen.notice(&format!("Could not load the terminal theme: {error}"));
+                    }
                 }
             }
             Err(error) => screen.notice(&format!("Could not load terminal appearance: {error}")),

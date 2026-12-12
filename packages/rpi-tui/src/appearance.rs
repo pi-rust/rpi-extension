@@ -49,11 +49,14 @@ pub(crate) fn agent_dir() -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn themes() -> Vec<ThemeChoice> {
+pub(crate) fn themes(discover: bool) -> Vec<ThemeChoice> {
     let mut choices: Vec<_> = PRESETS
         .into_iter()
         .map(|(name, preset)| ThemeChoice::Preset(name, preset))
         .collect();
+    if !discover {
+        return choices;
+    }
     let Some(dir) = agent_dir() else {
         return choices;
     };
@@ -81,14 +84,22 @@ pub(crate) fn themes() -> Vec<ThemeChoice> {
     choices
 }
 
-pub(crate) fn resolve_theme(name: &str) -> Result<ThemeChoice, String> {
-    if let Some(choice) = themes().into_iter().find(|choice| match choice {
+pub(crate) fn resolve_theme(name: &str, discover: bool) -> Result<ThemeChoice, String> {
+    if let Some(choice) = themes(discover).into_iter().find(|choice| match choice {
         ThemeChoice::Preset(label, _) => label.eq_ignore_ascii_case(name),
         ThemeChoice::File(label, _) => label == name,
     }) {
         return Ok(choice);
     }
-    let path = Path::new(name);
+    if !discover {
+        return Err(format!(
+            "Unknown theme \"{name}\". Valid: dark, light, monochrome, or a discovered theme."
+        ));
+    }
+    let expanded = name
+        .strip_prefix("~/")
+        .and_then(|rest| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)));
+    let path = expanded.as_deref().unwrap_or_else(|| Path::new(name));
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))

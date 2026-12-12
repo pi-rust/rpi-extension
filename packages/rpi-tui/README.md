@@ -174,7 +174,10 @@ local HTTP idle timeout setting applies to future native sessions.
 shows the notes bundled with the native host. `/hotkeys` lists terminal shortcuts.
 
 `/theme` selects a preset or a theme installed in the local agent `themes`
-directory. `/theme NAME` applies one directly. The terminal checks the
+directory. `/theme NAME` applies one directly. For a single launch,
+`--theme NAME_OR_FILE` selects a built-in preset, discovered theme or JSON
+file. `--no-themes` skips the saved theme and custom theme discovery.
+Neither startup option changes the saved choice. The terminal checks the
 active theme file once a second. A failed edit keeps the previous palette
 and reports the error. Saving a corrected file restores live updates.
 Switching to a preset stops the watch. After the active file is deleted,
