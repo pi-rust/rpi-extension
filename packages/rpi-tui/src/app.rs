@@ -2385,9 +2385,7 @@ impl ViewState {
             }
             "/tools" => {
                 if session.supports("get_available_tools") {
-                    let data = session
-                        .command(json!({"type":"get_available_tools"}))
-                        .await?;
+                    let data = session.available_tools().await?;
                     self.show_tool_picker(&data)?;
                     self.render_status(screen);
                 } else {
@@ -3170,9 +3168,7 @@ impl ViewState {
                 self.options = None;
             }
             Some(Pick::ToggleTool(name)) => {
-                let data = session
-                    .command(json!({"type":"get_available_tools"}))
-                    .await?;
+                let data = session.available_tools().await?;
                 if data["toolsEditable"] == false {
                     return Err("This session has fixed tool permissions.".into());
                 }
@@ -3191,9 +3187,7 @@ impl ViewState {
                 session
                     .command(json!({"type":"set_active_tools","tools":tools}))
                     .await?;
-                let confirmed = session
-                    .command(json!({"type":"get_available_tools"}))
-                    .await?;
+                let confirmed = session.available_tools().await?;
                 self.show_tool_picker(&confirmed)?;
             }
             None => {}
