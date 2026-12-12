@@ -25,6 +25,20 @@ use crate::tree::Tree;
 use crate::ui::{Draft, Input, Screen, Shortcut};
 use crate::{Open, Options};
 
+const FRONTEND_COMMANDS: &[(&str, &str)] = &[
+    ("/abort", "Cancel the active operation"),
+    ("/commands", "List commands"),
+    ("/dequeue", "Recall queued drafts"),
+    ("/detach-images", "Remove staged images"),
+    ("/draft-next", "Load the next recovered draft"),
+    ("/find", "Search the visible transcript"),
+    ("/models", "List available models"),
+    ("/older", "Load earlier messages"),
+    ("/prompts", "Browse prompt templates"),
+    ("/queue", "List pending messages"),
+    ("/resume-pending", "Continue an interrupted run"),
+];
+
 const TICK: Duration = Duration::from_millis(16);
 
 pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
@@ -2209,13 +2223,8 @@ impl ViewState {
                 self.open_provider_form(session, screen, commands)?;
             }
             "/provider" if args.starts_with("remove ") => {
-                self.check_provider_configuration(session, commands, "delete_provider_config")?;
-                let provider = args["remove ".len()..].trim();
-                session
-                    .command(json!({"type":"delete_provider_config","provider":provider}))
+                self.remove_provider(session, screen, commands, args["remove ".len()..].trim())
                     .await?;
-                screen.notice(&format!("Removed provider {provider}"));
-                reload_provider_catalog(commands, session, screen);
             }
             "/provider" if args.is_empty() => {
                 let state = session.command(json!({"type":"get_state"})).await?;
@@ -2223,28 +2232,85 @@ impl ViewState {
                 let data = session
                     .command(json!({"type":"get_available_models"}))
                     .await?;
-                let providers = data["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|model| model["provider"].as_str())
-                    .collect::<std::collections::BTreeSet<_>>();
-                let mut providers: Vec<_> = providers.into_iter().collect();
-                let is_current = |provider: &str| {
-                    current.is_some_and(|value| provider.eq_ignore_ascii_case(value))
+                let editable = self.can_edit_providers(session);
+                let auth = if editable && session.supports("get_auth_status") {
+                    session
+                        .command(json!({"type":"get_auth_status"}))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Value::Null
                 };
-                providers.sort_by_key(|provider| !is_current(provider));
+                let mut counts = std::collections::HashMap::new();
+                let mut providers = Vec::new();
+                for model in data["models"].as_array().into_iter().flatten() {
+                    let Some(id) = model["provider"].as_str() else {
+                        continue;
+                    };
+                    let count = counts.entry(id).or_insert(0usize);
+                    if *count == 0 {
+                        providers.push((id, model["api"].as_str()));
+                    }
+                    *count += 1;
+                }
                 let mut rows: Vec<_> = providers
                     .into_iter()
-                    .map(|provider| OptionRow {
-                        label: option_label(provider, is_current(provider)),
-                        pick: Pick::Provider(provider.to_owned()),
+                    .map(|(id, api)| {
+                        let mut description = format!("{} model(s)", counts[id]);
+                        let source = auth["providers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|p| p["provider"] == id)
+                            .and_then(|p| p["source"].as_str());
+                        match id {
+                            "anthropic" => description.push_str(" · 内置 · Anthropic"),
+                            "openai" => description.push_str(" · 内置 · OpenAI"),
+                            _ => {
+                                if source == Some("models.json") {
+                                    description.push_str(" · 自定义");
+                                }
+                                match api {
+                                    Some("anthropic-messages") => {
+                                        description.push_str(" · Anthropic 兼容")
+                                    }
+                                    Some("openai-completions" | "openai-responses") => {
+                                        description.push_str(" · OpenAI 兼容")
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(source) = source {
+                            description.push_str(match source {
+                                "anonymous" => " · 无需 key",
+                                "headers" => " · 已配置认证头",
+                                "none" => " · 未配置 key",
+                                _ => " · 已配置 key",
+                            });
+                        }
+                        OptionRow {
+                            label: option_label(
+                                id,
+                                current.is_some_and(|c| c.eq_ignore_ascii_case(id)),
+                            ),
+                            pick: Pick::Provider {
+                                id: id.to_owned(),
+                                description,
+                            },
+                        }
                     })
                     .collect();
-                if self.can_edit_providers(session) && session.supports("set_provider_config") {
+                if editable && session.supports("set_provider_config") {
                     rows.push(OptionRow {
                         label: "Add provider".into(),
                         pick: Pick::AddProvider,
+                    });
+                }
+                if editable && session.supports("delete_provider_config") {
+                    rows.push(OptionRow {
+                        label: "Remove provider".into(),
+                        pick: Pick::RemoveProvider,
                     });
                 }
                 self.options = Some(OptionsPicker::new("Providers", rows)?);
@@ -2557,8 +2623,11 @@ impl ViewState {
                         let (_, _, name) = model_identity(model)?;
                         let display = model["name"].as_str().unwrap_or_default();
                         Some(OptionRow {
-                            label: crate::options_picker::scope_label(&scope, &name, display),
-                            pick: Pick::ToggleScopedModel(name),
+                            label: display.into(),
+                            pick: Pick::ToggleScopedModel {
+                                enabled: crate::options_picker::in_scope(&scope, &name),
+                                name,
+                            },
                         })
                     })
                     .collect();
@@ -2599,20 +2668,14 @@ impl ViewState {
 
     async fn commands(session: &Session) -> Vec<(String, Option<String>)> {
         const COMMANDS: &[&str] = &[
-            "/abort",
             "/changelog",
             "/clear",
             "/clone",
-            "/commands",
             "/compact",
             "/context",
             "/copy",
-            "/dequeue",
-            "/detach-images",
-            "/draft-next",
             "/exit",
             "/export",
-            "/find",
             "/fork",
             "/help",
             "/history",
@@ -2622,17 +2685,12 @@ impl ViewState {
             "/login",
             "/logout",
             "/model",
-            "/models",
             "/name",
             "/new",
-            "/older",
-            "/prompts",
             "/provider",
-            "/queue",
             "/quit",
             "/reload",
             "/resume",
-            "/resume-pending",
             "/scoped-models",
             "/session",
             "/settings",
@@ -2665,23 +2723,13 @@ impl ViewState {
                 }
             }
         }
-        for name in COMMANDS {
-            if seen.insert((*name).to_owned()) {
-                let description = match *name {
-                    "/abort" => "Cancel the active operation",
-                    "/commands" => "List commands",
-                    "/dequeue" => "Recall queued drafts",
-                    "/detach-images" => "Remove staged images",
-                    "/draft-next" => "Load the next recovered draft",
-                    "/find" => "Search the visible transcript",
-                    "/models" => "List available models",
-                    "/older" => "Load earlier messages",
-                    "/prompts" => "Browse prompt templates",
-                    "/queue" => "List pending messages",
-                    "/resume-pending" => "Continue an interrupted run",
-                    _ => "",
-                };
-                candidates.push(((*name).to_owned(), Some(description.into())));
+        for (name, description) in COMMANDS
+            .iter()
+            .map(|&name| (name, ""))
+            .chain(FRONTEND_COMMANDS.iter().copied())
+        {
+            if seen.insert(name.to_owned()) {
+                candidates.push((name.to_owned(), Some(description.to_owned())));
             }
         }
         candidates
@@ -2721,20 +2769,7 @@ impl ViewState {
         // frontend-specific commands such as /models and /queue.
         matches.sort_by_key(|(name, _)| {
             !name.trim_start_matches('/').eq_ignore_ascii_case(query)
-                && matches!(
-                    name.as_str(),
-                    "/models"
-                        | "/abort"
-                        | "/commands"
-                        | "/dequeue"
-                        | "/detach-images"
-                        | "/draft-next"
-                        | "/find"
-                        | "/older"
-                        | "/prompts"
-                        | "/queue"
-                        | "/resume-pending"
-                )
+                && FRONTEND_COMMANDS.iter().any(|(command, _)| name == command)
         });
         matches
     }
@@ -2811,12 +2846,8 @@ impl ViewState {
                     .into_iter()
                     .flatten()
                     .filter_map(model_identity)
-                    .filter(|(_, id, name)| {
-                        scope.is_empty()
-                            || scope.iter().any(|pattern| {
-                                pattern.eq_ignore_ascii_case(name)
-                                    || pattern.eq_ignore_ascii_case(id)
-                            })
+                    .filter(|(_, _, name)| {
+                        scope.is_empty() || crate::options_picker::in_scope(&scope, name)
                     })
                     .collect::<Vec<_>>();
                 let current = models.iter().position(|(_, _, name)| *name == self.model);
@@ -2869,6 +2900,23 @@ impl ViewState {
         if self.running || !commands.is_empty() {
             return Err("Wait for active operations before changing providers".into());
         }
+        Ok(())
+    }
+
+    async fn remove_provider(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        provider: &str,
+    ) -> Result<(), String> {
+        self.check_provider_configuration(session, commands, "delete_provider_config")?;
+        session
+            .command(json!({"type":"delete_provider_config","provider":provider}))
+            .await?;
+        self.options = None;
+        screen.notice(&format!("Removed provider {provider}"));
+        reload_provider_catalog(commands, session, screen);
         Ok(())
     }
 
@@ -2948,7 +2996,21 @@ impl ViewState {
         let cycle = setting_index.filter(|_| !matches!(pick, None | Some(Pick::Settings(_))));
         match pick {
             Some(Pick::AddProvider) => self.open_provider_form(session, screen, commands)?,
-            Some(Pick::Provider(provider)) => {
+            Some(Pick::RemoveProvider) => {
+                self.check_provider_configuration(session, commands, "delete_provider_config")?;
+                let rows = appearance::configured_providers()?
+                    .into_iter()
+                    .map(|(id, count)| OptionRow {
+                        label: id.clone(),
+                        pick: Pick::DeleteProvider { id, count },
+                    })
+                    .collect();
+                self.options = Some(OptionsPicker::new("Remove provider", rows)?);
+            }
+            Some(Pick::DeleteProvider { id, .. }) => {
+                self.remove_provider(session, screen, commands, &id).await?
+            }
+            Some(Pick::Provider { id: provider, .. }) => {
                 self.open_model_picker(session, Some(&provider), false)
                     .await?
             }
@@ -2971,7 +3033,7 @@ impl ViewState {
                     .await?;
             }
             Some(Pick::Settings(page)) => self.open_settings_page(session, screen, page).await?,
-            Some(Pick::ToggleScopedModel(name)) => {
+            Some(Pick::ToggleScopedModel { name, .. }) => {
                 if let Some(picker) = &self.options {
                     self.options = Some(picker.toggle_scope(&name)?);
                 }
@@ -3532,5 +3594,33 @@ mod command_tests {
         assert_eq!(names("help"), ["/help", "/skill:help"]);
         assert_eq!(names("ctchk"), ["/skill:context-check"]);
         assert_eq!(names("skill:con"), ["/skill:context-check"]);
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn unfiltered_picker_sends_provider_for_duplicate_model_ids() {
+        let data = json!({"models":[{"provider":"a","id":"same"},{"provider":"b","id":"same"}]});
+        let picker = model_picker(&data, "b/same", None, false).unwrap();
+        let Some(Pick::Model { request, .. }) = picker.selected() else {
+            panic!()
+        };
+        assert_eq!(
+            request,
+            json!({"type":"set_model","provider":"b","modelId":"same"})
+        );
+    }
+
+    #[test]
+    fn usage_keeps_branch_and_latest_cache_rates_separate() {
+        let text = usage_markdown(
+            &json!({"leafId":"x"}),
+            &json!({"messageCount":1,"cacheRead":500,"input":400,"cacheWrite":100,"output":8,"cacheHitRate":60.0}),
+        );
+        assert!(text.contains("total tokens: 1008"));
+        assert!(text.contains("cache hit ratio: 50.0% (latest: 60.0%)"));
     }
 }

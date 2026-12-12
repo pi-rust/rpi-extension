@@ -874,7 +874,11 @@ def verify_editor_and_provider_management(host, tui, root, env, server):
         assert added["apiKey"] == "masked-provider-fixture-key"
         assert b"masked-provider-fixture-key" not in terminal.output[mark:]
         offset = len(terminal.output)
-        terminal.send(b"/provider remove extra-fixture\r")
+        terminal.send(b"/provider\r")
+        terminal.wait_screen("- Remove provider")
+        terminal.send(b"remove\r")
+        terminal.wait_screen("Enter deletes")
+        terminal.send(b"extra-fixture\r")
         terminal.wait_for(b"moved provider extra-fixture", offset=offset)
         terminal.wait_for(b"loaded ", offset=offset, timeout=45)
         assert "extra-fixture" not in json.loads(models.read_text())["providers"]
@@ -888,7 +892,8 @@ def verify_control_options(host, tui, root, env, server):
     with Terminal(command, root / "project", env) as terminal:
         terminal.wait_for(b"(fixture) parity-model", timeout=60)
         terminal.send(b"/provider\r")
-        terminal.wait_for(b"fixture (current)")
+        terminal.wait_screen("2 model(s)")
+        terminal.wait_screen("(current)")
         terminal.send(b"fixture\r")
         terminal.wait_for(b"Select model")
         terminal.send(b"no-model-with-this-name")
@@ -1500,7 +1505,7 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 terminal.wait_for(b"Exported session to", timeout=30)
                 assert (root / "project/rpi-TCP fixture session.md").read_text().startswith("# Session")
                 terminal.send(b"/models\r")
-                terminal.wait_for(b"(fixture) alternate-model", timeout=25)
+                terminal.wait_for(b"fixture/alternate-model", timeout=25)
                 terminal.quit()
             if queue_drafts:
                 verify_abort_reclaims_images(host, tui, root, dict(env, RPI_SERVER_TOKEN=token), server,

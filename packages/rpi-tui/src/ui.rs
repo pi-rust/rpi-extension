@@ -1511,7 +1511,9 @@ impl Screen {
     }
 
     pub(crate) fn clear_completion(&self) {
-        self.completion.clear();
+        if self.completion.clear() {
+            self.terminal.request_render(false);
+        }
     }
 
     fn app_key(&self, key: &KeyEvent) -> Option<Input> {
@@ -1841,6 +1843,7 @@ impl Screen {
         }
         self.terminal.request_render(false);
         Ok(self.submissions.try_recv().ok().map(|text| {
+            self.clear_completion();
             self.prompt_recall
                 .lock()
                 .expect("prompt history")

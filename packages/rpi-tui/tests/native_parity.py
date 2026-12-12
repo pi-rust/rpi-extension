@@ -14,7 +14,7 @@ from tui_screen import screen
 
 def capture(command, root, env, size):
     frames = {}
-    with Terminal([*command, "--tui-mode", "fullscreen"], root / "project", env) as terminal:
+    with Terminal(command, root / "project", env) as terminal:
         terminal.resize(*size)
         for name, keys, marker in [
             ("welcome", b"", "(fixture) parity-model"),
@@ -47,7 +47,8 @@ def capture(command, root, env, size):
                     ready = any(marker in line for line in lines)
                 if name == "reply":
                     ready = ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
-                if ready and previous == (lines, cursor) and terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h"):
+                complete = terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h")
+                if ready and previous == (lines, cursor) and complete:
                     break
                 previous = (lines, cursor)
                 assert time.monotonic() < deadline, (name, marker, lines)
@@ -56,30 +57,42 @@ def capture(command, root, env, size):
     return frames
 
 
-def compare(host, tui, size, port):
+def compare(host, frontend, size, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         version = subprocess.check_output([host, "--version"], text=True).split()[-1]
         env = configure(root, port, version)
         env.pop("NO_COLOR", None)
         (root / "agent/.setup_done").touch()
-        native = capture([host, "--native-tui"], root, env, size)
-        extension = capture([tui, "--rpi", host], root, env, size)
-        # The legacy host displays a removal warning in the transcript. Compare
-        # the shared welcome rows and the entire active dock independently.
+        native = capture([host, "--native-tui", "--tui-mode", "fullscreen"], root, env, size)
+        extension = capture(frontend, root, env, size)
+        # Only older installed builds use the standalone 12-row gear and a
+        # removal warning. On those, compare shared blocks and the active dock.
+        legacy = any("built-in TUI no longer" in line for line in native["welcome"][0])
         for name, depth in dict(welcome=5, completion=10, models=10, filter=9,
                                 editor=5, settings=13, thinking=5, themes=5, images=5, tools=8, scope=10,
-                                usage=20, tree=7, context=13, draft=5, reply=11).items():
+                                usage=5, tree=5, context=13, draft=5, reply=5).items():
             expected, cursor, native_styles = native[name]
             actual, position, extension_styles = extension[name]
-            if name == "welcome":
-                # Older installed hosts draw a 12-line standalone gear. The
-                # responsive host and extension share the new 8-line lockup.
-                legacy = expected[0].strip() == "▄▄  █▀▀█  ▄▄"
-                offset = 4 if legacy else 0
-                start = 8 if legacy else 0
-                assert expected[start + offset:13 + offset] == actual[start:13], (expected[:17], actual[:13])
-                assert native_styles[start + offset:13 + offset] == extension_styles[start:13]
+            if not legacy:
+                depth = size[0]
+            elif name == "welcome":
+                first = next(i for i, line in enumerate(expected) if "interactive TUI ·" in line)
+                assert expected[first:first+5] == actual[8:13], (expected[:17], actual[:13])
+                assert native_styles[first:first+5] == extension_styles[8:13]
+            # Terminal history is top-aligned until the viewport fills. The
+            # legacy deprecation warning shifts notices but not their contents.
+            blocks = {
+                "usage": (" Usage", 13),
+                "tree": ("no entries to navigate", 1),
+                "reply": (" tree fixture hello", 5),
+            }
+            if legacy and name in blocks:
+                marker, length = blocks[name]
+                ref = next(i for i, line in enumerate(expected) if marker in line)
+                got = next(i for i, line in enumerate(actual) if marker in line)
+                assert expected[ref:ref+length] == actual[got:got+length], name
+                assert native_styles[ref:ref+length] == extension_styles[got:got+length], name
             assert actual[-depth:] == expected[-depth:], (name, expected[-depth:], actual[-depth:])
             if name in ("welcome", "completion", "models", "filter", "editor", "draft", "reply"):
                 assert position == cursor, (name, cursor, position)
@@ -94,8 +107,15 @@ def compare(host, tui, size, port):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
-    parser.add_argument("--tui", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--tui", type=Path)
+    mode.add_argument("--extension", type=Path)
     args = parser.parse_args()
+    host = args.host.resolve()
+    if args.extension:
+        frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
+    else:
+        frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.prompts = []
         server.tree_requests = []
@@ -106,8 +126,8 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            for dimensions in ((38, 116), (32, 80)):
-                compare(args.host.resolve(), args.tui.resolve(), dimensions, server.server_port)
+            for dimensions in ((38, 116), (32, 80), (24, 80)):
+                compare(host, frontend, dimensions, server.server_port)
         finally:
             server.shutdown()
             worker.join()

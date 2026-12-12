@@ -162,6 +162,25 @@ const FIELDS: &[(&str, &str)] = &[
     ("scopedModels", "scopedModels"),
 ];
 
+/// Only configured provider names and model counts are shown in the local
+/// removal list. All mutations go through the native configuration RPC.
+pub(crate) fn configured_providers() -> Result<Vec<(String, usize)>, String> {
+    let dir = agent_dir().ok_or("Missing native agent directory")?;
+    let config = document(&dir.join("models.json"))?;
+    Ok(config
+        .get("providers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(id, provider)| {
+            (
+                id.clone(),
+                provider["models"].as_array().map_or(0, Vec::len),
+            )
+        })
+        .collect())
+}
+
 fn document(path: &Path) -> Result<Map<String, Value>, String> {
     let file = match File::open(path) {
         Ok(file) => file,

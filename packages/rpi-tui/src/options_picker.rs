@@ -21,7 +21,9 @@ pub(crate) enum SettingsPage {
 pub(crate) enum Pick {
     Set(Value),
     Model { request: Value, display: String },
-    Provider(String),
+    Provider { id: String, description: String },
+    RemoveProvider,
+    DeleteProvider { id: String, count: usize },
     AddProvider,
     ToggleTool(String),
     Theme(crate::appearance::ThemeChoice),
@@ -35,7 +37,7 @@ pub(crate) enum Pick {
     CollapseChangelog(bool),
     CacheMissNotices(bool),
     AutocompleteItems(usize),
-    ToggleScopedModel(String),
+    ToggleScopedModel { name: String, enabled: bool },
     Settings(SettingsPage),
     Login { provider: String, oauth: bool },
     Logout(String),
@@ -164,14 +166,43 @@ fn item(index: usize, row: &OptionRow) -> SelectItem {
     let name = label.strip_suffix(" (current)").unwrap_or(&label);
     let selected = &label[name.len()..];
     let (title, description) = match &row.pick {
+        Pick::AddProvider => {
+            return SelectItem::new(&key, "+ Add new provider")
+                .with_description("Interactive form → writes ~/.rpi/agent/models.json")
+                .with_search_text("add new provider")
+        }
+        Pick::RemoveProvider => {
+            return SelectItem::new(&key, "- Remove provider")
+                .with_description("Delete a models.json provider")
+                .with_search_text("remove delete provider")
+        }
+        Pick::DeleteProvider { id, count } => {
+            return SelectItem::new(&key, &clean(id))
+                .with_description(&format!(
+                    "{count} model(s) · will be removed from models.json"
+                ))
+                .with_search_text(&clean(&format!("{id} remove delete")))
+        }
+        Pick::Provider { id, description } => {
+            let display = match id.to_ascii_lowercase().as_str() {
+                "anthropic" => "Anthropic",
+                "openai" => "OpenAI",
+                "openai-completions" => "OpenAI Completions",
+                "openai-responses" => "OpenAI Responses",
+                _ => name,
+            };
+            return SelectItem::new(&key, display)
+                .with_description(&clean(&format!("{description}{selected}")))
+                .with_search_text(&clean(&format!("{display} {id} {description}")));
+        }
         Pick::ToggleTool(name) => {
             return SelectItem::new(&key, &label)
                 .with_search_text(&clean(name))
                 .with_description(tool_description(name))
         }
-        Pick::ToggleScopedModel(name) => {
+        Pick::ToggleScopedModel { name, enabled } => {
             let (provider, id) = name.split_once('/').unwrap_or(("", name));
-            let on = label.starts_with("[x]");
+            let on = *enabled;
             let mark = if on { "[x]" } else { "[ ]" };
             let status = if on { "in scope" } else { "off" };
             return SelectItem::new(&key, &clean(&format!("{mark} {id}")))
@@ -229,12 +260,11 @@ fn item(index: usize, row: &OptionRow) -> SelectItem {
         .with_search_text(name)
 }
 
-pub fn scope_label(scope: &[String], name: &str, display: &str) -> String {
+pub fn in_scope(scope: &[String], name: &str) -> bool {
     let id = name.split_once('/').map_or(name, |(_, id)| id);
-    let enabled = scope
+    scope
         .iter()
-        .any(|entry| entry.eq_ignore_ascii_case(name) || entry.eq_ignore_ascii_case(id));
-    format!("[{}] {display}", if enabled { "x" } else { " " })
+        .any(|entry| entry.eq_ignore_ascii_case(name) || entry.eq_ignore_ascii_case(id))
 }
 
 impl OptionsPicker {
@@ -248,6 +278,13 @@ impl OptionsPicker {
             .map(|(index, row)| item(index, row))
             .collect();
         let mut list = SelectList::new(items, 10);
+        if title == "Providers" {
+            list.set_layout(rpi_tui::SelectListLayoutOptions {
+                min_primary_column_width: Some(20),
+                max_primary_column_width: Some(36),
+                truncate_primary: None,
+            });
+        }
         if title == "Cycle scope" {
             list.set_layout(rpi_tui::SelectListLayoutOptions {
                 min_primary_column_width: Some(24),
@@ -266,6 +303,7 @@ impl OptionsPicker {
                 "Select provider",
                 "Type to filter providers · Enter selects · Esc cancels",
             )),
+            "Remove provider" => Some((title, "Type to filter · Enter deletes · Esc cancels")),
             "Saved providers" => Some((
                 "Log out provider",
                 "Type to filter providers · Enter removes · Esc cancels",
@@ -340,7 +378,7 @@ impl OptionsPicker {
         } else if bare {
             // A legacy bare id selects every provider with that model id.
             for row in &self.rows {
-                if let Pick::ToggleScopedModel(name) = &row.pick {
+                if let Pick::ToggleScopedModel { name, .. } = &row.pick {
                     if !name.eq_ignore_ascii_case(key)
                         && name
                             .split_once('/')
@@ -356,15 +394,13 @@ impl OptionsPicker {
             .rows
             .iter()
             .map(|row| {
-                let label = if let Pick::ToggleScopedModel(name) = &row.pick {
-                    let display = row.label.get(4..).unwrap_or_default();
-                    scope_label(&scope, name, display)
-                } else {
-                    row.label.clone()
-                };
+                let mut pick = row.pick.clone();
+                if let Pick::ToggleScopedModel { name, enabled } = &mut pick {
+                    *enabled = in_scope(&scope, name);
+                }
                 OptionRow {
-                    label,
-                    pick: row.pick.clone(),
+                    label: row.label.clone(),
+                    pick,
                 }
             })
             .collect();
@@ -614,4 +650,49 @@ pub(crate) fn page(
         view.set_search_text(query)
     }
     Arc::new(PickerView::Page(Arc::new(view)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn scope_preserves_other_providers_and_the_filtered_selection() {
+        let scope = vec!["shared".to_owned()];
+        let rows = ["a/shared", "b/shared", "c/other"]
+            .into_iter()
+            .map(|name| OptionRow {
+                label: name.to_owned(),
+                pick: Pick::ToggleScopedModel {
+                    name: name.to_owned(),
+                    enabled: in_scope(&scope, name),
+                },
+            })
+            .collect();
+        let mut picker = OptionsPicker::new("Cycle scope", rows)
+            .unwrap()
+            .with_filter("shared");
+        picker.scope = Some(scope);
+        picker
+            .view
+            .key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let Some(Pick::ToggleScopedModel {
+            name,
+            enabled: true,
+        }) = picker.selected()
+        else {
+            panic!()
+        };
+        assert_eq!(name, "b/shared");
+        let next = picker.toggle_scope(&name).unwrap();
+        assert_eq!(next.view.query(), "shared");
+        assert_eq!(next.view.index(), Some(1));
+        assert_eq!(next.scope.unwrap(), ["a/shared"]);
+    }
+
+    #[test]
+    fn untrusted_labels_cannot_inject_terminal_commands_or_rows() {
+        assert_eq!(clean("\x1b[31mread\x1b[0m\r\n\tme"), "readme");
+    }
 }

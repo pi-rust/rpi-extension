@@ -59,7 +59,10 @@ struct Item {
 
 pub(crate) struct ResourceBrowser {
     pub view: Arc<PickerView>,
-    overview: bool,
+    browse: Option<Browse>,
+}
+
+struct Browse {
     group: Group,
     query: String,
     cursors: Vec<usize>,
@@ -71,11 +74,12 @@ impl ResourceBrowser {
         let page = Self::read(session, group, "", 0, None).await?;
         Ok(Self {
             view: selector(group, &page, ""),
-            overview: false,
-            group,
-            query: String::new(),
-            cursors: vec![0],
-            page,
+            browse: Some(Browse {
+                group,
+                query: String::new(),
+                cursors: vec![0],
+                page,
+            }),
         })
     }
 
@@ -179,56 +183,53 @@ impl ResourceBrowser {
                 list,
             ),
         )));
-        Ok(Self {
-            view,
-            overview: true,
-            group: Group::Files,
-            query: String::new(),
-            cursors: vec![0],
-            page: Page {
-                items: vec![],
-                total: 0,
-                next_offset: None,
-                revision: String::new(),
-            },
-        })
+        Ok(Self { view, browse: None })
     }
 
     pub async fn turn(&mut self, session: &Session, older: bool) -> Result<(), String> {
+        let Some(browse) = &mut self.browse else {
+            return Ok(());
+        };
         let query = self.view.query();
-        if self.query != query {
-            self.page = Self::read(session, self.group, &query, 0, None).await?;
-            self.query = query;
-            self.cursors.truncate(1);
+        if browse.query != query {
+            browse.page = Self::read(session, browse.group, &query, 0, None).await?;
+            browse.query = query;
+            browse.cursors.truncate(1);
         } else if older {
-            let Some(next) = self.page.next_offset else {
+            let Some(next) = browse.page.next_offset else {
                 return Ok(());
             };
-            self.page =
-                Self::read(session, self.group, &query, next, Some(&self.page.revision)).await?;
-            self.cursors.push(next);
-        } else if self.cursors.len() > 1 {
-            let offset = self.cursors[self.cursors.len() - 2];
-            self.page = Self::read(
+            browse.page = Self::read(
                 session,
-                self.group,
+                browse.group,
                 &query,
-                offset,
-                Some(&self.page.revision),
+                next,
+                Some(&browse.page.revision),
             )
             .await?;
-            self.cursors.pop();
+            browse.cursors.push(next);
+        } else if browse.cursors.len() > 1 {
+            let offset = browse.cursors[browse.cursors.len() - 2];
+            browse.page = Self::read(
+                session,
+                browse.group,
+                &query,
+                offset,
+                Some(&browse.page.revision),
+            )
+            .await?;
+            browse.cursors.pop();
         }
-        self.view = selector(self.group, &self.page, &self.query);
+        self.view = selector(browse.group, &browse.page, &browse.query);
         Ok(())
     }
 
     pub fn selected(&self) -> Option<Option<String>> {
-        if self.overview {
+        let Some(browse) = &self.browse else {
             return Some(None);
-        }
-        let item = self.page.items.get(self.view.index()?)?;
-        Some(match self.group {
+        };
+        let item = browse.page.items.get(self.view.index()?)?;
+        Some(match browse.group {
             Group::Files => None,
             Group::Skills => Some(format!("/skills {} ", item.name)),
             Group::Templates => Some(format!("/template:{} ", item.name)),

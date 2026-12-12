@@ -44,7 +44,8 @@ cargo build --locked --manifest-path packages/rpi-tui/Cargo.toml
 
 Run from the project directory with a model configured in rpi. `--rpi` defaults
 to `rpi` on `PATH`. Use `--resume` to choose a saved session in the current
-project. Tab switches between this project and all workspaces in the native session directory. Enter a title or ID fragment to filter, and `n` or `p` to page. `--session-id ID` opens a native transcript
+project. Tab switches between this project and all workspaces in the native session directory. Type a title or ID fragment to filter, move with the arrow keys and press Enter
+to resume. Esc returns without opening a session. `--session-id ID` opens a native transcript
 in the current project, including one created outside the TUI index. `--session-dir`
 overrides the native transcript directory. `--registry` overrides the TUI index at
 `~/.rpi-tui/sessions.json`. The default index has one writer. Another local window
@@ -109,32 +110,40 @@ shows the active bindings. On Unix, Ctrl+Z hands the terminal back to the shell.
 Run `fg` to return to the same draft and session.
 During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
-`/queue` lists pending messages. With a host that advertises draft recovery,
+`/queue` lists pending messages. The dock also shows pending steering and\nfollow-up messages. With a host that advertises draft recovery,
 `/dequeue` recalls them without interrupting the current run. Esc and `/abort`
 cancel an active run and recover unconsumed prompts. Recovered prompts
 retain their individual text and attachments. The next recovered draft loads
 when the current draft is sent, or use `/draft-next` when the editor is empty.
 `/compact` summarizes a conversation, with optional guidance after the command.
 `/resume-pending` continues an interrupted native run when one is available.
-`/model`, `/provider`, `/thinking`, and `/tools` open searchable native selectors.
+`/model`, `/provider`, `/thinking`, and `/tools` open selectors. Type to
+filter and use ↑/↓ to highlight a row. In `/tools`, Enter toggles the highlighted
+tool. The session must keep at least one active tool.
 `/models` lists models and `/model [provider/]id` selects one directly.
 `/thinking LEVEL` sets the reasoning level directly. `/quit` and Ctrl+D with an
 empty draft exit. Ctrl+C clears the draft. Press it twice to exit. Use Page Up
 or `/history older` for earlier messages. `/history newer` moves
 toward the newest page and `/history latest` jumps to the latest view.
 `/usage` reads the native session's token totals. `/context` browses loaded
-context files, skills, and prompt templates. `/skills NAME` invokes a loaded
+context files, skills, and prompt templates. The overview previews up to 40
+entries per group. `/context files`, `/context skills` and `/context templates`
+open paged lists. Type to filter the current page. Page Down applies a new
+query across pages, then Page Down and Page Up browse the results. `/skills NAME` invokes a loaded
 skill with optional instructions, while `/skill:NAME` uses native live-file
 behavior when the resource is not pinned. `/prompts` lists templates, and
 `/template:NAME` or `/NAME` invokes one with native quoted-argument parsing. `/copy` copies the last assistant reply. `/commands` lists host extension commands. Commands that return a
 selector or editor can continue through the TUI. User questions use a separate
-editor, preserving the current chat draft. Paste a PNG or JPEG path to stage an
+input area, preserving the current chat draft. Use ↑/↓ and Enter to select,
+Space to toggle multiple answers, or choose “Type another answer…” when
+offered. Esc cancels the question. Paste a PNG or JPEG path to stage an
 image prompt, or use Ctrl+V when the system clipboard contains a bitmap. Use `/detach-images` to remove staged images. Fullscreen selection
 can copy to the local clipboard or through OSC 52. Click reasoning to expand or collapse it. Images and command
 support depend on the native model and transport capabilities.
 
-`/settings` opens the terminal selectors. `/scoped-models` chooses the local
-model cycle list. Ctrl+P and Ctrl+Shift+P cycle through that list, and Shift+Tab
+`/settings` opens the terminal settings. Use ↑/↓ to move, Enter or Space to
+change a setting or open a submenu, and Esc to close. `/scoped-models` chooses the local
+model cycle list. Enter toggles a row and Esc saves the scope. Ctrl+P and Ctrl+Shift+P cycle through that list, and Shift+Tab
 cycles the native model’s supported thinking levels. On editable local
 sessions, the Default model and Default thinking selectors save the host's
 native defaults. The same menu controls thinking visibility, copy on selection,
@@ -158,7 +167,7 @@ to the clipboard on failure. `/share clipboard` always copies locally.
 file into the current project's session directory, then opens it. It is
 available on local connections that can switch sessions.
 
-On local sessions, `/provider add` opens the provider form and `/provider remove ID`
+On editable local sessions the provider picker includes add and remove actions.\n`/provider add` opens the provider form and `/provider remove ID`
 removes a saved provider configuration. `/trust [yes|no|clear]` updates the native
 project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
@@ -181,8 +190,9 @@ that thread and Ctrl+C cancels its active question. Remote TCP sessions can disp
 without transmitting unsent text. Named Host owns its UI dialog mailbox.
 
 With a host that advertises tree RPC, `/tree` opens the current session tree.
-Use `n` and `p` to page through entries across branches. Enter `/query` to filter by type, sequence, ID or preview and `/` to clear the filter. Enter a row number to
-move to that entry, or press Esc to close the chooser. Continuing from an older
+Type to filter by type, sequence, ID or preview. Use Page Down to search
+beyond the current page and Page Up to go back. Press Enter on a highlighted
+row to move to that entry, or Esc to cancel. Continuing from an older
 entry creates a new branch. `/reload` asks a supporting native RPC session to
 reload extensions, skills, prompts and settings in place. Frozen named Host
 profiles and exact resource selections require a host-side restart or rebind.
@@ -198,6 +208,22 @@ profiles and exact resource selections require a host-side restart or rebind.
 
 Read and mutation commands depend on the native host version and resource profile.
 Exact resource profiles retain their pinned resources and owner-managed settings.
+
+## Compare with the built-in terminal
+
+The screen comparison runs both frontends in temporary agent directories with
+the same loopback model. It replays terminal output at 116×38, 80×32 and 80×24,
+checking text, color, emphasis and editor cursor placement. For a native host
+with the responsive rPi logo it compares the full viewport. For older builds
+that print a built-in TUI retirement notice it compares the shared header,
+active dock and matching transcript blocks. The extension omits that notice.
+
+```sh
+python3 packages/rpi-tui/tests/native_parity.py \
+  --host /path/to/rpi --tui target/debug/rpi-tui
+python3 packages/rpi-tui/tests/native_parity.py \
+  --host /path/to/rpi --extension target/debug/librpi_tui_extension.dylib
+```
 
 ## Verify with a pseudo-terminal
 

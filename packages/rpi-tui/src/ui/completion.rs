@@ -51,21 +51,28 @@ impl Completion {
         }
     }
 
-    pub fn clear(&self) {
-        if self.menu.lock().unwrap().take().is_some() {
-            self.slot.clear();
+    pub fn clear(&self) -> bool {
+        *self.menu.lock().unwrap() = None;
+        if self.slot.get_children().is_empty() {
+            return false;
         }
+        self.slot.clear();
+        true
     }
 
     pub fn show(&self, draft: (String, usize), reply: &Value) {
-        self.clear();
+        let mut slot = self.menu.lock().unwrap();
+        let previous = slot.take();
         let Some(start) = reply["start"].as_u64().and_then(|n| n.try_into().ok()) else {
+            self.slot.clear();
             return;
         };
         let Some(end) = reply["end"].as_u64().and_then(|n| n.try_into().ok()) else {
+            self.slot.clear();
             return;
         };
         if start > draft.1 || draft.1 > end || draft.0.get(start..end).is_none() {
+            self.slot.clear();
             return;
         }
         let items: Vec<_> = reply["items"]
@@ -89,8 +96,13 @@ impl Completion {
             })
             .collect();
         if items.is_empty() {
+            self.slot.clear();
             return;
         }
+        let same = previous
+            .as_ref()
+            .filter(|old| old.draft == draft && old.start == start && old.end == end);
+        let selected = same.map_or(0, |old| old.selected.min(items.len() - 1));
         let menu = Menu {
             draft,
             start,
@@ -98,11 +110,11 @@ impl Completion {
             items,
             path: reply["path"] == true,
             command_name: reply["commandName"] == true,
-            selected: 0,
-            navigated: false,
+            selected,
+            navigated: same.is_some_and(|old| old.navigated),
         };
         self.paint(&menu);
-        *self.menu.lock().unwrap() = Some(menu);
+        *slot = Some(menu);
     }
 
     fn paint(&self, menu: &Menu) {
@@ -112,6 +124,16 @@ impl Completion {
             .min(menu.items.len().saturating_sub(self.visible));
         let c = rpi_tui::theme().colors;
         let mut rows: Vec<Arc<dyn Component>> = Vec::new();
+        // Pad above narrowed results to keep the transcript stationary while
+        // the user edits the same token. Closing the popup releases the space.
+        let pad = self
+            .slot
+            .get_children()
+            .len()
+            .saturating_sub(menu.items.len().min(self.visible));
+        if pad > 0 {
+            rows.resize_with(pad, || Arc::new(PopupRow(String::new())));
+        }
         for (i, item) in menu.items.iter().enumerate().skip(first).take(self.visible) {
             let (prefix, color) = if i == menu.selected {
                 ("→ ", c.accent)
@@ -205,6 +227,17 @@ impl Completion {
                 self.slot.clear();
                 !(enter && slash)
             }
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => {
+                *slot = None;
+                // Keep the previous height until the next completion frame.
+                let height = self.slot.get_children().len();
+                self.slot.replace_children(
+                    (0..height)
+                        .map(|_| Arc::new(PopupRow(String::new())) as Arc<dyn Component>)
+                        .collect(),
+                );
+                false
+            }
             _ => {
                 *slot = None;
                 self.slot.clear();
@@ -219,6 +252,25 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use serde_json::json;
+
+    #[test]
+    fn narrowing_results_stays_anchored_until_closed() {
+        let popup = Completion::new(5);
+        popup.show(
+            ("/".into(), 1),
+            &json!({"start":0,"end":1,"items":[{"text":"/model"},{"text":"/theme"}]}),
+        );
+        popup.show(
+            ("/m".into(), 2),
+            &json!({"start":0,"end":2,"items":[{"text":"/model"}]}),
+        );
+        let lines = popup.slot.render(20);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].trim().is_empty());
+        assert!(lines[1].contains("/model"));
+        popup.clear();
+        assert!(popup.slot.render(20).is_empty());
+    }
 
     #[test]
     fn tab_replaces_the_whole_command_term_without_touching_arguments() {
