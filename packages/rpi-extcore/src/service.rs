@@ -1522,6 +1522,10 @@ async fn fork_session_owned(
         }
         _source_fence = Some(fence);
     }
+    let exact_resources = matches!(
+        &fork_options.resources,
+        Some(crate::resources::ResourceStartup::Exact(_))
+    );
     fork_options.session_id = requested_id.clone();
     fork_options.fork_source = Some(source_id.to_owned());
     let session = match state
@@ -1562,7 +1566,14 @@ async fn fork_session_owned(
     // required: publishing a full copy as a message fork would report a
     // `forkEntryId` the transcript does not branch at.
     if let Some(target) = entry_id.as_deref() {
-        if forked_leaf.as_deref() != Some(target) {
+        let matches_cut = match forked_leaf.as_deref() {
+            Some(leaf) if leaf == target => true,
+            Some(leaf) if exact_resources => {
+                resources::verify_fork_binding(&session, &actual_id, leaf, target).await
+            }
+            _ => false,
+        };
+        if !matches_cut {
             session.shutdown().await;
             return (
                 ReplyKind::InvalidInput,

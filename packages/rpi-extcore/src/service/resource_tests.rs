@@ -109,3 +109,28 @@ async fn resource_write_failure_latches_old_arc_and_reopen_without_in_memory_aut
     worker.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn exact_fork_only_accepts_a_new_host_binding_directly_on_the_requested_cut() {
+    let branch = json!({"sessionId":"dest","leafId":"tip","entries":[{
+        "type":"custom","customType":"rpi.value","id":"tip","parentId":"cut",
+        "data":{"key":"rpi.resource-selection.v1","value":{"revision":1}}
+    }]});
+    let check = |value: &Value| is_fork_binding(value, "dest", "tip", "cut");
+    assert!(check(&branch));
+    for field in [
+        "/sessionId",
+        "/leafId",
+        "/entries/0/id",
+        "/entries/0/parentId",
+        "/entries/0/type",
+        "/entries/0/customType",
+        "/entries/0/data/key",
+        "/entries/0/data/value/revision",
+        "/entries",
+    ] {
+        let mut wrong = branch.clone();
+        *wrong.pointer_mut(field).unwrap() = json!("other");
+        assert!(!check(&wrong), "{field}");
+    }
+}
