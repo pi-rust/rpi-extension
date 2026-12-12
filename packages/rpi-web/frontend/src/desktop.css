@@ -750,7 +750,8 @@
 .auth-compose {
   grid-template-columns: minmax(0, 1fr) auto;
 }
-.auth-compose input {
+.auth-compose input,
+.queue-compose input {
   min-width: 0;
   width: 100%;
 }

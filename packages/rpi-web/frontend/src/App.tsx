@@ -1373,6 +1373,8 @@ export default function App() {
     visibleQueueItems.splice(pendingSend.index, 0, pendingSend.item);
   const pendingQueueItems = visibleQueueItems.filter(isEditableQueueItem);
   const [showQueueHistory] = useState(false);
+  const [queueDraft, setQueueDraft] = useState("");
+  const queueInputRef = useRef<HTMLInputElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const composerComposing = useRef(false);
   const composerShiftEnter = useRef(false);
@@ -2426,6 +2428,7 @@ export default function App() {
   const dialogRevision = useRef(0);
   const queueSubmission = useRef(new Set<string>());
   const queueRunSubmission = useRef(new Set<string>());
+  const queueDraftRevision = useRef(0);
   const metadataQueues = useRef(new Map<string, Promise<void>>());
   const metadataRevisions = useRef(new Map<string, number>());
   const source = useRef<ReturnType<typeof openSessionEventStream> | null>(null);
@@ -3837,6 +3840,7 @@ export default function App() {
     setBranchOutput(null);
     setRuntimeSessionId(sessionId);
     setQueueItems([]);
+    setQueueDraft("");
     setQueueEditId(null);
     setPromptEdit(null);
     setModels([]);
@@ -4757,6 +4761,46 @@ export default function App() {
     loadingSession,
     sessionHydrated,
   ]);
+
+  async function queuePrompt() {
+    if (
+      !canWriteSession() ||
+      !queueDraft.trim() ||
+      !supported.has("queue_message")
+    )
+      return;
+    if (queueSubmission.current.has(sessionId)) return;
+    const message = queueDraft.trim();
+    const draftRevision = queueDraftRevision.current;
+    const editingId = queueEditId;
+    queueSubmission.current.add(sessionId);
+    const navigation = navigationRevision.current;
+    try {
+      if (editingId) {
+        await api.cancelQueued(sessionId, editingId);
+        if (!canWriteSession()) return;
+      }
+      const queued = await api.queueMessage(sessionId, message, "followUp");
+      if (navigation !== navigationRevision.current) return;
+      setQueueItems((previous) => [
+        ...previous.filter((item) => item.entryId !== editingId),
+        {
+          entryId: queued.entryId,
+          queue: queued.queue || "followUp",
+          text: message,
+          status: "queued",
+        },
+      ]);
+      if (queueDraftRevision.current === draftRevision) setQueueDraft("");
+      setQueueEditId(null);
+      await refreshSessionDiagnostics();
+    } catch (cause) {
+      if (navigation !== navigationRevision.current) return;
+      setError(errorText(cause));
+    } finally {
+      queueSubmission.current.delete(sessionId);
+    }
+  }
 
   async function refreshSessionDiagnostics() {
     if (sessionId) await refreshDiagnostics(sessionId);
@@ -5932,6 +5976,10 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    if (queueEditId) queueInputRef.current?.focus();
+  }, [queueEditId]);
+
   function isEditableQueueItem(item: QueueItem) {
     return (
       !item.status || item.status === "queued" || item.status === "pending"
@@ -5952,6 +6000,7 @@ export default function App() {
     const navigation = navigationRevision.current;
     const previous = queueItems;
     const previousDraft = draft;
+    queueDraftRevision.current++;
     setQueueEditId(null);
     setQueueItems((items) =>
       items.filter((queued) => queued.entryId !== item.entryId),
@@ -5974,6 +6023,7 @@ export default function App() {
   }
 
   function cancelQueueEdit() {
+    queueDraftRevision.current++;
     setQueueEditId(null);
     updateDraft("");
   }
@@ -8340,6 +8390,31 @@ export default function App() {
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+              {supported.has("queue_message") && (
+                <div className="queue-compose">
+                  <input
+                    ref={queueInputRef}
+                    value={queueDraft}
+                    disabled={!liveReady}
+                    onChange={(event) => {
+                      queueDraftRevision.current++;
+                      setQueueDraft(event.target.value);
+                    }}
+                    placeholder={t("queuePlaceholder")}
+                    aria-label={t("queuePlaceholder")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void queuePrompt();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void queuePrompt()}
+                    disabled={!liveReady || !queueDraft.trim()}
+                  >
+                    {t("queue")}
+                  </button>
                 </div>
               )}
               {attachments.length > 0 && (
