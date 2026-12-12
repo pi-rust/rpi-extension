@@ -986,6 +986,32 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
+def compare_footer(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        for mode in ("full", "context", "hidden", "auto"):
+            for label, command in [("native", native), ("extension", frontend)]:
+                args = [*command, "--tui-footer", mode, "--session-dir", root / label]
+                with Terminal(args, root / "project", env) as terminal:
+                    terminal.resize(38, 116)
+
+                    def check(name, keys, marker):
+                        check_frame(reference, label, terminal, f"footer {mode} {name}", keys, marker)
+
+                    check("startup", b"", "Skills (0)")
+                    check("draft", ("ab中" * 50 + "-ordered-input").encode(), "-ordered-input")
+                    check("submit", b"\x15/usage\r", "cache hit ratio")
+                    check("completion", b"/m", "Choose a model")
+                    terminal.send(b"\x03")
+                    terminal.quit()
+
+
 def compare_shell(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1504,6 +1530,8 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_streaming(host, frontend, server, ask_user)
             elif suite == "durable":
                 compare_durable(host, frontend, server.server_port)
+            elif suite == "footer":
+                compare_footer(host, frontend, server.server_port)
             elif suite == "shell":
                 compare_shell(host, frontend, server.server_port)
             elif suite == "ephemeral":
@@ -1584,6 +1612,8 @@ if __name__ == "__main__":
                         help="compare a complete offline OAuth login and revocation")
     suites.add_argument("--durable", action="store_true",
                         help="compare native queue, receipts, runs, and view-entry notices")
+    suites.add_argument("--footer", action="store_true",
+                        help="compare all four footer modes and unbracketed input bursts")
     suites.add_argument("--shell", action="store_true",
                         help="compare running shell cards, input, commands and cancellation")
     suites.add_argument("--ephemeral", action="store_true",
@@ -1605,7 +1635,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "footer", "shell", "durable", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

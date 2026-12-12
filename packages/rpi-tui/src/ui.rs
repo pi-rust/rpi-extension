@@ -1913,7 +1913,8 @@ impl Screen {
         // Drain a bounded burst of queued edits per tick. Stop at the first
         // action so a submit, dialog transition or shortcut is handled before
         // the next key. Never wait for more input or starve the RPC stream.
-        for _ in 0..32 {
+        let started = std::time::Instant::now();
+        for _ in 0..256 {
             let replay = self.replay_key.lock().unwrap().take();
             let event = if let Some(key) = replay {
                 Event::Key(key)
@@ -1928,6 +1929,9 @@ impl Screen {
             };
             if let Some(action) = self.handle_terminal_event(picker, event, replay.is_some())? {
                 return Ok(Some(action));
+            }
+            if started.elapsed() >= std::time::Duration::from_millis(5) {
+                break;
             }
         }
         Ok(None)

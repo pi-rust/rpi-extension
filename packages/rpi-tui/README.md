@@ -352,6 +352,9 @@ removal, and cleanup of the default provider and model.
 Use `--resources` to check hidden flags across reloads, search, completion, and skill
 activation during a turn. The loopback model checks the received text
 after a skill file changes and for both forms of a template name.
+Use `--footer` to check all four footer modes, wrapped Unicode input and
+completion. Use `--shell` for live `!` and `!!` output, expansion, cancellation
+and commands submitted while a shell is running.
 Use `--tools` to run read, edit and bash against a temporary file. It checks
 collapsed and expanded tool cards after a turn and after reopening the journal.
 Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an
