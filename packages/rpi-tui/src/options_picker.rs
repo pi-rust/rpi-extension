@@ -575,39 +575,6 @@ pub(crate) fn settings_menu(
     OptionsPicker::settings(items, index)
 }
 
-pub(crate) fn sessions(rows: &[Value], all: bool, query: &str) -> Arc<PickerView> {
-    let items = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let title = clean(row["title"].as_str().unwrap_or("Untitled session"));
-            let id = clean(row["sessionId"].as_str().unwrap_or_default());
-            let cwd = clean(row["cwd"].as_str().unwrap_or_default());
-            let mut description = id.chars().take(12).collect::<String>();
-            if all && !cwd.is_empty() {
-                description = format!("{cwd} · {description}")
-            }
-            SelectItem::new(&index.to_string(), &title)
-                .with_description(&description)
-                .with_search_text(&format!("{title} {id} {cwd}"))
-        })
-        .collect();
-    let mut list = SelectList::new(items, 10);
-    list.set_layout(rpi_tui::SelectListLayoutOptions {
-        min_primary_column_width: Some(28),
-        max_primary_column_width: Some(72),
-        truncate_primary: None,
-    });
-    let hint = match (all, rows.is_empty()) {
-        (true, _) => "All projects · Type to filter · Tab: this project",
-        (false, true) => "No sessions for this project · Tab: all projects",
-        _ => "Type to filter · Tab: all projects",
-    };
-    let view = SearchableSelectList::new(Some("Resume session"), Some(hint), Arc::new(list));
-    view.set_search_text(query);
-    Arc::new(PickerView::Search(Arc::new(view)))
-}
-
 pub(crate) fn command(name: &str, value: &Value) -> Arc<PickerView> {
     let items = value["items"]
         .as_array()

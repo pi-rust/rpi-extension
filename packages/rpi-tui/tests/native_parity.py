@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -10,6 +11,29 @@ from http.server import ThreadingHTTPServer
 
 from pty_rpc import Model, Terminal, configure
 from tui_screen import screen
+
+
+def capture_frame(terminal, name, keys, marker):
+    size = terminal.size
+    if keys:
+        terminal.send(keys)
+    deadline = time.monotonic() + 10
+    previous = None
+    while True:
+        terminal.receive(.08)
+        lines, cursor = screen(terminal.output, *size)
+        if name == "editor":
+            ready = lines[-4] == "" and lines[-5] == marker and "Select model" not in lines
+        else:
+            ready = any(marker in line for line in lines)
+        if name == "reply":
+            ready = ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
+        complete = terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h")
+        if ready and previous == (lines, cursor) and complete:
+            break
+        previous = (lines, cursor)
+        assert time.monotonic() < deadline, (name, marker, lines)
+    return lines, cursor, screen(terminal.output, *size, styles=True)
 
 
 def capture(command, root, env, size):
@@ -34,25 +58,7 @@ def capture(command, root, env, size):
             ("draft", b"\x03tree fixture hello", "tree fixture hello"),
             ("reply", b"\r", "Native branch response tree fixture hello"),
         ]:
-            if keys:
-                terminal.send(keys)
-            deadline = time.monotonic() + 10
-            previous = None
-            while True:
-                terminal.receive(.08)
-                lines, cursor = screen(terminal.output, *size)
-                if name == "editor":
-                    ready = lines[-4] == "" and lines[-5] == marker and "Select model" not in lines
-                else:
-                    ready = any(marker in line for line in lines)
-                if name == "reply":
-                    ready = ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
-                complete = terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h")
-                if ready and previous == (lines, cursor) and complete:
-                    break
-                previous = (lines, cursor)
-                assert time.monotonic() < deadline, (name, marker, lines)
-            frames[name] = lines, cursor, screen(terminal.output, *size, styles=True)
+            frames[name] = capture_frame(terminal, name, keys, marker)
         terminal.quit()
     return frames
 
@@ -104,9 +110,78 @@ def compare(host, frontend, size, port):
             print("PASS", size, name)
 
 
+def seeded_session(host, root, env):
+    """Create forks with the native UI, including durable progress companions."""
+    shared = root / "seed"
+    command = [host, "--native-tui", "--tui-mode", "fullscreen", "--session-dir", shared]
+    with Terminal(command, root / "project", env) as terminal:
+        terminal.wait_for(b"(fixture) parity-model")
+        for i in range(8):
+            offset = len(terminal.output)
+            text = f"tree fixture probe {i}"
+            capture_frame(terminal, text, b"\x1b[200~" + text.encode() + b"\x1b[201~\r",
+                          f"Native branch response {text}")
+            terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+        capture_frame(terminal, "open tree", b"/tree\r", "(current)")
+        capture_frame(terminal, "navigate", b"probe 2\r", "Moved to the selected session entry")
+        offset = len(terminal.output)
+        capture_frame(terminal, "branch", b"tree fixture branch fork\r",
+                      "Native branch response tree fixture branch fork")
+        terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+        terminal.quit()
+    [path] = [p for p in shared.rglob("*_*.jsonl") if not p.name.endswith(".progress.jsonl")]
+    return shared, path.relative_to(shared)
+
+
+def compare_sessions(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        seed, journal = seeded_session(host, root, env)
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            # Opening a journal may append facts. Each UI gets the same bytes.
+            session_dir = root / label
+            shutil.copytree(seed, session_dir)
+            selection = ["--session-dir", session_dir, "--session", session_dir / journal]
+            with Terminal([*command, *selection], root / "project", env) as terminal:
+                for name, keys, marker in [
+                        ("restore", b"", "Native branch response tree fixture branch fork"),
+                        ("tree leaf", b"/tree\r", "(18/18)"),
+                        ("tree page", b"\x1b[5~", "(7/18)"),
+                        ("tree filter", b"probe 2", "> probe 2"),
+                        ("sessions", b"\x03/session\r", "→ tree fixture probe 0"),
+                        ("all projects", b"\t", "-project--"),
+                        ("change model", b"\x03/model alternate-model\r", "Model set to fixture/alternate-model"),
+                        ("fork", b"/fork\r", "Forked into a new session."),
+                        ("rename", b"/name Test branch\r", 'Session renamed to "Test branch".'),
+                ]:
+                    lines, cursor, styles = capture_frame(terminal, name, keys, marker)
+                    if label == "native":
+                        reference[name] = lines, cursor, styles
+                        continue
+                    expected, position, colors = reference[name]
+                    delta = [(row, left, right) for row, (left, right) in enumerate(zip(expected, lines))
+                             if left != right]
+                    assert not delta, (name, delta[:5])
+                    assert position == cursor, (name, position, cursor)
+                    diff = [(i, j, old, new) for i, row in enumerate(colors)
+                            for j, (old, new) in enumerate(zip(row, styles[i])) if old != new]
+                    assert not diff, (name, "style", diff[:5])
+                    print("PASS", terminal.size, name)
+                terminal.quit()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
+    parser.add_argument("--sessions", action="store_true",
+                        help="compare native persisted branches and session controls on a matching host")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--tui", type=Path)
     mode.add_argument("--extension", type=Path)
@@ -126,8 +201,11 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            for dimensions in ((38, 116), (32, 80), (24, 80)):
-                compare(host, frontend, dimensions, server.server_port)
+            if args.sessions:
+                compare_sessions(host, frontend, server.server_port)
+            else:
+                for dimensions in ((38, 116), (32, 80), (24, 80)):
+                    compare(host, frontend, dimensions, server.server_port)
         finally:
             server.shutdown()
             worker.join()

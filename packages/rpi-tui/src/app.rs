@@ -21,6 +21,7 @@ use crate::remote::{RemoteEvent, RemoteSession};
 use crate::resource_browser::{Group, ResourceBrowser};
 use crate::session::Session;
 use crate::session_export::Export;
+use crate::session_menu::SessionMenu;
 use crate::tree::Tree;
 use crate::ui::{Draft, Input, Screen, Shortcut};
 use crate::{Open, Options};
@@ -152,12 +153,19 @@ async fn run_local(
         let Some(action) = action else {
             return Ok(());
         };
-        match open_next(&service, screen, &id, action, launcher).await {
+        match open_next(&service, screen, &id, &action).await {
             Ok(Some(next)) if next != id => {
+                let mut message = action.notice(&next, ephemeral);
+                if matches!(action, SessionAction::New | SessionAction::Fork(None)) {
+                    if let Err(error) = session.carry_lane_choices(&next).await {
+                        message.push_str(&format!(" Could not restore session settings: {error}"));
+                    }
+                }
                 let reply = service::close_idle_session(&service, id).await;
                 if let Err(error) = checked(reply.kind, reply.value) {
-                    notice = Some(format!("Previous session is still owned: {error}"));
+                    message.push_str(&format!(" Previous session is still owned: {error}"));
                 }
+                notice = Some(message);
                 screen.clear_attachments();
                 id = next;
             }
@@ -169,17 +177,28 @@ async fn run_local(
 
 enum SessionAction {
     New,
-    Resume(Option<String>),
+    Resume(String),
+    Selected(String, std::path::PathBuf),
     Fork(Option<String>),
     Import(String),
+}
+
+impl SessionAction {
+    fn notice(&self, id: &str, ephemeral: bool) -> String {
+        match self {
+            Self::New if ephemeral => "Started a new ephemeral session (--no-session).".into(),
+            Self::New => format!("Started new session {id}."),
+            Self::Fork(_) => "Forked into a new session.".into(),
+            _ => format!("Switched to session {id}."),
+        }
+    }
 }
 
 async fn open_next(
     service: &Service,
     screen: &Screen,
     current: &str,
-    action: SessionAction,
-    launcher: Option<&str>,
+    action: &SessionAction,
 ) -> Result<Option<String>, String> {
     let project = service::session_project(service, current).await?;
     match action {
@@ -194,19 +213,15 @@ async fn open_next(
             .await;
             Ok(Some(required_id(&checked(kind, reply)?)?))
         }
-        SessionAction::Resume(Some(id)) if id == current => Ok(None),
-        SessionAction::Resume(Some(id)) => {
-            reopen_in(service, id, Some(&project.id)).await.map(Some)
-        }
-        SessionAction::Resume(None) => {
-            let mut excluded = vec![current];
-            excluded.extend(launcher);
-            picker(service, screen, &excluded, Some(&project.id)).await
-        }
+        SessionAction::Resume(id) if id == current => Ok(None),
+        SessionAction::Resume(id) => reopen_in(service, id.clone(), Some(&project.id))
+            .await
+            .map(Some),
+        SessionAction::Selected(id, cwd) => open_selected(service, id.clone(), cwd).await.map(Some),
         SessionAction::Import(path) => {
             screen.status("Importing native session…");
             let id =
-                service::import_into_project(service, &project.root.join(&path), Some(&project.id))
+                service::import_into_project(service, &project.root.join(path), Some(&project.id))
                     .await
                     .map_err(|(_, error)| {
                         error["error"]
@@ -222,7 +237,7 @@ async fn open_next(
                 service,
                 current.to_owned(),
                 service::ForkRequest {
-                    entry_id,
+                    entry_id: entry_id.clone(),
                     title: None,
                 },
             )
@@ -302,7 +317,14 @@ async fn run_session(
                 if state.git_branch!=branch {state.git_branch=branch;state.render_status(screen);}
             }
             _ = tick.tick() => {
-                let input = screen.poll()?.or_else(|| state.editor_auto_submit(screen));
+                let input = if state.sessions.is_some() && state.dialogs.is_empty() {
+                    screen.poll_picker()?
+                } else {
+                    screen.poll()?.or_else(|| state.editor_auto_submit(screen))
+                };
+                if input.is_none() {
+                    state.load_session_rows(screen).await;
+                }
                 if let Some(input) = input {
                     if matches!(input, Input::Submit { .. } | Input::Interrupt | Input::Escape) {
                         state.auto_submit = None;
@@ -352,7 +374,8 @@ async fn run_session(
                 }
             }
         }
-        let selector = state.options.is_some()
+        let selector = state.sessions.is_some()
+            || state.options.is_some()
             || state.resources.is_some()
             || state.tree.is_some()
             || state
@@ -384,7 +407,7 @@ async fn run_session(
 }
 
 async fn open_session(
-    service: &Service,
+    service: &Arc<Service>,
     screen: &Screen,
     open: Open,
     launcher: Option<&str>,
@@ -415,55 +438,27 @@ async fn open_session(
             let project = projects["defaultProjectId"]
                 .as_str()
                 .ok_or("No startup project")?;
-            let rows = service::list_local_catalog(service, project)
+            let index = service::local_session_index(service, project, true)
                 .await
-                .map_err(|(_, e)| {
-                    e["error"]
-                        .as_str()
-                        .unwrap_or("session discovery failed")
-                        .to_owned()
-                })?;
+                .map_err(crate::session_menu::discovery_error)?;
             let selected = match selector {
-                Some(name) => {
-                    let path = std::path::Path::new(name);
-                    let file_id = path
-                        .file_stem()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.rsplit_once('_'))
-                        .map(|(_, id)| id);
-                    let key = if path.is_file() {
-                        file_id.ok_or("Invalid native session filename")?
-                    } else {
-                        name
-                    };
-                    let mut candidates = rows
-                        .iter()
-                        .filter(|r| !key.is_empty() && r.id.starts_with(key));
-                    let row = candidates
-                        .next()
-                        .ok_or("No matching session in the native journal root")?;
-                    if candidates.next().is_some() {
-                        return Err("Ambiguous session selector".into());
-                    }
-                    if path.is_file() {
-                        let meta = rpi_extcore::history::saved_session_metadata(path, &row.id)?;
-                        if meta.cwd != row.cwd {
-                            return Err("session path and catalog workspace differ".into());
-                        }
-                    }
-                    row
-                }
-                None => rows
-                    .iter()
-                    .filter(|r| Some(r.id.as_str()) != launcher)
-                    .max_by_key(|r| r.modified_at_ms.unwrap_or(r.created_at_ms))
+                Some(name) => index
+                    .matching(name)
+                    .map_err(crate::session_menu::discovery_error)?,
+                None => index
+                    .latest(launcher)
+                    .await
+                    .map_err(crate::session_menu::discovery_error)?
                     .ok_or("No saved session to continue")?,
             };
             let id = service::open_local_catalog_entry(
                 service,
                 selected.id.clone(),
                 &selected.cwd,
-                selector.map(std::path::Path::new).filter(|p| p.is_file()),
+                selector.map(std::path::Path::new).filter(|p| {
+                    p.parent()
+                        .is_some_and(|parent| !parent.as_os_str().is_empty())
+                }),
             )
             .await
             .map_err(|(_, e)| {
@@ -498,7 +493,7 @@ async fn open_session(
             }
             Ok(Some(id))
         }
-        Open::Picker => picker(service, screen, launcher.as_slice(), None).await,
+        Open::Picker => picker(service, screen, launcher).await,
         Open::SelectedArea {
             name,
             host,
@@ -553,108 +548,53 @@ async fn default_project_sessions(service: &Service) -> Vec<Value> {
     .unwrap_or_default()
 }
 
-async fn picker(
+async fn open_selected(
     service: &Service,
+    id: String,
+    cwd: &std::path::Path,
+) -> Result<String, String> {
+    service::open_local_catalog_entry(service, id, cwd, None)
+        .await
+        .map_err(|(_, e)| {
+            e["error"]
+                .as_str()
+                .unwrap_or("Cannot open session")
+                .to_owned()
+        })
+}
+
+async fn picker(
+    service: &Arc<Service>,
     screen: &Screen,
-    excluded: &[&str],
-    project_id: Option<&str>,
+    launcher: Option<&str>,
 ) -> Result<Option<String>, String> {
     let projects = service::list_projects(service).await;
-    let project = project_id
-        .or(projects["defaultProjectId"].as_str())
+    let project = projects["defaultProjectId"]
+        .as_str()
         .ok_or("Missing session project")?;
-    let mut all = false;
-    let mut query = String::new();
-    'scope: loop {
-        let mut registered = service::list_sessions(
-            service,
-            service::SessionListQuery {
-                project_id: (!all).then(|| project.to_owned()),
-                archived: Some(false),
-                ..Default::default()
-            },
-        )
-        .await;
-        let mut rows = registered["sessions"]
-            .as_array_mut()
-            .map(std::mem::take)
-            .unwrap_or_default();
-        // Registry entries outside the admitted project list require a native
-        // header and an explicit cwd selection to establish a workspace.
-        rows.retain(|row| {
-            projects["projects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|p| p["id"] == row["projectId"])
-        });
-        let saved = if all {
-            service::list_local_catalog(service, project).await
-        } else {
-            service::list_saved_sessions(service, Some(project), 32_768).await
-        };
-        match saved {
-            Ok(saved) => rows.extend(saved.into_iter().map(|entry|json!({"sessionId":entry.id,"title":entry.title.as_deref().unwrap_or("Native session"),"cwd":entry.cwd,"updatedAt":entry.modified_at_ms.unwrap_or(entry.created_at_ms)}))),
-            Err((kind,error)) if rows.is_empty() => {checked(kind,error)?;},
-            Err((_,error)) => screen.notice(error["error"].as_str().unwrap_or("Session discovery unavailable")),
-        }
-        let mut seen = HashSet::new();
-        rows.retain(|row| {
-            row["sessionId"]
-                .as_str()
-                .is_some_and(|id| !excluded.contains(&id) && seen.insert(id.to_owned()))
-        });
-        rows.sort_by_key(|row| {
-            (
-                row["status"].is_null(),
-                std::cmp::Reverse(row["updatedAt"].as_i64().unwrap_or_default()),
-            )
-        });
-        let selector = crate::options_picker::sessions(&rows, all, &query);
-        screen.options(&selector);
-        let mut tick = tokio::time::interval(TICK);
-        loop {
-            tick.tick().await;
-            match screen.poll_picker()? {
-                Some(Input::Escape | Input::Interrupt) => {
-                    screen.dialog(None, "", None);
-                    return Ok(None);
-                }
-                Some(Input::Shortcut(Shortcut::CompleteCommand)) => {
-                    query = selector.query();
-                    all = !all;
-                    continue 'scope;
-                }
-                Some(Input::Submit { .. }) => {
-                    let Some(row) = selector.index().and_then(|i| rows.get(i)) else {
-                        continue;
-                    };
-                    screen.dialog(None, "", None);
-                    let id = required_id(row)?;
-                    if all {
-                        if let Some(cwd) = row["cwd"].as_str() {
-                            return service::open_local_catalog_entry(
-                                service,
-                                id,
-                                std::path::Path::new(cwd),
-                                None,
-                            )
-                            .await
-                            .map(Some)
-                            .map_err(|(_, e)| {
-                                e["error"]
-                                    .as_str()
-                                    .unwrap_or("Cannot open session")
-                                    .to_owned()
-                            });
-                        }
-                    }
-                    return reopen_in(service, id, row["projectId"].as_str().or(Some(project)))
-                        .await
-                        .map(Some);
-                }
-                _ => {}
+    let mut menu = SessionMenu::open(service, project.to_owned(), launcher, true).await?;
+    screen.options(&menu.view);
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        match screen.poll_picker()? {
+            Some(Input::Escape | Input::Interrupt) => {
+                screen.dialog(None, "", None);
+                return Ok(None);
             }
+            Some(Input::Shortcut(Shortcut::CompleteCommand)) => {
+                menu.toggle(service).await?;
+                screen.options(&menu.view);
+            }
+            Some(Input::Submit { .. }) => {
+                if let Some((id, cwd)) = menu.selected() {
+                    screen.dialog(None, "", None);
+                    return open_selected(service, id, &cwd).await.map(Some);
+                }
+            }
+            _ if menu.has_more() && menu.load_more().await? => screen.options(&menu.view),
+            _ => {}
         }
     }
 }
@@ -680,6 +620,18 @@ fn exact_model<'a>(data: &'a Value, term: &str) -> Option<(&'a str, &'a str)> {
     let mut bare = models().filter(|(_, id, _)| id.eq_ignore_ascii_case(term));
     let (provider, id, _) = bare.next()?;
     bare.next().is_none().then_some((provider, id))
+}
+
+fn model_notice(model: &str, reply: &Value) -> String {
+    let mut note = format!("Model set to {model} — applies to the next message.");
+    if reply["saved"] == true {
+        note.push_str(" Default saved.");
+    } else if let Some(error) = reply["saveError"].as_str() {
+        note.push_str(&format!(" Could not save the default: {error}"));
+    } else {
+        note.push_str(" Not saved as the default — use /settings to change it.");
+    }
+    note
 }
 
 fn model_picker(
@@ -833,6 +785,7 @@ struct ViewState {
     live_assistant: Option<Value>,
     command_dialog: Option<CommandDialog>,
     tree: Option<Tree>,
+    sessions: Option<SessionMenu>,
     reclaimed: VecDeque<Draft>,
     queue_visible: bool,
     paged_reclaim: bool,
@@ -1239,6 +1192,8 @@ impl ViewState {
             } else {
                 screen.dialog(Some("provider-form"), &form.text(), None);
             }
+        } else if let Some(menu) = &self.sessions {
+            screen.options(&menu.view);
         } else if let Some(options) = &self.options {
             screen.options(&options.view);
         } else if let Some(resources) = &self.resources {
@@ -1584,6 +1539,21 @@ impl ViewState {
         Ok(())
     }
 
+    async fn load_session_rows(&mut self, screen: &Screen) {
+        let Some(menu) = self.sessions.as_mut().filter(|menu| menu.has_more()) else {
+            return;
+        };
+        match menu.load_more().await {
+            Ok(true) => self.render_status(screen),
+            Ok(false) => {}
+            Err(error) => {
+                self.sessions = None;
+                self.render_status(screen);
+                screen.notice(&error);
+            }
+        }
+    }
+
     async fn handle_input(
         &mut self,
         session: &Session,
@@ -1593,6 +1563,14 @@ impl ViewState {
     ) -> Result<bool, String> {
         if let Input::Shortcut(shortcut) = input {
             match shortcut {
+                Shortcut::CompleteCommand if self.sessions.is_some() => {
+                    if let (Some(menu), Session::Local { service, .. }) =
+                        (&mut self.sessions, session)
+                    {
+                        menu.toggle(service).await?;
+                        self.render_status(screen);
+                    }
+                }
                 Shortcut::CompleteCommand => self.complete_command(session, screen).await?,
                 Shortcut::SideFocus => {
                     if let Some(draft) = screen.side_draft() {
@@ -1621,7 +1599,8 @@ impl ViewState {
 
                 Shortcut::BrowsePage { older } => {
                     if let Some(tree) = &mut self.tree {
-                        tree.turn(session, older).await?;
+                        // Resource pages run newest first. Tree entries run oldest first.
+                        tree.turn(session, !older).await?;
                     }
                     if let Some(resources) = &mut self.resources {
                         resources.turn(session, older).await?;
@@ -1722,6 +1701,23 @@ impl ViewState {
             self.render_status(screen);
             return Ok(false);
         }
+        if let Some(menu) = &self.sessions {
+            match input {
+                Input::Escape | Input::Interrupt => self.sessions = None,
+                Input::Submit { .. } => {
+                    if let Some((selected, cwd)) = menu.selected() {
+                        self.sessions = None;
+                        if !matches!(session,Session::Local{id,..} if id==&selected) {
+                            self.next_session = Some(SessionAction::Selected(selected, cwd));
+                            return Ok(true);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.render_status(screen);
+            return Ok(false);
+        }
         if self.options.is_some() {
             self.handle_options(session, screen, input, commands)
                 .await?;
@@ -1762,7 +1758,7 @@ impl ViewState {
                         self.tree = None;
                         self.refresh_snapshot(session, screen).await?;
                         self.update_model(session).await?;
-                        screen.notice("Moved to the selected session entry");
+                        screen.notice("Moved to the selected session entry.");
                     } else {
                         tree.turn(session, true).await?;
                     }
@@ -1929,13 +1925,29 @@ impl ViewState {
                 if !self.can_switch && !(self.ephemeral && matches!(word, "/new" | "/clear")) {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
                 }
+                if self.user_shell.is_some() {
+                    return Err("Wait for the !command to finish before switching sessions, or press Esc to cancel it.".into());
+                }
                 if self.running || !commands.is_empty() {
                     return Err("Wait for active operations before switching sessions".into());
                 }
                 let arg = (!args.is_empty()).then(|| args.to_owned());
                 self.next_session = Some(match word {
                     "/new" | "/clear" => SessionAction::New,
-                    "/session" | "/resume" => SessionAction::Resume(arg),
+                    "/session" | "/resume" => {
+                        if let Some(id) = arg {
+                            SessionAction::Resume(id)
+                        } else {
+                            if let Session::Local { service, id, .. } = session {
+                                let project = service::session_project(service, id).await?;
+                                self.sessions = Some(
+                                    SessionMenu::open(service, project.id, None, false).await?,
+                                );
+                                self.render_status(screen);
+                            }
+                            return Ok(false);
+                        }
+                    }
                     "/clone" => SessionAction::Fork(None),
                     "/import" => SessionAction::Import(arg.ok_or("Use /import <session.jsonl>")?),
                     _ => SessionAction::Fork(arg),
@@ -1944,7 +1956,9 @@ impl ViewState {
             }
             "/name" => {
                 if args.is_empty() {
-                    return Err("Use /name <display name>".into());
+                    return Err(
+                        "Usage: /name <display name> — sets the current session's name.".into(),
+                    );
                 }
                 let native = session.supports("set_session_name");
                 if native {
@@ -1969,7 +1983,7 @@ impl ViewState {
                         screen.notice(&format!("Could not update the session picker: {error}"));
                     }
                 }
-                screen.notice(&format!("Session named {args}"));
+                screen.notice(&format!("Session renamed to \"{args}\"."));
                 self.render_status(screen);
             }
             "/help" | "/commands" => {
@@ -2351,6 +2365,7 @@ impl ViewState {
                         .command(json!({"type":"set_model","modelId":id,"provider":provider}))
                         .await?;
                     self.update_model(session).await?;
+                    screen.notice(&model_notice(&self.model, &Value::Null));
                 } else {
                     self.options =
                         Some(model_picker(&data, &self.model, None, false)?.with_filter(args));
@@ -2366,7 +2381,8 @@ impl ViewState {
                     .command(json!({"type":"set_thinking_level","level":args}))
                     .await?;
                 self.thinking = reply["thinkingLevel"].as_str().map(str::to_owned);
-                screen.notice(&format!("Thinking · {args}"));
+                screen.notice(&format!("Thinking set to {args}."));
+                self.render_status(screen);
             }
             "/tools" => {
                 if session.supports("get_available_tools") {
@@ -2876,10 +2892,8 @@ impl ViewState {
         session.command(request).await?;
         self.update_model(session).await?;
         self.render_status(screen);
-        if matches!(shortcut, Shortcut::Thinking) {
-            if let Some(level) = &self.thinking {
-                screen.notice(&format!("Thinking · {level}"));
-            }
+        if matches!(shortcut, Shortcut::Model { .. }) {
+            screen.notice(&model_notice(&self.model, &Value::Null));
         }
         Ok(())
     }
@@ -3015,17 +3029,24 @@ impl ViewState {
                     .await?
             }
             Some(Pick::Set(request) | Pick::Model { request, .. }) => {
+                let model = request["modelId"].is_string();
                 let reply = session.command(request).await?;
                 self.options = None;
                 self.update_model(session).await?;
                 if reply["requiresRestart"] == true {
                     screen.notice("Preference saved for the next native session");
-                } else if reply["saved"] == true {
-                    screen.notice("Default saved");
-                } else if let Some(error) = reply["saveError"].as_str() {
-                    screen.notice(&format!(
-                        "Applied to this session. Could not save the default: {error}"
-                    ));
+                } else if model {
+                    screen.notice(&model_notice(&self.model, &reply));
+                } else if let Some(name) = &self.thinking {
+                    if reply["saved"] == true {
+                        screen.notice(&format!("Default thinking set to {name} (saved)."));
+                    } else if let Some(error) = reply["saveError"].as_str() {
+                        screen.notice(&format!(
+                            "Thinking set to {name}. Could not save default: {error}"
+                        ));
+                    } else {
+                        screen.notice(&format!("Thinking set to {name}."));
+                    }
                 }
             }
             Some(pick @ (Pick::Login { .. } | Pick::Logout(_))) => {

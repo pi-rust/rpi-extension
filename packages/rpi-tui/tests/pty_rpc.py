@@ -555,7 +555,7 @@ def verify_session_switch(host, tui, root, env, server):
         original_pid = int(native_log.read_text().splitlines()[0])
         original = json.loads(registry.read_text())["sessions"][0]["sessionId"]
         terminal.send(b"/name Original fixture session\r")
-        terminal.wait_for(b"Session named Original fixture session", timeout=30)
+        terminal.wait_for(b'Session renamed to "Original fixture session".', timeout=30)
         submit_running_prompt(terminal, server, b"\x1b[200~tree fixture switch origin\x1b[201~\r")
         original_reply = b"Native branch response tree fixture switch origin"
         terminal.wait_for(original_reply, timeout=45)
@@ -922,9 +922,8 @@ def verify_control_options(host, tui, root, env, server):
         terminal.verify_current_model("alternate-model")
         offset = len(terminal.output)
         terminal.send(b"\x1b[Z")
-        terminal.wait_for("Thinking ·".encode(), offset=offset)
         terminal.send(b"/thinking\r")
-        terminal.wait_for(b"Off ")
+        terminal.wait_for(b"Off ", offset=offset)
         terminal.send(b"\r")
         terminal.send(b"/tools\r")
         terminal.wait_for(b"[x] read")
@@ -1159,9 +1158,9 @@ def verify_tree_reload(host, tui, root, env, server):
         time.sleep(.12)
         terminal.send(b"\x1b")
         terminal.wait_for(b"Session tree", timeout=30)
-        older_at = len(terminal.output)
-        terminal.send(b"\x1b[6~")
-        terminal.wait_for(b"initial history", offset=older_at, timeout=30)
+        terminal.wait_screen("(current)", timeout=30)
+        terminal.send(b"\x1b[5~")
+        terminal.wait_screen("initial history", timeout=30)
         terminal.send(b"initial history\r")
         terminal.wait_for(b"Moved to the selected session entry", timeout=30)
         prompt("new branch")
@@ -1247,7 +1246,7 @@ def verify_macos_host_area(host, tui, root, env, server, *, tree=False, installe
             terminal.send(b"/model alternate-model\r")
             terminal.verify_current_model("alternate-model")
             terminal.send(b"/name Named Host fixture session\r")
-            terminal.wait_for(b"Session named Named Host fixture session", timeout=30)
+            terminal.wait_for(b'Session renamed to "Named Host fixture session".', timeout=30)
             terminal.send(b"/export html\r")
             terminal.wait_for(b"Exported session to", timeout=30)
             assert (root / "project/rpi-Named Host fixture session.html").is_file()
@@ -1402,7 +1401,13 @@ def verify_launch_and_scope(host, tui, root, env, server, extension=None):
             terminal.quit()
     registry_bytes = registry.read_bytes()
     assert b"loopback-credential-fixture" not in registry_bytes
-    for selector in (["--continue"], ["--session", ids[1]], ["--fork", ids[1]]):
+    # A more recent header-only launcher must not hide the last real session.
+    with Terminal(command, projects[0], env) as terminal:
+        terminal.wait_for(b"(fixture) parity-model")
+        terminal.quit()
+    filename = next(shared.rglob(f"*_{ids[1]}.jsonl"))
+    for selector in (["--continue"], ["--session", ids[1]], ["--session", filename.name],
+                     ["--session", filename.stem], ["--fork", ids[1]]):
         with Terminal([*command,*selector], projects[0],env) as terminal:
             terminal.wait_for(b"Native branch response tree fixture scoped workspace 1", timeout=60)
             terminal.quit()
@@ -1500,7 +1505,7 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                           dict(env, RPI_SERVER_TOKEN=token)) as terminal:
                 terminal.wait_for(b"(fixture) parity-model", timeout=60)
                 terminal.send(b"/name TCP fixture session\r")
-                terminal.wait_for(b"Session named TCP fixture session", timeout=30)
+                terminal.wait_for(b'Session renamed to "TCP fixture session".', timeout=30)
                 terminal.send(b"/export md\r")
                 terminal.wait_for(b"Exported session to", timeout=30)
                 assert (root / "project/rpi-TCP fixture session.md").read_text().startswith("# Session")

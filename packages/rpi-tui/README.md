@@ -54,8 +54,9 @@ in native storage. Explicitly configured index paths require one writer each.
 Use `--tui-mode regular` for terminal scrollback or `fullscreen` for the default
 scrollable viewport.
 
-`--continue` opens the latest saved session. `--session` and `--fork` accept a
-native ID, unambiguous ID prefix or native transcript path. `--no-session`
+`--continue` opens the newest session with content, falling back to the
+newest empty session if necessary. `--session` and `--fork` accept a native
+ID, an unambiguous ID prefix or filename fragment, or a native transcript path. `--no-session`
 and `--mini` use an in-memory native session and a temporary frontend index.
 Use `--thinking`, `--system-prompt`, repeated `--append-system-prompt` and
 `--base-url` to configure the local RPC child. When `--api-key` is supplied,
@@ -110,7 +111,8 @@ shows the active bindings. On Unix, Ctrl+Z hands the terminal back to the shell.
 Run `fg` to return to the same draft and session.
 During a run, Enter queues steering and Alt+Enter queues a
 follow-up on hosts that support it. A rejected prompt keeps the draft available.
-`/queue` lists pending messages. The dock also shows pending steering and\nfollow-up messages. With a host that advertises draft recovery,
+`/queue` lists pending messages. The dock also shows pending steering and
+follow-up messages. With a host that advertises draft recovery,
 `/dequeue` recalls them without interrupting the current run. Esc and `/abort`
 cancel an active run and recover unconsumed prompts. Recovered prompts
 retain their individual text and attachments. The next recovered draft loads
@@ -167,7 +169,8 @@ to the clipboard on failure. `/share clipboard` always copies locally.
 file into the current project's session directory, then opens it. It is
 available on local connections that can switch sessions.
 
-On editable local sessions the provider picker includes add and remove actions.\n`/provider add` opens the provider form and `/provider remove ID`
+On editable local sessions the provider picker includes add and remove actions.
+`/provider add` opens the provider form and `/provider remove ID`
 removes a saved provider configuration. `/trust [yes|no|clear]` updates the native
 project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
@@ -190,8 +193,10 @@ that thread and Ctrl+C cancels its active question. Remote TCP sessions can disp
 without transmitting unsent text. Named Host owns its UI dialog mailbox.
 
 With a host that advertises tree RPC, `/tree` opens the current session tree.
-Type to filter by type, sequence, ID or preview. Use Page Down to search
-beyond the current page and Page Up to go back. Press Enter on a highlighted
+The selector opens on the current leaf, with entries in chronological order.
+Type to filter by type, sequence, ID or preview. For trees larger than 320
+entries, Page Up reads the previous window and Page Down the next, keeping
+the filter in place. Press Enter on a highlighted
 row to move to that entry, or Esc to cancel. Continuing from an older
 entry creates a new branch. `/reload` asks a supporting native RPC session to
 reload extensions, skills, prompts and settings in place. Frozen named Host
@@ -224,6 +229,12 @@ python3 packages/rpi-tui/tests/native_parity.py \
 python3 packages/rpi-tui/tests/native_parity.py \
   --host /path/to/rpi --extension target/debug/librpi_tui_extension.dylib
 ```
+
+Add `--sessions` to either command to compare a persisted journal against a
+matching native build. This creates a branch in a temporary directory and
+opens independent copies of the same journal. It checks the restored history,
+tree navigation and filtering, session discovery, model switching, fork and
+rename across the complete viewport.
 
 ## Verify with a pseudo-terminal
 

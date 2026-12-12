@@ -12,6 +12,7 @@ mod remote;
 mod resource_browser;
 mod session;
 mod session_export;
+mod session_menu;
 mod tree;
 mod ui;
 
