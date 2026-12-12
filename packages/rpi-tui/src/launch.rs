@@ -19,6 +19,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) resource_config: Option<PathBuf>,
     pub(crate) transition: Option<PathBuf>,
     pub(crate) selection: Option<crate::Open>,
+    pub(crate) fork_entry: Option<String>,
+    pub(crate) fork_at: Option<bool>,
 }
 
 impl LaunchOptions {
@@ -56,14 +58,7 @@ impl LaunchOptions {
                         && (!value.as_encoded_bytes().starts_with(b"@")
                             || matches!(
                                 flag.to_str(),
-                                Some(
-                                    "--name"
-                                        | "-n"
-                                        | "--fork-entry"
-                                        | "--fork-position"
-                                        | "--timeout"
-                                        | "--stream-idle-timeout"
-                                )
+                                Some("--name" | "-n" | "--timeout" | "--stream-idle-timeout")
                             ))
                 })
             {
@@ -124,9 +119,32 @@ impl LaunchOptions {
                     "--continue" | "-c" => crate::Open::Latest,
                     "--session" => crate::Open::Selector(text()?),
                     "--session-id" => crate::Open::Saved(text()?),
-                    "--fork" => crate::Open::Fork(text()?),
+                    "--fork" => crate::Open::Fork {
+                        selector: text()?,
+                        entry: None,
+                        at: false,
+                    },
                     _ => crate::Open::Picker,
                 });
+            }
+            "--fork-entry" => {
+                let id = text()?;
+                if id.trim().is_empty() || id.chars().any(char::is_control) || id.len() > 512 {
+                    return Err("--fork-entry requires a nonempty entry ID".into());
+                }
+                if self.fork_entry.replace(id).is_some() {
+                    return Err("duplicate --fork-entry".into());
+                }
+            }
+            "--fork-position" => {
+                let at = match text()?.to_ascii_lowercase().as_str() {
+                    "at" => true,
+                    "before" => false,
+                    _ => return Err("--fork-position expects at or before".into()),
+                };
+                if self.fork_at.replace(at).is_some() {
+                    return Err("duplicate --fork-position".into());
+                }
             }
             "--tui-mode" => {
                 self.fullscreen = Some(crate::fullscreen(&text()?.to_ascii_lowercase())?)
@@ -327,6 +345,24 @@ mod tests {
             ["--continue", "--resume"],
         ] {
             assert!(LaunchOptions::from_host_args(args.map(OsString::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_fork_cut_requires_one_valid_entry_and_a_persistent_source() {
+        for args in [
+            vec!["--fork-entry", "entry"],
+            vec!["--fork=session", "--fork-position=at"],
+            vec!["--fork=session", "--fork-entry="],
+            vec!["--fork=session", "--fork-entry=e", "--fork-entry=second"],
+            vec!["--fork=session", "--fork-entry=e", "--fork-position=unknown"],
+            vec!["--fork=session", "--fork-entry=e", "--mini"],
+        ] {
+            let parsed = LaunchOptions::from_host_args(args.into_iter().map(Into::into));
+            if let Ok(launch) = parsed {
+                let mut options = crate::Options {launch, ..Default::default()};
+                assert!(options.finish_launch().is_err());
+            }
         }
     }
 

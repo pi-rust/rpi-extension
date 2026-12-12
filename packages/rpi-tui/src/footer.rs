@@ -173,7 +173,16 @@ impl Metrics {
             usage,
             hit_rate,
             window,
-            percent: context["percent"].as_f64().filter(|_| window > 0),
+            // A branch can end on a user prompt. The native footer uses
+            // the last successful measurement, not an estimate that includes
+            // the new prompt. An explicit null means compaction reset it.
+            percent: match overview.get("contextTokens") {
+                Some(tokens) => tokens
+                    .as_i64()
+                    .filter(|t| *t > 0 && window > 0)
+                    .map(|t| t as f64 / window as f64 * 100.0),
+                None => context["percent"].as_f64().filter(|_| window > 0),
+            },
             auto_compact: context["compactionEnabled"] == true,
         }
     }
@@ -246,5 +255,14 @@ mod tests {
         assert_eq!(metrics.usage.cache_write, 2);
         assert_eq!(metrics.usage.cost, 0.25);
         assert_eq!(metrics.percent, Some(3.0));
+    }
+
+    #[test]
+    fn restored_context_prefers_the_measurement_and_preserves_a_compaction_reset() {
+        let state = serde_json::json!({"context":{"window":1000, "percent":51.2}});
+        let percent = |overview| super::Metrics::read(&state, &overview).percent;
+        assert_eq!(percent(serde_json::json!({"contextTokens":10})), Some(1.0));
+        assert_eq!(percent(serde_json::json!({"contextTokens":null})), None);
+        assert_eq!(percent(serde_json::json!({})), Some(51.2));
     }
 }

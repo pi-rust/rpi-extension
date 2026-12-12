@@ -486,10 +486,9 @@ async fn open_session(
                     .unwrap_or("native session restore failed")
                     .to_owned()
             }),
-        Open::Latest | Open::Selector(_) | Open::Fork(_) => {
-            let fork = matches!(open, Open::Fork(_));
+        Open::Latest | Open::Selector(_) | Open::Fork { .. } => {
             let selector = match &open {
-                Open::Selector(s) | Open::Fork(s) => Some(s.as_str()),
+                Open::Selector(s) | Open::Fork { selector: s, .. } => Some(s.as_str()),
                 _ => None,
             };
             let projects = service::list_projects(service).await;
@@ -525,8 +524,23 @@ async fn open_session(
                     .unwrap_or("session open failed")
                     .to_owned()
             })?;
-            if fork {
-                let reply = service::fork_session(service, id.clone(), Default::default()).await;
+            if let Open::Fork { entry, at, .. } = open {
+                let reply = match entry {
+                    Some(entry) if !at => {
+                        service::fork_session_before(service, id.clone(), entry).await
+                    }
+                    entry_id => {
+                        service::fork_session(
+                            service,
+                            id.clone(),
+                            service::ForkRequest {
+                                entry_id,
+                                title: None,
+                            },
+                        )
+                        .await
+                    }
+                };
                 let _ = service::close_idle_session(service, id).await;
                 Ok(Some(required_id(&checked(reply.kind, reply.value)?)?))
             } else {

@@ -66,7 +66,11 @@ scrollable viewport.
 
 `--continue` opens the newest session with content, falling back to the
 newest empty session if necessary. `--session` and `--fork` accept a native
-ID, an unambiguous ID prefix or filename fragment, or a native transcript path. `--no-session`
+ID, an unambiguous ID prefix or filename fragment, or a native transcript path.
+With `--fork SOURCE --fork-entry MESSAGE_ID` the new branch ends before the
+selected message. Use `--fork-position at` to include it. The frontend checks
+the actual branch boundary before opening the fork. The shared Host socket
+supports inclusive cuts only. `--no-session`
 and `--mini` use an in-memory native session and a temporary frontend index.
 Local sessions use the active project’s trusted `.rpi/settings.json` for startup
 appearance, editor padding and the maximum number of completion rows.
@@ -297,6 +301,8 @@ main-screen rendering through menus, two replies, usage and recall. It checks
 the displayed leaf UUID against each journal and verifies that neither frontend
 opens the alternate screen. Use `--startup` for the launch-time
 resume list, project scope, filtering, cancellation and restored transcript.
+Use `--fork` to check inclusive, exclusive, and empty forks on an older
+branch. The test checks the copied message IDs and source transcript bytes.
 Use `--initial` to check startup prompts, text attachments, images, and
 subsequent interactive turns against both the provider input and history.
 

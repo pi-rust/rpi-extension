@@ -622,6 +622,45 @@ def compare_resources(host, frontend, server):
                 terminal.quit()
 
 
+def compare_fork(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        seed, journal = seeded_session(host, root, env)
+        original = (seed / journal).read_bytes()
+        records = [json.loads(line) for line in original.splitlines()]
+        source = records[0]["id"]
+        ids = [row["id"] for row in records if row.get("type") == "message"]
+        reference = {}
+        for label, command in [("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                               ("extension", frontend)]:
+            # Select the third reply on the abandoned branch. A whole-branch
+            # clone or an off-by-one error produces distinct persisted IDs.
+            for mode, target, position, keep in [
+                    ("default", ids[5], [], 5), ("inclusive", ids[5], ["--fork-position=AT"], 6),
+                    ("exclusive", ids[4], ["--fork-position", "before"], 4),
+                    ("empty", ids[0], [], 0)]:
+                folder = root / f"{label}-{mode}"
+                shutil.copytree(seed, folder)
+                args = [*command, "--session-dir", folder, "--fork", source,
+                        "--fork-entry", target, *position]
+                with Terminal(args, root / "project", env) as terminal:
+                    terminal.resize(46, 116)
+                    check_frame(reference, label, terminal, f"{mode} fork", b"", "(fixture) parity-model")
+                    check_frame(reference, label, terminal, f"{mode} fork reply",
+                                b"tree fixture new destination\r", "Native branch response tree fixture new destination")
+                    terminal.quit()
+                assert (folder / journal).read_bytes() == original
+                [child] = [p for p in folder.rglob("*_*.jsonl")
+                           if p != folder / journal and not p.name.endswith(".progress.jsonl")]
+                rows = [json.loads(line) for line in child.read_bytes().splitlines()]
+                copied = [row["id"] for row in rows if row.get("type") == "message"]
+                assert copied[:-2] == ids[:keep], (mode, copied, ids[:keep])
+
+
 def compare_initial(host, frontend, server):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1152,6 +1191,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "fork":
+                compare_fork(host, frontend, server.server_port)
             elif suite == "initial":
                 compare_initial(host, frontend, server)
             elif suite == "project":
@@ -1197,6 +1238,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--fork", action="store_true",
+                        help="compare inclusive and exclusive branch boundaries at startup")
     suites.add_argument("--initial", action="store_true",
                         help="compare command line prompts and file arguments")
     suites.add_argument("--project", action="store_true",
@@ -1238,7 +1281,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

@@ -26,6 +26,7 @@ use launch::LaunchOptions;
 
 const HELP: &str = "Usage: rpi-tui [--rpi PATH] [--registry PATH] [--session-dir PATH]\n\
     \x20              [--resume | --continue | --session ID_OR_FILE | --session-id ID | --fork ID_OR_FILE]\n\
+    \x20              [--fork-entry ID [--fork-position at|before]]\n\
     \x20              [--host-area NAME | --connect ADDRESS] [--mini | --no-session]\n\
     \x20              [--host-socket PATH] [--token TOKEN] [--tui-mode regular|fullscreen]\n\
     \x20              [--theme NAME_OR_FILE] [--no-themes] [--verbose]\n\
@@ -47,7 +48,11 @@ enum Open {
         path: PathBuf,
     },
     Latest,
-    Fork(String),
+    Fork {
+        selector: String,
+        entry: Option<String>,
+        at: bool,
+    },
     Transition(String, rpi_extcore::resources::ResourceTransition),
     Area(String),
     SelectedArea {
@@ -178,11 +183,31 @@ impl Options {
         if let Some(selected) = self.launch.selection.take() {
             self.set_open(selected)?;
         }
+        if self.launch.fork_entry.is_some() || self.launch.fork_at.is_some() {
+            let Open::Fork {
+                selector,
+                entry,
+                at,
+            } = &mut self.open
+            else {
+                return Err("--fork-entry and --fork-position require --fork".into());
+            };
+            if self.launch.native.no_session || selector.is_empty() {
+                return Err("An explicit fork entry requires a saved source session".into());
+            }
+            *entry = Some(
+                self.launch
+                    .fork_entry
+                    .take()
+                    .ok_or("--fork-position requires --fork-entry")?,
+            );
+            *at = self.launch.fork_at.unwrap_or(false);
+        }
         if let Some(directory) = self.launch.session_dir.as_ref() {
             if directory.is_relative() {
                 self.launch.session_dir = Some(self.project_dir()?.join(directory));
             }
-        } else if let Open::Selector(selector) | Open::Fork(selector) = &self.open {
+        } else if let Open::Selector(selector) | Open::Fork { selector, .. } = &self.open {
             let path = std::path::Path::new(selector);
             if path.is_file() {
                 let path = path.canonicalize().map_err(|e| e.to_string())?;
