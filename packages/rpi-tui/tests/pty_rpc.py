@@ -214,14 +214,19 @@ class Terminal:
         output = CONTROL.sub(b"", self.output).decode(errors="replace")
         raise AssertionError(f"missing {marker!r} (exit {self.process.poll()}): {output[-1800:]!r}")
 
-    def wait_screen(self, text, *, timeout=30):
+    def wait_screen(self, text, *, timeout=30, after=None):
         # A diff can reuse almost all of the previous row. Check the actual
         # cells, not a substring of a concatenation of unrelated frames.
         from tui_screen import screen
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             lines, _ = screen(self.output, *self.size)
-            if any(text in line for line in lines):
+            start = 0
+            if after:
+                # Retain only rows below the last matching notice. A previous
+                # request can have the same completion text still on screen.
+                start = next((i + 1 for i in reversed(range(len(lines))) if after in lines[i]), len(lines))
+            if any(text in line for line in lines[start:]):
                 return
             self.receive(0.1)
         raise AssertionError(f"missing {text!r} on screen: {lines!r}")
@@ -1124,12 +1129,11 @@ def verify_loaded_resources(host, tui, root, env, server):
         terminal.wait_for(b"Saved credentials for anthropic", timeout=30)
         auth = root / "agent/auth.json"
         assert key in auth.read_bytes()
-        terminal.wait_for(b"loaded ", offset=start, timeout=45)
-        start = len(terminal.output)
+        terminal.wait_screen("Reloaded ", after="Saved credentials for anthropic", timeout=45)
         terminal.send(b"/logout anthropic\r")
-        terminal.wait_for(b"moved saved credentials for anthropic", offset=start, timeout=30)
+        terminal.wait_screen("Removed saved credentials for anthropic")
         assert "anthropic" not in json.loads(auth.read_text())
-        terminal.wait_for(b"loaded ", offset=start, timeout=45)
+        terminal.wait_screen("Reloaded ", after="Removed saved credentials for anthropic", timeout=45)
         assert key not in terminal.output, "credential leaked in a rendered event"
         server.ask_now.set()
         for prompt, steps, expected in [
