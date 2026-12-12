@@ -782,6 +782,8 @@ struct ViewState {
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
     messages: Vec<Value>,
+    // Count from the end so prepending older pages never shifts this window.
+    unsettled_messages: usize,
     before: Option<String>,
     live_assistant: Option<Value>,
     command_dialog: Option<CommandDialog>,
@@ -1036,6 +1038,7 @@ impl ViewState {
         if let Some(pending) = snapshot["pendingResume"].as_bool() {
             self.pending_resume = pending;
         }
+        self.unsettled_messages = 0;
         self.messages = snapshot
             .get_mut("messages")
             .and_then(Value::as_array_mut)
@@ -1366,6 +1369,7 @@ impl ViewState {
         }
         screen.message(&message, true);
         self.messages.push(message);
+        self.unsettled_messages += 1;
     }
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
@@ -1463,6 +1467,9 @@ impl ViewState {
                 screen.tool_event(event)
             }
             Some("agent_settled") => {
+                let start = self.messages.len().saturating_sub(self.unsettled_messages);
+                screen.settle_tools(&self.messages[start..]);
+                self.unsettled_messages = 0;
                 self.queue_visible = false;
                 screen.pending_queue(&Value::Null);
                 if let Some(error) = event["error"].as_str() {

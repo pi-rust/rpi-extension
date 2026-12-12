@@ -184,8 +184,8 @@ TCP and named Host sessions use credentials and trust managed by their owners.
 On frontend-owned local sessions with shell support, `!command` runs in the
 native session's working directory and records the output in context.
 `!!command` records the output in the transcript and excludes it from model
-context. Esc cancels a running shell command. Ctrl+O expands tool and shell
-output. Ctrl+T toggles thinking visibility. Local switchable sessions restore
+context. Esc cancels a running shell command. Ctrl+O expands tool output and live shell output. Completed shell commands
+appear as native `bashExecution` journal entries. Ctrl+T toggles thinking visibility. Local switchable sessions restore
 these choices on reopen. Ctrl+X copies selected text or the last assistant reply.
 
 Supporting local RPC sessions expose extension footer text, notifications and
@@ -240,6 +240,8 @@ opens independent copies of the same journal. It checks the restored history,
 tree navigation and filtering, session discovery, model switching, fork and
 rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
+Use `--tools` to run read, edit and bash against a temporary file. It checks
+collapsed and expanded tool cards after a turn and after reopening the journal.
 
 ## Verify with a pseudo-terminal
 

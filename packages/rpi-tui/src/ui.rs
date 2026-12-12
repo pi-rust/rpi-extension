@@ -26,7 +26,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use rpi_tui::{
-    bash_execution::{BashExecutionComponent, BashTruncation},
+    bash_execution::BashExecutionComponent,
     display_context::{self, DisplayContext},
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
@@ -147,6 +147,7 @@ pub struct Screen {
     assistant: Option<usize>,
     assistants: Vec<AssistantRow>,
     tools: HashMap<String, ToolRow>,
+    history_tools: Vec<Arc<rpi_tui::ToolExecutionComponent>>,
     state_cards: HashMap<&'static str, Arc<rpi_tui::ToolExecutionComponent>>,
     tool_args: HashMap<String, String>,
 }
@@ -480,6 +481,7 @@ impl Screen {
             assistant: None,
             assistants: Vec::new(),
             tools: HashMap::new(),
+            history_tools: Vec::new(),
             state_cards: HashMap::new(),
             tool_args: HashMap::new(),
         };
@@ -911,6 +913,9 @@ impl Screen {
 
     pub(crate) fn set_tool_outputs_expanded(&mut self, expanded: bool) {
         self.tool_outputs_expanded = expanded;
+        for card in &self.history_tools {
+            card.set_expanded(expanded);
+        }
         for row in self.tools.values() {
             row.set_expanded(expanded);
         }
@@ -1094,6 +1099,7 @@ impl Screen {
         self.assistant = None;
         self.assistants.clear();
         self.tools.clear();
+        self.history_tools.clear();
         self.state_cards.clear();
         self.tool_args.clear();
         for message in messages {
@@ -1207,45 +1213,24 @@ impl Screen {
                     self.rows.add_child(images.component(block, show_images));
                 }
             }
-            Some("bashExecution") if finished => {
-                let data = &message["data"];
-                let panel = BashExecutionComponent::new_with_context(
-                    safe_text(data["command"].as_str().unwrap_or_default()),
-                    data["excludeFromContext"] == true,
-                );
-                panel.append_output(data["output"].as_str().unwrap_or_default());
-                panel.set_complete(
-                    data["exitCode"]
-                        .as_i64()
-                        .and_then(|code| i32::try_from(code).ok()),
-                    data["cancelled"] == true,
-                    BashTruncation {
-                        truncated: data["truncated"] == true,
-                        full_output_path: data["fullOutputPath"].as_str().map(safe_text),
-                    },
-                );
-                panel.set_expanded(self.tool_outputs_expanded);
-                self.rows.add_child(Arc::new(panel));
-            }
+            // A typed !command is a native custom message. Its streaming
+            // panel is removed at completion and the ordinary fallback below
+            // renders the journal record (and its context exclusion flag).
             Some("toolResult") if finished => {
                 if let Some(id) = message["toolCallId"].as_str() {
-                    let row = self.tools.entry(id.into()).or_insert_with(|| {
-                        ToolRow::new(
-                            &self.rows,
-                            message["toolName"].as_str().unwrap_or("Tool"),
-                            self.tool_args.get(id).map(String::as_str).unwrap_or(""),
-                            self.tool_outputs_expanded,
-                        )
-                    });
-                    if !row.finished {
-                        row.result(
-                            &message["content"],
-                            true,
-                            &message["details"],
-                            self.terminal.width(),
-                            message["isError"] == true,
-                            show_images,
-                        );
+                    if let Some(row) = self.tools.get_mut(id) {
+                        if !row.finished {
+                            row.result(
+                                &message["content"],
+                                true,
+                                &message["details"],
+                                self.terminal.width(),
+                                message["isError"] == true,
+                                show_images,
+                            );
+                        }
+                    } else {
+                        self.history_tool(id, message, None);
                     }
                 } else {
                     self.notice(&format!(
@@ -1320,6 +1305,44 @@ impl Screen {
             }
             _ => return,
         }
+        self.terminal.request_render(false);
+    }
+
+    fn history_tool(&mut self, id: &str, message: &Value, live: Option<ToolRow>) {
+        let args = self.tool_args.remove(id).unwrap_or_default();
+        let card = ToolRow::history(
+            &self.rows,
+            live,
+            message,
+            &args,
+            self.tool_outputs_expanded,
+            self.images_visible(),
+        );
+        self.history_tools.push(card);
+    }
+
+    pub fn settle_tools(&mut self, messages: &[Value]) {
+        if self.tools.is_empty() {
+            self.tool_args.clear();
+            return;
+        }
+        // A tool id can be reused in another run. Never attach the previous
+        // run's output to an interrupted tool with no committed result.
+        let mut active = std::mem::take(&mut self.tools);
+        for message in messages.iter().rev() {
+            if message["role"] != "toolResult" {
+                continue;
+            }
+            if let Some(id) = message["toolCallId"].as_str() {
+                if let Some(live) = active.remove(id) {
+                    self.history_tool(id, message, Some(live));
+                    if active.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.tool_args.clear();
         self.terminal.request_render(false);
     }
 

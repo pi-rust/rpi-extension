@@ -1,6 +1,7 @@
 """Compare fullscreen cells and cursor placement with the built-in TUI."""
 
 import argparse
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +12,41 @@ from http.server import ThreadingHTTPServer
 
 from pty_rpc import Model, Terminal, configure
 from tui_screen import screen
+
+
+class ToolModel(Model):
+    """Exercise real native tools against a throwaway project on loopback."""
+
+    calls = [
+        ("read", {"path": "demo.md"}),
+        ("edit", {"path": "demo.md", "oldText": "violet value", "newText": "green value"}),
+        ("bash", {"command": "printf 'one\\ntwo\\nthree\\n'"}),
+    ]
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        count = sum(message["role"] == "tool" for message in payload["messages"])
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if count < len(self.calls):
+            name, args = self.calls[count]
+            if not count:
+                self.delta({"content": "I'll check **demo.md**."})
+            function = {"name": name, "arguments": json.dumps(args)}
+            self.delta({"tool_calls": [{"index": 0, "type": "function",
+                                        "id": f"tool-fixture-{count}", "function": function}]})
+            reason = "tool_calls"
+        else:
+            self.delta({"content": "### Summary\n\nUpdated `demo.md`.\n\n- read a file\n"
+                                   "- changed **one** line\n- ran a short command\n\nFinished tool example."})
+            reason = "stop"
+        self.send_frame({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+                         "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def delta(self, delta):
+        self.send_frame({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
 
 
 def capture_frame(terminal, name, keys, marker):
@@ -133,6 +169,58 @@ def seeded_session(host, root, env):
     return shared, path.relative_to(shared)
 
 
+def check_frame(reference, label, terminal, name, keys, marker):
+    lines, cursor, styles = capture_frame(terminal, name, keys, marker)
+    if label == "native":
+        reference[name] = lines, cursor, styles
+        return
+    expected, position, colors = reference[name]
+    delta = [(row, left, right) for row, (left, right) in enumerate(zip(expected, lines))
+             if left != right]
+    assert not delta, (name, delta[:5])
+    assert position == cursor, (name, position, cursor)
+    diff = [(i, j, old, new) for i, row in enumerate(colors)
+            for j, (old, new) in enumerate(zip(row, styles[i])) if old != new]
+    assert not diff, (name, "style", diff[:5])
+    print("PASS", terminal.size, name)
+
+
+def compare_tools(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        path = root / "project/demo.md"
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            path.write_text("# Test note\n\nviolet value\nlast line\n")
+            command = [*command, "--session-dir", root / label]
+            for restore in (False, True):
+                argv = [*command, "--continue"] if restore else command
+                with Terminal(argv, root / "project", env) as terminal:
+                    terminal.resize(55, 116)
+                    terminal.wait_for(b"(fixture) parity-model")
+                    if not restore:
+                        terminal.send(b"tool example\r")
+                    terminal.wait_screen("Finished tool example.")
+                    assert "green value" in path.read_text()
+                    prefix = "restored" if restore else "settled"
+                    glyph = "▾" if restore else "▸"
+                    check_frame(reference, label, terminal, f"{prefix} cards", b"", f"✓ read demo.md {glyph}")
+                    glyph = "▸" if restore else "▾"
+                    check_frame(reference, label, terminal, f"{prefix} toggle", b"\x0f", f"✓ read demo.md {glyph}")
+                    if restore:
+                        check_frame(reference, label, terminal, "shell command",
+                                    b"!printf hello\r", 'bashExecution: {"command":"printf hello"')
+                        check_frame(reference, label, terminal, "excluded shell command",
+                                    b"!!printf private\r", 'bashExecution: {"command":"printf private"')
+                    terminal.quit()
+
+
 def compare_interactions(host, frontend, port, sessions):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -187,19 +275,7 @@ def compare_interactions(host, frontend, port, sessions):
                 selection += ["--session", session_dir / journal]
             with Terminal([*command, *selection], root / "project", env) as terminal:
                 for name, keys, marker in steps:
-                    lines, cursor, styles = capture_frame(terminal, name, keys, marker)
-                    if label == "native":
-                        reference[name] = lines, cursor, styles
-                        continue
-                    expected, position, colors = reference[name]
-                    delta = [(row, left, right) for row, (left, right) in enumerate(zip(expected, lines))
-                             if left != right]
-                    assert not delta, (name, delta[:5])
-                    assert position == cursor, (name, position, cursor)
-                    diff = [(i, j, old, new) for i, row in enumerate(colors)
-                            for j, (old, new) in enumerate(zip(row, styles[i])) if old != new]
-                    assert not diff, (name, "style", diff[:5])
-                    print("PASS", terminal.size, name)
+                    check_frame(reference, label, terminal, name, keys, marker)
                 terminal.quit()
 
 
@@ -207,6 +283,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
     suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--tools", action="store_true",
+                        help="compare read, edit and bash cards and history with a matching host")
     suites.add_argument("--controls", action="store_true",
                         help="compare provider dialogs, keyboard shortcuts and help on a matching host")
     suites.add_argument("--sessions", action="store_true",
@@ -220,7 +298,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), ToolModel if args.tools else Model) as server:
         server.prompts = []
         server.tree_requests = []
         server.finish_response = threading.Event()
@@ -230,7 +308,9 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            if args.sessions or args.controls:
+            if args.tools:
+                compare_tools(host, frontend, server.server_port)
+            elif args.sessions or args.controls:
                 compare_interactions(host, frontend, server.server_port, args.sessions)
             else:
                 for dimensions in ((38, 116), (32, 80), (24, 80)):

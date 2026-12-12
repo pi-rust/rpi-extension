@@ -15,6 +15,7 @@ enum Card {
 
 pub(super) struct ToolRow {
     name: String,
+    slot: Arc<Container>,
     card: Card,
     output: Arc<Container>,
     pub(super) finished: bool,
@@ -22,8 +23,9 @@ pub(super) struct ToolRow {
 
 impl ToolRow {
     pub(super) fn new(rows: &Container, name: &str, args: &str, expanded: bool) -> Self {
-        let output = Arc::new(Container::new());
         let row = Arc::new(Container::new());
+        rows.add_child(row.clone());
+        let output = Arc::new(Container::new());
         let card = if name == "bash" {
             let panel = Arc::new(BashExecutionComponent::new(""));
             row.add_child(panel.clone());
@@ -39,6 +41,7 @@ impl ToolRow {
         };
         let tool = Self {
             name: name.to_owned(),
+            slot: row.clone(),
             card,
             output: output.clone(),
             finished: false,
@@ -46,8 +49,56 @@ impl ToolRow {
         tool.set_args(args);
         tool.set_expanded(expanded);
         row.add_child(output);
-        rows.add_child(row);
         tool
+    }
+
+    /// A committed native tool result uses the ordinary history component,
+    /// including for bash. Keep the live card in its slot until settlement so
+    /// partial output, edit previews and timing remain visible during a run.
+    pub(super) fn history(
+        rows: &Container,
+        live: Option<Self>,
+        message: &Value,
+        args: &str,
+        expanded: bool,
+        show_images: bool,
+    ) -> Arc<ToolExecutionComponent> {
+        let name = message["toolName"].as_str().unwrap_or("Tool");
+        let slot = live.map(|row| row.slot).unwrap_or_else(|| {
+            let slot = Arc::new(Container::new());
+            rows.add_child(slot.clone());
+            slot
+        });
+        let args = if is_ask_user_tool(name) {
+            safe_text(&ask_user_args_display(
+                &serde_json::from_str(args).unwrap_or_default(),
+            ))
+        } else {
+            safe_text(args)
+        };
+        let card = Arc::new(ToolExecutionComponent::new(&safe_text(name), &args));
+        if is_ask_user_tool(name) {
+            card.set_display_title("ASK USER");
+        }
+        card.set_expanded(expanded);
+        let mut images = ImageBudget::default();
+        let mut output: Vec<Arc<dyn rpi_tui::Component>> = vec![card.clone()];
+        let content = &message["content"];
+        let mut text = Vec::new();
+        if let Some(plain) = content.as_str() {
+            text.push(plain)
+        }
+        for block in content.as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text") => text.extend(block["text"].as_str()),
+                Some("image") => output.push(images.component(block, show_images)),
+                _ => {}
+            }
+        }
+        card.set_result(&safe_text(&text.join("\n")), message["isError"] == true);
+        card.set_result_markdown(message["details"]["markdown"] == true);
+        slot.replace_children(output);
+        card
     }
 
     pub(super) fn set_expanded(&self, expanded: bool) {
@@ -291,6 +342,24 @@ mod tests {
         let Card::Bash(card) = row.card else { panic!() };
         assert_eq!(card.get_output(), "one two");
         assert!(rpi_tui::strip_ansi(&rows.render(80).join("\n")).contains("echo test"));
+    }
+
+    #[test]
+    fn settled_bash_replaces_stream_in_place_and_expands_as_history() {
+        let rows = Container::new();
+        let args = r#"{"command":"echo test"}"#;
+        let mut live = ToolRow::new(&rows, "bash", args, false);
+        live.result(&json!("partial"), false, &Value::Null, 80, false, false);
+        rows.add_child(Arc::new(rpi_tui::Text::new("later".to_owned(), 0, 0)));
+        let message = json!({"toolName":"bash","content":[{"type":"text","text":"result"}]});
+        let card = ToolRow::history(&rows, Some(live), &message, args, false, false);
+        let text = rpi_tui::strip_ansi(&rows.render(80).join("\n"));
+        assert!(text.contains("✓ bash echo test ▸"), "{text}");
+        assert!(!text.contains("partial"));
+        assert!(text.find("result").unwrap() < text.find("later").unwrap());
+        card.set_expanded(true);
+        let expanded = rpi_tui::strip_ansi(&rows.render(80).join("\n"));
+        assert!(expanded.contains("args: command=echo test"), "{expanded}");
     }
 
     #[test]

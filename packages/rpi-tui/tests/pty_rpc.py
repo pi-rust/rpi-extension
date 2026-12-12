@@ -782,17 +782,24 @@ def verify_user_shell(host, tui, root, env, server):
         for keys, output in (
             (b"!printf 'rpc-%s-shell\\n' visible; sleep 0.3\r", b"rpc-visible-shell"),
             (b"!!printf 'rpc-%s-shell\\n' private; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; "
-             b"do printf 'rpc-hidden-%s\\n' \"$n\"; done; sleep 0.3\r", b"rpc-hidden-24"),
+             b"do printf 'rpc-hidden-%s\\n' \"$n\"; done; sleep 1.5\r", b"rpc-hidden-24"),
         ):
             mark = len(terminal.output)
             terminal.send(keys)
             terminal.wait_for(output, offset=mark)
             terminal.wait_for(b"Esc cancels", offset=mark)
+            if output == b"rpc-hidden-24":
+                from tui_screen import screen
+                # The running card displays only the tail. Ctrl+O must expose
+                # the first line before the final journal record arrives.
+                terminal.wait_screen("rpc-hidden-24")
+                lines, _ = screen(terminal.output, *terminal.size)
+                assert not any("rpc-private-shell" in line for line in lines), lines
+                terminal.send(b"\x0f")
+                terminal.wait_screen("rpc-private-shell")
+                terminal.wait_screen("Esc cancels")
             terminal.wait_idle(offset=mark)
-        terminal.wait_for(b"Ctrl+O to expand", offset=mark)
-        mark = len(terminal.output)
-        terminal.send(b"\x0f")
-        terminal.wait_for(b"rpc-private-shell", offset=mark)
+            terminal.wait_screen("bashExecution:")
         terminal.send(b"\x14")
         terminal.send(b"/settings\r")
         terminal.wait_screen("true Hide thinking blocks")
@@ -802,8 +809,10 @@ def verify_user_shell(host, tui, root, env, server):
         terminal.wait_for(b"rpc-running-shell", offset=mark)
         terminal.wait_for(b"Esc cancels", offset=mark)
         terminal.send(b"\x1b")
-        terminal.wait_for(b"cancelled", offset=mark)
         terminal.wait_idle(offset=mark)
+        # The compact JSON record may wrap inside a field name. The persisted
+        # cancellation flag is checked below after the session shuts down.
+        terminal.wait_screen("rpc-running-shell")
         assert len(server.prompts) == before, server.prompts[before:]
         offset = submit_running_prompt(terminal, server, b"tree fixture shell context\r")
         answer = b"Native branch response tree fixture shell context"
