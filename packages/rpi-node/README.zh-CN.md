@@ -29,7 +29,9 @@ Rust 嵌入方可以用 `NodeHost` 管理节点，并把实例交给协议适配
 
 ## EasyTier 转发
 
-通过 `--features easy-tier` 构建后，可用 `rpi --node=service --node-easytier` 或 `RPI_NODE_EASYTIER=1` 启用 EasyTier。启动时通过 `RPI_NODE_EASYTIER_PEERS` 传入 1 至 16 个不同的安全模式入口，例如 `["wss://one.example/mesh","tcp://two.example:11010"]`。扩展在同一私网内加入这些入口，在私有控制目录的 `peers.json` 记录已接受的地址列表。默认地址、拨号顺序、打洞与中继策略及客户端更新都由调用方负责。
+通过 `--features easy-tier` 构建后，可用 `rpi --node=service --node-easytier` 或 `RPI_NODE_EASYTIER=1` 启用 EasyTier。启动时通过 `RPI_NODE_EASYTIER_PEERS` 传入 1 至 16 个不同的安全模式入口，例如 `["wss://one.example/mesh","tcp://two.example:11010"]`。扩展在同一私网内加入这些入口，在私有控制目录的 `peers.json` 记录已接受的地址列表。调用方提供入口地址、顺序和允许的模式，负责登录、授权和配置更新。
+
+[通用网络库](../rpi-node-network/README.md)为桌面宿主和移动客户端生成同一套访问规则。客户端通过其 Dart SDK 先直连，再按顺序尝试打洞、中继或自动模式。每次重连仍先直连，跨网路径优先复用上次验证成功且仍在列表中的地址和模式。证书不符立即终止。更换服务商或域名只需更新应用配置。
 
 地址列表优先于旧版构建或启动变量 `RPI_NODE_EASYTIER_RELAY`。列表无效时不启动隧道。两者均未配置时继续使用局域网。旧版配对配置只用首个入口。
 

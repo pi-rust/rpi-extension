@@ -29,6 +29,21 @@ client still authenticates and negotiates effective capabilities. Discovery
 metadata never contains passwords, cookies, QR tickets, model credentials,
 project listings or session content.
 
+## Network transport
+
+The optional EasyTier supervisor in rpi-node owns its private control directory,
+host SDK instance and credential operations. It uses rpi-node-network for peer
+validation, host configuration and access rules. The same crate provides an
+isolated client forward and monotonic dial schedule through its mobile ABI.
+The Dart package owns the client SDK instances, socket cancellation and pinned
+TLS handshake. Each peer is an address and a permitted mode.
+
+Applications own deployment defaults, enrollment and secure storage, verify
+node identity and manage login and application-level reconnects. A transport
+retry cannot replay a sent command. The discovery document stays public and
+contains no binding materials. The single-destination LAN proxy retains its
+existing contract and does not enroll a device.
+
 ## Multiple protocol bindings
 
 A node does not have one mandatory application protocol. Its manifest can carry

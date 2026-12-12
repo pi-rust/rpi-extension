@@ -1,6 +1,7 @@
 //! Optional userspace mesh inside the rpi-node extension.
+use rpi_node_network::{host_config as instance_config, parse_peers};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     ffi::CString,
     fs::{self, File},
@@ -114,6 +115,7 @@ impl Supervisor {
                 }
                 let network = Network::load(&profile.storage)?;
                 let config = instance_config(
+                    "work-node",
                     &network.name,
                     &network.secret,
                     profile.port,
@@ -272,7 +274,15 @@ impl LegacyProfile {
         {
             return Err("Invalid WorkrPi tunnel profile");
         }
-        instance_config(&self.network, &self.secret, self.port, relay, &[], None)
+        instance_config(
+            "work-node",
+            &self.network,
+            &self.secret,
+            self.port,
+            relay,
+            &[],
+            None,
+        )
     }
 }
 
@@ -342,35 +352,6 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<(), &'static str> {
     Ok(())
 }
 
-// Bootstrap contacts are transport addresses. The caller owns client routing
-// policy and can change providers without changing this extension.
-fn parse_peers(value: &str) -> Result<Vec<String>, String> {
-    const INVALID: &str = "Expected 1 to 16 distinct EasyTier peer URLs";
-    let peers: Vec<String> = serde_json::from_str(value).map_err(|_| INVALID)?;
-    if !(1..=16).contains(&peers.len()) {
-        return Err(INVALID.into());
-    }
-    let mut seen = std::collections::HashSet::new();
-    for peer in &peers {
-        let url = url::Url::parse(peer).map_err(|_| INVALID)?;
-        if peer.len() > 512
-            || peer.chars().any(|c| c.is_control() || c.is_whitespace())
-            || peer.contains(['@', '#', '?', '\\', '"'])
-            || !peer
-                .split_once("://")
-                .is_some_and(|(_, rest)| !rest.starts_with('/'))
-            || !url.has_host()
-            || url.port_or_known_default().is_none_or(|p| p == 0)
-            || !matches!(url.scheme(), "wss" | "tcp" | "udp")
-            || (url.scheme() != "wss" && !url.path().is_empty())
-            || !seen.insert(url)
-        {
-            return Err(INVALID.into());
-        }
-    }
-    Ok(peers)
-}
-
 #[test]
 fn peers_are_provider_neutral_and_ordered() {
     let peers = [
@@ -392,82 +373,6 @@ fn peers_are_provider_neutral_and_ordered() {
     ] {
         assert!(parse_peers(&bad.to_string()).is_err());
     }
-}
-
-fn instance_config(
-    name: &str,
-    secret: &str,
-    port: u16,
-    relay: &str,
-    peers: &[String],
-    storage: Option<&Path>,
-) -> Result<CString, &'static str> {
-    if port == 0 {
-        return Err("Invalid EasyTier service port");
-    }
-    let quote = |value: &str| serde_json::to_string(value).map_err(|_| "Invalid EasyTier string");
-    let (credential_file, secure_mode) = if let Some(storage) = storage {
-        let path = storage.join("credentials.json");
-        let path = quote(path.to_str().ok_or("Invalid EasyTier credentials path")?)?;
-        (
-            format!("credential_file = {path}\n"),
-            "[secure_mode]\nenabled = true\n",
-        )
-    } else {
-        (String::new(), "")
-    };
-    let mut peer_config = format!("[[peer]]\nuri = {}\n", quote(relay)?);
-    for peer in peers {
-        peer_config.push_str(&format!("[[peer]]\nuri = {}\n", quote(peer)?));
-    }
-    let name = quote(name)?;
-    let secret = quote(secret)?;
-    // Peer-to-peer transit and subnet proxying take different paths in
-    // EasyTier. Disable data relay and drop Forward traffic independently.
-    // Inbound (1) permits just TCP (1) to App TLS. Drop is action 2.
-    let config = format!(
-        r#"instance_name = "work-node"
-ipv4 = "10.201.17.2"
-listeners = []
-{credential_file}
-[network_identity]
-network_name = {name}
-network_secret = {secret}
-
-{secure_mode}
-[flags]
-no_tun = true
-disable_relay_data = true
-encryption_algorithm = "aes-gcm"
-enable_ipv6 = false
-disable_kcp_input = true
-disable_quic_input = true
-
-{peer_config}
-
-[[acl.acl_v1.chains]]
-name = "workrpi_tls"
-chain_type = 1
-enabled = true
-default_action = 2
-
-[[acl.acl_v1.chains.rules]]
-name = "allow_workrpi_app"
-priority = 1000
-protocol = 1
-destination_ips = ["10.201.17.2/32"]
-ports = ["{port}"]
-action = 1
-enabled = true
-
-[[acl.acl_v1.chains]]
-name = "no_subnets"
-chain_type = 3
-enabled = true
-default_action = 2
-"#,
-    );
-    CString::new(config).map_err(|_| "Invalid EasyTier configuration")
 }
 
 fn library_path(directory: &Path) -> Result<PathBuf, String> {
@@ -578,6 +483,7 @@ mod tests {
         assert_eq!(network.name, restored.name);
         assert_eq!(network.secret, restored.secret);
         let config = instance_config(
+            "work-node",
             &network.name,
             &network.secret,
             profile.port,

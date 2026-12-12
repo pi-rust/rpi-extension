@@ -133,8 +133,14 @@ or `RPI_NODE_EASYTIER=1`. Set `RPI_NODE_EASYTIER_PEERS` at runtime to a JSON
 array of 1 to 16 distinct Secure Mode addresses. For example, a deployment can
 supply `["wss://one.example/mesh","tcp://two.example:11010"]`. The extension
 joins the contacts in one private network and records the accepted list in
-`peers.json` in its private control directory. The calling application owns
-default addresses, dialing order, P2P and relay policy, and client updates.
+`peers.json` in its private control directory. The application supplies ordered endpoints and
+permitted modes, authenticates devices and distributes configuration updates.
+
+The [network library](../rpi-node-network/README.md) builds isolated host and
+client configurations. Its Dart SDK dials direct first and uses the shared Rust
+schedule to try P2P, relay or automatic transports within one budget. Reconnects
+prefer the last verified endpoint and mode if still configured. A TLS pin
+mismatch ends the dial. No provider domain is compiled into this library.
 
 The array takes precedence over the legacy `RPI_NODE_EASYTIER_RELAY` build or
 runtime setting. An invalid array disables the tunnel. Without either setting,

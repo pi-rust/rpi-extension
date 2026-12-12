@@ -1,0 +1,11 @@
+name: rpi_node_network
+description: rpi-node pinned connections and isolated EasyTier forwards.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  crypto: ^3.0.7
+  ffi: ^2.2.0

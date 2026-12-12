@@ -3269,6 +3269,7 @@ dependencies = [
  "libloading",
  "rpi-node-core",
  "rpi-node-discovery",
+ "rpi-node-network",
  "rpi-plugin-sdk",
  "rpi-stdio",
  "same-file",
@@ -3277,7 +3278,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "url",
  "uuid",
 ]
 
@@ -3297,6 +3297,15 @@ dependencies = [
  "mdns-sd",
  "rpi-node-core",
  "tokio",
+]
+
+[[package]]
+name = "rpi-node-network"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]
