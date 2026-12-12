@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2766,7 +2766,7 @@ impl ViewState {
         Ok(())
     }
 
-    async fn command_matches(session: &Session, prefix: &str) -> BTreeMap<String, Option<String>> {
+    async fn command_matches(session: &Session, prefix: &str) -> Vec<(String, Option<String>)> {
         const COMMANDS: &[&str] = &[
             "/abort",
             "/changelog",
@@ -2814,53 +2814,47 @@ impl ViewState {
             "/usage",
             "/version",
         ];
-        let mut candidates: BTreeMap<_, _> = COMMANDS
+        let mut candidates: Vec<_> = COMMANDS
             .iter()
-            .filter(|name| name.starts_with(prefix))
             .map(|name| ((*name).to_owned(), None))
             .collect();
         if session.supports("get_commands") {
             if let Ok(reply) = session.command(json!({"type":"get_commands"})).await {
                 for row in reply["commands"].as_array().into_iter().flatten() {
                     if let Some(name) = row["name"].as_str() {
-                        let name = format!("/{}", name.trim_start_matches('/'));
-                        if name.starts_with(prefix) {
-                            candidates.entry(name).or_insert(None);
-                        }
+                        candidates.push((format!("/{}", name.trim_start_matches('/')), None));
                     }
                 }
             }
         }
+        let query = prefix.strip_prefix('/').unwrap_or(prefix);
         if session.supports("get_context_inventory") {
-            let (group, command_prefix, query) = if let Some(query) = prefix.strip_prefix("/skill:")
-            {
-                ("skills", "/skill:", query)
-            } else if let Some(query) = prefix.strip_prefix("/template:") {
-                ("templates", "/template:", query)
+            // Keep the unqualified inventory query compatible with older hosts.
+            let groups: &[(&str, &str, &str)] = if let Some(name) = query.strip_prefix("skill:") {
+                &[("skills", "/skill:", name)]
+            } else if let Some(name) = query.strip_prefix("template:") {
+                &[("templates", "/template:", name)]
             } else {
-                ("templates", "/", prefix.trim_start_matches('/'))
+                &[("templates", "/", query), ("skills", "/skill:", query)]
             };
-            if let Ok(reply) = session
-                .command(
-                    json!({"type":"get_context_inventory","group":group,"query":query,"limit":20,"forCompletion":true}),
-                )
-                .await
-            {
-                for row in reply["items"].as_array().into_iter().flatten() {
-                    if let Some(name) = row["name"].as_str() {
-                        let name = format!("{command_prefix}{name}");
-                        if name.starts_with(prefix) {
+            for (group, command_prefix, filter) in groups {
+                if let Ok(reply) = session
+                    .command(json!({"type":"get_context_inventory","group":group,"query":filter,"limit":40,"forCompletion":true}))
+                    .await
+                {
+                    for row in reply["items"].as_array().into_iter().flatten() {
+                        if let Some(name) = row["name"].as_str() {
                             let description = row["description"]
                                 .as_str()
                                 .filter(|text| !text.trim().is_empty())
                                 .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
-                            candidates.entry(name).or_insert(description);
+                            candidates.push((format!("{command_prefix}{name}"), description));
                         }
                     }
                 }
             }
         }
-        candidates
+        ranked_commands(query, candidates)
     }
 
     async fn command_completion(session: &Session, draft: &str, cursor: usize) -> Option<Value> {
@@ -3363,6 +3357,24 @@ impl ViewState {
     }
 }
 
+fn ranked_commands(
+    query: &str,
+    candidates: Vec<(String, Option<String>)>,
+) -> Vec<(String, Option<String>)> {
+    // Keep the first registration on a collision and preserve dispatch order
+    // on ties. Use the same matcher as the built-in terminal.
+    let mut seen = HashSet::new();
+    let mut ranked: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|item| {
+            let rank = rpi_tui::autocomplete::slash_command_rank(query, item.0.strip_prefix('/')?)?;
+            seen.insert(item.0.clone()).then_some((rank, item))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
 fn reload_provider_catalog(
     commands: &mut JoinSet<(String, Result<Value, String>)>,
     session: &Session,
@@ -3660,4 +3672,26 @@ fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
         return Err("Enter a valid dialog answer or press Esc to cancel".into());
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::ranked_commands;
+
+    #[test]
+    fn skill_short_names_and_explicit_commands_share_the_host_matcher() {
+        let names = |query| {
+            let items = ["/help", "/help", "/skill:help", "/skill:context-check"]
+                .into_iter()
+                .map(|name| (name.to_owned(), None))
+                .collect();
+            ranked_commands(query, items)
+                .into_iter()
+                .map(|item| item.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("help"), ["/help", "/skill:help"]);
+        assert_eq!(names("ctchk"), ["/skill:context-check"]);
+        assert_eq!(names("skill:con"), ["/skill:context-check"]);
+    }
 }

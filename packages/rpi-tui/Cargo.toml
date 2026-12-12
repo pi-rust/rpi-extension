@@ -39,7 +39,7 @@ crossterm = { version = "=0.27.0", features = ["bracketed-paste", "events"] }
 rpi-extcore = { path = "../rpi-extcore" }
 rpi-plugin-sdk.workspace = true
 # Only the reusable terminal components are linked into this frontend.
-rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "27e29002a9646c4fdfa65c9ed457f1ed9b635825" }
+rpi-tui = { git = "https://github.com/bigfish1913/pi-rust.git", rev = "7b16ee26e419d85380fb3744fb75a899b6eecb3d" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

@@ -3496,7 +3496,7 @@ dependencies = [
  "png",
  "rpi-extcore",
  "rpi-plugin-sdk",
- "rpi-tui 2.0.0",
+ "rpi-tui 1.1.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -3505,8 +3505,8 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
-version = "2.0.0"
-source = "git+https://github.com/bigfish1913/pi-rust.git?rev=27e29002a9646c4fdfa65c9ed457f1ed9b635825#27e29002a9646c4fdfa65c9ed457f1ed9b635825"
+version = "1.1.1"
+source = "git+https://github.com/bigfish1913/pi-rust.git?rev=7b16ee26e419d85380fb3744fb75a899b6eecb3d#7b16ee26e419d85380fb3744fb75a899b6eecb3d"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
