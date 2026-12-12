@@ -248,7 +248,7 @@ pub(super) async fn verify_fork_binding(
     session: &HostSession,
     id: &str,
     leaf: &str,
-    target: &str,
+    target: Option<&str>,
 ) -> bool {
     session
         .command(
@@ -260,14 +260,14 @@ pub(super) async fn verify_fork_binding(
         .is_ok_and(|branch| is_fork_binding(&branch, id, leaf, target))
 }
 
-fn is_fork_binding(branch: &Value, id: &str, leaf: &str, target: &str) -> bool {
+fn is_fork_binding(branch: &Value, id: &str, leaf: &str, target: Option<&str>) -> bool {
     let Some([entry]) = branch["entries"].as_array().map(Vec::as_slice) else {
         return false;
     };
     branch["sessionId"] == id
         && branch["leafId"] == leaf
         && entry["id"] == leaf
-        && entry["parentId"] == target
+        && entry.get("parentId") == Some(&json!(target))
         && entry["type"] == "custom"
         && entry["customType"] == "rpi.value"
         && entry["data"]["key"] == "rpi.resource-selection.v1"

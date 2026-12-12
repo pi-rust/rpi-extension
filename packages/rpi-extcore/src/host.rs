@@ -428,6 +428,12 @@ pub struct NativeStartupOptions {
     pub prompt_templates: Vec<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForkPosition {
+    At,
+    Before,
+}
+
 impl NativeStartupOptions {
     pub(crate) fn validate_exact_flags(&self) -> Result<(), String> {
         if self.system_prompt.is_some()
@@ -1137,9 +1143,24 @@ impl HostSession {
 
     /// Launch an owned RPC child with explicit native CLI settings.
     pub async fn spawn_options_with_startup(
-        mut options: SessionOptions,
+        options: SessionOptions,
         startup: &NativeStartupOptions,
         fork_cut: Option<&str>,
+        reopening: bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::spawn_positioned(
+            options,
+            startup,
+            fork_cut.map(|id| (id, ForkPosition::At)),
+            reopening,
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_positioned(
+        mut options: SessionOptions,
+        startup: &NativeStartupOptions,
+        fork_cut: Option<(&str, ForkPosition)>,
         reopening: bool,
     ) -> Result<Arc<Self>, String> {
         startup.validate_resources(options.resources.as_ref())?;
@@ -1209,7 +1230,7 @@ impl HostSession {
     async fn spawn_transport(
         mut options: SessionOptions,
         startup: &NativeStartupOptions,
-        fork_cut: Option<&str>,
+        fork_cut: Option<(&str, ForkPosition)>,
         area: Option<(&str, &str)>,
         reopening: bool,
     ) -> Result<Arc<Self>, TransportStartError> {
@@ -1254,11 +1275,12 @@ impl HostSession {
             command.arg("--session").arg(path);
         } else if let Some(source) = &options.fork_source {
             command.arg("--fork").arg(source);
-            if let Some(entry) = fork_cut {
-                // `at` includes the selected message, matching a message-level
-                // fork action that must keep the assistant reply it started from.
-                command.arg("--fork-entry").arg(entry);
-                command.arg("--fork-position").arg("at");
+            if let Some((entry, position)) = fork_cut {
+                native_value(&mut command, "--fork-entry", entry);
+                command.arg("--fork-position").arg(match position {
+                    ForkPosition::At => "at",
+                    ForkPosition::Before => "before",
+                });
             }
         } else {
             command.arg("--session-id").arg(&options.session_id);

@@ -116,8 +116,17 @@ fn exact_fork_only_accepts_a_new_host_binding_directly_on_the_requested_cut() {
         "type":"custom","customType":"rpi.value","id":"tip","parentId":"cut",
         "data":{"key":"rpi.resource-selection.v1","value":{"revision":1}}
     }]});
-    let check = |value: &Value| is_fork_binding(value, "dest", "tip", "cut");
+    let check = |value: &Value| is_fork_binding(value, "dest", "tip", Some("cut"));
     assert!(check(&branch));
+    let mut initial = branch.clone();
+    initial["entries"][0]["parentId"] = Value::Null;
+    assert!(is_fork_binding(&initial, "dest", "tip", None));
+    assert!(!check(&initial));
+    initial["entries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("parentId");
+    assert!(!is_fork_binding(&initial, "dest", "tip", None));
     for field in [
         "/sessionId",
         "/leafId",

@@ -1,6 +1,7 @@
 //! Session and workspace operations shared by protocol adapters.
 pub mod delegations;
 pub use crate::run_timing::RunTimingsQuery;
+mod fork_point;
 mod message_page;
 mod message_queries;
 mod tool_program_access;
@@ -37,7 +38,7 @@ pub use saved_sessions::{
 mod service_retirement_tests;
 mod title;
 use crate::{
-    host::{ExitConfirmation, HostSession, TurnEndObservation},
+    host::{ExitConfirmation, ForkPosition, HostSession, TurnEndObservation},
     projects::Projects,
     protocol::{self, ApiCommand},
     registry::{Registry, RegistryEntry},
@@ -475,7 +476,7 @@ impl Service {
         &self,
         options: crate::host::SessionOptions,
         project: &Project,
-        fork_cut: Option<&str>,
+        fork_cut: Option<(&str, ForkPosition)>,
         reopening: bool,
     ) -> Result<Arc<HostSession>, String> {
         self.check_startup_project(project)?;
@@ -486,19 +487,23 @@ impl Service {
         let session = if let Some(socket) = &self.local_host_socket {
             #[cfg(unix)]
             {
-                HostSession::connect_local_socket(options, fork_cut, socket).await?
+                if matches!(fork_cut, Some((_, ForkPosition::Before))) {
+                    return Err("The shared Host cannot fork before an entry".into());
+                }
+                HostSession::connect_local_socket(options, fork_cut.map(|(entry, _)| entry), socket)
+                    .await?
             }
             #[cfg(not(unix))]
             {
                 let _ = socket;
                 return Err("local Host socket requires Unix-domain sockets".into());
             }
-        } else if startup != Default::default() {
-            HostSession::spawn_options_with_startup(options, &startup, fork_cut, reopening).await?
+        } else if startup != Default::default() || fork_cut.is_some() {
+            HostSession::spawn_positioned(options, &startup, fork_cut, reopening).await?
         } else if reopening {
             HostSession::reopen_options(options).await?
         } else {
-            HostSession::spawn_options_with_fork_cut(options, fork_cut).await?
+            HostSession::spawn_options(options).await?
         };
         if let Some(tools) = client_tools {
             if let Err(error) = session.configure_client_tools(tools, project).await {
@@ -1408,11 +1413,31 @@ pub async fn bulk_session_metadata(
 }
 
 pub async fn fork_session(state: &Service, id: String, request: ForkRequest) -> ServiceReply {
-    fork_session_impl(state, &id, request.entry_id, request.title).await
+    fork_session_impl(
+        state,
+        &id,
+        request.entry_id,
+        request.title,
+        ForkPosition::At,
+    )
+    .await
 }
 
 pub async fn clone_session(state: &Service, id: String, request: ForkRequest) -> ServiceReply {
-    fork_session_impl(state, &id, request.entry_id, request.title).await
+    fork_session_impl(
+        state,
+        &id,
+        request.entry_id,
+        request.title,
+        ForkPosition::At,
+    )
+    .await
+}
+
+/// Start a branch excluding the selected message. The source must be
+/// open so that we can verify the native destination against its parent.
+pub async fn fork_session_before(state: &Service, id: String, entry_id: String) -> ServiceReply {
+    fork_session_impl(state, &id, Some(entry_id), None, ForkPosition::Before).await
 }
 
 async fn fork_session_impl(
@@ -1420,6 +1445,7 @@ async fn fork_session_impl(
     source_id: &str,
     entry_id: Option<String>,
     requested_title: Option<String>,
+    position: ForkPosition,
 ) -> ServiceReply {
     let permit = match state.resource_workers.clone().try_acquire_owned() {
         Ok(permit) => permit,
@@ -1439,7 +1465,7 @@ async fn fork_session_impl(
     tokio::spawn(async move {
         let _permit = permit;
         let _lifecycle = lifecycle;
-        fork_session_owned(&owner, &source_id, entry_id, requested_title).await
+        fork_session_owned(&owner, &source_id, entry_id, requested_title, position).await
     })
     .await
     .unwrap_or_else(|_| (ReplyKind::Internal, json!({"error":"fork owner failed"})).into_reply())
@@ -1449,6 +1475,7 @@ async fn fork_session_owned(
     source_id: &str,
     entry_id: Option<String>,
     requested_title: Option<String>,
+    position: ForkPosition,
 ) -> ServiceReply {
     if state.is_closing() {
         return session_start_unavailable().into_reply();
@@ -1528,10 +1555,39 @@ async fn fork_session_owned(
         &fork_options.resources,
         Some(crate::resources::ResourceStartup::Exact(_))
     );
+    let expected_leaf = match (position, entry_id.as_deref()) {
+        (ForkPosition::Before, Some(entry)) => {
+            let Some(source) = source.as_deref() else {
+                return (
+                    ReplyKind::InvalidInput,
+                    json!({"error":"Open the source session before selecting a fork position"}),
+                )
+                    .into_reply();
+            };
+            match fork_point::parent(source, entry).await {
+                Ok(parent) => parent,
+                Err(error) => {
+                    return (
+                        ReplyKind::InvalidInput,
+                        json!({
+                            "error":error, "code":"invalid_fork_entry"
+                        }),
+                    )
+                        .into_reply()
+                }
+            }
+        }
+        _ => entry_id.clone(),
+    };
     fork_options.session_id = requested_id.clone();
     fork_options.fork_source = Some(source_id.to_owned());
     let session = match state
-        .start_native_session(fork_options, &project, entry_id.as_deref(), false)
+        .start_native_session(
+            fork_options,
+            &project,
+            entry_id.as_deref().map(|id| (id, position)),
+            false,
+        )
         .await
     {
         Ok(session) => session,
@@ -1561,18 +1617,18 @@ async fn fork_session_owned(
         )
             .into_reply();
     };
-    // `--fork-entry`/`--fork-position at` make the requested entry the new
-    // branch leaf. A native host that predates those flags stores them as
-    // unknown extension options and forks the whole source branch instead, so
-    // verify the launch actually cut where the caller asked. Failing closed is
-    // required: publishing a full copy as a message fork would report a
-    // `forkEntryId` the transcript does not branch at.
+    // Older native hosts can treat the cut flags as unknown options and
+    // copy the whole branch. Verify the actual leaf before publication.
     if let Some(target) = entry_id.as_deref() {
+        let expected = expected_leaf.as_deref();
         let matches_cut = match forked_leaf.as_deref() {
-            Some(leaf) if leaf == target => true,
+            Some(leaf) if Some(leaf) == expected => true,
             Some(leaf) if exact_resources => {
-                resources::verify_fork_binding(&session, &actual_id, leaf, target).await
+                resources::verify_fork_binding(&session, &actual_id, leaf, expected).await
             }
+            None if expected.is_none() => state_response
+                .as_ref()
+                .is_ok_and(|reply| reply["data"].get("leafId") == Some(&Value::Null)),
             _ => false,
         };
         if !matches_cut {
