@@ -104,8 +104,9 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
     startup_list = any("Tab: all projects · Enter to resume" in line for line in lines)
     protocol_list = ("Add provider · step 2/6" in lines and
                      "Enter selects · Esc cancels" in lines)
+    settings = any("Default thinking" in line or "Terminal progress" in line for line in lines)
     waiting = "Provider authentication" in lines and "Please wait…" in lines
-    if not visible and (cursor[1] == size[1] or choosing or startup_list or protocol_list or waiting):
+    if not visible and (cursor[1] == size[1] or choosing or startup_list or protocol_list or settings or waiting):
         cursor = None
     return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
@@ -621,6 +622,68 @@ def compare_resources(host, frontend, server):
                 terminal.quit()
 
 
+def compare_settings(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        prefs = root / "agent/settings.json"
+        original = prefs.read_bytes()
+        reference = {}
+        down = b"\x1b[B"
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            prefs.write_bytes(original)
+            argv = [*command, "--session-dir", root / label]
+            with Terminal(argv, root / "project", env) as terminal:
+                terminal.resize(48, 116)
+                terminal.wait_screen("(fixture) parity-model")
+
+                def check(name, keys, marker):
+                    check_frame(reference, label, terminal, name, keys, marker)
+
+                check("settings menu", b"/settings\r", "Cycle scope")
+                check("hide thinking", down * 4 + b" ", "Thinking blocks hidden.")
+                check("disable images", down + b"\r", "Inline images disabled.")
+                check("restore images", b" ", "images will stay as text placeholders")
+                check("cache notices", down + b" ", "Cache miss notices enabled.")
+                check("quiet startup", down + b" ", "Disable the verbose startup")
+                check("collapse notes", down + b" ", "Show a compact upgrade")
+                check("terminal progress", down + b" ", "OSC 9;4")
+                check("copy selection", down + b" ", "Copy on select disabled.")
+                check("double escape", down + b" ", "empty editor")
+                check("editor padding", down + b" ", "Horizontal editor padding")
+                check("max suggestions", down + b" ", "Max autocomplete rows")
+                check("disable HTTP timeout", down + b" ", "Idle gap allowed")
+                for expected in ("30s", "1m", "5m"):
+                    check("timeout " + expected, b" ", expected)
+                check("close settings", b"\x03", "Copy on select disabled.")
+                check("theme command", b"/theme light\r", "Theme set to Light (saved)")
+                check("theme selector", b"/theme\r", "Monochrome")
+                check("choose theme", down + b"\r", "Theme set to Monochrome (saved)")
+                terminal.quit()
+            settings = json.loads(prefs.read_text())
+            for key, value in [("hideThinkingBlock", True), ("showImages", True),
+                               ("showCacheMissNotices", True), ("quietStartup", True),
+                               ("collapseChangelog", True), ("showTerminalProgress", False),
+                               ("fullscreenCopyOnSelect", False), ("doubleEscapeAction", "fork"),
+                               ("editorPaddingX", 2), ("autocompleteMaxVisible", 7),
+                               ("httpIdleTimeout", 300000), ("theme", "monochrome")]:
+                assert settings.get(key) == value, (key, settings.get(key))
+            with Terminal(argv, root / "project", env) as terminal:
+                terminal.resize(48, 116)
+                check_frame(reference, label, terminal, "settings restart", b"", "(fixture) parity-model")
+                check_frame(reference, label, terminal, "new editor spacing", b"hello", "hello")
+                check_frame(reference, label, terminal, "more suggestions", b"\x15/", "/version Show version information")
+                check_frame(reference, label, terminal, "reopen settings", b"settings\r", "Cycle scope")
+                check_frame(reference, label, terminal, "saved timeout", b"\x1b[A", "Idle gap allowed")
+                terminal.send(b"\x03")
+                terminal.quit()
+
+
 def compare_large_inventory(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -878,6 +941,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "settings":
+                compare_settings(host, frontend, server.server_port)
             elif suite == "regular":
                 compare_regular(host, frontend, server.server_port)
             elif suite == "narrow":
@@ -915,6 +980,8 @@ if __name__ == "__main__":
                         help="run every comparison, including dialogs with this ask_user library")
     suites.add_argument("--ask-user", type=Path,
                         help="real ask_user library for streaming, question and queue comparison")
+    suites.add_argument("--settings", action="store_true",
+                        help="compare live settings changes, themes and persisted preferences")
     suites.add_argument("--regular", action="store_true",
                         help="compare the main-screen renderer without entering the alternate buffer")
     suites.add_argument("--narrow", action="store_true",
@@ -948,7 +1015,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

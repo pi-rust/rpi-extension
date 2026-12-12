@@ -45,6 +45,15 @@ const FRONTEND_COMMANDS: &[(&str, &str)] = &[
 const TICK: Duration = Duration::from_millis(16);
 
 pub async fn run(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
+    // Styling also happens while constructing rows, outside the renderer.
+    // Re-enter this terminal's palette on every poll of the input/event loop.
+    let display = Arc::new(rpi_tui::display_context::DisplayContext::new(
+        rpi_tui::get_capabilities(),
+    ));
+    rpi_tui::display_context::scope(Some(display), run_terminal(options, stop)).await
+}
+
+async fn run_terminal(options: Options, stop: impl Future<Output = ()>) -> Result<(), String> {
     let mut screen = Screen::open(options.fullscreen, options.launch.footer)?;
     tokio::pin!(stop);
     if let Open::Remote(address) = &options.open {
@@ -699,21 +708,26 @@ fn cycle_index(len: usize, current: Option<usize>, backwards: bool) -> usize {
 
 fn apply_theme(screen: &Screen, choice: &ThemeChoice) -> Result<(), String> {
     screen.apply_theme(choice)?;
-    if let Err(error) = Preferences::update(|preferences| preferences.theme = choice.setting()) {
-        screen.notice(&format!("Could not save the theme: {error}"));
+    let label = match choice {
+        ThemeChoice::Preset(_, preset) => format!("{preset:?}"),
+        ThemeChoice::File(label, _) => label.clone(),
+    };
+    match Preferences::update(|preferences| preferences.theme = choice.setting()) {
+        Ok(()) => screen.notice(&format!("Theme set to {label} (saved)")),
+        Err(error) => screen.error(&format!("Theme set to {label}. Could not save: {error}")),
     }
-    screen.notice(&format!("Theme set to {}", choice.label()));
     Ok(())
 }
 
 fn apply_images(screen: &Screen, visible: bool) {
     screen.set_image_visibility(visible);
     let note = if !visible {
-        "Image placeholders enabled"
+        "Inline images disabled."
     } else if rpi_tui::get_capabilities().protocol == rpi_tui::ImageProtocol::None {
-        "Inline images enabled where the terminal supports them"
+        "Inline images enabled, but this terminal cannot display them: images will stay as text placeholders. \
+         rpi renders inline images through the Kitty graphics protocol (kitty, Ghostty, WezTerm, Warp) or iTerm2 inline images."
     } else {
-        "Inline images enabled"
+        "Inline images enabled."
     };
     if let Err(error) = Preferences::update(|preferences| preferences.show_images = visible) {
         screen.notice(&format!("Could not save image visibility: {error}"));
@@ -774,6 +788,7 @@ struct ViewState {
     auto_submit: Option<(tokio::time::Instant, String)>,
     thinking: Option<String>,
     options: Option<OptionsPicker>,
+    timeout_choice: Option<&'static str>,
     login: Option<Login>,
     provider_form: Option<ProviderForm>,
     resources: Option<ResourceBrowser>,
@@ -2434,6 +2449,7 @@ impl ViewState {
                 reload_resources(commands, session, screen);
             }
             "/settings" => {
+                self.timeout_choice = None;
                 self.open_settings(session, screen, 0).await?;
                 self.render_status(screen);
             }
@@ -2745,11 +2761,21 @@ impl ViewState {
             && session.supports("set_http_idle_timeout")
             && session.supports("get_http_idle_timeout")
         {
-            session
-                .command(json!({"type":"get_http_idle_timeout"}))
-                .await
-                .ok()
-                .map(|data| data["millis"].as_u64().unwrap_or(300000))
+            // On opening the menu, the native host shows saved durations
+            // in seconds. Within the same menu it keeps the selected label.
+            if let Some(choice) = self.timeout_choice {
+                Some(choice.to_owned())
+            } else {
+                session
+                    .command(json!({"type":"get_http_idle_timeout"}))
+                    .await
+                    .ok()
+                    .map(|data| match data["millis"].as_u64() {
+                        None => "5m".into(),
+                        Some(0) => "disabled".into(),
+                        Some(ms) => format!("{}s", ms / 1000),
+                    })
+            }
         } else {
             None
         };
@@ -3382,6 +3408,12 @@ impl ViewState {
             Some(Pick::Provider { id: provider, .. }) => {
                 self.switch_provider(session, screen, &provider).await?
             }
+            Some(Pick::HttpTimeout { label, millis }) => {
+                session
+                    .command(json!({"type":"set_http_idle_timeout","millis":millis}))
+                    .await?;
+                self.timeout_choice = Some(label);
+            }
             Some(Pick::Set(request) | Pick::Model { request, .. }) => {
                 let model = request["modelId"].is_string();
                 let reply = session.command(request).await?;
@@ -3416,11 +3448,21 @@ impl ViewState {
             Some(Pick::HideThinking(hide)) => {
                 Preferences::update(|preferences| preferences.hide_thinking = hide)?;
                 screen.set_hide_thinking(hide);
+                screen.notice(if hide {
+                    "Thinking blocks hidden."
+                } else {
+                    "Thinking blocks shown."
+                });
                 self.options = None;
             }
             Some(Pick::CopyOnSelect(copy)) => {
                 Preferences::update(|preferences| preferences.copy_on_select = copy)?;
                 screen.set_copy_on_select(copy);
+                screen.notice(if copy {
+                    "Copy on select enabled."
+                } else {
+                    "Copy on select disabled."
+                });
                 self.options = None;
             }
             Some(Pick::DoubleEscape(choice)) => {
@@ -3429,7 +3471,6 @@ impl ViewState {
             }
             Some(Pick::TerminalProgress(progress)) => {
                 Preferences::update(|preferences| preferences.terminal_progress = progress)?;
-                screen.notice("Terminal progress saved for the next launch");
                 self.options = None;
             }
             Some(Pick::QuietStartup(quiet)) => {
@@ -3443,6 +3484,11 @@ impl ViewState {
             Some(Pick::CacheMissNotices(show)) => {
                 Preferences::update(|preferences| preferences.cache_miss_notices = show)?;
                 self.cache_miss_notices = show;
+                screen.notice(if show {
+                    "Cache miss notices enabled."
+                } else {
+                    "Cache miss notices disabled."
+                });
                 self.options = None;
             }
             Some(Pick::AutocompleteItems(count)) => {
@@ -3451,7 +3497,6 @@ impl ViewState {
             }
             Some(Pick::EditorPadding(padding)) => {
                 Preferences::update(|preferences| preferences.editor_padding = padding)?;
-                screen.notice("Editor padding saved for the next terminal launch");
                 self.options = None;
             }
             Some(Pick::Theme(choice)) => {

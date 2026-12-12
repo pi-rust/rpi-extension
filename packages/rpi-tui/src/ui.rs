@@ -27,7 +27,6 @@ use crossterm::event::{
 };
 use rpi_tui::{
     bash_execution::BashExecutionComponent,
-    display_context::{self, DisplayContext},
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme,
@@ -146,7 +145,6 @@ impl Component for ResumeFilter {
 
 pub struct Screen {
     fullscreen: bool,
-    display: Arc<DisplayContext>,
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
     tool_outputs_expanded: bool,
@@ -468,14 +466,11 @@ impl Screen {
             ),
             StackChild::Entry(StackEntry::new(dock).shrink(1)),
         ]));
-        let display = Arc::new(DisplayContext::new(rpi_tui::get_capabilities()));
-        let terminal = display_context::with(Some(&display), || {
-            Arc::new(TuiAltScreen::new(
-                Box::new(ProcessTerminal::new()),
-                true,
-                None,
-            ))
-        });
+        let terminal = Arc::new(TuiAltScreen::new(
+            Box::new(ProcessTerminal::new()),
+            true,
+            None,
+        ));
         terminal.set_main_screen_mode(!fullscreen);
         let shortcut = bindings
             .get_keys(keys::BOTTOM)
@@ -505,7 +500,6 @@ impl Screen {
         }));
         let mut screen = Self {
             fullscreen,
-            display,
             show_images: AtomicBool::new(true),
             hide_thinking: AtomicBool::new(false),
             tool_outputs_expanded: false,
@@ -1006,21 +1000,15 @@ impl Screen {
     }
 
     pub(crate) fn apply_theme(&self, choice: &ThemeChoice) -> Result<(), String> {
-        display_context::with(Some(&self.display), || -> Result<(), String> {
-            match choice {
-                ThemeChoice::Preset(_, preset) => {
-                    theme::apply_theme_preset(*preset);
-                    Ok(())
-                }
-                ThemeChoice::File(_, path) => {
-                    let theme = ThemeJson::from_file(path)
-                        .and_then(|parsed| parsed.to_theme())
-                        .map_err(|error| error.to_string())?;
-                    theme::set_theme(theme);
-                    Ok(())
-                }
+        match choice {
+            ThemeChoice::Preset(_, preset) => theme::apply_theme_preset(*preset),
+            ThemeChoice::File(_, path) => {
+                let theme = ThemeJson::from_file(path)
+                    .and_then(|parsed| parsed.to_theme())
+                    .map_err(|error| error.to_string())?;
+                theme::set_theme(theme);
             }
-        })?;
+        }
         self.terminal.request_render(true);
         Ok(())
     }

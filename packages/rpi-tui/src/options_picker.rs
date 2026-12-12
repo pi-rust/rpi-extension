@@ -20,6 +20,10 @@ pub(crate) enum SettingsPage {
 #[derive(Clone)]
 pub(crate) enum Pick {
     Set(Value),
+    HttpTimeout {
+        label: &'static str,
+        millis: u64,
+    },
     Model {
         request: Value,
         display: String,
@@ -473,7 +477,7 @@ pub(crate) fn settings_menu(
     hidden: bool,
     images: bool,
     defaults: Option<(String, String)>,
-    timeout: Option<u64>,
+    timeout: Option<String>,
     index: usize,
 ) -> OptionsPicker {
     use crate::appearance::DoubleEscape;
@@ -590,19 +594,18 @@ pub(crate) fn settings_menu(
         "Max autocomplete rows, 3-20 (applies on restart)",
         Pick::AutocompleteItems(choices[next]),
     );
-    if let Some(ms) = timeout {
-        let (label, next) = match ms {
-            30000 => ("30s".into(), 60000),
-            60000 => ("1m".into(), 300000),
-            300000 => ("5m".into(), 0),
-            0 => ("disabled".into(), 30000),
-            _ => (format!("{}s", ms / 1000), 30000),
+    if let Some(current) = timeout {
+        let (label, millis) = match current.as_str() {
+            "30s" => ("1m", 60_000),
+            "1m" => ("5m", 300_000),
+            "5m" => ("disabled", 0),
+            _ => ("30s", 30_000),
         };
         row(
             "HTTP idle timeout",
-            &label,
+            &current,
             "Idle gap allowed while awaiting HTTP data (applies on restart)",
-            Pick::Set(serde_json::json!({"type":"set_http_idle_timeout","millis":next})),
+            Pick::HttpTimeout { label, millis },
         );
     }
     OptionsPicker::settings(items, index)

@@ -280,6 +280,8 @@ opens independent copies of the same journal. It checks the restored history,
 tree navigation and filtering, session discovery, model switching, fork and
 rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
+Use `--settings` for live changes, restart-only settings, timeout labels,
+theme switching and a second launch with the saved preferences.
 Use `--auth` to compare masked key login, validation, logout and cancellation.
 For a separate offline OAuth test, build the fixture with
 `cargo build --locked -p rpi-tui@0.23.2 --example oauth_fixture` and pass

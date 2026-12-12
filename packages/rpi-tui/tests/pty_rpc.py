@@ -386,7 +386,7 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
                 terminal.send(b"/images\r")
                 terminal.wait_for(b"Placeholder only")
                 terminal.send(b"\x1b[B\r")
-                terminal.wait_for(b"Image placeholders enabled")
+                terminal.wait_for(b"Inline images disabled.")
                 preferences = root / "agent/settings.json"
                 assert json.loads(preferences.read_text())["showImages"] is False
             terminal.send(b"/resume-pending\r")
