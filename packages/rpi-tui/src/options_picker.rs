@@ -40,7 +40,6 @@ pub(crate) enum Pick {
     CollapseChangelog(bool),
     CacheMissNotices(bool),
     AutocompleteItems(usize),
-    Complete(String),
     ToggleScopedModel(String),
     Settings(SettingsPage),
     Login { provider: String, oauth: bool },
@@ -57,7 +56,6 @@ pub(crate) struct OptionsPicker {
     rows: Vec<OptionRow>,
     filter: String,
     offset: usize,
-    page_size: usize,
 }
 
 impl OptionsPicker {
@@ -70,13 +68,7 @@ impl OptionsPicker {
             rows,
             filter: String::new(),
             offset: 0,
-            page_size: PAGE_SIZE,
         })
-    }
-
-    pub fn with_page_size(mut self, size: usize) -> Self {
-        self.page_size = size.clamp(3, 20);
-        self
     }
 
     pub fn with_filter(mut self, filter: &str) -> Self {
@@ -91,17 +83,17 @@ impl OptionsPicker {
     }
 
     fn page(&self) -> impl Iterator<Item = &OptionRow> {
-        self.filtered().skip(self.offset).take(self.page_size)
+        self.filtered().skip(self.offset).take(PAGE_SIZE)
     }
 
     pub fn select(&mut self, input: &str) -> Result<Option<Pick>, String> {
         match input.trim() {
             "n" => {
-                if self.filtered().count() > self.offset + self.page_size {
-                    self.offset += self.page_size;
+                if self.filtered().count() > self.offset + PAGE_SIZE {
+                    self.offset += PAGE_SIZE;
                 }
             }
-            "p" => self.offset = self.offset.saturating_sub(self.page_size),
+            "p" => self.offset = self.offset.saturating_sub(PAGE_SIZE),
             text => {
                 if let Ok(row) = text.parse::<usize>() {
                     let row = row
@@ -121,7 +113,7 @@ impl OptionsPicker {
         let mut lines = vec![format!(
             "{} · page {}",
             self.title,
-            self.offset / self.page_size + 1
+            self.offset / PAGE_SIZE + 1
         )];
         for (index, row) in self.page().enumerate() {
             lines.push(format!("{}. {}", index + 1, row.label));
