@@ -81,6 +81,11 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                                  for line in lines))
         if name.endswith((" startup turns", " manual", " fork reply")):
             ready = ready and not any("Working…" in row for row in lines)
+        if name == "--no-session saved manual":
+            # A completed reply can paint before the host retires the previous
+            # page and its switch/skill notices.
+            ready = ready and not any("Switched to session" in line or
+                                      "Skills available" in line for line in lines)
         if name == "regular recall":
             ready = ready and sum("tree fixture second" in line for line in lines) >= 3
         if name == "resume clear filter":
@@ -947,6 +952,104 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
+def compare_ephemeral(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        sessions = project / ".rpi/sessions"
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        reference = {}
+        denied = "--mini does not support saved sessions or session exports."
+        for label, command in [("native", native), ("extension", frontend)]:
+            for flag in ("--mini", "--no-session"):
+                mini = flag == "--mini"
+                with Terminal([*command, flag], project, env) as terminal:
+                    terminal.resize(48, 116)
+
+                    def check(name, keys, marker):
+                        check_frame(reference, label, terminal, f"{flag} {name}", keys, marker)
+
+                    check("header", b"", "(fixture) parity-model")
+                    check("session", b"/session\r", "No sessions for this project")
+                    check("close", b"\x03", "Skills (0)")
+                    check("settings", b"/settings\r", "Cycle scope")
+                    check("close settings", b"\x03", "Skills (0)")
+                    check("clone", b"/clone\r", denied if mini else "current session ephemeral not found on disk")
+                    check("name", b"/name Private\r", 'Session renamed to "Private".')
+                    check("import help", b"/import\r", "Usage: /import")
+                    check("import", b"/import missing\r", denied if mini else "Import source not found: missing")
+                    check("empty tree", b"/tree\r", "The current session has no entries")
+                    check("bad format", b"/export bad\r", "Unknown export format")
+                    check("export", b"/export md\r", denied if mini else "Private.md")
+                    export = project / "Private.md"
+                    if mini:
+                        assert not export.exists()
+                    else:
+                        export.rename(root / f"{label}.md")
+                    check("manual", b"tree fixture ephemeral\r", "Native branch response tree fixture ephemeral")
+                    check("clear", b"/clear\r", "Started a new ephemeral session")
+                    check("after clear manual", b"tree fixture second\r", "Native branch response tree fixture second")
+                    check("new", b"/new\r", "Started a new ephemeral session")
+                    terminal.quit()
+                assert not list(sessions.rglob("*.jsonl")), (label, flag)
+
+
+        # A deliberate switch to a real journal changes the storage mode.
+        # Mini can browse the same rows, but must leave that journal untouched.
+        seed = root / "seed"
+        with Terminal([*native, "--session-dir", seed], project, env) as terminal:
+            terminal.wait_screen("parity-model")
+            capture_frame(terminal, "saved manual", b"tree fixture saved\r", "Native branch response tree fixture saved")
+            terminal.quit()
+        [journal] = [p for p in seed.rglob("*_*.jsonl") if not p.name.endswith(".progress.jsonl")]
+        source = project / "source.jsonl"
+        shutil.copyfile(journal, source)
+        skill = root / "agent/skills/example/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\ndescription: Local skill\ndisable-model-invocation: true\n---\nPrivate body\n")
+        settings = root / "agent/settings.json"
+        settings.write_text(json.dumps(dict(json.loads(settings.read_text()), quietStartup=True)))
+        for label, command in [("native", native), ("extension", frontend)]:
+            shutil.copytree(seed, sessions, dirs_exist_ok=True)
+            saved = sessions / journal.relative_to(seed)
+            for flag in ("--mini", "--no-session"):
+                with Terminal([*command, flag], project, env) as terminal:
+                    terminal.resize(40, 116)
+
+                    def check(name, keys, marker):
+                        check_frame(reference, label, terminal, f"{flag} {name}", keys, marker)
+
+                    check("quiet", b"", "(fixture) parity-model")
+                    check("quiet skills", b"/skills\r", "example [hidden]")
+                    check("saved list", b"/session\r", "tree fixture saved")
+                    if flag == "--mini":
+                        check("refuse switch", b"\r", denied)
+                        assert saved.read_bytes() == journal.read_bytes()
+                    else:
+                        check("saved switch", b"\r", "Switched to session")
+                        check("saved skills", b"/skills\r", "example [hidden]")
+                        check("saved manual", b"tree fixture appended\r", "Native branch response tree fixture appended")
+                        assert b"tree fixture appended" in saved.read_bytes()
+                    terminal.quit()
+            sessions.rename(root / f"{label}-sessions")
+            with Terminal([*command, "--no-session"], project, env) as terminal:
+                terminal.resize(40, 116)
+                terminal.wait_screen("parity-model")
+                check_frame(reference, label, terminal, "incomplete import", b"/import source.jsonl\r",
+                            "required progress companion is missing")
+                path = f"../seed/{journal.relative_to(seed)}"
+                check_frame(reference, label, terminal, "explicit import", f"/import {path}\r".encode(),
+                            "Imported session from")
+                assert b"tree fixture saved" in terminal.output
+                terminal.quit()
+            sessions.rename(root / f"{label}-imports")
+            assert source.read_bytes() == journal.read_bytes()
+
+
 def compare_visibility(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1267,6 +1370,8 @@ def run_suite(host, frontend, suite, ask_user):
         try:
             if suite == "ask_user":
                 compare_streaming(host, frontend, server, ask_user)
+            elif suite == "ephemeral":
+                compare_ephemeral(host, frontend, server.server_port)
             elif suite == "fork":
                 compare_fork(host, frontend, server.server_port)
             elif suite == "initial":
@@ -1341,6 +1446,8 @@ if __name__ == "__main__":
                         help="compare local credential prompts, save, and removal")
     suites.add_argument("--oauth", type=Path, metavar="OAUTH_FIXTURE",
                         help="compare a complete offline OAuth login and revocation")
+    suites.add_argument("--ephemeral", action="store_true",
+                        help="compare in-memory session controls, storage, and exports")
     suites.add_argument("--resources", action="store_true",
                         help="compare loaded resources, skill activation and prompt templates")
     suites.add_argument("--providers", action="store_true",
@@ -1358,7 +1465,7 @@ if __name__ == "__main__":
         frontend = [host, "--extension", args.extension.resolve(), "--tui", "--tui-screen=fullscreen"]
     else:
         frontend = [args.tui.resolve(), "--rpi", host, "--tui-mode", "fullscreen"]
-    choices = ("default", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
+    choices = ("default", "ephemeral", "fork", "initial", "project", "themes", "settings", "regular", "narrow", "startup", "sessions", "history", "controls", "auth", "providers", "resources", "notices", "tools", "ask_user")
     selected = choices if args.all else [next((key for key in (*choices[1:], "oauth") if getattr(args, key)), "default")]
     for suite in selected:
         run_suite(host, frontend, suite, args.all or args.ask_user or args.oauth)

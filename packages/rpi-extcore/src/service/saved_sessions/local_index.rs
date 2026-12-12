@@ -23,6 +23,8 @@ const TAIL: u64 = 8 * 1024;
 /// admission token. Restore by validated id and workspace through the service.
 pub struct LocalSessionSummary {
     pub session: SessionSummary,
+    /// Observed journal path for local display only.
+    pub path: std::path::PathBuf,
     pub file_stem: String,
     pub directory: String,
     pub bytes: u64,
@@ -264,6 +266,7 @@ fn summarize(path: &Path, mut session: SessionSummary) -> Option<LocalSessionSum
         bytes,
         header_only: bytes <= header_end as u64,
         first_prompt,
+        path: path.to_path_buf(),
         file_stem: path.file_stem()?.to_str()?.to_owned(),
         directory: path.parent()?.file_name()?.to_str()?.to_owned(),
     })

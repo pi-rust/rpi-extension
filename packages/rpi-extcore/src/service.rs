@@ -345,6 +345,24 @@ impl Service {
         Self::build_with_startup(config, None, None, startup, launch)
     }
 
+    /// Explicitly enter saved-session mode from a local in-memory session.
+    /// Share lifecycle, registry and admission checks. Keep the original launch
+    /// policy intact so a failed switch cannot enable persistence on /new.
+    pub fn for_saved_session(self: &Arc<Self>) -> Result<Arc<Self>, String> {
+        if self.native_startup.mini {
+            return Err("Cannot open saved sessions in mini mode".into());
+        }
+        if !self.native_startup.no_session {
+            return Ok(self.clone());
+        }
+        Ok(Arc::new_cyclic(|owner| {
+            let mut saved = self.as_ref().clone();
+            saved.native_startup.no_session = false;
+            saved.owner = OnceLock::from(owner.clone());
+            saved
+        }))
+    }
+
     /// Use one prestarted local Host for all native sessions owned by this service.
     pub async fn with_local_host_socket(
         config: BackendConfig,
@@ -2636,6 +2654,40 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_saved_session_switch_is_scoped_and_shares_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        for mini in [false, true] {
+            let state = Service::with_native_startup(
+                BackendConfig {
+                    project: root.path().to_owned(),
+                    registry: root.path().join(format!("{mini}.json")),
+                    ..Default::default()
+                },
+                crate::host::NativeStartupOptions {
+                    no_session: true,
+                    mini,
+                    project_approved: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if mini {
+                assert!(state.for_saved_session().is_err());
+            } else {
+                let target = state.for_saved_session().unwrap();
+                assert!(!target.native_startup.no_session);
+                assert_eq!(target.native_startup.project_approved, Some(false));
+                assert!(Arc::ptr_eq(&target.registry, &state.registry));
+                assert!(Arc::ptr_eq(&target.sessions, &state.sessions));
+                assert!(Arc::ptr_eq(&target.closing, &state.closing));
+                assert!(Arc::ptr_eq(&target, &target.for_saved_session().unwrap()));
+            }
+            assert!(state.native_startup.no_session);
+            state.shutdown().await;
+        }
+    }
 
     #[tokio::test]
     async fn custom_registries_keep_project_catalogs_separate_after_legacy_load() {

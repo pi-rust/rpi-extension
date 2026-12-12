@@ -86,9 +86,13 @@ impl SessionMenu {
         self.index.has_more()
     }
 
-    pub fn selected(&self) -> Option<(String, PathBuf)> {
+    pub fn selected(&self) -> Option<(String, PathBuf, PathBuf)> {
         let row = self.rows.get(self.view.index()?)?;
-        Some((row.session.id.clone(), row.session.cwd.clone()))
+        Some((
+            row.session.id.clone(),
+            row.session.cwd.clone(),
+            row.path.clone(),
+        ))
     }
 }
 

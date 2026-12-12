@@ -72,6 +72,10 @@ selected message. Use `--fork-position at` to include it. The frontend checks
 the actual branch boundary before opening the fork. The shared Host socket
 supports inclusive cuts only. `--no-session`
 and `--mini` use an in-memory native session and a temporary frontend index.
+`/new` and `/clear` keep the current storage mode. With `--no-session`,
+explicitly opening a saved session or importing a complete journal switches to
+persistent history. With `--mini`, the session picker is read-only and the
+host disallows importing, forking and exporting sessions.
 Local sessions use the active project’s trusted `.rpi/settings.json` for startup
 appearance, editor padding and the maximum number of completion rows.
 Use `--verbose` to show startup details even with quiet startup enabled.
@@ -342,6 +346,9 @@ collapsed and expanded tool cards after a turn and after reopening the journal.
 Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an
 interactive question, draft recovery and queued steering and follow-ups.
 Use `--notices` to check deferred release notes, export paths and errors.
+Use `--ephemeral` to compare in-memory session controls, explicit exports,
+read-only browsing in mini mode and switching to a saved session. It checks
+the transcript and required progress file in an isolated project.
 Use `--history` to generate a real three-page native journal and check both
 keyboard and command navigation while a live reply arrives.
 The live comparison ignores spinner phase and elapsed digits. It compares

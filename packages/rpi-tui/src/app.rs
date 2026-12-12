@@ -71,7 +71,7 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
         let mut projection = rpi_extcore::message::LiveMessageProjection::default();
         let mut commands = JoinSet::new();
         let result = tokio::select! {
-            result = run_session(&session, &mut screen, &mut commands, false, None, initial, async || {
+            result = run_session(&session, &mut screen, &mut commands, SessionMode::Fixed, None, initial, async || {
                 match events.recv().await? {
                     RemoteEvent::Native(mut value) => {
                         projection.project(&mut value);
@@ -105,7 +105,15 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
     {
         return Err("configure native startup options on the shared Host".into());
     }
-    let ephemeral = options.launch.native.no_session || options.launch.native.mini;
+    let mode = if matches!(options.open, Open::Area(_) | Open::SelectedArea { .. }) {
+        SessionMode::Fixed
+    } else if options.launch.native.mini {
+        SessionMode::Mini
+    } else if options.launch.native.no_session {
+        SessionMode::Ephemeral
+    } else {
+        SessionMode::Local
+    };
     let service = match options.host_socket {
         Some(socket) => Service::with_local_host_socket(config, socket).await,
         None => {
@@ -117,7 +125,7 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
     }
     .map_err(|error| error.to_string())?;
     let result = tokio::select! {
-        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), ephemeral, initial) => result,
+        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), mode, initial) => result,
         _ = &mut stop => Ok(()),
     };
     drop(screen);
@@ -125,15 +133,31 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
     result
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SessionMode {
+    #[default]
+    Fixed,
+    Local,
+    Ephemeral,
+    Mini,
+}
+
+impl SessionMode {
+    fn can_switch(self) -> bool {
+        self != Self::Fixed
+    }
+}
+
+const MINI_RESTRICTION: &str = "--mini does not support saved sessions or session exports.";
+
 async fn run_local(
-    service: Arc<Service>,
+    mut service: Arc<Service>,
     screen: &mut Screen,
     open: Open,
     launcher: Option<&str>,
-    ephemeral: bool,
+    mut mode: SessionMode,
     mut initial: VecDeque<Value>,
 ) -> Result<(), String> {
-    let can_switch = !ephemeral && !matches!(open, Open::Area(_) | Open::SelectedArea { .. });
     let Some(mut id) = open_session(&service, screen, open, launcher).await? else {
         return Ok(());
     };
@@ -154,7 +178,7 @@ async fn run_local(
             host,
             id: id.clone(),
         };
-        let action = run_session(&session, screen, &mut JoinSet::new(), can_switch, notice.take(), std::mem::take(&mut initial), async || {
+        let action = run_session(&session, screen, &mut JoinSet::new(), mode, notice.take(), std::mem::take(&mut initial), async || {
             tokio::select! {
                 _ = closed.wait_for(|closed| *closed) => Err("native RPC session closed".into()),
                 update = events.recv() => match update {
@@ -167,9 +191,25 @@ async fn run_local(
         let Some(action) = action else {
             return Ok(());
         };
-        match open_next(&service, screen, &id, &action).await {
+        let entering_saved = matches!(
+            action,
+            SessionAction::Resume(_) | SessionAction::Selected(..) | SessionAction::Import(_)
+        );
+        let target = if entering_saved {
+            service.for_saved_session()?
+        } else {
+            service.clone()
+        };
+        match open_next(&target, screen, &id, &action).await {
             Ok(Some(next)) if next != id => {
-                let mut message = action.notice(&next, ephemeral);
+                if entering_saved {
+                    mode = SessionMode::Local;
+                    service = target;
+                }
+                let mut message = action.notice(
+                    &next,
+                    matches!(mode, SessionMode::Mini | SessionMode::Ephemeral),
+                );
                 if matches!(action, SessionAction::New | SessionAction::Fork(None)) {
                     if let Err(error) = session.carry_lane_choices(&next).await {
                         message.push_str(&format!(" Could not restore session settings: {error}"));
@@ -179,12 +219,12 @@ async fn run_local(
                 if let Err(error) = checked(reply.kind, reply.value) {
                     message.push_str(&format!(" Previous session is still owned: {error}"));
                 }
-                notice = Some(message);
+                notice = Some(Ok(message));
                 screen.clear_attachments();
                 id = next;
             }
             Ok(_) => {}
-            Err(error) => notice = Some(error),
+            Err(error) => notice = Some(Err(error)),
         }
     }
 }
@@ -198,7 +238,7 @@ enum SlashTarget {
 enum SessionAction {
     New,
     Resume(String),
-    Selected(String, std::path::PathBuf),
+    Selected(String, std::path::PathBuf, std::path::PathBuf),
     Fork(Option<String>),
     Import(String),
 }
@@ -209,6 +249,8 @@ impl SessionAction {
             Self::New if ephemeral => "Started a new ephemeral session (--no-session).".into(),
             Self::New => format!("Started new session {id}."),
             Self::Fork(_) => "Forked into a new session.".into(),
+            Self::Selected(_, _, path) => format!("Switched to session {}.", path.display()),
+            Self::Import(path) => format!("Imported session from {path}"),
             _ => format!("Switched to session {id}."),
         }
     }
@@ -237,17 +279,22 @@ async fn open_next(
         SessionAction::Resume(id) => reopen_in(service, id.clone(), Some(&project.id))
             .await
             .map(Some),
-        SessionAction::Selected(id, cwd) => open_selected(service, id.clone(), cwd).await.map(Some),
+        SessionAction::Selected(id, cwd, _) => {
+            open_selected(service, id.clone(), cwd).await.map(Some)
+        }
         SessionAction::Import(path) => {
             screen.status("Importing native session…");
             let id =
                 service::import_into_project(service, &project.root.join(path), Some(&project.id))
                     .await
                     .map_err(|(_, error)| {
-                        error["error"]
+                        let detail = error["error"]
                             .as_str()
-                            .unwrap_or("Native session import failed")
-                            .to_owned()
+                            .unwrap_or("Native session import failed");
+                        format!(
+                            "Could not import session: {}",
+                            detail.strip_prefix("error: ").unwrap_or(detail)
+                        )
                     })?;
             reopen_in(service, id, Some(&project.id)).await.map(Some)
         }
@@ -277,17 +324,21 @@ async fn run_session(
     session: &Session,
     screen: &mut Screen,
     commands: &mut JoinSet<(String, Result<Value, String>)>,
-    can_switch: bool,
-    notice: Option<String>,
+    mode: SessionMode,
+    notice: Option<Result<String, String>>,
     mut initial: VecDeque<Value>,
     mut next: impl AsyncFnMut() -> Result<Update, String>,
 ) -> Result<Option<SessionAction>, String> {
+    let can_switch = mode.can_switch();
     let mut state = ViewState {
-        can_switch,
+        mode,
         ..Default::default()
     };
     screen.reset_prompt_history();
     state.startup = screen.configure_project(session.local_resources().await);
+    // Quiet startup only suppresses the initial banner. Native switches rebuild
+    // the capability header when the new session has been admitted.
+    state.show_header = !state.startup.quiet_startup || matches!(notice, Some(Ok(_)));
     let display = if matches!(session, Session::Local { host, .. } if host.supports_command("get_session_display"))
     {
         session
@@ -311,8 +362,10 @@ async fn run_session(
     screen.set_panels(Value::Null);
     state.configure_extension_ui(session, screen).await;
     state.render_status(screen);
-    if let Some(notice) = notice {
-        screen.notice(&notice);
+    match notice {
+        Some(Ok(message)) => screen.notice(&message),
+        Some(Err(error)) => screen.error(&error),
+        None => {}
     }
     // The owned local child is subscribed and its transcript is visible.
     // Shared Host and remote sessions keep control of their own runs.
@@ -669,7 +722,7 @@ async fn picker(
                 screen.resume_picker(&menu.view);
             }
             Some(Input::Submit { .. }) => {
-                if let Some((id, cwd)) = menu.selected() {
+                if let Some((id, cwd, _)) = menu.selected() {
                     screen.close_resume_picker();
                     return open_selected(service, id, &cwd).await.map(Some);
                 }
@@ -812,14 +865,14 @@ enum ResourceEcho {
 #[derive(Default)]
 struct ViewState {
     seq: u64,
-    can_switch: bool,
+    show_header: bool,
     previous_escape: Option<tokio::time::Instant>,
     previous_interrupt: Option<tokio::time::Instant>,
     next_session: Option<SessionAction>,
     running: bool,
     settled_status: ProgramState,
     settled_error: Option<String>,
-    ephemeral: bool,
+    mode: SessionMode,
     pending_resume: bool,
     user_shell: Option<String>,
     model: String,
@@ -878,7 +931,7 @@ impl ViewState {
         screen.configure_shortcuts(&Value::Null);
         screen.clear_completion();
         if session.supports("configure_extension_ui") {
-            let editor = self.can_switch && matches!(session, Session::Local { .. });
+            let editor = self.mode.can_switch() && matches!(session, Session::Local { .. });
             if let Ok(reply) = session
                 .command(json!({"type":"configure_extension_ui","status":true,"draft":editor,"workspace":editor}))
                 .await
@@ -976,8 +1029,19 @@ impl ViewState {
         })
     }
 
+    fn reject_fork(&self, screen: &Screen) -> bool {
+        match self.mode {
+            SessionMode::Mini => screen.error(MINI_RESTRICTION),
+            SessionMode::Ephemeral => {
+                screen.error("Could not fork session: current session ephemeral not found on disk")
+            }
+            _ => return false,
+        }
+        true
+    }
+
     async fn refresh_header(&mut self, session: &Session, screen: &Screen) {
-        if !self.startup.quiet_startup {
+        if self.show_header {
             screen
                 .welcome(
                     session,
@@ -1041,7 +1105,7 @@ impl ViewState {
             Value::Null
         };
         self.footer_metrics = crate::footer::Metrics::read(&native, &overview);
-        if let (Session::Local { service, id, .. }, true) = (session, self.can_switch) {
+        if let (Session::Local { service, id, .. }, true) = (session, self.mode.can_switch()) {
             let project = service::session_project(service, id).await?;
             self.cwd = project.path;
             self.git_branch = crate::footer::git_branch(&project.root);
@@ -1049,7 +1113,6 @@ impl ViewState {
             self.cwd = native["cwd"].as_str().unwrap_or_default().to_owned();
             self.git_branch = native["gitBranch"].as_str().map(str::to_owned);
         }
-        self.ephemeral = session.is_local_terminal() && native["sessionId"] == "ephemeral";
         self.session_name = display_name(&native["sessionName"]);
         self.native_version = native["rpiVersion"].as_str().map(str::to_owned);
         self.thinking = native["thinkingLevel"].as_str().map(str::to_owned);
@@ -1093,7 +1156,7 @@ impl ViewState {
             {
                 let preferences = &self.startup;
                 self.cache_miss_notices = preferences.cache_miss_notices;
-                if self.can_switch && matches!(session, Session::Local { .. }) {
+                if self.mode.can_switch() && matches!(session, Session::Local { .. }) {
                     let resumed = snapshot["messages"]
                         .as_array()
                         .is_some_and(|rows| !rows.is_empty())
@@ -1972,10 +2035,12 @@ impl ViewState {
             match input {
                 Input::Escape | Input::Interrupt => self.sessions = None,
                 Input::Submit { .. } => {
-                    if let Some((selected, cwd)) = menu.selected() {
+                    if let Some((selected, cwd, path)) = menu.selected() {
                         self.sessions = None;
-                        if !matches!(session,Session::Local{id,..} if id==&selected) {
-                            self.next_session = Some(SessionAction::Selected(selected, cwd));
+                        if self.mode == SessionMode::Mini {
+                            screen.error(MINI_RESTRICTION);
+                        } else if !matches!(session,Session::Local{id,..} if id==&selected) {
+                            self.next_session = Some(SessionAction::Selected(selected, cwd, path));
                             return Ok(true);
                         }
                     }
@@ -2094,7 +2159,10 @@ impl ViewState {
                                 self.tree = Some(Tree::open(session).await?);
                                 self.render_status(screen);
                             }
-                            DoubleEscape::Fork if self.can_switch => {
+                            DoubleEscape::Fork if self.mode.can_switch() => {
+                                if self.reject_fork(screen) {
+                                    return Ok(false);
+                                }
                                 self.next_session = Some(SessionAction::Fork(None));
                                 return Ok(true);
                             }
@@ -2189,7 +2257,7 @@ impl ViewState {
                 }
             }
             "/new" | "/clear" | "/session" | "/resume" | "/clone" | "/fork" | "/import" => {
-                if !self.can_switch && !(self.ephemeral && matches!(word, "/new" | "/clear")) {
+                if !self.mode.can_switch() {
                     return Err("This connection owns one session. Open another terminal to change sessions.".into());
                 }
                 if self.user_shell.is_some() {
@@ -2198,13 +2266,36 @@ impl ViewState {
                 if self.running || !commands.is_empty() {
                     return Err("Wait for active operations before switching sessions".into());
                 }
+                if matches!(word, "/fork" | "/clone") && self.reject_fork(screen) {
+                    return Ok(false);
+                }
+                if word == "/import" && !args.is_empty() {
+                    if self.mode == SessionMode::Mini {
+                        screen.error(MINI_RESTRICTION);
+                        return Ok(false);
+                    }
+                    if let Session::Local { service, id, .. } = session {
+                        let source = service::session_project(service, id).await?.root.join(args);
+                        if !tokio::fs::metadata(&source)
+                            .await
+                            .is_ok_and(|info| info.is_file())
+                        {
+                            screen.error(&format!("Import source not found: {args}"));
+                            return Ok(false);
+                        }
+                        if !args.ends_with(".jsonl") {
+                            screen.error("Import source must be a .jsonl session file.");
+                            return Ok(false);
+                        }
+                    }
+                }
                 let arg = (!args.is_empty()).then(|| args.to_owned());
                 self.next_session = Some(match word {
                     "/new" | "/clear" => SessionAction::New,
                     "/session" | "/resume" => {
                         // A complete ID is the RPC frontend's direct-open shortcut.
                         // Otherwise the native /session command opens the picker.
-                        if let Some(id) = arg.filter(|id| id.len() == 36) {
+                        if let Some(id) = arg.filter(|id| self.mode != SessionMode::Mini && id.len() == 36) {
                             SessionAction::Resume(id)
                         } else {
                             if let Session::Local { service, id, .. } = session {
@@ -2310,6 +2401,10 @@ impl ViewState {
                         return Ok(false);
                     }
                 };
+                if self.mode == SessionMode::Mini {
+                    screen.error(MINI_RESTRICTION);
+                    return Ok(false);
+                }
                 match Export::download(session, format, true)
                     .await
                     .and_then(Export::save)
@@ -2390,7 +2485,7 @@ impl ViewState {
                     .await?;
             }
             "/login" | "/logout" => {
-                if !self.can_switch || !matches!(session, Session::Local { .. }) {
+                if !self.mode.can_switch() || !matches!(session, Session::Local { .. }) {
                     return Err("Provider credentials are managed by the session owner".into());
                 }
                 if self.running || !commands.is_empty() {
@@ -2474,7 +2569,7 @@ impl ViewState {
                 let Session::Local { service, id, .. } = session else {
                     return Err("Project trust is set by the local workspace owner".into());
                 };
-                if !self.can_switch {
+                if !self.mode.can_switch() {
                     return Err("Project trust is set by the named Host owner".into());
                 }
                 let value = match args.to_ascii_lowercase().as_str() {
@@ -2813,7 +2908,7 @@ impl ViewState {
         screen: &Screen,
         index: usize,
     ) -> Result<(), String> {
-        let local = self.can_switch && matches!(session, Session::Local { .. });
+        let local = self.mode.can_switch() && matches!(session, Session::Local { .. });
         let mut defaults = None;
         if local && session.supports("set_model_defaults") {
             let (model, thinking) = appearance::model_defaults()?;
@@ -3139,7 +3234,7 @@ impl ViewState {
         preference: &str,
         enabled: bool,
     ) -> Result<(), String> {
-        if self.can_switch
+        if self.mode.can_switch()
             && matches!(session, Session::Local { host, .. } if host.supports_command("set_session_display"))
         {
             session
@@ -3208,7 +3303,7 @@ impl ViewState {
     }
 
     fn can_edit_providers(&self, session: &Session) -> bool {
-        self.can_switch && matches!(session, Session::Local { .. })
+        self.mode.can_switch() && matches!(session, Session::Local { .. })
     }
 
     fn check_provider_configuration(
