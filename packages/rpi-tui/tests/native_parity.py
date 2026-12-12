@@ -81,6 +81,11 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                                  for line in lines))
         if name.endswith((" startup turns", " manual", " fork reply")):
             ready = ready and not any("Working…" in row for row in lines)
+        if name in ("--mini export", "--mini import"):
+            # Each rejected command prints the same error. Do not capture a
+            # partially typed draft just because the previous notice matches.
+            count = 3 if name == "--mini export" else 2
+            ready = sum(marker in line for line in lines) == count
         if name == "--no-session saved manual":
             # A completed reply can paint before the host retires the previous
             # page and its switch/skill notices.
