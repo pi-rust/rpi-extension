@@ -55,6 +55,7 @@ enum Open {
 
 struct Options {
     native: PathBuf,
+    project: Option<PathBuf>,
     registry: PathBuf,
     custom_registry: bool,
     reservation: Option<registry_owner::Reservation>,
@@ -77,6 +78,7 @@ impl Default for Options {
             .join("sessions.json");
         Self {
             native: PathBuf::from("rpi"),
+            project: None,
             registry,
             custom_registry: false,
             reservation: None,
@@ -154,15 +156,20 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
 }
 
 impl Options {
+    fn project_dir(&self) -> Result<PathBuf, String> {
+        match &self.project {
+            Some(project) => Ok(project.clone()),
+            None => std::env::current_dir().map_err(|error| error.to_string()),
+        }
+    }
+
     fn finish_launch(&mut self) -> Result<(), String> {
         if let Some(selected) = self.launch.selection.take() {
             self.set_open(selected)?;
         }
-        if let Some(directory) = self.launch.session_dir.as_mut() {
+        if let Some(directory) = self.launch.session_dir.as_ref() {
             if directory.is_relative() {
-                *directory = std::env::current_dir()
-                    .map_err(|e| e.to_string())?
-                    .join(&*directory);
+                self.launch.session_dir = Some(self.project_dir()?.join(directory));
             }
         } else if let Open::Selector(selector) | Open::Fork(selector) = &self.open {
             let path = std::path::Path::new(selector);

@@ -30,8 +30,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bigfish1913/pi-rust
-          # Native RPC and prebuilt installer fixture used by this frontend.
-          ref: c15dbaf34fb7a73c7e13afd8c1ad7de7e5f04b82
+          # Native workspace handoff, RPC and prebuilt installer fixture.
+          ref: 1aab49d8da0bd0d33220bbcde109751fb7a964e9
           persist-credentials: false
           path: native
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +45,9 @@ jobs:
         run: cargo build --locked -p rpi-cli --bin rpi --target-dir target
       - name: Build frontend and fixture extension
         working-directory: extension
-        run: cargo build --locked -p rpi-tui@0.23.0 -p rpi-ask-user --bins --lib --target-dir target
+        run: |
+          cargo build --locked --manifest-path packages/rpi-tui/Cargo.toml --bins --lib --target-dir target
+          cargo build --locked -p rpi-ask-user --lib --target-dir target
       - name: Install a local release and exercise the real terminal
         shell: python
         run: |
@@ -61,8 +63,25 @@ jobs:
           prefix = '' if windows else 'lib'
           artifacts = extension / 'target/debug'
           test = 'conpty_rpc.py' if windows else 'pty_rpc.py'
+          options = []
+          if not windows:
+              fixture = extension / 'target/cwd-fixture'
+              fixture.mkdir(parents=True, exist_ok=True)
+              manifest = fixture / 'Cargo.toml'
+              source = extension / 'packages/rpi-tui/tests/fixtures/change_cwd.rs'
+              sdk = native / 'crates/rpi-plugin-sdk'
+              manifest.write_text(
+                  '[package]\nname = "rpi-tui-cwd-fixture"\nversion = "0.0.0"\nedition = "2021"\n'
+                  '[workspace]\n[lib]\ncrate-type = ["cdylib"]\n'
+                  f'path = {json.dumps(str(source))}\n'
+                  f'[dependencies]\nrpi-plugin-sdk = {{ path = {json.dumps(str(sdk))} }}\n',
+                  encoding='utf-8')
+              subprocess.run(['cargo', 'build', '--manifest-path', manifest, '--target-dir', artifacts.parent],
+                             check=True)
+              options = ['--installed-default-only', '--cwd-extension',
+                         artifacts / (prefix + 'rpi_tui_cwd_fixture' + suffix)]
           subprocess.run([sys.executable, '-u', extension / 'packages/rpi-tui/tests' / test,
               '--host', native / 'target/debug' / ('rpi' + exe), '--tui', artifacts / ('rpi-tui' + exe),
               '--extension', artifacts / (prefix + 'rpi_tui_extension' + suffix),
               '--ask-user', artifacts / (prefix + 'rpi_ask_user' + suffix), '--installer-tests', harness,
-              *([] if windows else ['--installed-default-only'])], check=True)
+              *options], check=True)
