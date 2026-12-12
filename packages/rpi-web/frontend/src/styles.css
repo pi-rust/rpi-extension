@@ -4473,21 +4473,6 @@ details[open] > summary:before {
   font-size: 11px;
 }
 
-.queue-compose input,
-.queue-compose select,
-.queue-compose button {
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
-  padding: 6px 8px;
-  font-size: 12px;
-}
-.queue-compose button {
-  cursor: pointer;
-  color: var(--blue-text);
-}
 .history-list {
   display: grid;
   gap: 0;
@@ -5050,15 +5035,8 @@ details[open] > summary:before {
 
 /* Read-only native resource catalog (Inspector, global + project scopes). */
 .resource-panel .resource-hint {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
   margin: 4px 0 12px;
   line-height: 1.5;
-}
-.resource-panel .resource-hint svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
 }
 .resource-scope + .resource-scope {
   margin-top: 12px;
