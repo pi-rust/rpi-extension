@@ -10,6 +10,7 @@ struct Menu {
     end: usize,
     items: Vec<(String, String, bool, bool)>,
     path: bool,
+    command_name: bool,
     selected: usize,
     navigated: bool,
 }
@@ -73,6 +74,7 @@ impl Completion {
             end,
             items,
             path: reply["path"] == true,
+            command_name: reply["commandName"] == true,
             selected: 0,
             navigated: false,
         };
@@ -130,8 +132,15 @@ impl Completion {
                 let path = menu.path
                     && (menu.draft.0[..menu.start].ends_with('@')
                         || menu.draft.0[..menu.start].ends_with("@\""));
+                // Tab can replace the token using its prefix. An implicit Enter
+                // must still match the whole typed command before it can run it.
+                let matches_typed_command = !menu.command_name
+                    || menu.navigated
+                    || menu.items[menu.selected]
+                        .0
+                        .starts_with(&menu.draft.0[..menu.end]);
                 if enter
-                    && !(slash
+                    && !((slash && matches_typed_command)
                         || argument
                         || (path
                             && (menu.navigated
@@ -169,5 +178,32 @@ impl Completion {
                 return key.code == KeyCode::Esc;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use serde_json::json;
+
+    #[test]
+    fn tab_replaces_the_whole_command_term_without_touching_arguments() {
+        let editor = Editor::simple();
+        let completion = Completion::new(5);
+        editor.set_text("/cle尾 keep");
+        editor.set_cursor(0, 4);
+        let reply = json!({
+            "start": 0, "end": "/cle尾".len(), "commandName": true,
+            "items": [{"text":"/clear", "space":true}]
+        });
+
+        completion.show(editor_draft(&editor), &reply);
+        assert!(!completion.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &editor));
+        assert_eq!(editor.get_text(), "/cle尾 keep");
+
+        completion.show(editor_draft(&editor), &reply);
+        assert!(completion.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &editor));
+        assert_eq!(editor.get_text(), "/clear keep");
     }
 }

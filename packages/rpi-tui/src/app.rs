@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -925,21 +925,8 @@ impl ViewState {
                 .await
                 .unwrap_or_default();
             if frame["items"].is_null() {
-                if draft
-                    .0
-                    .get(..draft.1)
-                    .is_some_and(|p| p.starts_with('/') && !p.contains(char::is_whitespace))
-                {
-                    let end = draft.0.find(char::is_whitespace).unwrap_or(draft.0.len());
-                    let names =
-                        Self::command_matches(session, draft.0.get(..end).unwrap_or_default())
-                            .await;
-                    let items = names
-                        .into_iter()
-                        .take(40)
-                        .map(|name| json!({"text":name,"space":true}))
-                        .collect::<Vec<_>>();
-                    frame = json!({"start":0,"end":end,"items":items});
+                if let Some(commands) = Self::command_completion(session, &draft.0, draft.1).await {
+                    frame = commands;
                 }
             }
             if frame["retry"] != true
@@ -2779,7 +2766,7 @@ impl ViewState {
         Ok(())
     }
 
-    async fn command_matches(session: &Session, draft: &str) -> BTreeSet<String> {
+    async fn command_matches(session: &Session, prefix: &str) -> BTreeMap<String, Option<String>> {
         const COMMANDS: &[&str] = &[
             "/abort",
             "/changelog",
@@ -2827,83 +2814,88 @@ impl ViewState {
             "/usage",
             "/version",
         ];
-        let mut names: BTreeSet<String> = COMMANDS
+        let mut candidates: BTreeMap<_, _> = COMMANDS
             .iter()
-            .filter(|name| name.starts_with(draft))
-            .map(|name| (*name).to_owned())
+            .filter(|name| name.starts_with(prefix))
+            .map(|name| ((*name).to_owned(), None))
             .collect();
         if session.supports("get_commands") {
             if let Ok(reply) = session.command(json!({"type":"get_commands"})).await {
-                names.extend(
-                    reply["commands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|row| row["name"].as_str())
-                        .map(|name| format!("/{}", name.trim_start_matches('/')))
-                        .filter(|name| name.starts_with(draft)),
-                );
+                for row in reply["commands"].as_array().into_iter().flatten() {
+                    if let Some(name) = row["name"].as_str() {
+                        let name = format!("/{}", name.trim_start_matches('/'));
+                        if name.starts_with(prefix) {
+                            candidates.entry(name).or_insert(None);
+                        }
+                    }
+                }
             }
         }
         if session.supports("get_context_inventory") {
-            let (group, prefix, query) = if let Some(query) = draft.strip_prefix("/skill:") {
+            let (group, command_prefix, query) = if let Some(query) = prefix.strip_prefix("/skill:")
+            {
                 ("skills", "/skill:", query)
-            } else if let Some(query) = draft.strip_prefix("/template:") {
+            } else if let Some(query) = prefix.strip_prefix("/template:") {
                 ("templates", "/template:", query)
             } else {
-                ("templates", "/", draft.trim_start_matches('/'))
+                ("templates", "/", prefix.trim_start_matches('/'))
             };
             if let Ok(reply) = session
                 .command(
-                    json!({"type":"get_context_inventory","group":group,"query":query,"limit":20}),
+                    json!({"type":"get_context_inventory","group":group,"query":query,"limit":20,"forCompletion":true}),
                 )
                 .await
             {
-                names.extend(
-                    reply["items"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|row| row["name"].as_str())
-                        .map(|name| format!("{prefix}{name}"))
-                        .filter(|name| name.starts_with(draft)),
-                );
+                for row in reply["items"].as_array().into_iter().flatten() {
+                    if let Some(name) = row["name"].as_str() {
+                        let name = format!("{command_prefix}{name}");
+                        if name.starts_with(prefix) {
+                            let description = row["description"]
+                                .as_str()
+                                .filter(|text| !text.trim().is_empty())
+                                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+                            candidates.entry(name).or_insert(description);
+                        }
+                    }
+                }
             }
         }
-        names
+        candidates
+    }
+
+    async fn command_completion(session: &Session, draft: &str, cursor: usize) -> Option<Value> {
+        let prefix = draft.get(..cursor)?;
+        if !prefix.starts_with('/') || prefix.contains(char::is_whitespace) {
+            return None;
+        }
+        let end = draft.find(char::is_whitespace).unwrap_or(draft.len());
+        let items = Self::command_matches(session, prefix)
+            .await
+            .into_iter()
+            .take(40)
+            .map(|(name, description)| {
+                let label = description.map(|description| format!("{name} · {description}"));
+                json!({"text":name,"label":label,"space":true})
+            })
+            .collect::<Vec<_>>();
+        Some(json!({"start":0,"end":end,"items":items,"commandName":true}))
     }
 
     async fn complete_command(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
-        let (draft, cursor) = screen.editor_draft();
-        if self.share_editor && draft.len() <= 65_536 && session.supports("complete_editor") {
+        let draft = screen.editor_draft();
+        if self.share_editor && draft.0.len() <= 65_536 && session.supports("complete_editor") {
             let frame = session
-                .command(json!({"type":"complete_editor","text":draft,"cursor":cursor}))
+                .command(json!({"type":"complete_editor","text":draft.0,"cursor":draft.1}))
                 .await?;
-            screen.show_completion((draft.clone(), cursor), &frame);
-            if screen.accept_completion() {
+            if !frame["items"].is_null() {
+                screen.show_completion(draft, &frame);
+                screen.accept_completion();
                 return Ok(());
             }
         }
-        if cursor != draft.len() || !draft.starts_with('/') || draft.contains(char::is_whitespace) {
-            return Ok(());
-        }
-        let names = Self::command_matches(session, &draft).await;
-        match names.len() {
-            0 => {}
-            1 => screen.prepare_prompt(&format!("{} ", names.first().unwrap())),
-            _ => {
-                let rows = names
-                    .into_iter()
-                    .map(|name| OptionRow {
-                        label: name.clone(),
-                        pick: Pick::Complete(name),
-                    })
-                    .collect();
-                let max_items = Preferences::load().unwrap_or_default().autocomplete_items;
-                self.options =
-                    Some(OptionsPicker::new("Complete command", rows)?.with_page_size(max_items));
-                self.render_status(screen);
-            }
+        if let Some(frame) = Self::command_completion(session, &draft.0, draft.1).await {
+            screen.show_completion(draft, &frame);
+            screen.accept_completion();
         }
         Ok(())
     }
@@ -3145,10 +3137,6 @@ impl ViewState {
             }
             Some(Pick::AutocompleteItems(count)) => {
                 Preferences::update(|preferences| preferences.autocomplete_items = count)?;
-                self.options = None;
-            }
-            Some(Pick::Complete(command)) => {
-                screen.prepare_prompt(&format!("{command} "));
                 self.options = None;
             }
             Some(Pick::EditorPadding(padding)) => {
