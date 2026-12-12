@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -252,8 +252,9 @@ async fn run_session(
             .unwrap_or_else(|| Preferences::load().unwrap_or_default().hide_thinking),
     );
     screen.set_tool_outputs_expanded(display["toolOutputsExpanded"] == true);
+    screen.reset_header();
+    screen.pending_queue(&Value::Null);
     state.refresh_snapshot(session, screen).await?;
-    state.update_model(session).await?;
     screen.document(&Value::Null);
     screen.set_side_view(&Value::Null);
     screen.set_panels(Value::Null);
@@ -299,8 +300,9 @@ async fn run_session(
                     }
                 }
             }
-            _ = editor_tick.tick(), if state.share_editor => {
-                state.publish_editor(session, screen).await;
+            _ = editor_tick.tick() => {
+                screen.tick_working();
+                if state.share_editor {state.publish_editor(session, screen).await;}
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
@@ -312,6 +314,7 @@ async fn run_session(
                         if result["hadErrors"] != true {
                             state.update_model(session).await?;
                             state.configure_extension_ui(session,screen).await;
+                            state.refresh_header(session,screen).await;
                             state.render_status(screen);
                         }
                     }
@@ -548,7 +551,6 @@ async fn picker(
         .ok_or("Missing session project")?;
     let mut all = false;
     let mut query = String::new();
-    const PAGE: usize = 12;
     'scope: loop {
         let mut registered = service::list_sessions(
             service,
@@ -578,7 +580,7 @@ async fn picker(
             service::list_saved_sessions(service, Some(project), 32_768).await
         };
         match saved {
-            Ok(saved) => rows.extend(saved.into_iter().map(|entry|json!({"sessionId":entry.id,"title":"Native session","cwd":entry.cwd,"updatedAt":entry.modified_at_ms.unwrap_or(entry.created_at_ms)}))),
+            Ok(saved) => rows.extend(saved.into_iter().map(|entry|json!({"sessionId":entry.id,"title":entry.title.as_deref().unwrap_or("Native session"),"cwd":entry.cwd,"updatedAt":entry.modified_at_ms.unwrap_or(entry.created_at_ms)}))),
             Err((kind,error)) if rows.is_empty() => {checked(kind,error)?;},
             Err((_,error)) => screen.notice(error["error"].as_str().unwrap_or("Session discovery unavailable")),
         }
@@ -594,97 +596,53 @@ async fn picker(
                 std::cmp::Reverse(row["updatedAt"].as_i64().unwrap_or_default()),
             )
         });
-        let mut offset = 0;
+        let selector = crate::options_picker::sessions(&rows, all, &query);
+        screen.options(&selector);
         let mut tick = tokio::time::interval(TICK);
         loop {
-            let filtered: Vec<_> = rows
-                .iter()
-                .filter(|r| {
-                    ["title", "cwd", "sessionId"].iter().any(|k| {
-                        r[*k]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_lowercase()
-                            .contains(&query)
-                    })
-                })
-                .collect();
-            let end = (offset + PAGE).min(filtered.len());
-            screen.show_sessions(&filtered[offset..end], offset, filtered.len(), all, &query);
-            loop {
-                tick.tick().await;
-                match screen.poll_picker()? {
-                    Some(Input::Escape | Input::Interrupt) => return Ok(None),
-                    Some(Input::Shortcut(Shortcut::CompleteCommand)) => {
-                        all = !all;
-                        continue 'scope;
-                    }
-                    Some(Input::Older) if offset >= PAGE => {
-                        offset -= PAGE;
-                        break;
-                    }
-                    Some(Input::Submit { text, .. }) => match text.trim() {
-                        "n" if end < filtered.len() => {
-                            offset = end;
-                            break;
-                        }
-                        "p" if offset >= PAGE => {
-                            offset -= PAGE;
-                            break;
-                        }
-                        text => {
-                            if let Some(index) = index(text) {
-                                if (offset..end).contains(&index) {
-                                    let row = filtered[index];
-                                    let id = required_id(row)?;
-                                    if all {
-                                        if let Some(cwd) = row["cwd"].as_str() {
-                                            return service::open_local_catalog_entry(
-                                                service,
-                                                id,
-                                                std::path::Path::new(cwd),
-                                                None,
-                                            )
-                                            .await
-                                            .map(Some)
-                                            .map_err(|(_, e)| {
-                                                e["error"]
-                                                    .as_str()
-                                                    .unwrap_or("Cannot open session")
-                                                    .to_owned()
-                                            });
-                                        }
-                                    }
-                                    return reopen_in(
-                                        service,
-                                        id,
-                                        row["projectId"].as_str().or(Some(project)),
-                                    )
-                                    .await
-                                    .map(Some);
-                                }
-                            } else {
-                                query = text.to_lowercase();
-                                offset = 0;
-                                break;
-                            }
-                        }
-                    },
-                    _ => {}
+            tick.tick().await;
+            match screen.poll_picker()? {
+                Some(Input::Escape | Input::Interrupt) => {
+                    screen.dialog(None, "", None);
+                    return Ok(None);
                 }
+                Some(Input::Shortcut(Shortcut::CompleteCommand)) => {
+                    query = selector.query();
+                    all = !all;
+                    continue 'scope;
+                }
+                Some(Input::Submit { .. }) => {
+                    let Some(row) = selector.index().and_then(|i| rows.get(i)) else {
+                        continue;
+                    };
+                    screen.dialog(None, "", None);
+                    let id = required_id(row)?;
+                    if all {
+                        if let Some(cwd) = row["cwd"].as_str() {
+                            return service::open_local_catalog_entry(
+                                service,
+                                id,
+                                std::path::Path::new(cwd),
+                                None,
+                            )
+                            .await
+                            .map(Some)
+                            .map_err(|(_, e)| {
+                                e["error"]
+                                    .as_str()
+                                    .unwrap_or("Cannot open session")
+                                    .to_owned()
+                            });
+                        }
+                    }
+                    return reopen_in(service, id, row["projectId"].as_str().or(Some(project)))
+                        .await
+                        .map(Some);
+                }
+                _ => {}
             }
         }
     }
-}
-
-fn bool_rows(current: bool, on: &str, off: &str, pick: impl Fn(bool) -> Pick) -> Vec<OptionRow> {
-    [(true, on), (false, off)]
-        .into_iter()
-        .map(|(value, label)| OptionRow {
-            label: option_label(label, value == current),
-            pick: pick(value),
-        })
-        .collect()
 }
 
 fn model_identity(model: &Value) -> Option<(&str, &str, String)> {
@@ -720,14 +678,23 @@ fn model_picker(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(model_identity)
-        .filter(|(id, _, _)| provider.is_none_or(|provider| id.eq_ignore_ascii_case(provider)))
-        .map(|(provider, id, name)| OptionRow {
-            label: option_label(&name, name == current),
-            pick: Pick::Set(
-                json!({"type":if save_default { "set_model_defaults" } else { "set_model" },
-                "modelId":id,"provider":provider}),
-            ),
+        .filter_map(|model| {
+            let (provider_id, id, name) = model_identity(model)?;
+            if provider.is_some_and(|p| !provider_id.eq_ignore_ascii_case(p)) {
+                return None;
+            }
+            let command = if save_default {
+                "set_model_defaults"
+            } else {
+                "set_model"
+            };
+            Some(OptionRow {
+                label: option_label(&name, name == current),
+                pick: Pick::Model {
+                    display: model["name"].as_str().unwrap_or_default().to_owned(),
+                    request: json!({"type":command,"modelId":id,"provider":provider_id}),
+                },
+            })
         })
         .collect();
     OptionsPicker::new(
@@ -820,6 +787,7 @@ struct ViewState {
     pending_resume: bool,
     user_shell: Option<String>,
     model: String,
+    active_tools: Option<Vec<String>>,
     session_name: String,
     extension_status: String,
     native_version: Option<String>,
@@ -852,6 +820,7 @@ struct ViewState {
     command_dialog: Option<CommandDialog>,
     tree: Option<Tree>,
     reclaimed: VecDeque<Draft>,
+    queue_visible: bool,
     paged_reclaim: bool,
     last_recovered_batch: Option<String>,
 }
@@ -956,26 +925,17 @@ impl ViewState {
         })
     }
 
+    async fn refresh_header(&self, session: &Session, screen: &Screen) {
+        if !Preferences::load().unwrap_or_default().quiet_startup {
+            screen.welcome(session, self.active_tools.as_deref()).await;
+        }
+    }
+
     async fn show_startup(&mut self, session: &Session, screen: &Screen) {
         let Ok(preferences) = Preferences::load() else {
             return;
         };
         self.cache_miss_notices = preferences.cache_miss_notices;
-        if !preferences.quiet_startup {
-            screen.startup_logo();
-            screen.notice(&format!("Model · {}", self.model));
-            if let Ok(state) = session.command(json!({"type":"get_state"})).await {
-                let tools = state["activeTools"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>();
-                if !tools.is_empty() {
-                    screen.notice(&format!("Tools · {}", tools.join(", ")));
-                }
-            }
-        }
         if !self.can_switch || !matches!(session, Session::Local { .. }) {
             return;
         }
@@ -999,8 +959,38 @@ impl ViewState {
         });
     }
 
+    async fn refresh_queue(&mut self, session: &Session, screen: &Screen) {
+        if let Ok(state) = session.command(json!({"type":"get_state"})).await {
+            let queue = &state["queue"];
+            self.queue_visible = ["steering", "followUp"]
+                .iter()
+                .any(|k| queue[*k].as_array().is_some_and(|rows| !rows.is_empty()));
+            screen.pending_queue(queue);
+        }
+    }
+
     async fn update_model(&mut self, session: &Session) -> Result<(), String> {
         let native = session.command(json!({"type":"get_state"})).await?;
+        self.active_tools = native["activeTools"].as_array().map(|tools| {
+            tools
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+        if self.active_tools.as_ref().is_none_or(Vec::is_empty) {
+            if let Ok(data) = session.available_tools().await {
+                if let Ok(names) = effective_tools(&data) {
+                    self.active_tools = Some(
+                        names
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                }
+            }
+        }
         self.model = match (
             native["provider"].as_str(),
             native["model"]
@@ -1061,6 +1051,19 @@ impl ViewState {
                     .await?
             }
         };
+        // Take the snapshot before reading live state. Events arriving during
+        // startup will be replayed after its sequence boundary. Build the
+        // header before repainting the transcript in regular scrollback mode.
+        if self.model.is_empty() {
+            self.update_model(session).await?;
+            if self.running {
+                self.refresh_queue(session, screen).await;
+            }
+            self.refresh_header(session, screen).await;
+            if self.can_switch && matches!(session, Session::Local { .. }) {
+                screen.first_launch();
+            }
+        }
         self.before = page_cursor(&snapshot);
         if let Some(pending) = snapshot["pendingResume"].as_bool() {
             self.pending_resume = pending;
@@ -1157,37 +1160,23 @@ impl ViewState {
     }
 
     fn render_status(&self, screen: &Screen) {
-        let label = if self.user_shell.is_some() {
-            format!(
-                "shell running · {} cancels",
+        let mut status = crate::footer::model_label(&self.model);
+        if self.user_shell.is_some() {
+            status.push_str(&format!(
+                " · shell running · {} cancels",
                 screen.binding_label(keys::INTERRUPT)
-            )
-        } else if self.running {
-            format!(
-                "running · {} cancels",
-                screen.binding_label(keys::INTERRUPT)
-            )
-        } else if self.pending_resume {
-            "interrupted · /resume-pending".to_owned()
-        } else {
-            "ready · /help".to_owned()
-        };
-        let history = if self.before.is_some() {
-            " · PgUp loads older messages"
-        } else {
-            ""
-        };
-        let mut status = format!("{} · {label}{history}", self.model);
-        if !self.session_name.is_empty() {
-            status.push_str(" · ");
-            status.push_str(&self.session_name);
+            ));
+        } else if self.pending_resume && !self.running {
+            status.push_str(" · interrupted · /resume-pending");
+        }
+        if self.before.is_some() {
+            status.push_str(" · PgUp loads older messages");
         }
         screen.session_footer(
             &self.footer_metrics,
             (&self.cwd, self.git_branch.as_deref()),
             &self.session_name,
-            &status,
-            self.thinking.as_deref(),
+            (&status, self.thinking.as_deref()),
             &self.extension_status,
             self.footer_visibility,
         );
@@ -1211,13 +1200,23 @@ impl ViewState {
         };
         screen.program_status(program_state);
         if let Some(dialog) = self.dialogs.front() {
-            screen.dialog(dialog["requestId"].as_str(), &dialog_text(dialog), None);
-        } else if let Some(dialog) = &self.command_dialog {
-            screen.dialog(
-                Some("command-dialog"),
-                &dialog.text(),
-                dialog.value["initialText"].as_str(),
+            screen.ask(
+                dialog["requestId"].as_str().unwrap_or_default(),
+                &dialog_ui(&dialog["ui"]),
             );
+        } else if let Some(dialog) = &self.command_dialog {
+            if let Some(view) = &dialog.selector {
+                screen.options(view)
+            } else {
+                screen.dialog(
+                    Some("command-dialog"),
+                    &format!(
+                        "{}\nEnter submits, Esc cancels",
+                        dialog.value["title"].as_str().unwrap_or(&dialog.name)
+                    ),
+                    dialog.value["initialText"].as_str(),
+                );
+            }
         } else if let Some(login) = &self.login {
             screen.secret_dialog(&login.text());
         } else if let Some(form) = &self.provider_form {
@@ -1227,11 +1226,11 @@ impl ViewState {
                 screen.dialog(Some("provider-form"), &form.text(), None);
             }
         } else if let Some(options) = &self.options {
-            screen.dialog(Some("native-options"), &options.text(), None);
+            screen.options(&options.view);
         } else if let Some(resources) = &self.resources {
-            screen.dialog(Some("loaded-resources"), &resources.text(), None);
+            screen.options(&resources.view);
         } else if let Some(tree) = &self.tree {
-            screen.dialog(Some("session-tree"), &tree.text(), None);
+            screen.options(&tree.view);
         } else if let Some(thread) = self.side_thread["threadId"]
             .as_str()
             .filter(|_| self.side_focused)
@@ -1246,6 +1245,8 @@ impl ViewState {
         let kind = result["kind"].as_str();
         if matches!(kind, Some("selector" | "editor" | "input")) {
             self.command_dialog = Some(CommandDialog {
+                selector: (kind == Some("selector"))
+                    .then(|| crate::options_picker::command(&name, &result)),
                 name,
                 value: result,
             });
@@ -1263,6 +1264,12 @@ impl ViewState {
         screen: &mut Screen,
         event: &Value,
     ) -> Result<(), String> {
+        if self.queue_visible
+            && ((event["type"] == "session_entry_committed" && event["messageRole"] == "user")
+                || (event["type"] == "message_end" && event["message"]["role"] == "user"))
+        {
+            self.refresh_queue(session, screen).await;
+        }
         if event["type"] == "extension_panels" && self.share_editor && event["nextOffset"].is_u64()
         {
             let mut frame = event.clone();
@@ -1486,6 +1493,8 @@ impl ViewState {
                 screen.tool_event(event)
             }
             Some("agent_settled") => {
+                self.queue_visible = false;
+                screen.pending_queue(&Value::Null);
                 if let Some(error) = event["error"].as_str() {
                     screen.notice(error);
                 } else if event["outcome"] == "compacted" {
@@ -1596,6 +1605,15 @@ impl ViewState {
                     screen.edit_prompt_externally().await?;
                 }
 
+                Shortcut::BrowsePage { older } => {
+                    if let Some(tree) = &mut self.tree {
+                        tree.turn(session, older).await?;
+                    }
+                    if let Some(resources) = &mut self.resources {
+                        resources.turn(session, older).await?;
+                    }
+                    self.render_status(screen);
+                }
                 Shortcut::ChooseModel => {
                     self.open_settings_page(session, screen, SettingsPage::Model)
                         .await?
@@ -1640,7 +1658,7 @@ impl ViewState {
             return Ok(false);
         }
         if let Some(dialog) = self.dialogs.front() {
-            let request = dialog_response(dialog, input)?;
+            let request = dialog_response(dialog, input, screen.freeform_answer())?;
             session.command(request).await?;
             self.dialogs.pop_front();
             self.render_status(screen);
@@ -1698,12 +1716,14 @@ impl ViewState {
         if let Some(resources) = &mut self.resources {
             match input {
                 Input::Escape | Input::Interrupt => self.resources = None,
-                Input::Submit { text, .. } => {
-                    let selected = resources.select(session, &text).await?;
-                    screen.clear_dialog_input();
-                    if let Some(prompt) = selected {
+                Input::Submit { .. } => {
+                    if let Some(prompt) = resources.selected() {
                         self.resources = None;
-                        screen.prepare_prompt(&prompt);
+                        if let Some(prompt) = prompt {
+                            screen.prepare_prompt(&prompt)
+                        }
+                    } else {
+                        resources.turn(session, true).await?;
                     }
                 }
                 Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
@@ -1714,23 +1734,8 @@ impl ViewState {
         if let Some(tree) = &mut self.tree {
             match input {
                 Input::Escape | Input::Interrupt => self.tree = None,
-                Input::Submit { text, .. } => match text.trim() {
-                    "n" => {
-                        tree.older(session).await?;
-                        screen.clear_dialog_input();
-                    }
-                    "p" => {
-                        tree.newer(session).await?;
-                        screen.clear_dialog_input();
-                    }
-                    query if query.starts_with('/') || index(query).is_none() => {
-                        tree.filter(session, query.trim_start_matches('/')).await?;
-                        screen.clear_dialog_input();
-                    }
-                    text => {
-                        let target = index(text)
-                            .and_then(|row| tree.entry(row))
-                            .ok_or("Choose a visible row number")?;
+                Input::Submit { .. } => {
+                    if let Some(target) = tree.selected() {
                         let result = session
                             .command(json!({"type":"navigate","targetId":target}))
                             .await?;
@@ -1744,8 +1749,10 @@ impl ViewState {
                         self.refresh_snapshot(session, screen).await?;
                         self.update_model(session).await?;
                         screen.notice("Moved to the selected session entry");
+                    } else {
+                        tree.turn(session, true).await?;
                     }
-                },
+                }
                 Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
             }
             self.render_status(screen);
@@ -1952,33 +1959,13 @@ impl ViewState {
                 self.render_status(screen);
             }
             "/help" | "/commands" => {
-                screen.notice("Enter sends a message. Type / to complete a command, or use /hotkeys for shortcuts.");
-                let inventory = session
-                    .command(json!({"type":"get_commands","includeBuiltins":true}))
-                    .await?;
-                let mut listed = BTreeSet::new();
-                for group in ["builtins", "commands"] {
-                    for row in inventory[group].as_array().into_iter().flatten() {
-                        if let Some(name) = row["name"].as_str() {
-                            if listed.insert(name.trim_start_matches('/')) {
-                                screen.notice(&format!(
-                                    "/{}  {}",
-                                    name.trim_start_matches('/'),
-                                    row["description"].as_str().unwrap_or_default()
-                                ));
-                            }
-                        }
-                    }
-                }
-                screen.notice("/history [older|newer|latest] · /session · /tree · /find · /skills · /prompts · /usage · /settings · /share [gist|clipboard] · /quit");
+                let commands = Self::commands(session).await;
+                screen.help(&commands);
             }
             "/version" | "/v" => {
                 let native = session.command(json!({"type":"get_state"})).await?;
                 let version = native["rpiVersion"].as_str().unwrap_or("unavailable");
-                screen.notice(&format!(
-                    "rpi-tui {} · native rpi {version}",
-                    env!("CARGO_PKG_VERSION")
-                ));
+                screen.version(version);
             }
             "/changelog" => {
                 if !matches!(args, "" | "all") {
@@ -1987,29 +1974,7 @@ impl ViewState {
                 let markdown = changelog(session, args == "all").await?;
                 screen.markdown(&markdown);
             }
-            "/hotkeys" => {
-                let label = |id| screen.binding_label(id);
-                let mut help = format!(concat!(
-                    "Enter sends or steers · {} queues a follow-up · {} recalls queued drafts\n",
-                    "{} opens models · {} and {} cycle models · {} cycles thinking\n",
-                    "Up and Down recall sent prompts · {} opens the external editor\n",
-                    "{} or /find searches the visible transcript\n",
-                    "{} loads earlier messages · {} pastes a bitmap\n",
-                    "{} toggles tool output · {} toggles thinking visibility · {} copies\n",
-                    "{} clears the draft, twice exits · {} exits with an empty draft · {} closes or cancels"
-                ), label(keys::MESSAGE_FOLLOW_UP), label(keys::DEQUEUE), label(keys::MODEL_SELECT),
-                    label(keys::MODEL_CYCLE_FORWARD), label(keys::MODEL_CYCLE_BACKWARD), label(keys::THINKING_CYCLE),
-                    label(keys::EXTERNAL_EDITOR), label(keys::SEARCH), label(keys::PAGE_UP), label(keys::PASTE_IMAGE),
-                    label(keys::TOOLS_EXPAND), label(keys::THINKING_TOGGLE), label(keys::MESSAGE_COPY),
-                    label(keys::CLEAR), label(keys::EXIT), label(keys::INTERRUPT));
-                if cfg!(unix) {
-                    help.push_str(&format!(
-                        "\n{} suspends the terminal job",
-                        label(keys::SUSPEND)
-                    ));
-                }
-                screen.notice(&help);
-            }
+            "/hotkeys" => screen.hotkeys(),
             "/find" => screen.open_search(args),
             "/older" => self.older(session, screen).await?,
             "/history" => match args {
@@ -2056,7 +2021,11 @@ impl ViewState {
                 screen.copy_text(&export.markdown()?)?;
                 screen.notice("Session transcript copied to the clipboard");
             }
-            "/usage" => screen.notice(&usage_text(session).await?),
+            "/usage" => screen.markdown(&usage_text(session).await?),
+            "/context" if args.is_empty() && session.supports("get_context_inventory") => {
+                self.resources = Some(ResourceBrowser::overview(session).await?);
+                self.render_status(screen);
+            }
             "/context" => {
                 let group = if args.is_empty() {
                     Group::Files
@@ -2209,45 +2178,7 @@ impl ViewState {
                 );
             }
             "/settings" => {
-                let mut pages = vec![
-                    ("Current model", SettingsPage::Model),
-                    ("Current thinking level", SettingsPage::Thinking),
-                    ("Model cycle scope", SettingsPage::Scope),
-                    ("Theme", SettingsPage::Theme),
-                    ("Images", SettingsPage::Images),
-                    ("Thinking visibility", SettingsPage::ThinkingVisibility),
-                    ("Copy on selection", SettingsPage::CopySelection),
-                    ("Editor padding", SettingsPage::EditorPadding),
-                    ("Double Escape", SettingsPage::DoubleEscape),
-                    ("Terminal progress", SettingsPage::TerminalProgress),
-                    ("Quiet startup", SettingsPage::QuietStartup),
-                    ("Collapse changelog", SettingsPage::CollapseChangelog),
-                    ("Cache miss notices", SettingsPage::CacheMissNotices),
-                    ("Autocomplete items", SettingsPage::AutocompleteItems),
-                ];
-                if self.can_switch
-                    && matches!(session, Session::Local { .. })
-                    && session.supports("set_model_defaults")
-                {
-                    pages.extend([
-                        ("Default model", SettingsPage::DefaultModel),
-                        ("Default thinking", SettingsPage::DefaultThinking),
-                    ]);
-                }
-                if self.can_switch
-                    && matches!(session, Session::Local { .. })
-                    && session.supports("set_http_idle_timeout")
-                {
-                    pages.push(("HTTP idle timeout", SettingsPage::HttpIdleTimeout));
-                }
-                let rows = pages
-                    .into_iter()
-                    .map(|(label, page)| OptionRow {
-                        label: label.into(),
-                        pick: Pick::Settings(page),
-                    })
-                    .collect();
-                self.options = Some(OptionsPicker::new("Settings", rows)?);
+                self.open_settings(session, screen, 0).await?;
                 self.render_status(screen);
             }
             "/scoped-models" => {
@@ -2514,15 +2445,61 @@ impl ViewState {
                 label: format!(
                     "{} {name}",
                     if active.iter().any(|tool| tool == name) {
-                        "[on]"
+                        "[x]"
                     } else {
-                        "[off]"
+                        "[ ]"
                     }
                 ),
                 pick: Pick::ToggleTool(name.to_owned()),
             })
             .collect();
-        self.options = Some(OptionsPicker::new("Tools", rows)?);
+        let picker = OptionsPicker::new("Tools", rows)?;
+        if let Some(old) = &self.options {
+            picker.restore_cursor(old)
+        }
+        self.options = Some(picker);
+        Ok(())
+    }
+
+    async fn open_settings(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+        index: usize,
+    ) -> Result<(), String> {
+        let local = self.can_switch && matches!(session, Session::Local { .. });
+        let mut defaults = None;
+        if local && session.supports("set_model_defaults") {
+            let (model, thinking) = appearance::model_defaults()?;
+            let current = self
+                .model
+                .split_once('/')
+                .map_or(self.model.as_str(), |(_, id)| id);
+            defaults = Some((
+                model.unwrap_or_else(|| current.to_owned()),
+                thinking.unwrap_or_else(|| "(default)".into()),
+            ));
+        }
+        let timeout = if local
+            && session.supports("set_http_idle_timeout")
+            && session.supports("get_http_idle_timeout")
+        {
+            session
+                .command(json!({"type":"get_http_idle_timeout"}))
+                .await
+                .ok()
+                .map(|data| data["millis"].as_u64().unwrap_or(300000))
+        } else {
+            None
+        };
+        self.options = Some(crate::options_picker::settings_menu(
+            &Preferences::load()?,
+            screen.thinking_hidden(),
+            screen.images_visible(),
+            defaults,
+            timeout,
+            index,
+        ));
         Ok(())
     }
 
@@ -2576,184 +2553,34 @@ impl ViewState {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(model_identity)
-                    .map(|(_, _, name)| OptionRow {
-                        label: format!(
-                            "[{}] {name}",
-                            if scope.contains(&name) { "on" } else { "off" }
-                        ),
-                        pick: Pick::ToggleScopedModel(name),
+                    .filter_map(|model| {
+                        let (_, _, name) = model_identity(model)?;
+                        let display = model["name"].as_str().unwrap_or_default();
+                        Some(OptionRow {
+                            label: crate::options_picker::scope_label(&scope, &name, display),
+                            pick: Pick::ToggleScopedModel(name),
+                        })
                     })
                     .collect();
-                ("Scoped models (empty selection cycles all)", rows)
+                let mut picker = OptionsPicker::new("Cycle scope", rows)?;
+                picker.scope = Some(scope);
+                self.options = Some(picker);
+                self.render_status(screen);
+                return Ok(());
             }
-            SettingsPage::ThinkingVisibility => {
-                let current = Preferences::load()?.hide_thinking;
+            SettingsPage::Theme => {
+                let current = Preferences::load()?.theme;
                 (
-                    "Thinking visibility",
-                    [false, true]
+                    "Themes",
+                    appearance::themes()
                         .into_iter()
-                        .map(|hide| OptionRow {
-                            label: option_label(
-                                if hide {
-                                    "Hide thinking"
-                                } else {
-                                    "Show thinking"
-                                },
-                                hide == current,
-                            ),
-                            pick: Pick::HideThinking(hide),
+                        .map(|choice| OptionRow {
+                            label: option_label(choice.label(), current == choice.setting()),
+                            pick: Pick::Theme(choice),
                         })
                         .collect(),
                 )
             }
-            SettingsPage::CopySelection => {
-                let current = Preferences::load()?.copy_on_select;
-                (
-                    "Copy on selection",
-                    [true, false]
-                        .into_iter()
-                        .map(|copy| OptionRow {
-                            label: option_label(
-                                if copy {
-                                    "Copy on selection"
-                                } else {
-                                    "Manual copy"
-                                },
-                                copy == current,
-                            ),
-                            pick: Pick::CopyOnSelect(copy),
-                        })
-                        .collect(),
-                )
-            }
-            SettingsPage::DoubleEscape => {
-                let current = Preferences::load()?.double_escape;
-                (
-                    "Double Escape",
-                    [
-                        ("Tree", DoubleEscape::Tree),
-                        ("Fork", DoubleEscape::Fork),
-                        ("None", DoubleEscape::None),
-                    ]
-                    .into_iter()
-                    .filter(|(_, choice)| *choice != DoubleEscape::Fork || self.can_switch)
-                    .map(|(name, choice)| OptionRow {
-                        label: option_label(name, current == choice),
-                        pick: Pick::DoubleEscape(choice),
-                    })
-                    .collect(),
-                )
-            }
-            SettingsPage::TerminalProgress => {
-                let current = Preferences::load()?.terminal_progress;
-                (
-                    "Terminal progress on next launch",
-                    [true, false]
-                        .into_iter()
-                        .map(|progress| OptionRow {
-                            label: option_label(
-                                if progress {
-                                    "Show progress"
-                                } else {
-                                    "Disable progress"
-                                },
-                                progress == current,
-                            ),
-                            pick: Pick::TerminalProgress(progress),
-                        })
-                        .collect(),
-                )
-            }
-            SettingsPage::QuietStartup => {
-                let current = Preferences::load()?.quiet_startup;
-                (
-                    "Quiet startup",
-                    bool_rows(
-                        current,
-                        "Quiet startup",
-                        "Show startup details",
-                        Pick::QuietStartup,
-                    ),
-                )
-            }
-            SettingsPage::CollapseChangelog => {
-                let current = Preferences::load()?.collapse_changelog;
-                (
-                    "Collapse changelog",
-                    bool_rows(
-                        current,
-                        "Show a short upgrade notice",
-                        "Show full release notes",
-                        Pick::CollapseChangelog,
-                    ),
-                )
-            }
-            SettingsPage::CacheMissNotices => (
-                "Cache miss notices",
-                bool_rows(
-                    self.cache_miss_notices,
-                    "Show cache misses",
-                    "Hide cache misses",
-                    Pick::CacheMissNotices,
-                ),
-            ),
-            SettingsPage::HttpIdleTimeout => {
-                let data = session
-                    .command(json!({"type":"get_http_idle_timeout"}))
-                    .await?;
-                let current = data["millis"].as_u64().unwrap_or(300_000);
-                (
-                    "HTTP idle timeout for new sessions",
-                    [
-                        ("30 seconds", 30_000),
-                        ("1 minute", 60_000),
-                        ("5 minutes", 300_000),
-                        ("Disabled", 0),
-                    ]
-                    .into_iter()
-                    .map(|(label, millis)| OptionRow {
-                        label: option_label(label, millis == current),
-                        pick: Pick::Set(json!({"type":"set_http_idle_timeout","millis":millis})),
-                    })
-                    .collect(),
-                )
-            }
-            SettingsPage::AutocompleteItems => {
-                let current = Preferences::load()?.autocomplete_items;
-                (
-                    "Autocomplete items",
-                    [3, 5, 7, 10, 15, 20]
-                        .into_iter()
-                        .map(|count| OptionRow {
-                            label: option_label(&count.to_string(), count == current),
-                            pick: Pick::AutocompleteItems(count),
-                        })
-                        .collect(),
-                )
-            }
-            SettingsPage::EditorPadding => {
-                let current = Preferences::load()?.editor_padding;
-                (
-                    "Editor padding on next launch",
-                    (0..=3)
-                        .map(|padding| OptionRow {
-                            label: option_label(&padding.to_string(), padding == current),
-                            pick: Pick::EditorPadding(padding),
-                        })
-                        .collect(),
-                )
-            }
-            SettingsPage::Theme => (
-                "Themes",
-                appearance::themes()
-                    .into_iter()
-                    .map(|choice| OptionRow {
-                        label: choice.label().to_owned(),
-                        pick: Pick::Theme(choice),
-                    })
-                    .collect(),
-            ),
             SettingsPage::Images => {
                 let rows = [(true, "Inline images"), (false, "Placeholders")]
                     .into_iter()
@@ -2770,7 +2597,7 @@ impl ViewState {
         Ok(())
     }
 
-    async fn command_matches(session: &Session, prefix: &str) -> Vec<(String, Option<String>)> {
+    async fn commands(session: &Session) -> Vec<(String, Option<String>)> {
         const COMMANDS: &[&str] = &[
             "/abort",
             "/changelog",
@@ -2783,6 +2610,7 @@ impl ViewState {
             "/dequeue",
             "/detach-images",
             "/draft-next",
+            "/exit",
             "/export",
             "/find",
             "/fork",
@@ -2818,19 +2646,49 @@ impl ViewState {
             "/usage",
             "/version",
         ];
-        let mut candidates: Vec<_> = COMMANDS
-            .iter()
-            .map(|name| ((*name).to_owned(), None))
-            .collect();
-        if session.supports("get_commands") {
-            if let Ok(reply) = session.command(json!({"type":"get_commands"})).await {
-                for row in reply["commands"].as_array().into_iter().flatten() {
+        // Native registration order breaks ties in fuzzy matches. Keep the
+        // local catalog as a fallback for older hosts and frontend-only commands.
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        if let Ok(reply) = session
+            .command(json!({"type":"get_commands","includeBuiltins":true}))
+            .await
+        {
+            for group in ["builtins", "commands"] {
+                for row in reply[group].as_array().into_iter().flatten() {
                     if let Some(name) = row["name"].as_str() {
-                        candidates.push((format!("/{}", name.trim_start_matches('/')), None));
+                        let name = format!("/{}", name.trim_start_matches('/'));
+                        if seen.insert(name.clone()) {
+                            candidates.push((name, row["description"].as_str().map(str::to_owned)));
+                        }
                     }
                 }
             }
         }
+        for name in COMMANDS {
+            if seen.insert((*name).to_owned()) {
+                let description = match *name {
+                    "/abort" => "Cancel the active operation",
+                    "/commands" => "List commands",
+                    "/dequeue" => "Recall queued drafts",
+                    "/detach-images" => "Remove staged images",
+                    "/draft-next" => "Load the next recovered draft",
+                    "/find" => "Search the visible transcript",
+                    "/models" => "List available models",
+                    "/older" => "Load earlier messages",
+                    "/prompts" => "Browse prompt templates",
+                    "/queue" => "List pending messages",
+                    "/resume-pending" => "Continue an interrupted run",
+                    _ => "",
+                };
+                candidates.push(((*name).to_owned(), Some(description.into())));
+            }
+        }
+        candidates
+    }
+
+    async fn command_matches(session: &Session, prefix: &str) -> Vec<(String, Option<String>)> {
+        let mut candidates = Self::commands(session).await;
         let query = prefix.strip_prefix('/').unwrap_or(prefix);
         if session.supports("get_context_inventory") {
             // Keep the unqualified inventory query compatible with older hosts.
@@ -2858,7 +2716,27 @@ impl ViewState {
                 }
             }
         }
-        ranked_commands(query, candidates)
+        let mut matches = ranked_commands(query, candidates);
+        // Keep the native popup order while retaining exact matches for
+        // frontend-specific commands such as /models and /queue.
+        matches.sort_by_key(|(name, _)| {
+            !name.trim_start_matches('/').eq_ignore_ascii_case(query)
+                && matches!(
+                    name.as_str(),
+                    "/models"
+                        | "/abort"
+                        | "/commands"
+                        | "/dequeue"
+                        | "/detach-images"
+                        | "/draft-next"
+                        | "/find"
+                        | "/older"
+                        | "/prompts"
+                        | "/queue"
+                        | "/resume-pending"
+                )
+        });
+        matches
     }
 
     async fn command_completion(session: &Session, draft: &str, cursor: usize) -> Option<Value> {
@@ -2871,10 +2749,7 @@ impl ViewState {
             .await
             .into_iter()
             .take(40)
-            .map(|(name, description)| {
-                let label = description.map(|description| format!("{name} · {description}"));
-                json!({"text":name,"label":label,"space":true})
-            })
+            .map(|(name, description)| json!({"text":name,"description":description,"space":true}))
             .collect::<Vec<_>>();
         Some(json!({"start":0,"end":end,"items":items,"commandName":true}))
     }
@@ -2938,9 +2813,10 @@ impl ViewState {
                     .filter_map(model_identity)
                     .filter(|(_, id, name)| {
                         scope.is_empty()
-                            || scope
-                                .iter()
-                                .any(|pattern| pattern == name || pattern == *id)
+                            || scope.iter().any(|pattern| {
+                                pattern.eq_ignore_ascii_case(name)
+                                    || pattern.eq_ignore_ascii_case(id)
+                            })
                     })
                     .collect::<Vec<_>>();
                 let current = models.iter().position(|(_, _, name)| *name == self.model);
@@ -3048,26 +2924,35 @@ impl ViewState {
         input: Input,
         commands: &mut JoinSet<(String, Result<Value, String>)>,
     ) -> Result<(), String> {
+        let setting_index = self.options.as_ref().and_then(|p| p.view.settings_index());
         let pick = match input {
             Input::Escape | Input::Interrupt => {
+                if let Some(scope) = self
+                    .options
+                    .as_ref()
+                    .and_then(|picker| picker.scope.as_ref())
+                {
+                    Preferences::update(|p| p.scoped_models = scope.clone())?;
+                    if scope.is_empty() {
+                        screen.notice("Ctrl+P cycles all models (scope cleared).");
+                    } else {
+                        screen.notice(&format!("Ctrl+P cycle scope: {}", scope.join(", ")));
+                    }
+                }
                 self.options = None;
                 None
             }
-            Input::Submit { text, .. } => {
-                let picker = self.options.as_mut().expect("visible options picker");
-                let result = picker.select(&text)?;
-                screen.clear_dialog_input();
-                result
-            }
+            Input::Submit { .. } => self.options.as_ref().and_then(OptionsPicker::selected),
             Input::Older | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
         };
+        let cycle = setting_index.filter(|_| !matches!(pick, None | Some(Pick::Settings(_))));
         match pick {
             Some(Pick::AddProvider) => self.open_provider_form(session, screen, commands)?,
             Some(Pick::Provider(provider)) => {
                 self.open_model_picker(session, Some(&provider), false)
                     .await?
             }
-            Some(Pick::Set(request)) => {
+            Some(Pick::Set(request) | Pick::Model { request, .. }) => {
                 let reply = session.command(request).await?;
                 self.options = None;
                 self.update_model(session).await?;
@@ -3087,19 +2972,9 @@ impl ViewState {
             }
             Some(Pick::Settings(page)) => self.open_settings_page(session, screen, page).await?,
             Some(Pick::ToggleScopedModel(name)) => {
-                Preferences::update(|preferences| {
-                    if let Some(index) = preferences
-                        .scoped_models
-                        .iter()
-                        .position(|model| *model == name)
-                    {
-                        preferences.scoped_models.remove(index);
-                    } else {
-                        preferences.scoped_models.push(name);
-                    }
-                })?;
-                self.open_settings_page(session, screen, SettingsPage::Scope)
-                    .await?;
+                if let Some(picker) = &self.options {
+                    self.options = Some(picker.toggle_scope(&name)?);
+                }
             }
             Some(Pick::HideThinking(hide)) => {
                 Preferences::update(|preferences| preferences.hide_thinking = hide)?;
@@ -3174,6 +3049,9 @@ impl ViewState {
                 self.show_tool_picker(&confirmed)?;
             }
             None => {}
+        }
+        if let Some(i) = cycle {
+            self.open_settings(session, screen, i).await?;
         }
         self.render_status(screen);
         Ok(())
@@ -3257,6 +3135,8 @@ impl ViewState {
         let reply = session
             .command(json!({"type":"clear_queue","reclaimDrafts":true}))
             .await?;
+        self.queue_visible = false;
+        screen.pending_queue(&Value::Null);
         if reply["cleared"] == 0 {
             screen.notice("No queued messages to restore");
         }
@@ -3351,11 +3231,14 @@ impl ViewState {
         screen.clear_attachments();
         self.load_reclaimed(screen);
         if result["disposition"] == "queued" {
-            screen.notice(if follow_up {
-                "Queued follow-up message"
-            } else {
-                "Queued steering message"
-            });
+            self.refresh_queue(session, screen).await;
+            if !self.queue_visible {
+                screen.notice(if follow_up {
+                    "Queued follow-up message"
+                } else {
+                    "Queued steering message"
+                });
+            }
         } else {
             self.running = true;
             self.render_status(screen);
@@ -3400,43 +3283,68 @@ fn reload_provider_catalog(
 }
 
 async fn usage_text(session: &Session) -> Result<String, String> {
-    let (tokens, cached, uncached, messages, cost) =
-        match session.command(json!({"type":"get_branch_overview"})).await {
-            Ok(overview) => {
-                let cached = overview["cacheRead"]
-                    .as_i64()
-                    .ok_or("Invalid branch usage")?;
-                let uncached = overview["input"].as_i64().ok_or("Invalid branch usage")?
-                    + overview["cacheWrite"]
-                        .as_i64()
-                        .ok_or("Invalid branch usage")?;
-                let tokens = cached
-                    + uncached
-                    + overview["output"].as_i64().ok_or("Invalid branch usage")?;
-                (
-                    tokens,
-                    cached,
-                    uncached,
-                    overview["messageCount"].as_u64(),
-                    overview["costTotal"].as_f64(),
-                )
+    let state = session.command(json!({"type":"get_state"})).await?;
+    let overview = session
+        .command(json!({"type":"get_branch_overview"}))
+        .await
+        .unwrap_or_default();
+    if !overview["input"].is_i64() && !state["stats"]["totalTokens"].is_i64() {
+        return Err("Session usage is unavailable on this host".into());
+    }
+    Ok(usage_markdown(&state, &overview))
+}
+
+fn usage_markdown(state: &Value, overview: &Value) -> String {
+    let metrics = crate::footer::Metrics::read(state, overview);
+    let usage = metrics.usage;
+    let cached = usage.cache_read;
+    let uncached = usage.input.saturating_add(usage.cache_write);
+    let total_input = cached.saturating_add(uncached);
+    let tokens = total_input.saturating_add(usage.output);
+    let count = overview["messageCount"]
+        .as_u64()
+        .or_else(|| state["stats"]["messageCount"].as_u64())
+        .unwrap_or_default();
+    let ratio = if total_input == 0 {
+        "n/a (no input yet)".into()
+    } else {
+        let pct = cached as f64 * 100.0 / total_input as f64;
+        match metrics.hit_rate {
+            Some(latest) if (pct - latest).abs() >= 0.05 => {
+                format!("{pct:.1}% (latest: {latest:.1}%)")
             }
-            Err(_) => {
-                let state = session.command(json!({"type":"get_state"})).await?;
-                let stats = &state["stats"];
-                (
-                    stats["totalTokens"]
-                        .as_i64()
-                        .ok_or("Session usage is unavailable on this host")?,
-                    stats["cachedTokens"].as_i64().unwrap_or_default(),
-                    stats["uncachedTokens"].as_i64().unwrap_or_default(),
-                    stats["messageCount"].as_u64(),
-                    stats["costTotal"].as_f64(),
-                )
-            }
-        };
-    Ok(format!("Tokens {tokens} · Cached input {cached} · Uncached input {uncached}\nMessages {} · Cost ${:.4}",
-        messages.unwrap_or_default(), cost.unwrap_or_default()))
+            _ => format!("{pct:.1}%"),
+        }
+    };
+    let mut lines = vec![
+        "## Usage".into(),
+        String::new(),
+        format!("- messages: {count}"),
+        format!("- total tokens: {tokens}"),
+        format!("- cached tokens: {cached}"),
+        format!("- uncached tokens: {uncached}"),
+        format!("- cost: ${:.4}", usage.cost),
+        format!("- cache hit ratio: {ratio}"),
+        String::new(),
+        format!("- input / output: {} / {}", usage.input, usage.output),
+    ];
+    let active = &state["activeOperation"];
+    let name = |value: &Value, fallback: &str| {
+        crate::options_picker::clean(value.as_str().unwrap_or(fallback)).replace('`', "")
+    };
+    if state.get("leafId").is_some() {
+        lines.push(String::new());
+        lines.push(format!("- lane: `{}`", name(&active["lane"], "main")));
+        lines.push(format!("- leaf: `{}`", name(&state["leafId"], "(empty)")));
+    }
+    if active.is_object() {
+        lines.push(format!(
+            "- active operation: {} (`{}`)",
+            name(&active["kind"], "unknown"),
+            name(&active["runId"], "unknown")
+        ));
+    }
+    lines.join("\n")
 }
 
 fn effective_tools(data: &Value) -> Result<&Vec<Value>, String> {
@@ -3488,44 +3396,20 @@ fn spawn_request(
 struct CommandDialog {
     name: String,
     value: Value,
+    selector: Option<Arc<crate::options_picker::PickerView>>,
 }
 
 impl CommandDialog {
-    fn text(&self) -> String {
-        let mut text = self.value["title"]
-            .as_str()
-            .unwrap_or(&self.name)
-            .to_owned();
-        for (index, item) in self.value["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let label = item["label"]
-                .as_str()
-                .or_else(|| item["value"].as_str())
-                .unwrap_or_default();
-            text.push_str(&format!("\n{}. {label}", index + 1));
-            if let Some(description) = item["description"].as_str() {
-                text.push_str(&format!(" · {description}"));
-            }
-        }
-        if self.value["kind"] == "selector" {
-            text.push_str("\nEnter a choice number or Esc to cancel");
-        } else {
-            text.push_str("\nEnter submits, Esc cancels");
-        }
-        text
-    }
-
     fn answer(&self, input: Input) -> Result<Value, String> {
         let Input::Submit { text, .. } = input else {
             return Ok(json!({"action":"cancel"}));
         };
         match self.value["kind"].as_str() {
             Some("selector") => {
-                let choice = index(text.trim())
+                let choice = self
+                    .selector
+                    .as_ref()
+                    .and_then(|view| view.index())
                     .and_then(|index| self.value["items"].get(index))
                     .and_then(|item| item.get("value"))
                     .ok_or("Choose a listed option")?;
@@ -3588,70 +3472,7 @@ fn dialog_ui(raw: &Value) -> Value {
     ui
 }
 
-fn dialog_text(dialog: &Value) -> String {
-    let ui = &dialog_ui(&dialog["ui"]);
-    let question = ui["question"]
-        .as_str()
-        .or_else(|| ui["summary"].as_str())
-        .or_else(|| ui["title"].as_str())
-        .unwrap_or("Input requested");
-    let Some(options) = rpi_extcore::dialogs::titles(ui) else {
-        return format!("{question} · Esc to cancel");
-    };
-    let context = ui["context"]
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .map(|text| format!("\n{text}"))
-        .unwrap_or_default();
-    let header = ui["header"]
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .map(|text| format!("{text}\n"))
-        .unwrap_or_default();
-    if options.is_empty() {
-        let suggestion = ui["suggest"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(|text| format!("\nSuggested answer: {text}"))
-            .unwrap_or_default();
-        return format!("{header}{question}{context}{suggestion} · Enter submits, Esc cancels");
-    }
-    let options = options
-        .iter()
-        .enumerate()
-        .map(|(index, title)| {
-            let mut text = format!("{}. {title}", index + 1);
-            if let Some(description) = ui["options"]
-                .get(index)
-                .and_then(|option| option["description"].as_str())
-            {
-                text.push_str(&format!(" · {description}"));
-            }
-            text
-        })
-        .collect::<Vec<_>>();
-    let instruction = if ui["allowMultiple"] == true {
-        "comma-separated numbers"
-    } else {
-        "a number"
-    };
-    let freeform = if ui["allowFreeform"] == true {
-        " or a written answer"
-    } else {
-        ""
-    };
-    let comment = if ui["allowComment"] == true {
-        " · Append | followed by a comment"
-    } else {
-        ""
-    };
-    format!(
-        "{header}{question}{context}\n{}\nEnter {instruction}{freeform}, or Esc to cancel{comment}",
-        options.join(" · ")
-    )
-}
-
-fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
+fn dialog_response(dialog: &Value, input: Input, freeform: bool) -> Result<Value, String> {
     let id = dialog["requestId"]
         .as_str()
         .ok_or("dialog has no request ID")?;
@@ -3664,7 +3485,7 @@ fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
         ));
     };
     let options = rpi_extcore::dialogs::titles(ui).ok_or("unsupported dialog options")?;
-    let (text, comment) = if !options.is_empty() && ui["allowComment"] == true {
+    let (text, comment) = if !freeform && !options.is_empty() && ui["allowComment"] == true {
         text.split_once('|')
             .map_or((text.as_str(), None), |(choice, comment)| {
                 (choice, Some(comment.trim()))
@@ -3676,7 +3497,11 @@ fn dialog_response(dialog: &Value, input: Input) -> Result<Value, String> {
         .split(',')
         .map(|v| index(v.trim()).and_then(|index| options.get(index).copied()))
         .collect::<Option<Vec<_>>>();
-    let values = selections.unwrap_or_else(|| vec![text.trim()]);
+    let values = if freeform {
+        vec![text]
+    } else {
+        selections.unwrap_or_else(|| vec![text.trim()])
+    };
     let mut input = json!({"answer":{"values":values}});
     if let Some(comment) = comment {
         input["answer"]["text"] = json!(comment);

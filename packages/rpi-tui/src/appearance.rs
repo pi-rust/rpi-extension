@@ -231,6 +231,15 @@ fn preferences(
         .map_err(|_| "Invalid terminal appearance preference".into())
 }
 
+pub(crate) fn model_defaults() -> Result<(Option<String>, Option<String>), String> {
+    let Some(dir) = agent_dir() else {
+        return Ok((None, None));
+    };
+    let native = document(&dir.join("settings.json"))?;
+    let read = |key: &str| native.get(key).and_then(Value::as_str).map(str::to_owned);
+    Ok((read("defaultModel"), read("defaultThinkingLevel")))
+}
+
 impl Preferences {
     pub(crate) fn load() -> Result<Self, String> {
         let Some(dir) = agent_dir() else {

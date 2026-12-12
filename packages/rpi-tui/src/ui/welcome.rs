@@ -1,0 +1,186 @@
+//! Retained session header with the native responsive brand and live inventory.
+use super::{safe_text, Screen};
+use crate::session::Session;
+use rpi_tui::{theme, Container, DynamicBorder, Spacer, Text, TUI};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+fn label(text: &str) -> String {
+    safe_text(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Default)]
+struct Listing {
+    total: usize,
+    names: Vec<String>,
+}
+
+impl Listing {
+    async fn load(session: &Session, group: &str) -> Option<Self> {
+        let mut result = Self::default();
+        let mut revision = Value::Null;
+        // Keep the startup preview bounded even for remote registries. The
+        // resource browser provides full pagination for longer inventories.
+        for _ in 0..4 {
+            let page = session
+                .command(json!({"type":"get_context_inventory","group":group,
+                "limit":40,"offset":result.names.len(),"revision":revision}))
+                .await
+                .ok()?;
+            let total = usize::try_from(page["total"].as_u64()?).ok()?;
+            if !revision.is_null() && (revision != page["revision"] || result.total != total) {
+                return None;
+            }
+            revision = page["revision"].as_str()?.into();
+            result.total = total;
+            let items = page["items"].as_array()?;
+            if items.len() > 40 || (items.is_empty() && total > 0) {
+                return None;
+            }
+            for item in items {
+                result.names.push(label(item["name"].as_str()?));
+            }
+            if result.names.len() == total {
+                break;
+            }
+            if page["nextOffset"].as_u64()? != result.names.len() as u64 {
+                return None;
+            }
+        }
+        Some(result)
+    }
+
+    fn row(&self, name: &str) -> Arc<Text> {
+        let c = theme().colors;
+        let mut value = if self.total == 0 {
+            "none".into()
+        } else {
+            self.names.join(" · ")
+        };
+        if self.names.len() < self.total {
+            value.push_str(" · …")
+        }
+        Arc::new(Text::new(
+            format!(
+                "{} {}",
+                c.accent.fg(&format!("{name} ({})", self.total)),
+                c.muted.fg(&value)
+            ),
+            1,
+            0,
+        ))
+    }
+}
+
+fn welcome(
+    tools: Option<Listing>,
+    skills: Option<Listing>,
+    files: Option<Listing>,
+) -> Arc<Container> {
+    let c = theme().colors;
+    let header = Arc::new(Container::new());
+    header.add_child(Arc::new(super::StartupLogo));
+    header.add_child(Arc::new(Text::new(
+        c.muted.fg("interactive TUI · library-first agent runtime"),
+        1,
+        0,
+    )));
+    header.add_child(Arc::new(Text::new(
+        c.dim
+            .fg("Enter send · Shift+Enter newline · Ctrl+C clear · Esc abort · /help"),
+        1,
+        0,
+    )));
+    if let Some(files) = files.filter(|list| list.total > 0) {
+        header.add_child(Arc::new(Text::new(
+            c.accent.fg(&format!("Context ({})", files.total)),
+            1,
+            0,
+        )));
+        for path in &files.names {
+            header.add_child(Arc::new(Text::new(c.dim.fg(&format!("  {path}")), 1, 0)));
+        }
+        if files.names.len() < files.total {
+            header.add_child(Arc::new(Text::new(c.dim.fg("  …"), 1, 0)));
+        }
+    }
+    if let Some(list) = tools {
+        header.add_child(list.row("Tools"));
+    }
+    if let Some(list) = skills {
+        header.add_child(list.row("Skills"));
+    }
+    header.add_child(Arc::new(DynamicBorder::new()));
+    header
+}
+
+impl Screen {
+    pub(crate) async fn welcome(&self, session: &Session, active: Option<&[String]>) {
+        let tools = active.map(|names| Listing {
+            total: names.len(),
+            names: names.iter().map(|v| label(v)).collect(),
+        });
+        let (skills, files) = tokio::join!(
+            Listing::load(session, "skills"),
+            Listing::load(session, "files")
+        );
+        self.header
+            .replace_children(vec![welcome(tools, skills, files)]);
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn first_launch(&self) {
+        let Some(dir) = crate::appearance::agent_dir() else {
+            return;
+        };
+        let path = dir.join(".setup_done");
+        if path.exists() {
+            return;
+        }
+        let c = theme().colors;
+        self.setup
+            .add_child(Arc::new(DynamicBorder::with_color(c.accent)));
+        for text in [
+            c.accent.fg(&rpi_tui::ansi::bold("Welcome to rpi!")),
+            c.muted
+                .fg("Pick a theme with /theme (dark/light/monochrome)."),
+            c.muted.fg("Type /help for commands."),
+        ] {
+            self.setup.add_child(Arc::new(Text::new(text, 1, 0)));
+        }
+        self.setup
+            .add_child(Arc::new(DynamicBorder::with_color(c.accent)));
+        self.setup.add_child(Arc::new(Spacer::new(1)));
+        if let Ok(mut file) = std::fs::File::create_new(path) {
+            use std::io::Write;
+            let _ = file.write_all(b"1");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpi_tui::Component;
+    #[test]
+    fn native_header_fits_a_standard_terminal() {
+        let header = welcome(
+            Some(Listing {
+                names: vec!["read".into(), "bash".into()],
+                total: 2,
+            }),
+            Some(Listing::default()),
+            None,
+        );
+        let lines = header.render(80);
+        let logo_rows = super::super::brand::ROWS;
+        assert_eq!(lines.len(), logo_rows + 5);
+        assert_eq!(
+            rpi_tui::strip_ansi(&lines[logo_rows + 2]),
+            " Tools (2) read · bash"
+        );
+    }
+}

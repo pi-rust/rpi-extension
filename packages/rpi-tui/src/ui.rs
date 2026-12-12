@@ -1,11 +1,14 @@
 //! Terminal presentation and input. Native session state lives in extcore.
 
+mod ask;
 mod brand;
 mod completion;
+mod help;
 mod images;
 mod keybindings;
 mod panels;
 mod tools;
+mod welcome;
 #[cfg(any(windows, test))]
 mod windows_paste;
 
@@ -35,6 +38,7 @@ use rpi_tui::{
 use serde_json::Value;
 
 use crate::appearance::{resolve_theme, Preferences, ThemeChoice};
+use crate::options_picker::PickerView;
 use images::{ImageBudget, StagedImages};
 use tools::{safe_excerpt, ToolRow};
 
@@ -57,6 +61,9 @@ pub(crate) enum Shortcut {
     ExtensionKey(KeyEvent),
     SideFocus,
     ChooseModel,
+    BrowsePage {
+        older: bool,
+    },
     ExternalEditor,
     ToggleToolOutputs,
     ToggleThinkingVisibility,
@@ -114,6 +121,8 @@ pub struct Screen {
     prompt_recall: Mutex<PromptRecall>,
     submissions: mpsc::Receiver<String>,
     input: Option<TerminalInput>,
+    header: Arc<Container>,
+    setup: Arc<Container>,
     rows: Arc<Container>,
     search: AltScreenSearch,
     completion: completion::Completion,
@@ -122,9 +131,11 @@ pub struct Screen {
     claimed_keys: Mutex<std::collections::HashSet<KeyCode>>,
     replay_key: Mutex<Option<KeyEvent>>,
     search_bar: Arc<SearchBar>,
-    status: Arc<Text>,
+    pending: Arc<Container>,
+    status: Arc<Container>,
+    title_working: Mutex<Option<bool>>,
     footer: Arc<crate::footer::Footer>,
-    dialog: Arc<Text>,
+    dialog: Arc<Container>,
     editor_slot: Arc<Container>,
     question: Mutex<Option<Question>>,
     attachments: Mutex<StagedImages>,
@@ -228,6 +239,8 @@ struct Question {
 }
 
 enum DialogEditor {
+    Ask(Arc<ask::Answer>),
+    Picker(Arc<PickerView>),
     Text(Arc<Editor>),
     Secret(Arc<rpi_tui::Input>),
 }
@@ -235,46 +248,58 @@ enum DialogEditor {
 impl DialogEditor {
     fn component(&self) -> Arc<dyn Component> {
         match self {
+            Self::Picker(view) => view.component(),
             Self::Text(editor) => editor.clone(),
             Self::Secret(editor) => editor.clone(),
+            Self::Ask(answer) => answer.clone(),
         }
     }
 
     fn focus(&self, focused: bool) {
         match self {
+            Self::Picker(view) => view.focus(focused),
             Self::Text(editor) => editor.set_focused(focused),
             Self::Secret(editor) => editor.set_focused(focused),
+            Self::Ask(answer) => answer.focus(focused),
         }
     }
 
     fn value(&self) -> String {
         match self {
+            Self::Picker(_) => String::new(),
             Self::Text(editor) => editor.get_expanded_text(),
             Self::Secret(editor) => editor.get_value(),
+            Self::Ask(answer) => answer.value(),
         }
     }
 
     fn clear(&self) {
         match self {
+            Self::Picker(_) => {}
             Self::Text(editor) => editor.set_text(""),
             Self::Secret(editor) => editor.clear(),
+            Self::Ask(answer) => answer.clear(),
         }
     }
 
     fn key(&self, key: crossterm::event::KeyEvent) {
         match self {
+            Self::Picker(view) => view.key(key),
             Self::Text(editor) => {
                 editor.handle_key(key);
             }
             Self::Secret(editor) => editor.handle_key(key),
+            Self::Ask(answer) => answer.key(key),
         }
     }
 
     fn paste(&self, text: &str) {
         let text = safe_text(text);
         match self {
+            Self::Picker(view) => view.paste(&text),
             Self::Text(editor) => editor.handle_paste(&text),
             Self::Secret(editor) => editor.handle_paste(&text),
+            Self::Ask(answer) => answer.paste(&text),
         }
     }
 }
@@ -307,9 +332,10 @@ impl Screen {
             return Err("rpi-tui requires a terminal on stdin and stdout".into());
         }
         let rows = Arc::new(Container::new());
-        let status = Arc::new(Text::new("rpi-tui", 1, 0));
+        let pending = Arc::new(Container::new());
+        let status = Arc::new(Container::new());
         let footer = Arc::new(crate::footer::Footer::new(footer_mode));
-        let dialog = Arc::new(Text::new("", 1, 0));
+        let dialog = Arc::new(Container::new());
         let preferences = Preferences::load();
         let terminal_progress = preferences
             .as_ref()
@@ -340,11 +366,39 @@ impl Screen {
         let editor_slot = Arc::new(Container::new());
         editor_slot.add_child(editor.clone());
         let attachment_status = Arc::new(Container::new());
-        let scroll = Arc::new(ScrollView::primary(rows.clone()));
+        let header = Arc::new(Container::new());
+        let setup = Arc::new(Container::new());
+        let document = Arc::new(Container::new());
+        document.add_child(header.clone());
+        document.add_child(setup.clone());
+        document.add_child(rows.clone());
+        document.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        let scroll = Arc::new(ScrollView::new(
+            document,
+            rpi_tui::scroll_view::ScrollViewOptions {
+                follow: rpi_tui::FollowMode::End,
+                primary: true,
+                scrollbar: rpi_tui::scroll_view::ScrollbarMode::Hidden,
+                ..Default::default()
+            },
+        ));
         let panels = panels::Panels::new(scroll);
         let search_bar = Arc::new(SearchBar::new());
         let completion =
             completion::Completion::new(preferences.as_ref().map_or(5, |p| p.autocomplete_items));
+        let dock = Arc::new(VStack::from_children(vec![
+            StackChild::Entry(StackEntry::new(pending.clone())),
+            StackChild::Entry(StackEntry::new(status.clone())),
+            StackChild::Entry(StackEntry::new(dialog.clone())),
+            StackChild::Entry(StackEntry::new(attachment_status.clone())),
+            StackChild::Entry(StackEntry::new(completion.slot.clone())),
+            StackChild::Entry(StackEntry::new(panels.above.clone())),
+            StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
+            StackChild::Entry(StackEntry::new(panels.below.clone())),
+            StackChild::Entry(StackEntry::new(search_bar.clone())),
+            StackChild::Entry(StackEntry::new(footer.clone())),
+            StackChild::Entry(StackEntry::new(panels.footer.clone())),
+        ]));
         let root = Arc::new(VStack::from_children(vec![
             StackChild::Entry(
                 StackEntry::new(panels.transcript.clone())
@@ -353,22 +407,13 @@ impl Screen {
                     .shrink(1)
                     .min_size(1),
             ),
-            StackChild::Entry(StackEntry::new(search_bar.clone())),
-            StackChild::Entry(StackEntry::new(status.clone())),
-            StackChild::Entry(StackEntry::new(dialog.clone())),
-            StackChild::Entry(StackEntry::new(attachment_status.clone())),
-            StackChild::Entry(StackEntry::new(completion.slot.clone())),
-            StackChild::Entry(StackEntry::new(panels.above.clone())),
-            StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
-            StackChild::Entry(StackEntry::new(panels.below.clone())),
-            StackChild::Entry(StackEntry::new(footer.clone())),
-            StackChild::Entry(StackEntry::new(panels.footer.clone())),
+            StackChild::Entry(StackEntry::new(dock).shrink(1)),
         ]));
         let display = Arc::new(DisplayContext::new(rpi_tui::get_capabilities()));
         let terminal = display_context::with(Some(&display), || {
             Arc::new(TuiAltScreen::new(
                 Box::new(ProcessTerminal::new()),
-                false,
+                true,
                 None,
             ))
         });
@@ -394,6 +439,8 @@ impl Screen {
             prompt_recall: Mutex::default(),
             submissions,
             input: None,
+            header,
+            setup,
             rows,
             search: AltScreenSearch::new(),
             completion,
@@ -403,7 +450,9 @@ impl Screen {
             replay_key: Mutex::default(),
             search_bar,
             footer,
+            pending,
             status,
+            title_working: Mutex::default(),
             dialog,
             editor_slot,
             question: Mutex::new(None),
@@ -455,8 +504,7 @@ impl Screen {
         state: &crate::footer::Metrics,
         location: (&str, Option<&str>),
         name: &str,
-        label: &str,
-        thinking: Option<&str>,
+        model: (&str, Option<&str>),
         extension: &str,
         visibility: crate::footer::AutoVisibility,
     ) {
@@ -464,26 +512,77 @@ impl Screen {
         footer.set_cwd(&Self::footer_label(location.0));
         footer.set_git_branch(location.1.map(Self::footer_label).as_deref());
         footer.set_session_name(Some(&Self::footer_label(name)));
-        footer.set_model(&Self::footer_label(label));
-        footer.set_thinking_level(thinking.map(Self::footer_label).as_deref());
+        footer.set_model(&Self::footer_label(model.0));
+        footer.set_thinking_level(model.1.map(Self::footer_label).as_deref());
         footer.set_extension_status(&Self::footer_label(extension));
         footer.set_usage(state.usage);
         footer.set_cache_hit_rate(state.hit_rate);
         footer.set_context_usage(state.percent, state.window);
         footer.set_auto_compact(state.auto_compact);
         *self.footer.automatic.lock().unwrap() = visibility;
-        self.status.set_text("");
+        self.status.clear();
         self.footer.active.store(true, Ordering::Relaxed);
         self.terminal.request_render(false);
     }
 
     pub fn status(&self, text: &str) {
         self.footer.active.store(false, Ordering::Relaxed);
-        self.status.set_text(safe_text(text));
+        self.status
+            .replace_children(vec![Arc::new(Text::new(safe_text(text), 1, 0))]);
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn pending_queue(&self, queue: &Value) {
+        let muted = theme().colors.muted;
+        let mut rows: Vec<Arc<dyn Component>> = vec![];
+        for (name, label) in [("steering", "Steering"), ("followUp", "Follow-up")] {
+            for text in queue[name]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if rows.is_empty() {
+                    rows.push(Arc::new(rpi_tui::Spacer::new(1)))
+                }
+                rows.push(Arc::new(Text::new(
+                    muted.fg(&format!("{label}: {}", safe_excerpt(text, 1024))),
+                    1,
+                    0,
+                )));
+            }
+        }
+        if !rows.is_empty() {
+            let hint = format!(
+                "↳ {} to edit all queued messages",
+                self.binding_label(keys::DEQUEUE)
+            );
+            rows.push(Arc::new(Text::new(muted.fg(&hint), 1, 0)));
+        }
+        self.pending.replace_children(rows);
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn tick_working(&self) {
+        if self.editor.working().is_some() {
+            self.terminal.request_render(false);
+        }
+    }
+
     pub(crate) fn program_status(&self, state: ProgramState) {
+        let working = state == ProgramState::Working;
+        if (working && self.terminal_progress) != self.editor.working().is_some() {
+            self.editor
+                .set_working(working.then(|| rpi_tui::editor::WorkingState {
+                    started_at: std::time::Instant::now(),
+                    message: "Working…".into(),
+                }));
+            self.terminal.request_render(false);
+        }
+        if self.title_working.lock().unwrap().replace(working) != Some(working) {
+            self.terminal
+                .set_title(if working { "@ rpi ⟳" } else { "@ rpi" });
+        }
         if self.terminal_progress {
             self.terminal.set_program_status(&ProgramStatus {
                 state,
@@ -491,6 +590,29 @@ impl Screen {
                 message: None,
             });
         }
+    }
+
+    pub(crate) fn options(&self, view: &Arc<PickerView>) {
+        let mut question = self.question.lock().expect("question editor");
+        if matches!(question.as_ref().map(|q| &q.editor),Some(DialogEditor::Picker(current)) if Arc::ptr_eq(current,view))
+        {
+            return;
+        }
+        if let Some(previous) = question.take() {
+            previous.editor.focus(false);
+        }
+        self.dialog.clear();
+        self.clear_completion();
+        self.editor.set_focused(false);
+        view.focus(true);
+        let component = view.component();
+        self.editor_slot.replace_children(vec![component.clone()]);
+        self.terminal.set_focus(Some(component));
+        *question = Some(Question {
+            id: "native-options".into(),
+            editor: DialogEditor::Picker(view.clone()),
+        });
+        self.terminal.request_render(false);
     }
 
     pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
@@ -508,8 +630,11 @@ impl Screen {
         initial: Option<&str>,
         masked: bool,
     ) {
-        if self.dialog.get_text() != safe_text(text) {
-            self.dialog.set_text(safe_text(text));
+        if text.is_empty() {
+            self.dialog.clear();
+        } else {
+            self.dialog
+                .replace_children(vec![Arc::new(Text::new(safe_text(text), 1, 0))]);
             self.terminal.request_render(false);
         }
         let mut question = self.question.lock().expect("question editor");
@@ -584,7 +709,7 @@ impl Screen {
             .map_err(|error| format!("Could not write editor file: {error}"))?;
         let editor = ["RPI_EXTERNAL_EDITOR", "VISUAL", "EDITOR"]
             .into_iter()
-            .filter_map(|key| std::env::var_os(key))
+            .filter_map(std::env::var_os)
             .find(|value| !value.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "nano" }.into());
         drop(self.input.take());
@@ -711,14 +836,24 @@ impl Screen {
         }
     }
 
-    pub(crate) fn startup_logo(&self) {
-        self.rows.add_child(Arc::new(StartupLogo));
-        self.terminal.request_render(false);
-    }
-
     pub fn notice(&self, text: &str) {
-        self.rows
-            .add_child(Arc::new(Text::new(safe_text(text), 1, 0)));
+        let c = theme().colors;
+        let text = safe_text(text);
+        let mut lines = text.split('\n');
+        let mut formatted = format!(
+            "  {} {}",
+            c.info.fg("ℹ"),
+            c.muted.fg(lines.next().unwrap_or_default())
+        );
+        for line in lines {
+            formatted.push('\n');
+            if !line.is_empty() {
+                formatted.push_str("    ");
+                formatted.push_str(&c.muted.fg(line));
+            }
+        }
+        self.rows.add_child(Arc::new(Text::new(formatted, 1, 0)));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
@@ -803,38 +938,13 @@ impl Screen {
     pub(crate) fn markdown(&self, text: &str) {
         self.rows
             .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
-    pub fn show_sessions(
-        &self,
-        sessions: &[&Value],
-        offset: usize,
-        total: usize,
-        all: bool,
-        query: &str,
-    ) {
-        self.rows.clear();
-        for (index, session) in sessions.iter().enumerate() {
-            self.notice(&format!(
-                "{}. {} ({}) {}",
-                offset + index + 1,
-                session["title"].as_str().unwrap_or("Untitled session"),
-                session["sessionId"].as_str().unwrap_or_default(),
-                if all {
-                    session["cwd"].as_str().unwrap_or_default()
-                } else {
-                    ""
-                }
-            ));
-        }
-        self.status(&format!(
-            "Resume a session · {} · {}–{} of {total} · Tab changes scope · filter: {query} · number to open, n/p to page, Esc to exit",
-            if all {"all projects"} else {"this project"},
-            if total == 0 {0} else {offset+1},
-            offset + sessions.len()
-        ));
-        self.terminal.request_render(true);
+    pub(crate) fn reset_header(&self) {
+        self.header.clear();
+        self.setup.clear();
     }
 
     pub fn append_older_to_scrollback(&mut self, messages: &[Value]) -> bool {
@@ -1003,6 +1113,7 @@ impl Screen {
             Some("assistant") => {
                 let index = *self.assistant.get_or_insert_with(|| {
                     let component = Arc::new(AssistantMessageComponent::default());
+                    component.set_trailing_spacing(1);
                     component.set_show_images(show_images);
                     component.set_hide_thinking(self.hide_thinking.load(Ordering::Relaxed));
                     self.rows.add_child(component.clone());
@@ -1058,7 +1169,10 @@ impl Screen {
                 }
             }
             Some("user") if finished => {
-                self.notice(&format!("You: {}", text_content(&message["content"])));
+                let text = safe_text(&text_content(&message["content"]));
+                self.rows
+                    .add_child(Arc::new(rpi_tui::UserMessageComponent::new(text)));
+                self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
                 let mut images = ImageBudget::default();
                 for block in message["content"]
                     .as_array()
@@ -1103,7 +1217,8 @@ impl Screen {
                         row.result(
                             &message["content"],
                             true,
-                            message["details"]["markdown"] == true,
+                            &message["details"],
+                            self.terminal.width(),
                             message["isError"] == true,
                             show_images,
                         );
@@ -1189,6 +1304,16 @@ impl Screen {
         let Some(id) = event["toolCallId"].as_str() else {
             return;
         };
+        if let Some(args) = event
+            .get("args")
+            .filter(|args| args.as_object().is_some_and(|o| !o.is_empty()))
+        {
+            let args = safe_excerpt(&args.to_string(), 4096);
+            if let Some(tool) = self.tools.get(id) {
+                tool.set_args(&args)
+            }
+            self.tool_args.insert(id.to_owned(), args);
+        }
         let row = self.tools.entry(id.into()).or_insert_with(|| {
             ToolRow::new(
                 &self.rows,
@@ -1207,7 +1332,8 @@ impl Screen {
             row.result(
                 output.get("content").unwrap_or(output),
                 finished,
-                output["details"]["markdown"] == true,
+                &output["details"],
+                self.terminal.width(),
                 event["isError"] == true,
                 show_images,
             );
@@ -1630,6 +1756,13 @@ impl Screen {
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if self.bound(&key, keys::PASTE_IMAGE) {
                     let pasted = match question.as_ref().map(|question| &question.editor) {
+                        Some(editor @ (DialogEditor::Picker(_) | DialogEditor::Ask(_))) => self
+                            .clipboard(|c| c.get_text().ok())
+                            .flatten()
+                            .is_some_and(|text| {
+                                editor.paste(&text);
+                                true
+                            }),
                         Some(DialogEditor::Secret(editor)) => self
                             .clipboard(|clipboard| clipboard.get_text().ok())
                             .flatten()
@@ -1646,7 +1779,22 @@ impl Screen {
                     }
                 }
                 if let Some(question) = question.as_ref() {
-                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    if matches!(&question.editor,DialogEditor::Picker(view) if matches!(view.as_ref(),PickerView::Page(_)))
+                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    {
+                        return Ok(Some(Input::Shortcut(Shortcut::BrowsePage {
+                            older: key.code == KeyCode::PageDown,
+                        })));
+                    }
+                    let activate = key.code == KeyCode::Enter
+                        || (key.code == KeyCode::Char(' ')
+                            && matches!(&question.editor,DialogEditor::Picker(view) if view.settings_index().is_some()));
+                    if activate && key.modifiers.is_empty() {
+                        if matches!(&question.editor,DialogEditor::Ask(answer) if answer.open_freeform())
+                        {
+                            self.terminal.request_render(false);
+                            return Ok(None);
+                        }
                         return Ok(Some(Input::Submit {
                             text: question.editor.value(),
                             follow_up: false,

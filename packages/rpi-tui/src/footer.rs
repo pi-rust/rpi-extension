@@ -61,7 +61,7 @@ pub(crate) struct Footer {
 impl Footer {
     pub fn new(mode: Mode) -> Self {
         let component = FooterComponent::new();
-        component.set_hints("");
+        component.set_hints("Enter send · Esc abort · /hotkeys");
         Self {
             component,
             automatic: Mutex::default(),
@@ -176,4 +176,16 @@ pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
     }
     (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| head[..7].to_owned())
+}
+
+pub(crate) fn model_label(model: &str) -> String {
+    let Some((provider, id)) = model.split_once('/') else {
+        return model.into();
+    };
+    let short = id
+        .rsplit([':', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+    format!("({provider}) {short}")
 }

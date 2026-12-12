@@ -1,45 +1,98 @@
 use std::sync::Arc;
 
-use rpi_tui::{Component, Container, Text, ToolExecutionComponent};
+use rpi_tui::{
+    bash_execution::{BashExecutionComponent, BashTruncation},
+    Container, ToolExecutionComponent,
+};
 use serde_json::Value;
 
 use super::{images::ImageBudget, safe_text};
 
+enum Card {
+    Bash(Arc<BashExecutionComponent>),
+    Tool(Arc<ToolExecutionComponent>),
+}
+
 pub(super) struct ToolRow {
-    card: Arc<ToolExecutionComponent>,
+    name: String,
+    card: Card,
     output: Arc<Container>,
     pub(super) finished: bool,
 }
 
 impl ToolRow {
     pub(super) fn new(rows: &Container, name: &str, args: &str, expanded: bool) -> Self {
-        let card = Arc::new(ToolExecutionComponent::new(&safe_text(name), args));
-        card.set_running();
-        card.set_expanded(expanded);
         let output = Arc::new(Container::new());
         let row = Arc::new(Container::new());
-        row.replace_children(vec![card.clone(), output.clone()]);
-        rows.add_child(row);
-        Self {
+        let card = if name == "bash" {
+            let panel = Arc::new(BashExecutionComponent::new(""));
+            row.add_child(panel.clone());
+            Card::Bash(panel)
+        } else {
+            let panel = Arc::new(ToolExecutionComponent::new(&safe_text(name), ""));
+            if is_ask_user_tool(name) {
+                panel.set_display_title("ASK USER");
+            }
+            panel.set_running();
+            row.add_child(panel.clone());
+            Card::Tool(panel)
+        };
+        let tool = Self {
+            name: name.to_owned(),
             card,
-            output,
+            output: output.clone(),
             finished: false,
-        }
+        };
+        tool.set_args(args);
+        tool.set_expanded(expanded);
+        row.add_child(output);
+        rows.add_child(row);
+        tool
     }
 
     pub(super) fn set_expanded(&self, expanded: bool) {
-        self.card.set_expanded(expanded);
+        match &self.card {
+            Card::Tool(card) => card.set_expanded(expanded),
+            Card::Bash(card) => card.set_expanded(expanded),
+        }
     }
 
     pub(super) fn set_args(&self, args: &str) {
-        self.card.set_args(args);
+        let parsed = || serde_json::from_str::<Value>(args).unwrap_or_default();
+        match &self.card {
+            Card::Bash(card) => {
+                if let Some(command) = parsed()["command"].as_str() {
+                    card.set_command(&safe_text(command));
+                }
+            }
+            Card::Tool(card) if is_ask_user_tool(&self.name) => {
+                card.set_args(&safe_text(&ask_user_args_display(&parsed())))
+            }
+            Card::Tool(card) => {
+                if self.name == "read" {
+                    if let Some(path) = parsed()["path"].as_str() {
+                        let mut parts = path.rsplit(['/', '\\']);
+                        if parts
+                            .next()
+                            .is_some_and(|file| file.eq_ignore_ascii_case("SKILL.md"))
+                        {
+                            if let Some(skill) = parts.next().filter(|s| !s.is_empty()) {
+                                card.set_skill_name(safe_text(skill));
+                            }
+                        }
+                    }
+                }
+                card.set_args(args);
+            }
+        }
     }
 
     pub(super) fn result(
         &mut self,
         content: &Value,
         finished: bool,
-        markdown: bool,
+        details: &Value,
+        width: usize,
         error: bool,
         show_images: bool,
     ) {
@@ -63,13 +116,53 @@ impl ToolRow {
                 _ => {}
             }
         }
-        if finished {
-            self.card.set_result_markdown(markdown);
-            self.card.set_result(&text, error);
-            self.finished = true;
-        } else if !text.is_empty() {
-            rows.insert(0, Arc::new(Text::new(text, 1, 0)) as Arc<dyn Component>);
+        match &self.card {
+            Card::Bash(card) => {
+                if let Some(command) = details["command"].as_str() {
+                    card.set_command(&safe_text(command))
+                }
+                if !text.is_empty() {
+                    card.append_output(&text)
+                }
+                if finished {
+                    let code = details["exitCode"]
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .unwrap_or(i32::from(error));
+                    card.set_complete(
+                        Some(code),
+                        details["cancelled"] == true,
+                        BashTruncation {
+                            truncated: details["truncation"]["truncated"] == true
+                                || details["truncated"] == true,
+                            full_output_path: details["full_output_path"]
+                                .as_str()
+                                .or_else(|| details["fullOutputPath"].as_str())
+                                .map(safe_text),
+                        },
+                    );
+                }
+            }
+            Card::Tool(card) => {
+                let question = is_ask_user_tool(&self.name);
+                if finished && question && text.trim().is_empty() && !error {
+                    text = "Answer recorded.".into()
+                }
+                if finished || !text.is_empty() {
+                    card.set_result_markdown(!question && details["markdown"] == true);
+                    card.set_result(&text, error);
+                    if !finished {
+                        card.set_running()
+                    }
+                }
+                if self.name == "edit" {
+                    if let Some(diff) = details["diff"].as_str().filter(|s| !s.is_empty()) {
+                        card.set_diff(rpi_tui::diff::render_diff(&safe_text(diff), width));
+                    }
+                }
+            }
         }
+        self.finished = finished;
         self.output.replace_children(rows);
     }
 }
@@ -83,4 +176,134 @@ pub(super) fn safe_excerpt(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}…", safe_text(&text[..end]))
+}
+
+// Keep the native question display separate from the transport payload.
+fn is_ask_user_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "ask_user" | "ask_user_question")
+}
+
+/// Render ask_user tool-call ARGUMENTS as a readable question. The raw
+/// transport JSON must never leak into the transcript.
+fn ask_user_args_display(args: &Value) -> String {
+    if args.is_null() {
+        return String::new();
+    }
+    if let Some(summary) = args
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return format!("Confirmation requested: {summary}");
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let questions: Vec<&Value> = args
+        .get("questions")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .map(|items| items.iter().collect())
+        .unwrap_or_else(|| vec![args]);
+
+    for question in questions {
+        let prompt = question
+            .get("question")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("question").and_then(Value::as_str))
+            .map(str::trim)
+            .unwrap_or_default();
+        if prompt.is_empty() {
+            continue;
+        }
+        if let Some(header) = question
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            lines.push(format!("{header}: {prompt}"));
+        } else {
+            lines.push(prompt.to_string());
+        }
+        let context = question
+            .get("context")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("context").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if let Some(context) = context {
+            lines.push(format!("  {context}"));
+        }
+        let options = question
+            .get("options")
+            .and_then(Value::as_array)
+            .or_else(|| args.get("options").and_then(Value::as_array));
+        if let Some(options) = options {
+            let labels: Vec<String> = options
+                .iter()
+                .filter_map(|option| {
+                    option
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .or_else(|| option.as_str())
+                        .map(str::trim)
+                        .filter(|label| !label.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
+            if !labels.is_empty() {
+                lines.push(format!("Choices: {}", labels.join(", ")));
+            }
+        }
+        if let Some(suggest) = question
+            .get("suggest")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("suggest").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            lines.push(format!("Suggestions: {suggest}"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpi_tui::Component;
+    use serde_json::json;
+    #[test]
+    fn bash_snapshots_replace_output_and_keep_the_command() {
+        let rows = Container::new();
+        let mut row = ToolRow::new(&rows, "bash", r#"{"command":"echo test"}"#, true);
+        row.result(&json!("one"), false, &Value::Null, 80, false, false);
+        row.result(
+            &json!("one two"),
+            true,
+            &json!({"exitCode":0}),
+            80,
+            false,
+            false,
+        );
+        let Card::Bash(card) = row.card else { panic!() };
+        assert_eq!(card.get_output(), "one two");
+        assert!(rpi_tui::strip_ansi(&rows.render(80).join("\n")).contains("echo test"));
+    }
+
+    #[test]
+    fn questions_show_choices_without_the_raw_payload() {
+        let args =
+            json!({"question":"Choose one","private":"hidden","options":[{"title":"Yes"},"No"]});
+        let rows = Container::new();
+        let _row = ToolRow::new(&rows, "ask_user", &args.to_string(), true);
+        let text = rpi_tui::strip_ansi(&rows.render(100).join("\n"));
+        assert!(
+            text.contains("ASK USER") && text.contains("Choices: Yes, No"),
+            "{text}"
+        );
+        assert!(!text.contains("hidden"));
+    }
 }

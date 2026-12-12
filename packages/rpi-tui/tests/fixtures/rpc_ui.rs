@@ -65,7 +65,7 @@ rpi_plugin_sdk::string_handler! {
 }
 rpi_plugin_sdk::string_handler! {
     fn ui_fixture(args_json, out, _user_data) {
-        let envelope: Value = serde_json::from_str(&args_json.to_owned()).unwrap_or_default();
+        let envelope: Value = serde_json::from_str(args_json).unwrap_or_default();
         let args = envelope["args"].as_str().unwrap_or_default();
         let value: Value = serde_json::from_str(args).unwrap_or_default();
         let response = match (args, value["action"].as_str()) {

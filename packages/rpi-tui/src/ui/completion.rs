@@ -1,14 +1,35 @@
 use super::{editor_draft, safe_text};
 use crossterm::event::{KeyCode, KeyEvent};
-use rpi_tui::{Container, Editor, Text};
+use rpi_tui::{Component, Container, Editor};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+
+struct Candidate {
+    text: String,
+    label: String,
+    description: String,
+    space: bool,
+    directory: bool,
+}
+
+struct PopupRow(String);
+impl Component for PopupRow {
+    fn render(&self, width: usize) -> Vec<String> {
+        let padding = usize::from(width > 1);
+        let line = rpi_tui::truncate_to_width(&self.0, width - padding, "…");
+        vec![format!("{}{line}", " ".repeat(padding))]
+    }
+    fn invalidate(&self) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 struct Menu {
     draft: (String, usize),
     start: usize,
     end: usize,
-    items: Vec<(String, String, bool, bool)>,
+    items: Vec<Candidate>,
     path: bool,
     command_name: bool,
     selected: usize,
@@ -57,12 +78,14 @@ impl Completion {
                 if text.contains(char::is_control) {
                     return None;
                 }
-                Some((
-                    text.to_owned(),
-                    safe_text(item["label"].as_str().unwrap_or(text)),
-                    item["space"] == true && item["directory"] != true,
-                    item["directory"] == true,
-                ))
+                let single_line = |s: &str| safe_text(s).replace(['\n', '\t'], " ");
+                Some(Candidate {
+                    text: text.to_owned(),
+                    label: single_line(item["label"].as_str().unwrap_or(text)),
+                    description: single_line(item["description"].as_str().unwrap_or_default()),
+                    space: item["space"] == true && item["directory"] != true,
+                    directory: item["directory"] == true,
+                })
             })
             .collect();
         if items.is_empty() {
@@ -83,20 +106,25 @@ impl Completion {
     }
 
     fn paint(&self, menu: &Menu) {
-        let first = menu.selected.saturating_sub(self.visible - 1);
-        let text = menu
-            .items
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(self.visible)
-            .map(|(i, (_, label, _, _))| {
-                format!("{} {label}", if i == menu.selected { "›" } else { " " })
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.slot
-            .replace_children(vec![Arc::new(Text::new(text, 1, 0))]);
+        let first = menu
+            .selected
+            .saturating_sub(self.visible / 2)
+            .min(menu.items.len().saturating_sub(self.visible));
+        let c = rpi_tui::theme().colors;
+        let mut rows: Vec<Arc<dyn Component>> = Vec::new();
+        for (i, item) in menu.items.iter().enumerate().skip(first).take(self.visible) {
+            let (prefix, color) = if i == menu.selected {
+                ("→ ", c.accent)
+            } else {
+                ("  ", c.muted)
+            };
+            rows.push(Arc::new(PopupRow(format!(
+                "{prefix}{} {}",
+                color.fg(&item.label),
+                c.muted.fg(&item.description)
+            ))));
+        }
+        self.slot.replace_children(rows);
     }
 
     pub fn key(&self, key: &KeyEvent, editor: &Editor) -> bool {
@@ -121,7 +149,7 @@ impl Completion {
                     % count;
                 menu.navigated = true;
                 self.paint(menu);
-                return true;
+                true
             }
             KeyCode::Tab | KeyCode::Enter | KeyCode::Char('\r' | '\n') => {
                 let enter = key.code != KeyCode::Tab;
@@ -137,7 +165,7 @@ impl Completion {
                 let matches_typed_command = !menu.command_name
                     || menu.navigated
                     || menu.items[menu.selected]
-                        .0
+                        .text
                         .starts_with(&menu.draft.0[..menu.end]);
                 if enter
                     && !((slash && matches_typed_command)
@@ -145,14 +173,19 @@ impl Completion {
                         || (path
                             && (menu.navigated
                                 || menu.items.len() == 1
-                                || menu.items[menu.selected].3)))
+                                || menu.items[menu.selected].directory)))
                 {
                     *slot = None;
                     self.slot.clear();
                     return false;
                 }
                 let mut draft = menu.draft.0.clone();
-                let (text, _, add_space, directory) = &menu.items[menu.selected];
+                let Candidate {
+                    text,
+                    space: add_space,
+                    directory,
+                    ..
+                } = &menu.items[menu.selected];
                 let mut insert = text.clone();
                 if argument && *add_space {
                     insert.insert(0, ' ');
@@ -170,12 +203,12 @@ impl Completion {
                 editor.set_cursor(row, col);
                 *slot = None;
                 self.slot.clear();
-                return !(enter && slash);
+                !(enter && slash)
             }
             _ => {
                 *slot = None;
                 self.slot.clear();
-                return key.code == KeyCode::Esc;
+                key.code == KeyCode::Esc
             }
         }
     }

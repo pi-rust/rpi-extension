@@ -1,7 +1,10 @@
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::options_picker::{self, clean, PickerView};
 use crate::session::Session;
+use rpi_tui::SelectItem;
+use std::sync::Arc;
 
 const PAGE_SIZE: usize = 8;
 
@@ -55,6 +58,8 @@ struct Item {
 }
 
 pub(crate) struct ResourceBrowser {
+    pub view: Arc<PickerView>,
+    overview: bool,
     group: Group,
     query: String,
     cursors: Vec<usize>,
@@ -65,6 +70,8 @@ impl ResourceBrowser {
     pub async fn open(session: &Session, group: Group) -> Result<Self, String> {
         let page = Self::read(session, group, "", 0, None).await?;
         Ok(Self {
+            view: selector(group, &page, ""),
+            overview: false,
             group,
             query: String::new(),
             cursors: vec![0],
@@ -108,89 +115,145 @@ impl ResourceBrowser {
         Ok(reply["items"][0]["name"].as_str() == Some(name))
     }
 
-    pub async fn select(
-        &mut self,
-        session: &Session,
-        input: &str,
-    ) -> Result<Option<String>, String> {
-        let input = input.trim();
-        match input {
-            "n" => {
-                if let Some(next) = self.page.next_offset {
-                    self.page = Self::read(
-                        session,
-                        self.group,
-                        &self.query,
-                        next,
-                        Some(&self.page.revision),
-                    )
-                    .await?;
-                    self.cursors.push(next);
-                }
+    pub async fn overview(session: &Session) -> Result<Self, String> {
+        let mut lines = vec!["📂 Discovered resources for this session:".to_owned()];
+        for (group, label, empty) in [
+            (Group::Files, "Context", "(no context files loaded)"),
+            (
+                Group::Skills,
+                "Skills",
+                "(none discovered — create .rpi/skills/ or ~/.rpi/agent/skills/)",
+            ),
+            (
+                Group::Templates,
+                "Prompt templates",
+                "(none — create .rpi/prompts/ or ~/.rpi/agent/prompts/)",
+            ),
+        ] {
+            let mut page = Self::read(session, group, "", 0, None).await?;
+            if page.total == 0 {
+                lines.push(format!("  {label}: {empty}"));
+                continue;
             }
-            "p" => {
-                if self.cursors.len() > 1 {
-                    let offset = self.cursors[self.cursors.len() - 2];
-                    self.page = Self::read(
-                        session,
-                        self.group,
-                        &self.query,
-                        offset,
-                        Some(&self.page.revision),
-                    )
-                    .await?;
-                    self.cursors.pop();
+            lines.push(format!("  {label} ({}):", page.total));
+            for batch in 0..5 {
+                for item in &page.items {
+                    let desc = item
+                        .description
+                        .as_deref()
+                        .unwrap_or("(no description)")
+                        .chars()
+                        .take(72)
+                        .collect::<String>();
+                    lines.push(match group {
+                        Group::Files => format!("    • {}", item.name),
+                        Group::Skills => format!("    • {} — {desc}", item.name),
+                        Group::Templates => format!("    • /{} — {desc}", item.name),
+                    })
                 }
-            }
-            text => {
-                if let Ok(index) = text.parse::<usize>() {
-                    let item = index
-                        .checked_sub(1)
-                        .and_then(|index| self.page.items.get(index))
-                        .ok_or("Choose a visible resource number")?;
-                    return match self.group {
-                        Group::Files => Ok(None),
-                        Group::Skills => Ok(Some(format!("/skills {} ", item.name))),
-                        Group::Templates => Ok(Some(format!("/template:{} ", item.name))),
-                    };
+                let Some(next) = page.next_offset else { break };
+                if batch == 4 {
+                    lines.push(format!("    … /context {}", group.wire()));
+                    break;
                 }
-                let (group, query) =
-                    Group::parse(text).map_or((self.group, text), |group| (group, ""));
-                self.page = Self::read(session, group, query, 0, None).await?;
-                self.group = group;
-                self.query = query.to_owned();
-                self.cursors.truncate(1);
+                page = Self::read(session, group, "", next, Some(&page.revision)).await?;
             }
         }
-        Ok(None)
+        lines.push(
+            "  Use --no-skills/-ns, --no-prompt-templates/-np, --no-context-files/-nc to suppress."
+                .into(),
+        );
+        let items = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let line = clean(&line);
+                SelectItem::new(&i.to_string(), &line).with_search_text(&line)
+            })
+            .collect();
+        let list = Arc::new(rpi_tui::SelectList::new(items, 10));
+        let view = Arc::new(PickerView::Search(Arc::new(
+            rpi_tui::SearchableSelectList::new(
+                Some("Context — loaded resources"),
+                Some("Esc/Enter close · Type to filter · ↑/↓ browse · /usage for token totals"),
+                list,
+            ),
+        )));
+        Ok(Self {
+            view,
+            overview: true,
+            group: Group::Files,
+            query: String::new(),
+            cursors: vec![0],
+            page: Page {
+                items: vec![],
+                total: 0,
+                next_offset: None,
+                revision: String::new(),
+            },
+        })
     }
 
-    pub fn text(&self) -> String {
-        let mut lines = vec![format!(
-            "{} · {} loaded",
-            self.group.title(),
-            self.page.total
-        )];
-        for (index, item) in self.page.items.iter().enumerate() {
-            let description = item.description.as_deref().filter(|text| !text.is_empty());
-            let label = if let Some(description) = description {
-                format!("{} · {description}", item.name)
-            } else {
-                item.name.clone()
+    pub async fn turn(&mut self, session: &Session, older: bool) -> Result<(), String> {
+        let query = self.view.query();
+        if self.query != query {
+            self.page = Self::read(session, self.group, &query, 0, None).await?;
+            self.query = query;
+            self.cursors.truncate(1);
+        } else if older {
+            let Some(next) = self.page.next_offset else {
+                return Ok(());
             };
-            lines.push(if matches!(self.group, Group::Files) {
-                label
-            } else {
-                format!("{}. {label}", index + 1)
-            });
+            self.page =
+                Self::read(session, self.group, &query, next, Some(&self.page.revision)).await?;
+            self.cursors.push(next);
+        } else if self.cursors.len() > 1 {
+            let offset = self.cursors[self.cursors.len() - 2];
+            self.page = Self::read(
+                session,
+                self.group,
+                &query,
+                offset,
+                Some(&self.page.revision),
+            )
+            .await?;
+            self.cursors.pop();
         }
-        if self.page.items.is_empty() {
-            lines.push("No matching resources".into());
-        }
-        lines.push("Files / skills / templates · n next · p previous · Esc closes".into());
-        if !matches!(self.group, Group::Files) {
-            lines.push("Enter a row number or filter text".into());
-        }
-        lines.join("\n")
+        self.view = selector(self.group, &self.page, &self.query);
+        Ok(())
     }
+
+    pub fn selected(&self) -> Option<Option<String>> {
+        if self.overview {
+            return Some(None);
+        }
+        let item = self.page.items.get(self.view.index()?)?;
+        Some(match self.group {
+            Group::Files => None,
+            Group::Skills => Some(format!("/skills {} ", item.name)),
+            Group::Templates => Some(format!("/template:{} ", item.name)),
+        })
+    }
+}
+
+fn selector(group: Group, page: &Page, query: &str) -> Arc<PickerView> {
+    let items = page
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let name = clean(&item.name);
+            let description = clean(item.description.as_deref().unwrap_or_default());
+            SelectItem::new(&i.to_string(), &name)
+                .with_description(&description)
+                .with_search_text(&format!("{name} {description}"))
+        })
+        .collect();
+    options_picker::page(
+        group.title(),
+        "Type to filter · PgUp/PgDn browse pages · Esc closes",
+        items,
+        query,
+        0,
+    )
 }
