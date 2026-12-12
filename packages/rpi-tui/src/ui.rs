@@ -587,9 +587,10 @@ impl Screen {
         }
     }
 
-    pub(crate) fn program_status(&self, state: ProgramState) {
-        let working = state == ProgramState::Working;
-        if (working && self.terminal_progress) != self.editor.working().is_some() {
+    pub(crate) fn program_status(&self, state: ProgramState, running: bool) {
+        // The question overlay blocks input but does not restart the run clock.
+        let working = running && self.terminal_progress;
+        if working != self.editor.working().is_some() {
             self.editor
                 .set_working(working.then(|| rpi_tui::editor::WorkingState {
                     started_at: std::time::Instant::now(),
@@ -597,9 +598,9 @@ impl Screen {
                 }));
             self.terminal.request_render(false);
         }
-        if self.title_working.lock().unwrap().replace(working) != Some(working) {
+        if self.title_working.lock().unwrap().replace(running) != Some(running) {
             self.terminal
-                .set_title(if working { "@ rpi ⟳" } else { "@ rpi" });
+                .set_title(if running { "@ rpi ⟳" } else { "@ rpi" });
         }
         if self.terminal_progress {
             self.terminal.set_program_status(&ProgramStatus {

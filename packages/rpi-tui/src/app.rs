@@ -1169,7 +1169,7 @@ impl ViewState {
         } else {
             ProgramState::Idle
         };
-        screen.program_status(program_state);
+        screen.program_status(program_state, self.running || self.user_shell.is_some());
         if let Some(dialog) = self.dialogs.front() {
             screen.ask(
                 dialog["requestId"].as_str().unwrap_or_default(),
@@ -1363,6 +1363,7 @@ impl ViewState {
         }
         if message["role"] == "assistant" {
             self.live_assistant = None;
+            self.footer_metrics.record_assistant(&message);
         }
         if let Some(id) = id {
             message["entryId"] = json!(id);

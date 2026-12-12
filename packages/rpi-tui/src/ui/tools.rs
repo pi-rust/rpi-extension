@@ -70,16 +70,11 @@ impl ToolRow {
             slot
         });
         let args = if is_ask_user_tool(name) {
-            safe_text(&ask_user_args_display(
-                &serde_json::from_str(args).unwrap_or_default(),
-            ))
+            question_history_args(args)
         } else {
             safe_text(args)
         };
         let card = Arc::new(ToolExecutionComponent::new(&safe_text(name), &args));
-        if is_ask_user_tool(name) {
-            card.set_display_title("ASK USER");
-        }
         card.set_expanded(expanded);
         let mut images = ImageBudget::default();
         let mut output: Vec<Arc<dyn rpi_tui::Component>> = vec![card.clone()];
@@ -202,7 +197,7 @@ impl ToolRow {
                 if finished || !text.is_empty() {
                     card.set_result_markdown(!question && details["markdown"] == true);
                     card.set_result(&text, error);
-                    if !finished {
+                    if !finished && !question {
                         card.set_running()
                     }
                 }
@@ -232,6 +227,34 @@ pub(super) fn safe_excerpt(text: &str, limit: usize) -> String {
 // Keep the native question display separate from the transport payload.
 fn is_ask_user_tool(tool_name: &str) -> bool {
     matches!(tool_name, "ask_user" | "ask_user_question")
+}
+
+// The ordinary history component expects JSON, including when expanded.
+// Only pass display fields. Never fall back to the raw transport payload.
+fn question_history_args(args: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(args) else {
+        return String::new();
+    };
+    let mut fields = Vec::new();
+    for key in ["question", "summary", "header", "context", "suggest"] {
+        if value[key].is_string() {
+            fields.push(format!(r#""{key}":{}"#, value[key]));
+        }
+    }
+    if let Some(options) = value["options"].as_array() {
+        let titles: Vec<_> = options
+            .iter()
+            .filter_map(|option| option.as_str().or_else(|| option["title"].as_str()))
+            .collect();
+        fields.push(format!(r#""options":{}"#, serde_json::json!(titles)));
+    }
+    if value["questions"].is_array() {
+        fields.push(format!(
+            r#""questions":{}"#,
+            serde_json::json!(ask_user_args_display(&value))
+        ));
+    }
+    safe_text(&format!("{{{}}}", fields.join(",")))
 }
 
 /// Render ask_user tool-call ARGUMENTS as a readable question. The raw
@@ -373,6 +396,13 @@ mod tests {
             text.contains("ASK USER") && text.contains("Choices: Yes, No"),
             "{text}"
         );
+        assert!(!text.contains("hidden"));
+        let history = Container::new();
+        let message = json!({"toolName":"ask_user","content":"Yes"});
+        ToolRow::history(&history, None, &message, &args.to_string(), true, false);
+        let text = rpi_tui::strip_ansi(&history.render(100).join("\n"));
+        assert!(text.contains(r#"✓ ask_user "Choose one""#), "{text}");
+        assert!(text.contains(r#"options=["Yes","No"]"#), "{text}");
         assert!(!text.contains("hidden"));
     }
 }

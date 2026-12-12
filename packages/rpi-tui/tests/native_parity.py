@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ import time
 import threading
 from http.server import ThreadingHTTPServer
 
-from pty_rpc import Model, Terminal, configure
+from pty_rpc import Model, TAIL, Terminal, configure
 from tui_screen import screen
 
 
@@ -49,7 +50,14 @@ class ToolModel(Model):
         self.send_frame({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
 
 
-def capture_frame(terminal, name, keys, marker):
+def normalized_time(line):
+    # PTYs don't share a clock. Keep status glyphs, titles, units, widths,
+    # alignment, styles and cursor, ignoring only animation phase and digits.
+    line = re.sub(r"^─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working… \d(?=s )", "─ ⠋ Working… 0", line)
+    return re.sub(r"^(  ✓ ASK USER )\d\.\d(?=s [▸▾])", r"\g<1>0.0", line)
+
+
+def capture_frame(terminal, name, keys, marker, *, live=False):
     size = terminal.size
     if keys:
         terminal.send(keys)
@@ -58,18 +66,29 @@ def capture_frame(terminal, name, keys, marker):
     while True:
         terminal.receive(.08)
         lines, cursor = screen(terminal.output, *size)
+        if live:
+            lines = [normalized_time(line) for line in lines]
         if name == "editor":
             ready = lines[-4] == "" and lines[-5] == marker and "Select model" not in lines
         else:
             ready = any(marker in line for line in lines)
         if name == "reply":
             ready = ready and "↑10 ↓5" in lines[-1] and "Working" not in lines[-5]
+        if name == "settled question":
+            ready = ready and "↑20 ↓10" in lines[-1] and any('✓ ask_user "' in line for line in lines)
+        if name in ("settled question", "draft sent", "queue complete"):
+            ready = ready and not any("Working…" in line for line in lines)
         complete = terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h")
         if ready and previous == (lines, cursor) and complete:
             break
         previous = (lines, cursor)
         assert time.monotonic() < deadline, (name, marker, lines)
-    return lines, cursor, screen(terminal.output, *size, styles=True)
+    visible = terminal.output.rfind(b"\x1b[?25h") >= terminal.output.rfind(b"\x1b[?25l")
+    # No widget cursor in a selection-only dialog. A full-width repaint
+    # leaves a hidden terminal pen at the end of whichever row changed last.
+    if not visible and cursor[1] == size[1]:
+        cursor = None
+    return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
 
 def capture(command, root, env, size):
@@ -169,8 +188,8 @@ def seeded_session(host, root, env):
     return shared, path.relative_to(shared)
 
 
-def check_frame(reference, label, terminal, name, keys, marker):
-    lines, cursor, styles = capture_frame(terminal, name, keys, marker)
+def check_frame(reference, label, terminal, name, keys, marker, *, live=False):
+    lines, cursor, styles = capture_frame(terminal, name, keys, marker, live=live)
     if label == "native":
         reference[name] = lines, cursor, styles
         return
@@ -183,6 +202,59 @@ def check_frame(reference, label, terminal, name, keys, marker):
             for j, (old, new) in enumerate(zip(row, styles[i])) if old != new]
     assert not diff, (name, "style", diff[:5])
     print("PASS", terminal.size, name)
+
+
+def compare_streaming(host, frontend, server, ask_user):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, server.server_port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        extensions = root / "agent/extensions"
+        extensions.mkdir()
+        shutil.copyfile(ask_user, extensions / ask_user.name)
+        reference = {}
+        for label, command in [
+                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
+                ("extension", frontend)]:
+            server.finish_response.clear()
+            server.ask_now = threading.Event()
+            server.prompt_started = threading.Event()
+            server.queue_started = threading.Event()
+            server.queue_release = threading.Event()
+            server.queue_prompts = []
+            server.answers = []
+            with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
+                def check(name, keys, marker):
+                    check_frame(reference, label, terminal, name, keys, marker, live=True)
+
+                terminal.resize(42, 116)
+                terminal.wait_screen("(fixture) parity-model")
+                terminal.send(b"ask for an option\r")
+                assert server.prompt_started.wait(10)
+                check("running", None, "Working…")
+                terminal.send(b"\x1b[200~draft-must-survive\x1b[201~")
+                terminal.wait_screen("draft-must-survive")
+                server.ask_now.set()
+                check("question", None, "→ First fixture")
+                check("question navigation", b"\x1b[B", "→ Second fixture")
+                check("streaming", b"\r", "fixture streams")
+                assert "Second fixture" in str(server.answers)
+                server.finish_response.set()
+                check("settled question", None, TAIL)
+                check("question details", b"\x0f", "args: question=")
+                check("question collapsed", b"\x0f", 'ask_user "Choose the parity option" ▸')
+                check("draft sent", b"\r", "Native model received the preserved draft.")
+                terminal.send(b"queue fixture initial\r")
+                assert server.queue_started.wait(10)
+                check("steering", b"queue fixture steering\r", "Steering: queue fixture steering")
+                check("follow-up", b"queue fixture followup\x1b\r", "Follow-up: queue fixture followup")
+                server.queue_release.set()
+                check("queue complete", None, "Native answer for queue fixture followup")
+                assert server.queue_prompts == ["queue fixture initial", "queue fixture steering",
+                                                "queue fixture followup"]
+                terminal.quit()
 
 
 def compare_tools(host, frontend, port):
@@ -283,6 +355,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
     suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--ask-user", type=Path,
+                        help="real ask_user library for streaming, question and queue comparison")
     suites.add_argument("--tools", action="store_true",
                         help="compare read, edit and bash cards and history with a matching host")
     suites.add_argument("--controls", action="store_true",
@@ -308,7 +382,9 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            if args.tools:
+            if args.ask_user:
+                compare_streaming(host, frontend, server, args.ask_user)
+            elif args.tools:
                 compare_tools(host, frontend, server.server_port)
             elif args.sessions or args.controls:
                 compare_interactions(host, frontend, server.server_port, args.sessions)

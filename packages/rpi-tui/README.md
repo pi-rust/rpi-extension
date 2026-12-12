@@ -242,6 +242,10 @@ rename across the complete viewport. Use `--controls` for the provider list,
 protocol selection, masked login, cancellation, help and shortcut views.
 Use `--tools` to run read, edit and bash against a temporary file. It checks
 collapsed and expanded tool cards after a turn and after reopening the journal.
+Add `--ask-user target/debug/librpi_ask_user.dylib` for live streaming, an
+interactive question, draft recovery and queued steering and follow-ups.
+The live comparison ignores spinner phase and elapsed digits only. It still
+compares the status glyph, viewport, styles, token totals and cursor.
 
 ## Verify with a pseudo-terminal
 
