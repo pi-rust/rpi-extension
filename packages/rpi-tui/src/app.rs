@@ -19,7 +19,7 @@ use crate::options_picker::{OptionRow, OptionsPicker, Pick, SettingsPage};
 use crate::provider_auth::{self, Login, OAuthAction, ProviderForm};
 use crate::provider_menu;
 use crate::remote::{RemoteEvent, RemoteSession};
-use crate::resource_browser::{Group, ResourceBrowser};
+use crate::resource_browser::{Group, ResourceBrowser, SkillVisibility};
 use crate::session::Session;
 use crate::session::HISTORY_PAGE_SIZE;
 use crate::session_export::Export;
@@ -399,7 +399,14 @@ async fn run_session(
                         if result["hadErrors"] != true && screen.discover_themes() {
                             screen.reconcile_theme(session.local_resources().await);
                         }
-                        screen.notice(result["summary"].as_str().unwrap_or("Resource reload finished"));
+                        let summary = result["summary"].as_str().unwrap_or("Resource reload finished");
+                        if result["hadErrors"] == true {
+                            screen.error(summary);
+                        } else if result["hadWarnings"] == true {
+                            screen.notice(&format!("{summary} (with warnings)"));
+                        } else {
+                            screen.notice(summary);
+                        }
                         for detail in result["details"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                             screen.notice(detail);
                         }
@@ -843,6 +850,7 @@ struct ViewState {
     login: Option<Login>,
     provider_form: Option<ProviderForm>,
     resources: Option<ResourceBrowser>,
+    skill_visibility: SkillVisibility,
     committed: HashSet<String>,
     dialogs: VecDeque<Value>,
     messages: Vec<Value>,
@@ -968,9 +976,17 @@ impl ViewState {
         })
     }
 
-    async fn refresh_header(&self, session: &Session, screen: &Screen) {
+    async fn refresh_header(&mut self, session: &Session, screen: &Screen) {
         if !self.startup.quiet_startup {
-            screen.welcome(session, self.active_tools.as_deref()).await;
+            screen
+                .welcome(
+                    session,
+                    self.active_tools.as_deref(),
+                    &mut self.skill_visibility,
+                )
+                .await;
+        } else if session.is_local_terminal() && session.supports("get_context_inventory") {
+            self.skill_visibility.load(session).await;
         }
     }
 
@@ -2324,7 +2340,8 @@ impl ViewState {
             }
             "/usage" => screen.markdown(&usage_text(session).await?),
             "/context" if args.is_empty() && session.supports("get_context_inventory") => {
-                self.resources = Some(ResourceBrowser::overview(session).await?);
+                self.resources =
+                    Some(ResourceBrowser::overview(session, &self.skill_visibility).await?);
                 self.render_status(screen);
             }
             "/context" => {
@@ -2336,7 +2353,7 @@ impl ViewState {
                 self.browse_resources(session, screen, group).await?;
             }
             "/skills" if args.is_empty() => {
-                screen.note_lines(&ResourceBrowser::skills(session).await?);
+                screen.note_lines(&ResourceBrowser::skills(session, &self.skill_visibility).await?);
             }
             "/prompts" if args.is_empty() => {
                 self.browse_resources(session, screen, Group::Templates)

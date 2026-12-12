@@ -156,8 +156,12 @@ return trip. A reply that arrives while browsing leaves the older page in place.
 context files, skills, and prompt templates. The header and overview use the same
 resource inventory. Each group previews up to 16 native pages locally or
 4 on shared connections. Each page holds up to 40 rows or 32 KiB.
-A continuation mark indicates more entries. The hidden skill marker
-requires visibility metadata from the host. `/context files`, `/context skills` and `/context templates`
+A continuation mark indicates more entries. `/skills` and `/context` display
+`[hidden]` for skills that disable model invocation. When the native inventory
+omits this flag, an owned local session checks the first 16 KiB of the selected
+skill files on startup and successful reload. Paths must belong to a permitted
+skill source and the name and description must match the inventory. Shared
+and exact sessions rely on host metadata. `/context files`, `/context skills` and `/context templates`
 open paged lists. Type to filter the current page. Page Down applies a new
 query across pages, then Page Down and Page Up browse the results.
 
@@ -330,7 +334,7 @@ The test covers pending input, cancellation, rejection, multiple interactions,
 save and revoke against a local test provider. It never contacts a real provider.
 Use `--providers` for all six form steps, validation errors, protocol labels,
 removal, and cleanup of the default provider and model.
-Use `--resources` to check inventory, search, completion, and skill
+Use `--resources` to check hidden flags across reloads, search, completion, and skill
 activation during a turn. The loopback model checks the received text
 after a skill file changes and for both forms of a template name.
 Use `--tools` to run read, edit and bash against a temporary file. It checks

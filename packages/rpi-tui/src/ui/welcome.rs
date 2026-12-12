@@ -1,6 +1,6 @@
 //! Retained session header with the native responsive brand and live inventory.
 use super::{safe_text, Screen};
-use crate::resource_browser::{Group, ResourceBrowser};
+use crate::resource_browser::{Group, ResourceBrowser, SkillVisibility};
 use crate::session::Session;
 use rpi_tui::{theme, Container, DynamicBorder, Spacer, Text, TUI};
 use std::sync::Arc;
@@ -19,8 +19,8 @@ struct Listing {
 }
 
 impl Listing {
-    async fn load(session: &Session, group: Group) -> Option<Self> {
-        let (total, names) = ResourceBrowser::names(session, group).await.ok()?;
+    fn load(list: Option<(usize, Vec<String>)>) -> Option<Self> {
+        let (total, names) = list?;
         Some(Self {
             total,
             names: names.iter().map(|name| label(name)).collect(),
@@ -92,17 +92,25 @@ fn welcome(
 }
 
 impl Screen {
-    pub(crate) async fn welcome(&self, session: &Session, active: Option<&[String]>) {
+    pub(crate) async fn welcome(
+        &self,
+        session: &Session,
+        active: Option<&[String]>,
+        visibility: &mut SkillVisibility,
+    ) {
         let tools = active.map(|names| Listing {
             total: names.len(),
             names: names.iter().map(|v| label(v)).collect(),
         });
         let (skills, files) = tokio::join!(
-            Listing::load(session, Group::Skills),
-            Listing::load(session, Group::Files)
+            visibility.load(session),
+            ResourceBrowser::names(session, Group::Files)
         );
-        self.header
-            .replace_children(vec![welcome(tools, skills, files)]);
+        self.header.replace_children(vec![welcome(
+            tools,
+            Listing::load(skills),
+            Listing::load(files.ok()),
+        )]);
         self.terminal.request_render(false);
     }
 

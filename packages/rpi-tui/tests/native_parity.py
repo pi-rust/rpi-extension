@@ -947,6 +947,68 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
+def compare_visibility(host, frontend, port):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, port, version)
+        env.pop("NO_COLOR", None)
+        (root / "agent/.setup_done").touch()
+        project = root / "project"
+        reference = {}
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        if "--extension" in frontend:
+            native += ["--extension", frontend[frontend.index("--extension") + 1]]
+
+        def skill(folder, name, desc, hidden):
+            path = folder / name / "SKILL.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"---\nname: {name}\ndescription: {desc}\n"
+                            f"disable-model-invocation: {hidden}\n---\nPrivate skill body\n")
+
+        global_dir = root / "agent/skills"
+        project_dir = project / ".rpi/skills"
+        skill(global_dir, "shadow", "Global version", "false")
+        skill(global_dir, "manual", "Manual only", "true")
+        skill(root / "extra", "extra", "Additional dir", "true")
+        for label, command in [("native", native), ("extension", frontend)]:
+            for case, trusted, args in [
+                    ("trusted skills", True, []),
+                    ("untrusted skills", False, ["--no-tools"])]:
+                skill(project_dir, "shadow", "Project version", "true")
+                (root / "agent/trust.json").write_text(json.dumps({str(project): trusted}))
+                argv = [*command, "--session-dir", root / f"{label}-{case}",
+                        "--skill", root / "extra", *args]
+                with Terminal(argv, project, env) as terminal:
+                    terminal.resize(43, 116)
+
+                    def check(name, keys, marker):
+                        check_frame(reference, label, terminal, f"{case} {name}", keys, marker)
+
+                    check("header", b"", "(fixture) parity-model")
+                    skill(project_dir, "shadow", "Project version", "false")
+                    check("loaded flags", b"/skills\r", "Invoke with:")
+                    lines = "\n".join(screen(terminal.output, *terminal.size)[0])
+                    assert "manual [hidden]" in lines and "extra [hidden]" in lines, lines
+                    assert ("shadow [hidden]" in lines) == trusted, lines
+                    check("context", b"/context\r", "Context — loaded resources")
+                    check("close", b"\r", "Invoke with:")
+                    if trusted:
+                        settings = root / "agent/settings.json"
+                        saved = settings.read_bytes()
+                        settings.write_text("{")
+                        check("rejected reload", b"/reload\r", "Settings reload failed")
+                        check("preserved flags", b"/context\r", "Context — loaded resources")
+                        check("close after failure", b"\r", "Settings reload failed")
+                        settings.write_bytes(saved)
+                    check("reload", b"/reload\r", "Reloaded ")
+                    check("new flags", b"/context\r", "Context — loaded resources")
+                    assert "shadow [hidden]" not in "\n".join(screen(terminal.output, *terminal.size)[0])
+                    terminal.send(b"\x03")
+                    assert b"Private skill body" not in terminal.output
+                    terminal.quit()
+
+
 def compare_large_inventory(host, frontend, port):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -959,7 +1021,8 @@ def compare_large_inventory(host, frontend, port):
             name = f"case-{i:03d}"
             skill = root / "agent/skills" / name / "SKILL.md"
             skill.parent.mkdir(parents=True)
-            skill.write_text(f"---\nname: {name}\ndescription: Fixture {i:03d}\n---\nBody stays private.\n")
+            flag = "disable-model-invocation: true\n" if i == 164 else ""
+            skill.write_text(f"---\nname: {name}\ndescription: Fixture {i:03d}\n{flag}---\nBody stays private.\n")
         for i in range(48):
             prompt = root / f"agent/prompts/card-{i:03d}.md"
             prompt.write_text(f"---\ndescription: Fixture template {i:03d}\n---\nHello $1\n")
@@ -1227,6 +1290,7 @@ def run_suite(host, frontend, suite, ask_user):
             elif suite in ("auth", "oauth"):
                 compare_auth(host, frontend, server.server_port, ask_user if suite == "oauth" else None)
             elif suite == "resources":
+                compare_visibility(host, frontend, server.server_port)
                 compare_large_inventory(host, frontend, server.server_port)
                 compare_resources(host, frontend, server)
             elif suite == "providers":

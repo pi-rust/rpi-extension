@@ -3,8 +3,9 @@ use serde_json::{json, Value};
 
 use crate::options_picker::{self, clean, PickerView};
 use crate::session::Session;
+use rpi_extcore::service::{local_hidden_skills, LoadedSkillSource};
 use rpi_tui::SelectItem;
-use std::sync::Arc;
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 const PAGE_SIZE: usize = 8;
 const INVENTORY_PAGE_SIZE: usize = 40;
@@ -60,13 +61,13 @@ struct Page {
 struct Item {
     name: String,
     description: Option<String>,
-    #[serde(default)]
-    disable_model_invocation: bool,
+    path: Option<PathBuf>,
+    disable_model_invocation: Option<bool>,
 }
 
 impl Item {
     fn summary(&self, group: Group) -> String {
-        let hidden = if self.disable_model_invocation {
+        let hidden = if self.disable_model_invocation == Some(true) {
             " [hidden]"
         } else {
             ""
@@ -120,7 +121,57 @@ impl Page {
             .filter_map(|item| item["name"].as_str())
             .collect();
         for item in &mut self.items {
-            item.disable_model_invocation |= hidden.contains(item.name.as_str());
+            item.disable_model_invocation
+                .get_or_insert(hidden.contains(item.name.as_str()));
+        }
+    }
+}
+
+// Ordinary v1 revisions omit invocation flags. Capture them once when the
+// host loads (or reloads) resources, even if the welcome screen is hidden.
+#[derive(Default)]
+pub(crate) struct SkillVisibility {
+    revision: String,
+    hidden: HashSet<String>,
+}
+
+impl SkillVisibility {
+    pub async fn load(&mut self, session: &Session) -> Option<(usize, Vec<String>)> {
+        *self = Self::default();
+        let page = ResourceBrowser::inventory(session, Group::Skills)
+            .await
+            .ok()?;
+        if let Session::Local { service, id, host } = session {
+            if session.is_local_terminal() && host.ready()["resourceState"]["enabled"] != true {
+                let rows = page
+                    .items
+                    .iter()
+                    .filter(|item| item.disable_model_invocation.is_none())
+                    .filter_map(|item| {
+                        Some(LoadedSkillSource {
+                            name: item.name.clone(),
+                            description: item.description.clone()?,
+                            path: item.path.clone()?,
+                        })
+                    })
+                    .collect();
+                self.hidden = local_hidden_skills(service, id, rows).await;
+                self.revision = page.revision;
+            }
+        }
+        Some((
+            page.total,
+            page.items.into_iter().map(|item| item.name).collect(),
+        ))
+    }
+
+    fn apply(&self, page: &mut Page) {
+        if self.revision == page.revision {
+            for item in &mut page.items {
+                if self.hidden.contains(&item.name) {
+                    item.disable_model_invocation.get_or_insert(true);
+                }
+            }
         }
     }
 }
@@ -208,7 +259,11 @@ impl ResourceBrowser {
         ))
     }
 
-    async fn summaries(session: &Session, group: Group) -> Result<Page, String> {
+    async fn summaries(
+        session: &Session,
+        group: Group,
+        visibility: &SkillVisibility,
+    ) -> Result<Page, String> {
         let mut page = Self::inventory(session, group).await?;
         if matches!(group, Group::Skills)
             && !page.items.is_empty()
@@ -217,6 +272,8 @@ impl ResourceBrowser {
             if let Ok(state) = session.command(json!({"type":"get_resource_state"})).await {
                 page.apply_visibility(&state);
             }
+        } else if matches!(group, Group::Skills) {
+            visibility.apply(&mut page);
         }
         Ok(page)
     }
@@ -234,9 +291,12 @@ impl ResourceBrowser {
         Ok(reply["items"][0]["name"].as_str() == Some(name))
     }
 
-    pub async fn skills(session: &Session) -> Result<Vec<String>, String> {
+    pub async fn skills(
+        session: &Session,
+        visibility: &SkillVisibility,
+    ) -> Result<Vec<String>, String> {
         let mut lines = vec!["🧩 Skills available in this session:".to_owned()];
-        let page = Self::summaries(session, Group::Skills).await?;
+        let page = Self::summaries(session, Group::Skills, visibility).await?;
         if page.total == 0 {
             lines.push("  (none discovered — create .rpi/skills/ or ~/.rpi/agent/skills/)".into());
             return Ok(lines);
@@ -252,7 +312,7 @@ impl ResourceBrowser {
         Ok(lines)
     }
 
-    pub async fn overview(session: &Session) -> Result<Self, String> {
+    pub async fn overview(session: &Session, visibility: &SkillVisibility) -> Result<Self, String> {
         let mut lines = vec!["📂 Discovered resources for this session:".to_owned()];
         for (group, label, empty) in [
             (Group::Files, "Context", "(no context files loaded)"),
@@ -267,7 +327,7 @@ impl ResourceBrowser {
                 "(none — create .rpi/prompts/ or ~/.rpi/agent/prompts/)",
             ),
         ] {
-            let page = Self::summaries(session, group).await?;
+            let page = Self::summaries(session, group, visibility).await?;
             if page.total == 0 {
                 lines.push(format!("  {label}: {empty}"));
                 continue;
@@ -405,6 +465,24 @@ mod tests {
         page.items.clear();
         page.next_offset = Some(1);
         assert!(page.validate(1, 40, None).is_err());
+    }
+
+    #[test]
+    fn snapshot_supplements_only_missing_flags_from_the_same_inventory() {
+        let visibility = SkillVisibility {
+            revision: "current".into(),
+            hidden: HashSet::from(["sample".into()]),
+        };
+        let mut items = page();
+        items.revision = "stale".into();
+        visibility.apply(&mut items);
+        assert_eq!(items.items[0].disable_model_invocation, None);
+        items.revision = "current".into();
+        visibility.apply(&mut items);
+        assert_eq!(items.items[0].disable_model_invocation, Some(true));
+        items.items[0].disable_model_invocation = Some(false);
+        visibility.apply(&mut items);
+        assert_eq!(items.items[0].disable_model_invocation, Some(false));
     }
 
     #[test]

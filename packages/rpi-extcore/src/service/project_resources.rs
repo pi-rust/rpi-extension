@@ -1,4 +1,7 @@
 //! Resolve local resources against the admitted session's canonical project.
+mod skills;
+pub use skills::{local_hidden_skills, LoadedSkillSource};
+
 use super::{session_project, Service};
 use std::{
     collections::BTreeMap,
@@ -22,6 +25,11 @@ pub fn native_agent_dir() -> Option<PathBuf> {
 /// Only owned sessions using ordinary native discovery can adopt local
 /// resources. Never use a transcript-supplied path or the launch cwd here.
 pub async fn local_session_resource_dir(state: &Service, id: &str) -> Option<PathBuf> {
+    let (root, allowed) = owned_project(state, id).await?;
+    allowed.then(|| root.join(".rpi"))
+}
+
+async fn owned_project(state: &Service, id: &str) -> Option<(PathBuf, bool)> {
     if state.local_host_socket.is_some() || state.native_startup.required_resources.is_some() {
         return None;
     }
@@ -36,11 +44,10 @@ pub async fn local_session_resource_dir(state: &Service, id: &str) -> Option<Pat
         let allowed = approved.unwrap_or_else(|| {
             native_agent_dir().is_some_and(|dir| permits_resources(&dir, &project.root))
         });
-        allowed.then(|| project.root.join(".rpi"))
+        (project.root, allowed)
     })
     .await
     .ok()
-    .flatten()
 }
 
 fn permits_resources(dir: &Path, project: &Path) -> bool {
