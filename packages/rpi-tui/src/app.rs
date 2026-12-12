@@ -1783,7 +1783,7 @@ impl ViewState {
                     if login.submit(session, &text).await? {
                         screen.notice(&format!("Saved credentials for {}", login.provider));
                         self.login = None;
-                        reload_provider_catalog(commands, session, screen);
+                        reload_resources(commands, session, screen);
                     }
                 }
                 Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
@@ -1807,7 +1807,7 @@ impl ViewState {
                         let provider = result["provider"].as_str().unwrap_or("provider");
                         screen.notice(&format!("Added provider {provider}"));
                         self.provider_form = None;
-                        reload_provider_catalog(commands, session, screen);
+                        reload_resources(commands, session, screen);
                     }
                 }
                 Input::History(_) | Input::Dequeue | Input::Shortcut(_) => unreachable!(),
@@ -2345,13 +2345,10 @@ impl ViewState {
                 if self.running || !commands.is_empty() {
                     return Err("Wait for active operations before reloading resources".into());
                 }
+                // Native /reload acknowledges dispatch here. Both explicit
+                // and provider-triggered reloads then announce the RPC start.
                 screen.notice("Reloading extensions + resources…");
-                spawn_request(
-                    commands,
-                    session,
-                    "/reload",
-                    json!({"type":"reload_resources"}),
-                );
+                reload_resources(commands, session, screen);
             }
             "/settings" => {
                 self.open_settings(session, screen, 0).await?;
@@ -3069,7 +3066,7 @@ impl ViewState {
             .await?;
         self.options = None;
         screen.notice(&format!("Removed provider {provider}"));
-        reload_provider_catalog(commands, session, screen);
+        reload_resources(commands, session, screen);
         Ok(())
     }
 
@@ -3100,7 +3097,7 @@ impl ViewState {
                 self.login = Login::begin(session, provider.clone(), oauth).await?;
                 if self.login.is_none() {
                     screen.notice(&format!("Saved credentials for {provider}"));
-                    reload_provider_catalog(commands, session, screen);
+                    reload_resources(commands, session, screen);
                 }
             }
             Pick::Logout { provider, .. } => {
@@ -3109,7 +3106,7 @@ impl ViewState {
                     .await?;
                 if response["removed"] == true {
                     screen.notice(&format!("Removed saved credentials for {provider}"));
-                    reload_provider_catalog(commands, session, screen);
+                    reload_resources(commands, session, screen);
                 } else {
                     screen.notice(&format!("No saved credentials for {provider}"));
                 }
@@ -3488,12 +3485,13 @@ fn ranked_commands(
     ranked.into_iter().map(|(_, item)| item).collect()
 }
 
-fn reload_provider_catalog(
+fn reload_resources(
     commands: &mut JoinSet<(String, Result<Value, String>)>,
     session: &Session,
     screen: &Screen,
 ) {
     if session.supports("reload_resources") {
+        screen.notice("Reloading extensions + resources…");
         spawn_request(
             commands,
             session,

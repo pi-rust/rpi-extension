@@ -511,6 +511,7 @@ def compare_interactions(host, frontend, port, sessions):
                 ("image selector", b"/images other\r", "Placeholder only"),
                 ("session selector", b"\x03/session other\r", "Resume session"),
                 ("unregistered command", b"\x03/unregistered fixture\r", "Unregistered slash line reached the model."),
+                ("reload", b"/reload\r", "Reloaded "),
                 ("empty skills", b"/skills\r", "none discovered"),
                 ("version", b"/version\r", "Rust implementation"),
                 ("empty logout", b"/logout\r", "No saved provider credentials"),
@@ -530,9 +531,12 @@ def compare_interactions(host, frontend, port, sessions):
                 ("help", b"/help\r", "Exit the application"),
             ]
         reference = {}
-        for label, command in [
-                ("native", [host, "--native-tui", "--tui-mode", "fullscreen"]),
-                ("extension", frontend)]:
+        native = [host, "--native-tui", "--tui-mode", "fullscreen"]
+        if not sessions and "--extension" in frontend:
+            # /reload reports discovered plugin counts. Give the reference
+            # the same library but keep the native terminal in charge.
+            native += ["--extension", frontend[frontend.index("--extension") + 1]]
+        for label, command in [("native", native), ("extension", frontend)]:
             # Opening a journal may append facts. Each UI gets the same bytes.
             session_dir = root / label
             selection = ["--session-dir", session_dir]
