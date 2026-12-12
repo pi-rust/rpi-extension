@@ -186,7 +186,12 @@ can be selected.
 removes a saved provider configuration. Restart rpi after adding or removing
 a provider. Removing the default provider also clears its saved default model.
 `/trust [yes|no|clear]` updates the native
-project's trust record. `/login [provider]` prompts for a masked API key or OAuth response.
+project's trust record. Use `/login` to choose a provider and enter a masked
+API key or OAuth response. The native shortcuts `/login PROVIDER KEY` and
+`/login KEY` also work. The single argument form treats an unrecognized
+token as an Anthropic key and can replace the saved credential. A provider
+name alone reports a missing key. Inline login arguments are masked and
+excluded from draft sharing, completion and prompt recall.
 `/logout [provider]` removes saved credentials and revokes a stored OAuth grant.
 The terminal asks the native host to refresh providers after a credential change.
 OAuth prompts show the provider's URL and instructions. Esc cancels response

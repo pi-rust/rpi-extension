@@ -65,6 +65,33 @@ impl Login {
     }
 }
 
+/// Native shortcut semantics, including canonical catalog case. A single
+/// unknown token is an Anthropic key, never a provider name to print or log.
+pub(crate) fn inline_key<'a>(
+    args: &'a str,
+    providers: &[crate::options_picker::OptionRow],
+) -> Result<(String, &'a str), String> {
+    use crate::options_picker::Pick;
+    let (first, key) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let provider = providers
+        .iter()
+        .find(|row| row.label.eq_ignore_ascii_case(first));
+    match (provider,key.trim()) {
+        (Some(_),"") => Err(format!("Missing API key for provider '{first}'.")),
+        (None,"") => Ok(("anthropic".into(),first)),
+        (Some(row),_) if matches!(row.pick,Pick::Login{oauth:true,..}) =>
+            Err(format!("Provider '{first}' uses OAuth. Use /login to start its interactive login.")),
+        (Some(row),key) => Ok((row.label.clone(),key)),
+        (None,_) => Err(format!("Unknown provider '{first}'. Use /login to choose a provider, or /login <api-key> for the Anthropic shortcut.")),
+    }
+}
+
+pub(crate) fn login_args(text: &str) -> Option<&str> {
+    text.trim_start()
+        .strip_prefix("/login")?
+        .strip_prefix(char::is_whitespace)
+}
+
 pub(crate) async fn save_key(session: &Session, provider: &str, key: &str) -> Result<(), String> {
     if key.is_empty() {
         return Err(format!("API key for {provider} cannot be empty."));

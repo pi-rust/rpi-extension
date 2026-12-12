@@ -122,3 +122,101 @@ fn single_line(placeholder: &str, masked: bool) -> DialogEditor {
     input.set_masked(masked);
     DialogEditor::SingleLine(input)
 }
+
+// Keep /login arguments in a separate, disposable editing buffer. Only the
+// masked projection reaches the main editor, its undo stack, and the terminal.
+impl Screen {
+    pub(crate) fn entering_login(&self) -> bool {
+        self.login_args.lock().unwrap().is_some()
+    }
+
+    fn paint_login(&self, field: &rpi_tui::Editor) {
+        let value = field.get_text();
+        let offset = field.cursor_position().1.min(value.len());
+        let prefix = "/login ";
+        self.editor
+            .set_text(&format!("{prefix}{}", "*".repeat(value.chars().count())));
+        self.editor
+            .set_cursor(0, prefix.len() + value[..offset].chars().count());
+        self.clear_completion();
+    }
+
+    pub(super) fn paste_login(&self, text: &str) -> bool {
+        let mut buffer = self.login_args.lock().unwrap();
+        if buffer.is_none() {
+            let prefix = self.editor.get_text();
+            if !"/login ".starts_with(prefix.trim_start())
+                || self.editor.cursor_position() != (0, prefix.len())
+            {
+                return false;
+            }
+            if prefix.trim_start().is_empty() && !text.trim_start().starts_with("/login") {
+                return false;
+            }
+            let line = format!("{prefix}{text}");
+            let Some(args) = crate::provider_auth::login_args(&line) else {
+                return false;
+            };
+            let field = rpi_tui::Editor::simple();
+            super::set_editor_text_at_end(
+                &field,
+                &safe_text(args.trim_end()).replace(['\n', '\r'], " "),
+            );
+            *buffer = Some(field);
+        } else if let Some(field) = buffer.as_ref() {
+            field.insert(&safe_text(text.trim_end()).replace(['\n', '\r'], " "));
+        }
+        self.paint_login(buffer.as_ref().unwrap());
+        self.terminal.request_render(false);
+        true
+    }
+
+    pub(super) fn login_key(
+        &self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<Option<super::Input>> {
+        use crossterm::event::KeyCode;
+        use rpi_tui::keybindings::keys;
+        let mut buffer = self.login_args.lock().unwrap();
+        if buffer.is_none() {
+            if key.code != KeyCode::Char(' ') || !key.modifiers.is_empty() {
+                return None;
+            }
+            let text = self.editor.get_text();
+            if text.trim_start() != "/login" || self.editor.cursor_position() != (0, text.len()) {
+                return None;
+            }
+            *buffer = Some(rpi_tui::Editor::simple());
+        } else if self.bound(&key, keys::CLEAR) || self.bound(&key, keys::INTERRUPT) {
+            buffer.take();
+            self.editor.clear();
+        } else if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\n' | '\r'))
+        {
+            let text = format!("/login {}", buffer.take()?.get_text());
+            self.editor.clear();
+            self.terminal.request_render(false);
+            return Some(Some(super::Input::Submit {
+                text,
+                follow_up: false,
+            }));
+        } else if let Some(field) = buffer.as_ref() {
+            if key.code == KeyCode::Backspace && field.get_text().is_empty() {
+                buffer.take();
+                super::set_editor_text_at_end(&self.editor, "/login");
+            } else if self.bound(&key, keys::PASTE_IMAGE) {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if let Some(text) = self.clipboard(|c| c.get_text().ok()).flatten() {
+                    field.insert(&safe_text(text.trim_end()).replace(['\n', '\r'], " "));
+                }
+            } else if !matches!(key.code, KeyCode::Enter | KeyCode::Char('\n' | '\r')) {
+                field.handle_key(key);
+            }
+        }
+        if let Some(field) = buffer.as_ref() {
+            self.paint_login(field);
+        }
+        self.terminal.request_render(false);
+        Some(None)
+    }
+}

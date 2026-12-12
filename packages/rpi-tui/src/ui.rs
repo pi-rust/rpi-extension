@@ -157,6 +157,7 @@ pub struct Screen {
     editor: Arc<Editor>,
     bindings: Arc<Keybindings>,
     prompt_recall: Mutex<PromptRecall>,
+    login_args: Mutex<Option<Editor>>,
     submissions: mpsc::Receiver<String>,
     input: Option<TerminalInput>,
     header: Arc<Container>,
@@ -515,6 +516,7 @@ impl Screen {
             editor,
             bindings,
             prompt_recall: Mutex::default(),
+            login_args: Mutex::default(),
             submissions,
             input: None,
             header,
@@ -784,11 +786,17 @@ impl Screen {
     }
 
     pub(crate) fn prepare_prompt(&self, text: &str) {
+        self.login_args.lock().unwrap().take();
         self.prompt_recall
             .lock()
             .expect("prompt history")
             .stop_browsing();
-        set_editor_text_at_end(&self.editor, text);
+        if crate::provider_auth::login_args(text).is_some() {
+            self.editor.clear();
+            self.paste_login(text);
+        } else {
+            set_editor_text_at_end(&self.editor, text);
+        }
         self.terminal.request_render(false);
     }
 
@@ -1586,6 +1594,9 @@ impl Screen {
     }
 
     fn paste(&self, text: &str) {
+        if self.paste_login(text) {
+            return;
+        }
         let mut attachments = self.attachments.lock().expect("image attachments");
         match attachments.stage(text) {
             Some(Ok(())) => self.show_attachment_count(attachments.len()),
@@ -1636,10 +1647,15 @@ impl Screen {
     }
 
     pub(crate) fn accept_completion(&self) -> bool {
-        self.completion.key(
-            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            &self.editor,
-        )
+        self.completion_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+    }
+
+    fn completion_key(&self, key: &KeyEvent) -> bool {
+        let accepted = self.completion.key(key, &self.editor);
+        if accepted && key.code == KeyCode::Tab && self.editor.get_text() == "/login " {
+            *self.login_args.lock().unwrap() = Some(Editor::simple());
+        }
+        accepted
     }
 
     pub(crate) fn clear_completion(&self) {
@@ -1825,6 +1841,12 @@ impl Screen {
             }
         };
         if let Event::Key(key) = &event {
+            if !self.dialog_open() && !self.search.is_active() && key.kind != KeyEventKind::Release
+            {
+                if let Some(result) = self.login_key(*key) {
+                    return Ok(result);
+                }
+            }
             if replay.is_none() && !self.shortcut_names.lock().unwrap().is_empty() {
                 let release = key.kind == KeyEventKind::Release
                     && self.claimed_keys.lock().unwrap().remove(&key.code);
@@ -1878,7 +1900,7 @@ impl Screen {
                     return Ok(None);
                 }
                 if question.is_none() {
-                    if self.completion.key(&key, &self.editor) {
+                    if self.completion_key(&key) {
                         self.terminal.request_render(false);
                         return Ok(None);
                     }

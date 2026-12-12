@@ -1108,7 +1108,9 @@ def verify_loaded_resources(host, tui, root, env, server):
         assert "Fixture rendered two words / last" in server.resource_prompts[2]
         assert "Fixture rendered another phrase / tail" in server.resource_prompts[3]
         start = len(terminal.output)
-        terminal.send(b"/login anthropic\r")
+        terminal.send(b"/login\r")
+        terminal.wait_screen("Log in to provider")
+        terminal.send(b"anthropic\r")
         terminal.wait_for(b"API key for anthropic", timeout=30)
         key = b"masked-fixture-value"
         terminal.send(key)

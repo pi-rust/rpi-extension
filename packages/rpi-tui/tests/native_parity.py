@@ -517,6 +517,7 @@ def compare_auth(host, frontend, port, oauth):
                     check("waiting for oauth", b"zz-fixture\r", "Starting OAuth login for zz-fixture")
                     check("cancel pending oauth", b"stray\x1b", "OAuth flow cancelled.")
                     assert not auth.exists() or not json.loads(auth.read_text())
+                    check("no key for oauth", b"/login ZZ-FIXTURE dummy\r", "uses OAuth. Use /login")
                     check("oauth input", b"/login\rzz-fixture\r", "Authorize the local fixture")
                     check("empty oauth response", b"\r", "OAuth input cannot be empty.")
                     check("cancel oauth", b"\x1b", "OAuth login cancelled.")
@@ -542,6 +543,28 @@ def compare_auth(host, frontend, port, oauth):
                     check("stored key", b"/logout\r", "API key · remove saved credentials")
                     check("cancel removal", b"\x1b", "Saved credentials for anthropic")
                     reload("removed key", b"/logout Anthropic\r", "Removed saved credentials for anthropic")
+                    check("missing provider key", b"/login OpenAI\r", "Missing API key for provider 'OpenAI'")
+                    check("unknown login", b"/login wrong dummy\r", "Unknown provider 'wrong'")
+                    reload("inline login", b"/login OPENAI test-only-inline\r", "Saved credentials for openai")
+                    assert "test-only-inline" in auth.read_text()
+                    reload("inline logout", b"/logout openai\r", "Removed saved credentials for openai")
+                    reload("shortcut", b"\x1b[200~/login test-only-shortcut\x1b[201~\r", "Saved credentials for anthropic")
+                    assert "test-only-shortcut" in auth.read_text()
+                    reload("shortcut logout", b"/logout anthropic\r", "Removed saved credentials for anthropic")
+                    if label == "extension":
+                        assert b"test-only-shortcut" not in terminal.output
+                        assert b"test-only-inline" not in terminal.output
+                        # Tab completion supplies the separating space.
+                        terminal.send(b"/logi\t")
+                        terminal.wait_screen("/login")
+                        terminal.send(b"test-only-cancel")
+                        terminal.wait_screen("/login ****************")
+                        terminal.send(b"\x03")
+                        terminal.send(b"\x1b[A")
+                        terminal.receive(.2)
+                        assert b"test-only-cancel" not in terminal.output
+                        assert not json.loads(auth.read_text())
+                        terminal.send(b"\x03")
                 assert not json.loads(auth.read_text())
                 terminal.quit()
 

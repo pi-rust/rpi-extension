@@ -829,7 +829,7 @@ impl ViewState {
             return;
         }
         let draft = screen.editor_draft();
-        if draft.0.len() > 65_536 {
+        if draft.0.len() > 65_536 || provider_auth::login_args(&draft.0).is_some() {
             screen.clear_completion();
             return;
         }
@@ -1471,7 +1471,7 @@ impl ViewState {
                     crate::footer::AutoVisibility::read(&event["footerVisibility"]);
                 self.extension_status = event["text"].as_str().unwrap_or_default().to_owned();
             }
-            Some("extension_editor_edit") if self.share_editor => {
+            Some("extension_editor_edit") if self.share_editor && !screen.entering_login() => {
                 let content = event["text"].as_str().zip(event["mode"].as_str());
                 if let Some(draft) =
                     content.and_then(|(text, mode)| screen.apply_editor_edit(mode, text))
@@ -1482,7 +1482,9 @@ impl ViewState {
                         .and_then(|millis| {
                             tokio::time::Instant::now().checked_add(Duration::from_millis(millis))
                         })
-                        .filter(|_| !draft.trim().is_empty())
+                        .filter(|_| {
+                            !draft.trim().is_empty() && provider_auth::login_args(&draft).is_none()
+                        })
                         .map(|deadline| (deadline, draft));
                 }
             }
@@ -2313,7 +2315,22 @@ impl ViewState {
                         })
                     })
                     .collect();
-                if logout && args.is_empty() && rows.is_empty() {
+                if !logout && !args.is_empty() {
+                    match provider_auth::inline_key(args, &rows) {
+                        Ok((provider, key)) => {
+                            match provider_auth::save_key(session, &provider, key).await {
+                                Ok(()) => {
+                                    screen.notice(&format!(
+                                        "Saved credentials for {provider}; reloading providers…"
+                                    ));
+                                    reload_resources(commands, session, screen);
+                                }
+                                Err(error) => screen.error(&error),
+                            }
+                        }
+                        Err(error) => screen.error(&error),
+                    }
+                } else if logout && args.is_empty() && rows.is_empty() {
                     screen.notice("No saved provider credentials found.");
                 } else if logout
                     && !args.is_empty()
@@ -2957,6 +2974,9 @@ impl ViewState {
 
     async fn complete_command(&mut self, session: &Session, screen: &Screen) -> Result<(), String> {
         let draft = screen.editor_draft();
+        if provider_auth::login_args(&draft.0).is_some() {
+            return Ok(());
+        }
         if self.share_editor && draft.0.len() <= 65_536 && session.supports("complete_editor") {
             let frame = session
                 .command(json!({"type":"complete_editor","text":draft.0,"cursor":draft.1}))
