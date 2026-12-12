@@ -1621,6 +1621,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3492,6 +3494,7 @@ dependencies = [
  "base64 0.22.1",
  "crossterm",
  "fs2",
+ "image",
  "libc",
  "png",
  "rpi-extcore",

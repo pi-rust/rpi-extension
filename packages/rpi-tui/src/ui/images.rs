@@ -212,12 +212,6 @@ impl ImageBudget {
         if self.count >= MAX_IMAGES || encoded.len() > MAX_IMAGE_BASE64_BYTES {
             return None;
         }
-        let protocol = get_capabilities().protocol;
-        if protocol == ImageProtocol::None
-            || (protocol == ImageProtocol::Kitty && mime != "image/png")
-        {
-            return None;
-        }
         let data = STANDARD.decode(encoded).ok()?;
         if data.len() > MAX_IMAGE_BYTES
             || self.bytes + data.len() > MAX_TOTAL_IMAGE_BYTES
@@ -225,21 +219,64 @@ impl ImageBudget {
         {
             return None;
         }
+        // Kitty's f=100 protocol accepts PNG only. Convert the preview,
+        // never the original bytes stored in the prompt or the journal.
+        let data = if get_capabilities().protocol == ImageProtocol::Kitty && mime != "image/png" {
+            if mime != "image/jpeg" {
+                return None;
+            }
+            jpeg_preview(&data, MAX_TOTAL_IMAGE_BYTES - self.bytes)?
+        } else {
+            data
+        };
         self.count += 1;
         self.bytes += data.len();
         Some(data)
     }
 
     pub(super) fn component(&mut self, block: &Value, visible: bool) -> Arc<dyn Component> {
-        match self.decode(block) {
-            Some(data) => {
-                let image = Image::from_data(data, ImageOptions::default());
-                image.set_inline_visible(visible);
-                Arc::new(image)
-            }
-            None => Arc::new(Text::new("[Image]", 1, 0)),
-        }
+        let preview = Arc::new(rpi_tui::Container::new());
+        let image = if get_capabilities().protocol == ImageProtocol::None {
+            // Preserve the terminal component's distinct no-protocol and
+            // hidden placeholders without decoding an unused payload.
+            let mut image = Image::new();
+            image.set_alt_text("[Attached image]");
+            image
+        } else if let Some(data) = self.decode(block) {
+            Image::from_data(
+                data,
+                ImageOptions {
+                    width: Some(60),
+                    alt_text: Some("[Attached image]".into()),
+                    ..Default::default()
+                },
+            )
+        } else {
+            return Arc::new(Text::new("[Image preview unavailable]", 1, 0));
+        };
+        image.set_inline_visible(visible);
+        preview.add_child(Arc::new(image));
+        preview.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        preview
     }
+}
+
+fn jpeg_preview(bytes: &[u8], capacity: usize) -> Option<Vec<u8>> {
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(40 * 1024 * 1024);
+    reader.limits(limits);
+    let bitmap = reader.decode().ok()?;
+    let mut output = vec![0; capacity.min(MAX_IMAGE_BYTES)];
+    let mut writer = Cursor::new(output.as_mut_slice());
+    bitmap.write_to(&mut writer, ImageFormat::Png).ok()?;
+    let size = writer.position() as usize;
+    output.truncate(size);
+    Some(output)
 }
 
 fn dimensions_fit(data: &[u8], mime: &str, max_side: u32, max_pixels: u64) -> bool {
@@ -277,6 +314,19 @@ mod tests {
         let bytes = STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
         assert!(dimensions_fit(&bytes, "image/png", 1, 1));
         assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn kitty_jpeg_previews_are_bounded_pngs() {
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut data, image::ImageFormat::Jpeg)
+            .unwrap();
+        let data = data.into_inner();
+        let png = jpeg_preview(&data, 4096).unwrap();
+        assert!(dimensions_fit(&png, "image/png", 3, 6));
+        assert!(jpeg_preview(&data, 12).is_none());
+        assert!(jpeg_preview(&data[..4], 4096).is_none());
     }
 
     #[test]
