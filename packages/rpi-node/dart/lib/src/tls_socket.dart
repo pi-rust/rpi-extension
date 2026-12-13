@@ -53,8 +53,7 @@ final class _TlsSocket extends Stream<Uint8List> implements SecureSocket {
   @override
   void destroy() {
     if (_writer.destroyed) return;
-    _writer.destroyed = true;
-    _writer.resume();
+    _writer.stop();
     _input.close();
     _tls.close();
   }
@@ -118,7 +117,17 @@ final class _TlsWriter implements StreamConsumer<List<int>> {
   _TlsWriter(this._tls);
   final RawSecureSocket _tls;
   Completer<void>? _writable;
+  StreamIterator<List<int>>? _source;
+  Future<void>? _cancelling;
   bool destroyed = false;
+
+  void stop() {
+    destroyed = true;
+    // moveNext may be waiting for an upload that never produces another
+    // chunk. Cancel it as well as waking a partially written chunk.
+    _cancelling = _source?.cancel();
+    resume();
+  }
 
   void resume() {
     _writable?.complete();
@@ -127,17 +136,29 @@ final class _TlsWriter implements StreamConsumer<List<int>> {
 
   @override
   Future<void> addStream(Stream<List<int>> stream) async {
-    await for (final bytes in stream) {
-      var offset = 0;
-      while (offset < bytes.length) {
-        if (destroyed) throw const SocketException('TLS socket closed.');
-        offset += _tls.write(bytes, offset);
-        if (offset < bytes.length) {
-          final ready = _writable = Completer<void>();
-          _tls.writeEventsEnabled = true;
-          await ready.future;
+    if (destroyed) {
+      await stream.listen(null).cancel();
+      return;
+    }
+    final source = _source = StreamIterator(stream);
+    try {
+      while (await source.moveNext()) {
+        if (destroyed) return;
+        final bytes = source.current;
+        var offset = 0;
+        while (offset < bytes.length) {
+          if (destroyed) throw const SocketException('TLS socket closed.');
+          offset += _tls.write(bytes, offset);
+          if (offset < bytes.length) {
+            final ready = _writable = Completer<void>();
+            _tls.writeEventsEnabled = true;
+            await ready.future;
+          }
         }
       }
+    } finally {
+      _source = null;
+      await (_cancelling ?? source.cancel());
     }
   }
 

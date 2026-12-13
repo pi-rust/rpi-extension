@@ -136,13 +136,35 @@ HttpClient pinnedNodeClient(
         }
       }
 
+      // Cancel the wait without changing the previous selector's ownership.
+      // The selector's finally block discards its own forward exactly once.
+      Future<T> waitForRoute<T>(Future<T> work, [Duration? timeout]) async {
+        final stop = Completer<Never>();
+        void cancel() {
+          if (!stop.isCompleted) {
+            stop.completeError(const SocketException('Connection cancelled.'));
+          }
+        }
+
+        cancelAttempt = cancel;
+        try {
+          final pending = Future.any<T>([work, stop.future]);
+          if (cancelled) cancel();
+          return timeout == null
+              ? await pending
+              : await pending.timeout(timeout);
+        } finally {
+          cancelAttempt = null;
+        }
+      }
+
       Future<SecureSocket> connect() async {
         final getRelay = relayPort;
         final core = routes == null && getRelay == null
             ? null
             : NodeNetwork.current;
         if (core == null) {
-          return dial(uri.host, uri.port, null, 'direct');
+          return dial(uri.host, uri.port, directTimeout, 'direct');
         }
         try {
           return await dial(
@@ -172,7 +194,7 @@ HttpClient pinnedNodeClient(
         }
 
         try {
-          await previous.timeout(budget);
+          await waitForRoute(previous, budget);
           checkCancelled();
           final candidates =
               routes?.call() ?? [ForwardRoute('easytier', getRelay!)];
@@ -214,7 +236,7 @@ HttpClient pinnedNodeClient(
               active = candidates[action['index'] as int];
               try {
                 final timeout = remaining();
-                port = await active!.open().timeout(timeout);
+                port = await waitForRoute(active!.open(), timeout);
                 event = port != null && port > 0 && port <= 65535
                     ? 'opened'
                     : 'unavailable';
@@ -227,7 +249,9 @@ HttpClient pinnedNodeClient(
             }
             final delay = action['delayMs'] as int;
             if (delay > 0) {
-              await Future<void>.delayed(Duration(milliseconds: delay));
+              await waitForRoute(
+                Future<void>.delayed(Duration(milliseconds: delay)),
+              );
             }
             checkCancelled();
             try {
@@ -258,7 +282,11 @@ HttpClient pinnedNodeClient(
         }
       }
 
-      return ConnectionTask.fromSocket(connect(), () {
+      // HttpClient reserves TimeoutException for its own connection timer.
+      final socket = connect().onError<TimeoutException>((_, _) {
+        throw const SocketException('Node connection timed out.');
+      });
+      return ConnectionTask.fromSocket(socket, () {
         cancelled = true;
         cancelAttempt?.call();
       });
