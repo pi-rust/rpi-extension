@@ -130,6 +130,16 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                     "quick path Enter", "selected mid-path", "bare path Tab"):
             # The popup can contain the same marker before Tab is accepted.
             ready = lines[-4].strip() == marker and "parity-model" in lines[-1]
+        if name == "filter" and marker == "> alternate":
+            # The native picker can paint the new query in the previous
+            # two-result dock. Wait for the one-result layout to settle.
+            ready = (ready and lines[-3].startswith("→ alternate-model")
+                     and "parity-model" in lines[-1])
+        if name in ("untrusted suggestions", "trusted suggestions", "denied suggestions",
+                    "approved verbose suggestions"):
+            # A newly opened popup may precede the editor moving back into
+            # the viewport. Require the slash and the bottom status row too.
+            ready = ready and lines[-4].strip() == "/" and "parity-model" in lines[-1]
         if name == "endpoint close provider":
             ready = ready and "Select provider" not in lines
         if name == "selector navigate":
@@ -1622,12 +1632,12 @@ def compare_turns(host, frontend, server, *, burst=False):
                 terminal.send(b"/usage\r")
                 terminal.wait_screen("cache hit ratio")
                 for name, keys, marker in [
-                    ("open", b"\x1b[102;6uTUI", "Search: TUI"),
-                    ("replace", b"\x7f\x7f\x7fe", "Search: e"),
-                    ("first", b"\r", "Search: e"),
-                    ("next", b"\r", "2/"),
-                    ("back", b"\x1b[13;2u", "1/"),
-                    ("clear", b"\x7f", "Search:"),
+                    ("open", b"\x1b[102;6uTUI", re.compile(r"Search: TUI +1/[1-9]\d*$")),
+                    ("replace", b"\x7f\x7f\x7fe", re.compile(r"Search: e +1/[1-9]\d*$")),
+                    ("first", b"\r", re.compile(r"Search: e +1/[1-9]\d*$")),
+                    ("next", b"\r", re.compile(r"Search: e +2/[1-9]\d*$")),
+                    ("back", b"\x1b[13;2u", re.compile(r"Search: e +1/[1-9]\d*$")),
+                    ("clear", b"\x7f", re.compile(r"Search:$")),
                 ]:
                     check_frame(reference, label, terminal, f"search {name}", keys, marker)
                 terminal.send(b"\x04")

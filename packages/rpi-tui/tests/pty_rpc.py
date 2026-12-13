@@ -1229,8 +1229,12 @@ def verify_loaded_resources(host, tui, root, env, server):
 def verify_tree_reload(host, tui, root, env, server):
     server.finish_response.set()
     marker = "Live RPC reload fixture system prompt"
+    context_path = root / "agent/APPEND_SYSTEM.md"
     with Terminal([tui, "--rpi", host, "--registry", root / "tree-index.json"],
                   root / "project", dict(env, SSH_CONNECTION="terminal-clipboard-fixture")) as terminal:
+        # /context truncates long absolute paths. Keep the file name visible
+        # even when the runner supplies a long temporary directory.
+        terminal.resize(38, max(116, len(str(context_path)) + 12))
         terminal.wait_for(b"(fixture) parity-model", timeout=60)
 
         def prompt(label):
@@ -1247,7 +1251,7 @@ def verify_tree_reload(host, tui, root, env, server):
         terminal.send(b"/copy\r")
         encoded = base64.b64encode(b"Native branch response tree fixture initial history")
         terminal.wait_for(b"\x1b]52;c;" + encoded + b"\x07", visible=False)
-        (root / "agent/APPEND_SYSTEM.md").write_text(marker)
+        context_path.write_text(marker)
         terminal.send(b"/trust yes\r")
         terminal.wait_for(b"project marked trusted")
         terminal.send(b"/reload\r")

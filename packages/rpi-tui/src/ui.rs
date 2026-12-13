@@ -349,9 +349,11 @@ impl DialogEditor {
         }
     }
 
-    fn key(&self, key: crossterm::event::KeyEvent) {
+    fn key(&self, terminal: &TuiAltScreen, key: crossterm::event::KeyEvent) {
         match self {
-            Self::Picker(view) => view.key(key),
+            // Filtering changes the height of the dock. Keep the query and
+            // its result list stable between layout measurement and paint.
+            Self::Picker(view) => terminal.update_components(|| view.key(key)),
             Self::Text(editor) => {
                 editor.handle_key(key);
             }
@@ -367,10 +369,10 @@ impl DialogEditor {
         }
     }
 
-    fn paste(&self, text: &str) {
+    fn paste(&self, terminal: &TuiAltScreen, text: &str) {
         let text = safe_text(text);
         match self {
-            Self::Picker(view) => view.paste(&text),
+            Self::Picker(view) => terminal.update_components(|| view.paste(&text)),
             Self::Text(editor) => editor.handle_paste(&text),
             Self::SingleLine(editor) | Self::ProviderField(editor) => editor.handle_paste(&text),
             Self::Protocol(_) | Self::Waiting => {}
@@ -1198,7 +1200,6 @@ impl Screen {
 
     pub(crate) fn open_search(&self, query: &str) {
         self.search.activate();
-        self.search_bar.set_visible(true);
         self.set_search_query(query);
     }
 
@@ -1217,7 +1218,6 @@ impl Screen {
         }
         let query = &query[..end];
         self.search.set_query(query);
-        self.search_bar.set_query(query);
         self.refresh_search(None);
     }
 
@@ -1241,8 +1241,16 @@ impl Screen {
                 }
             }
         }
-        self.search_bar
-            .set_match_info(self.search.get_match_index(), self.search.get_match_count());
+        // A render may run while we scan the transcript. Publish the new
+        // query and its counter together, after the scan and any scrolling.
+        let query = self.search.get_query();
+        let index = self.search.get_match_index();
+        let count = self.search.get_match_count();
+        self.terminal.update_components(|| {
+            self.search_bar.set_query(&query);
+            self.search_bar.set_match_info(index, count);
+            self.search_bar.set_visible(true);
+        });
         self.terminal.request_render(false);
     }
 
@@ -2257,7 +2265,7 @@ impl Screen {
                             .clipboard(|c| c.get_text().ok())
                             .flatten()
                             .is_some_and(|text| {
-                                editor.paste(&text);
+                                editor.paste(&self.terminal, &text);
                                 true
                             }),
                         Some(DialogEditor::Protocol(_) | DialogEditor::Waiting) => true,
@@ -2302,7 +2310,7 @@ impl Screen {
                             follow_up: false,
                         }));
                     }
-                    question.editor.key(key);
+                    question.editor.key(&self.terminal, key);
                 } else if self.bound(&key, keys::MESSAGE_FOLLOW_UP) {
                     if self.editor.get_expanded_text().trim().is_empty() && !self.has_attachments()
                     {
@@ -2324,7 +2332,7 @@ impl Screen {
             Event::Paste(text) => {
                 let question = self.question.lock().expect("question editor");
                 if let Some(question) = question.as_ref() {
-                    question.editor.paste(&text);
+                    question.editor.paste(&self.terminal, &text);
                 } else if self.search.is_active() {
                     let mut query = self.search.get_query();
                     query.push_str(&text);
