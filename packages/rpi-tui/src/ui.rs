@@ -1063,6 +1063,18 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
+    pub(crate) fn cache_miss(&self, tokens: u64, cost: &str) {
+        // This belongs to the completed response. A transient command
+        // notice could be retired by agent_settled before the next frame.
+        let count = match tokens {
+            1_000_000.. => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+            1_000.. => format!("{:.1}K", tokens as f64 / 1_000.0),
+            _ => tokens.to_string(),
+        };
+        self.history_note(&format!("Cache miss: {count} tokens re-billed{cost}"));
+        self.terminal.request_render(false);
+    }
+
     fn history_note(&self, text: &str) {
         self.rows.add_child(Self::note_text(text));
         self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));

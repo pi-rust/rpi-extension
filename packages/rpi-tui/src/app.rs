@@ -1926,7 +1926,7 @@ impl ViewState {
                         .filter(|cost| *cost > 0.0)
                         .map(|cost| format!(" (~${cost:.4})"))
                         .unwrap_or_default();
-                    screen.notice(&format!("Cache miss: {tokens} tokens re-billed{cost}"));
+                    screen.cache_miss(tokens, &cost);
                 }
             }
             Some("extension_status") => {

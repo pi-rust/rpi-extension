@@ -1063,13 +1063,16 @@ def verify_control_options(host, tui, root, env, server):
         terminal.send(b"/settings\r")
         terminal.wait_for(b"Cycle scope", offset=start)
         terminal.send(b"\x1b[B" * 6 + b" \x03")
+        terminal.wait_screen("Cache miss notices enabled.")
+        assert json.loads(settings.read_text())["showCacheMissNotices"] is True
         for label in ("warm", "miss"):
             content = f"tree fixture cache {label}".encode()
             offset = submit_running_prompt(terminal, server, content + b"\r")
             answer = b"Native branch response " + content
             terminal.wait_for(answer, offset=offset, timeout=30)
             terminal.wait_settled(offset=terminal.output.find(answer, offset), timeout=30)
-        terminal.wait_for(b"Cache miss: 4096 tokens re-billed", offset=start, timeout=30)
+        # Check the settled screen, including the native compact token count.
+        terminal.wait_screen("Cache miss: 4.1K tokens re-billed")
         terminal.quit()
 
 

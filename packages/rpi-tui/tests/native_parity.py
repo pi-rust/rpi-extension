@@ -85,8 +85,21 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                     "alignment close burst search"):
             ready = (lines[-4] == "" and lines[-5] == marker and "Select model" not in lines
                      and not any("Search: 0.png" in row for row in lines))
+        elif isinstance(marker, re.Pattern):
+            ready = any(marker.search(line) for line in lines)
         else:
             ready = any(marker in line for line in lines)
+        if not keys and isinstance(marker, str) and marker.startswith("Skills ("):
+            # The startup list can be visible before the RPC session is ready.
+            # Hidden footer mode has no model label to synchronize on.
+            ready = (ready and "─" * size[1] in lines
+                     and not any("Opening native RPC session…" in row for row in lines))
+            if name == "footer hidden startup":
+                ready = ready and lines[-1] == "─" * size[1]
+            elif name == "footer context startup":
+                ready = ready and lines[-1].endswith("/project")
+            else:
+                ready = ready and "(fixture) parity-model" in lines[-1]
         if name == "reply":
             # The host publishes the completed reply before swapping the
             # page. Wait for the temporary /usage and /tree notices to retire.
@@ -1135,21 +1148,26 @@ def compare_settings(host, frontend, port):
                 def check(name, keys, marker):
                     check_frame(reference, label, terminal, name, keys, marker)
 
+                def toggle(name, label, value, keys=down + b" "):
+                    # Moving the cursor can paint the old value first. Wait
+                    # for the setting itself to change before comparing cells.
+                    check(name, keys, re.compile(rf"^→ {re.escape(label)}\s+{re.escape(value)}(?:\s|$)"))
+
                 check("settings menu", b"/settings\r", "Cycle scope")
                 check("hide thinking", down * 4 + b" ", "Thinking blocks hidden.")
                 check("disable images", down + b"\r", "Inline images disabled.")
                 check("restore images", b" ", "images will stay as text placeholders")
                 check("cache notices", down + b" ", "Cache miss notices enabled.")
-                check("quiet startup", down + b" ", "Disable the verbose startup")
-                check("collapse notes", down + b" ", "Show a compact upgrade")
-                check("terminal progress", down + b" ", "OSC 9;4")
+                toggle("quiet startup", "Quiet startup", "true")
+                toggle("collapse notes", "Collapse changelog", "true")
+                toggle("terminal progress", "Terminal progress", "false")
                 check("copy selection", down + b" ", "Copy on select disabled.")
-                check("double escape", down + b" ", "empty editor")
-                check("editor padding", down + b" ", "Horizontal editor padding")
-                check("max suggestions", down + b" ", "Max autocomplete rows")
-                check("disable HTTP timeout", down + b" ", "Idle gap allowed")
+                toggle("double escape", "Double-escape action", "fork")
+                toggle("editor padding", "Editor padding", "2")
+                toggle("max suggestions", "Autocomplete max items", "7")
+                toggle("disable HTTP timeout", "HTTP idle timeout", "disabled")
                 for expected in ("30s", "1m", "5m"):
-                    check("timeout " + expected, b" ", expected)
+                    toggle("timeout " + expected, "HTTP idle timeout", expected, b" ")
                 check("close settings", b"\x03", "Copy on select disabled.")
                 check("theme command", b"/theme light\r", "Theme set to Light (saved)")
                 check("theme selector", b"/theme\r", "Monochrome")
