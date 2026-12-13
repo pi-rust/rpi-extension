@@ -191,9 +191,11 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                      "Enter selects · Esc cancels" in lines)
     settings = any("Default thinking" in line or "Terminal progress" in line for line in lines)
     waiting = "Provider authentication" in lines and "Please wait…" in lines
-    image_list = any("Placeholder only" in line for line in lines)
+    # Both /think and /images have a selection arrow but no editable caret.
+    choice_list = any("Placeholder only" in line or "Off — No reasoning" in line
+                      for line in lines)
     if not visible and (cursor[1] == size[1] or choosing or startup_list or protocol_list
-                        or settings or waiting or image_list):
+                        or settings or waiting or choice_list):
         cursor = None
     return lines, (visible, cursor), screen(terminal.output, *size, styles=True)
 
