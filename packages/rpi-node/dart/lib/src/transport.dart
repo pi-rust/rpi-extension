@@ -57,32 +57,30 @@ HttpClient pinnedNodeClient(
         String route,
       ) async {
         checkCancelled();
-        Socket? socket;
-        var expired = false;
+        // Closing a raw socket can leave the TLS future pending. Also wake the
+        // caller directly so cancellation never has to wait for the deadline.
+        final aborted = Completer<Never>();
+        void Function()? close;
+        var sawCertificate = false;
+        void abort() {
+          if (aborted.isCompleted) return;
+          aborted.completeError(const SocketException('Connection cancelled.'));
+          close?.call();
+        }
+
         Future<SecureSocket> handshake() async {
-          final task = await Socket.startConnect(host, port);
-          if (cancelled || expired) {
-            task.cancel();
-            // Observe the cancelled socket future so it cannot report an
-            // unhandled error after the connection deadline.
-            try {
-              (await task.socket).destroy();
-            } on IOException {
-              // The connect has already been cancelled.
-            }
+          final task = await RawSocket.startConnect(host, port);
+          close = task.cancel;
+          if (aborted.isCompleted) task.cancel();
+          final raw = await task.socket;
+          close = () => raw.close();
+          if (aborted.isCompleted) {
+            raw.close();
             throw const SocketException('Connection cancelled.');
           }
-          cancelAttempt = task.cancel;
-          final raw = socket = await task.socket;
-          if (expired || cancelled) {
-            raw.destroy();
-            throw const SocketException('Connection cancelled.');
-          }
-          cancelAttempt = raw.destroy;
-          var sawCertificate = false;
-          final SecureSocket tls;
+          final RawSecureSocket tls;
           try {
-            tls = await SecureSocket.secure(
+            tls = await RawSecureSocket.secure(
               raw,
               host: uri.host,
               context: context,
@@ -92,43 +90,48 @@ HttpClient pinnedNodeClient(
               },
             );
           } on HandshakeException {
-            // A loopback listener can accept TCP before the mesh has a route
-            // and then close without forwarding a TLS handshake.
-            if (route == 'direct' || sawCertificate) rethrow;
-            throw const SocketException('Forward not ready.');
+            // A direct connection or a forward may close before presenting a
+            // certificate. Identity failures always terminate selection.
+            if (sawCertificate) rethrow;
+            throw const SocketException('Connection lost before certificate.');
           }
-          if (expired || cancelled) {
-            tls.destroy();
+          close = () => tls.close();
+          if (aborted.isCompleted) {
+            tls.close();
             throw const SocketException('Connection cancelled.');
           }
-          cancelAttempt = tls.destroy;
           final leaf = tls.peerCertificate;
           if (leaf == null || !matchesPin(leaf)) {
-            tls.destroy();
             throw const HandshakeException('Unexpected pairing certificate.');
           }
-          return tls;
+          return _TlsSocket(tls);
         }
 
+        cancelAttempt = abort;
         try {
-          final pending = handshake();
+          final pending = Future.any<SecureSocket>([
+            handshake(),
+            aborted.future,
+          ]);
           final tls = timeout == null
               ? await pending
               : await pending.timeout(
                   timeout,
                   onTimeout: () {
-                    expired = true;
-                    cancelAttempt?.call();
+                    abort();
                     throw TimeoutException(
                       'Node connection timed out.',
                       timeout,
                     );
                   },
                 );
+          checkCancelled();
           onConnected?.call(route);
+          cancelAttempt = tls.destroy;
           return tls;
         } on Object {
-          socket?.destroy();
+          if (!aborted.isCompleted) close?.call();
+          cancelAttempt = null;
           rethrow;
         }
       }

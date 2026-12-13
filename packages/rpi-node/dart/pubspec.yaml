@@ -9,3 +9,6 @@ environment:
 dependencies:
   crypto: ^3.0.7
   ffi: ^2.2.0
+
+dev_dependencies:
+  test: ^1.29.0

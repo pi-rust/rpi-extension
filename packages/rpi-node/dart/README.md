@@ -27,6 +27,16 @@ Build the existing node library with the mobile ABI from the extension workspace
     cargo build --locked -p rpi-node --no-default-features --features mobile
     cargo test --locked -p rpi-node --no-default-features --features mobile
 
+Run the loopback TLS tests with Dart and OpenSSL after building the mobile
+library. Set `RPI_NODE_MOBILE_LIBRARY` to the absolute path of the library
+for your host. For example, on Linux from the workspace root, run
+
+    export RPI_NODE_MOBILE_LIBRARY="$PWD/target/debug/librpi_node.so"
+    cd packages/rpi-node/dart
+    dart pub get
+    dart analyze
+    dart test
+
 The mobile source snapshot needs only rpi-node/src/connection, the Dart
 bindings here and the remote module of rpi-node-discovery. No desktop
 plugin or mDNS daemon is needed to resolve a bound directory.
