@@ -774,7 +774,11 @@ test("capabilities gate the history and queue inspector", async ({ page }) => {
   await expect(
     items.getByRole("button", { name: "Send now: pending", exact: true }),
   ).toBeVisible();
-  await expect(items.locator("button.queue-send-now")).toHaveText("Send now");
+  await expect(items.locator("button.queue-send-now")).toHaveText("", {
+    useInnerText: false,
+  });
+  await expect(items.locator("button.queue-send-now svg")).toBeVisible();
+  await expect(items.locator(".queue-send-now-label")).toHaveCount(0);
   const cancel = page.waitForRequest(
     (request) =>
       request.url().endsWith(`/sessions/${sessionId}/commands`) &&
@@ -8512,6 +8516,18 @@ test("pending queue submission preserves the next draft and prevents duplicate d
   page,
 }) => {
   await mockHost(page);
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        messages: [],
+        events: [],
+        lastSeq: 4,
+        status: "ready",
+        promptStreamingBehavior: "v1",
+      },
+    }),
+  );
   let release!: () => void;
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -8521,28 +8537,29 @@ test("pending queue submission preserves the next draft and prevents duplicate d
     `**/api/v1/sessions/${sessionId}/commands`,
     async (route) => {
       const body = route.request().postDataJSON();
-      if (body.type !== "queue_message") return route.fallback();
+      if (body.type !== "prompt") return route.fallback();
       messages.push(body.message);
       if (messages.length === 1) await held;
-      return route.fulfill({ json: response({ accepted: true }, body.type) });
+      return route.fulfill({
+        json: response(
+          { accepted: true, disposition: "queued" },
+          body.type,
+        ),
+      });
     },
   );
   await page.goto("/");
-  await openRuntimePanel(page);
-  // review_pr461_queue_compose_lives_in_the_composer: the read-only details
-  // sheet must not own the queue composer; it lives in the composer stack.
-  await expect(page.locator("aside.inspector .queue-compose")).toHaveCount(0);
-  await expect(page.locator(".queue-compose")).toHaveCount(1);
-  const input = page.getByRole("textbox", { name: "Queue a follow-up…" });
+  const input = page.getByRole("textbox", {
+    name: "Send a prompt, or type / for commands…",
+  });
   await input.fill("First queued item");
   await input.press("Enter");
   await expect.poll(() => messages.length).toBe(1);
-  await input.press("Enter");
   await input.fill("Next unsent draft");
   const finished = page.waitForResponse(
     (res) =>
       res.url().endsWith("/commands") &&
-      res.request().postDataJSON().type === "queue_message",
+      res.request().postDataJSON().type === "prompt",
   );
   release();
   await (await finished).finished();
@@ -14493,9 +14510,9 @@ for (const language of ["en", "zh"] as const) {
         "pending",
       );
       const sendNow = panel.locator("button.queue-send-now");
-      await expect(sendNow).toHaveText(
-        language === "zh" ? "立即发送" : "Send now",
-      );
+      await expect(sendNow).toHaveText("", { useInnerText: false });
+      await expect(sendNow.locator("svg")).toBeVisible();
+      await expect(panel.locator(".queue-send-now-label")).toHaveCount(0);
       await expect(sendNow).toHaveAccessibleName(
         `${language === "zh" ? "立即发送" : "Send now"}: pending`,
       );
