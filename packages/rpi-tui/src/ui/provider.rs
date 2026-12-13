@@ -120,7 +120,7 @@ impl Screen {
 fn single_line(placeholder: &str, masked: bool) -> DialogEditor {
     let input = Arc::new(Input::with_placeholder(placeholder));
     input.set_masked(masked);
-    DialogEditor::SingleLine(input)
+    DialogEditor::ProviderField(input)
 }
 
 // Keep /login arguments in a separate, disposable editing buffer. Only the

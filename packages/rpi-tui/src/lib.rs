@@ -2,6 +2,7 @@
 
 mod app;
 mod appearance;
+mod attachment;
 mod changelog;
 mod durable;
 mod footer;
