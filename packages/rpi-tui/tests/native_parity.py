@@ -76,6 +76,7 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         terminal.send(keys)
     deadline = time.monotonic() + 10
     previous = None
+    stable_since = None
     while True:
         terminal.receive(.08)
         lines, cursor = screen(terminal.output, *size)
@@ -108,6 +109,11 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
                                  for line in lines))
         if name.endswith((" startup turns", " manual", " fork reply", " tasks")):
             ready = ready and not any("Working…" in row for row in lines)
+        if name in ("--mini manual", "--no-session manual"):
+            # Wait for the completed turn to retire the earlier command notices.
+            ready = (ready and "↑10 ↓5" in lines[-1]
+                     and not any("Usage: /import" in row or "Unknown export format" in row
+                                 for row in lines))
         if name == "durable continued page":
             ready = sum("Scanned raw records:" in line for line in lines) == 2
         if name in ("--mini export", "--mini import"):
@@ -162,10 +168,18 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name in ("settled question", "draft sent", "queue complete"):
             ready = ready and not any("Working…" in line for line in lines)
         complete = terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h")
-        if ready and previous == (lines, cursor) and complete:
+        # Two consecutive PTY reads can drain a single burst immediately.
+        # For static scenes require a full polling interval of stable cells
+        # after a complete frame. Live scenes intentionally keep animating.
+        now = time.monotonic()
+        if not (ready and complete):
+            stable_since = None
+        elif previous != (lines, cursor) or stable_since is None:
+            stable_since = now
+        elif live or now - stable_since >= .08:
             break
         previous = (lines, cursor)
-        assert time.monotonic() < deadline, (name, marker, lines)
+        assert now < deadline, (name, marker, lines)
     visible = terminal.output.rfind(b"\x1b[?25h") >= terminal.output.rfind(b"\x1b[?25l")
     # A list with no focused text input has no caret. The hidden terminal
     # pen merely follows the last output byte, even when a checkbox toggles.
