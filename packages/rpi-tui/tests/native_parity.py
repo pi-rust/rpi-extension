@@ -143,7 +143,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         # A full-screen dialog can resize the dock while the native reference
         # is laying it out. A status line followed by blank rows is an
         # intermediate frame. The settled frame must still match cell by cell.
-        if (not live and not name.startswith("regular ") and not lines[-1]
+        if (not live and not lines[-1]
+                and terminal.output.rfind(ALT_ENTER) > terminal.output.rfind(ALT_EXIT)
                 and any("0.0%/33k (auto)" in row and "parity-model" in row for row in lines[:-1])):
             ready = False
         if name == "endpoint close provider":
@@ -1970,6 +1971,17 @@ def compare_large_inventory(host, frontend, port):
                 terminal.quit()
 
 
+def wait_for_removal(terminal, path, *fields):
+    """The same success notice can already be visible from a previous removal."""
+    deadline = time.monotonic() + 10
+    while True:
+        data = json.loads(path.read_text())
+        if all(field not in data for field in fields):
+            return
+        assert time.monotonic() < deadline, (path.name, fields)
+        terminal.receive(.05)
+
+
 def compare_auth(host, frontend, port, oauth):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -1997,6 +2009,8 @@ def compare_auth(host, frontend, port, oauth):
 
                 def reload(name, keys, marker, *, after=None):
                     terminal.send(keys)
+                    if name == "shortcut logout":
+                        wait_for_removal(terminal, auth, "anthropic")
                     # Saving and removing the same provider twice leaves the
                     # earlier marker and its completed reload on screen.
                     if after:
@@ -2108,6 +2122,9 @@ def compare_providers(host, frontend, port):
                 assert json.loads(prefs.read_text())["defaultProvider"] == "fixture"
                 check("unknown removal", b"/provider remove absent\r", "has no models.json configuration")
                 check("remove default", b"/provider remove fixture\r", 'configuration for provider "fixture"')
+                # The command acknowledges the models.json deletion before
+                # the settings transaction has necessarily finished.
+                wait_for_removal(terminal, prefs, "defaultProvider", "defaultModel")
                 remaining = json.loads(prefs.read_text())
                 assert not remaining.get("defaultProvider") and not remaining.get("defaultModel")
                 terminal.quit()
