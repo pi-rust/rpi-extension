@@ -140,6 +140,12 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             # A newly opened popup may precede the editor moving back into
             # the viewport. Require the slash and the bottom status row too.
             ready = ready and lines[-4].strip() == "/" and "parity-model" in lines[-1]
+        # A full-screen dialog can resize the dock while the native reference
+        # is laying it out. A status line followed by blank rows is an
+        # intermediate frame. The settled frame must still match cell by cell.
+        if (not live and not name.startswith("regular ") and not lines[-1]
+                and any("0.0%/33k (auto)" in row and "parity-model" in row for row in lines[:-1])):
+            ready = False
         if name == "endpoint close provider":
             ready = ready and "Select provider" not in lines
         if name == "selector navigate":

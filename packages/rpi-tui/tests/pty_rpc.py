@@ -1042,9 +1042,10 @@ def verify_control_options(host, tui, root, env, server):
         settings = root / "agent/settings.json"
 
         def set_default(row, choice, field, value):
-            start = len(terminal.output)
+            # Reopening settings can reuse the leading C from the previous
+            # frame. Compare rendered cells, including text that was not resent.
             terminal.send(b"/settings\r")
-            terminal.wait_for(b"Cycle scope", offset=start)
+            terminal.wait_screen("Cycle scope")
             terminal.send(b"\x1b[B" * row + b"\r")
             if row == 1:
                 terminal.send(choice + b"\r")
@@ -1063,9 +1064,8 @@ def verify_control_options(host, tui, root, env, server):
         set_default(2, b"off", "defaultThinkingLevel", "off")
         set_default(1, b"parity-model", "defaultModel", "parity-model")
         set_default(14, None, "httpIdleTimeout", 30_000)
-        start = len(terminal.output)
         terminal.send(b"/settings\r")
-        terminal.wait_for(b"Cycle scope", offset=start)
+        terminal.wait_screen("Cycle scope")
         terminal.send(b"\x1b[B" * 6 + b" \x03")
         terminal.wait_screen("Cache miss notices enabled.")
         assert json.loads(settings.read_text())["showCacheMissNotices"] is True

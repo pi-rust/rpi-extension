@@ -820,19 +820,38 @@ impl Screen {
         {
             return;
         }
-        if let Some(previous) = question.take() {
-            previous.editor.focus(false);
-        }
-        self.dialog.clear();
-        self.clear_completion();
-        self.editor.set_focused(false);
-        view.focus(true);
-        let component = view.component();
-        self.editor_slot.replace_children(vec![component.clone()]);
-        self.terminal.set_focus(Some(component));
-        *question = Some(Question {
-            id: "native-options".into(),
-            editor: DialogEditor::Picker(view.clone()),
+        self.install_dialog(
+            &mut question,
+            Question {
+                id: "native-options".into(),
+                editor: DialogEditor::Picker(view.clone()),
+            },
+            view.component(),
+        );
+    }
+
+    fn install_dialog(
+        &self,
+        current: &mut Option<Question>,
+        next: Question,
+        frame: Arc<dyn Component>,
+    ) {
+        // A taller or shorter editor changes the space available for the
+        // transcript. Swap slots and focus between frames, never between the
+        // outer stack measuring the dock and the inner stack painting it.
+        self.terminal.update_components(|| {
+            if let Some(previous) = current.take() {
+                previous.editor.focus(false);
+            }
+            self.dialog.clear();
+            self.completion.clear();
+            self.editor.set_focused(false);
+            next.editor.focus(true);
+            self.editor_slot.replace_children(vec![frame]);
+            self.terminal.set_focus(
+                (!matches!(next.editor, DialogEditor::Waiting)).then(|| next.editor.component()),
+            );
+            *current = Some(next);
         });
         self.terminal.request_render(false);
     }
