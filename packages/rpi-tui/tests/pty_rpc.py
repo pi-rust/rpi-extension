@@ -665,6 +665,9 @@ def verify_session_switch(host, tui, root, env, server):
                       GIST_FIXTURE=str(gist), SSH_CONNECTION="terminal-clipboard-fixture")
     with Terminal([tui, "--rpi", wrapper, "--registry", root / "independent-name-index.json",
                    "--session-id", original], project, export_env) as terminal:
+        # The footer places the working directory before the session title.
+        # Give both fields room even under macOS runner temp directories.
+        terminal.resize(38, max(116, len(str(project)) + 48))
         terminal.wait_for(b"Original fixture session", timeout=60)
         terminal.wait_for(original_reply, timeout=30)
         for format in ("md", "html", "jsonl", "md"):
@@ -693,6 +696,7 @@ def verify_session_switch(host, tui, root, env, server):
     destination = root / "imported-sessions"
     with Terminal([tui, "--rpi", host, "--registry", root / "import-index.json",
                    "--session-dir", destination], target, env) as terminal:
+        terminal.resize(38, max(116, len(str(target)) + 48))
         terminal.wait_for(b"(fixture) parity-model", timeout=60)
         command = f"/import {source}\r".encode()
         terminal.send(command)
