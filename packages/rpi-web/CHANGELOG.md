@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.130-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.129-preview...rpi-web-v0.1.130-preview) - 2026-12-13
+
+### Fixed
+
+- *(web)* keep the divider-to-heading spacing after tool rows on desktop and mobile
+- *(web)* clear touch focus residue without blurring an active text composer
+- *(web)* keep the send button's enabled state and visual feedback in sync on restored drafts
+
 ## [0.1.129-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.128-preview...rpi-web-v0.1.129-preview) - 2026-12-13
 
 ### Fixed
