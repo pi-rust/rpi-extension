@@ -2,11 +2,16 @@
 
 ## [Unreleased]
 
-## [0.1.132-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.130-preview...rpi-web-v0.1.132-preview) - 2026-12-13
+## [0.1.132](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.127...rpi-web-v0.1.132) - 2026-12-13
 
 ### Added
 
-- *(web)* watch a running session while the Android app is backgrounded: the shell keeps the session event stream open in a foreground service, posts a system notification when the run settles, and the page reconciles with the observed settlement on return
+- *(web)* watch a running session while the Android app is backgrounded: the shell keeps the session event stream open in a foreground service, posts a system notification when the run settles, and the page reconciles with the observed settlement on return ([#473](https://github.com/pi-rust/rpi-extension/pull/473))
+
+### Fixed
+
+- *(web)* keep the send button's enabled state and visual feedback in sync on restored drafts ([#470](https://github.com/pi-rust/rpi-extension/pull/470))
+- *(web)* keep room between a tool row and the next block on desktop and mobile ([#471](https://github.com/pi-rust/rpi-extension/pull/471))
 
 ## [0.1.129-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.128-preview...rpi-web-v0.1.129-preview) - 2026-12-13
 
