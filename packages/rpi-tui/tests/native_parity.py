@@ -145,9 +145,10 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             # panel update. Compare only once both panels have disappeared.
             ready = ready and not any("Left monitor" in line or "Native passive panel contents" in line
                                       for line in lines)
-        if name in ("clear restored name", "collapsed update"):
-            # The initial snapshot can contain the marker before the RPC
-            # child has populated the footer and released its status row.
+        if name in ("clear restored name", "expanded update", "collapsed update",
+                    "resume selected", "latest", "defer update") or (name == "restore" and not keys):
+            # Restored messages can paint before the new session's footer.
+            # The resume picker can even show the same message as a preview.
             ready = ready and "(fixture) parity-model" in lines[-1]
         if name == "regular recall":
             ready = ready and sum("tree fixture second" in line for line in lines) >= 3
