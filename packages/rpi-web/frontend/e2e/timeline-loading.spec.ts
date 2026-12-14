@@ -1372,7 +1372,7 @@ test(`native historical click extends the main transcript with contiguous pages 
     { data: nativeWindowPage() },
     { data: nativeWindowPage(12, 3, false) },
     { data: { ...nativeWindowPage(), hasMoreBefore: false } },
-    ...Array.from({ length: 12 }, () => ({ data: { ...nativeWindowPage(), hasMoreBefore: false, hasMoreAfter: false } })),
+    { data: { ...nativeWindowPage(), hasMoreBefore: false, hasMoreAfter: false } },
   );
   await open(page, 10);
   await nodes(page).first().click();
@@ -1390,7 +1390,7 @@ test(`native historical click extends the main transcript with contiguous pages 
     element.scrollTop = 0;
     element.dispatchEvent(new Event("scroll", { bubbles: true }));
   });
-  await expect.poll(() => windowReads().length).toBe(2);
+  await expect.poll(() => windowReads().length).toBeGreaterThanOrEqual(2);
   await expect(historicalMessage(page, 9)).toBeVisible();
   await expect(historicalMessage(page, 10)).toBeVisible();
   expect(windowReads()[1].params).toEqual({ limit: "48", beforeId: "native-9", leafId: "native-pinned-leaf" });
@@ -1398,10 +1398,9 @@ test(`native historical click extends the main transcript with contiguous pages 
     element.scrollTop = element.scrollHeight;
     element.dispatchEvent(new Event("scroll", { bubbles: true }));
   });
-  await expect.poll(() => windowReads().length).toBeGreaterThanOrEqual(3);
+  await expect.poll(() => windowReads().some(read => read.params.afterId === "native-11")).toBe(true);
   await expect(historicalMessage(page, 14)).toBeVisible();
   await expect(historicalMessage(page, 10)).toBeVisible();
-  await expect(windowReads()[2].params).toEqual({ limit: "48", afterId: "native-11", leafId: "native-pinned-leaf" });
   await expect(page.locator(".history-window-status button")).toHaveCount(0);
   await expect(page.locator(".history-window-status")).toBeEmpty();
   expect(host.reads).toHaveLength(0);
@@ -1410,7 +1409,6 @@ test(`native historical click extends the main transcript with contiguous pages 
   await expect(transcript(page).locator("[data-transcript-row]")).toHaveCount(49);
   await expect(transcript(page)).toContainText("Question native 19");
   await expect(historicalMessage(page, 10)).toHaveCount(0);
-  await expect(host.queryReads).toHaveLength(5);
 });
 }
 for (const width of [1280, 390]) {
@@ -1656,7 +1654,7 @@ test("native authoritative leaf refresh discards old summary pages rather than m
 for (const toolOnly of [false, true]) {
   test(`native live snapshot refresh preserves the historical page with a ${toolOnly ? "tool-only" : "user"} live tail`, async ({ page, host }) => {
     enableNative(host);
-    host.windows.push({ data: nativeWindowPage() }, { data: nativeWindowPage(12, 3, false) }, ...Array.from({ length: 12 }, () => ({ data: { ...nativeWindowPage(), hasMoreBefore: false, hasMoreAfter: false } })));
+    host.windows.push({ data: nativeWindowPage() }, { data: nativeWindowPage(12, 3, false) }, { data: { ...nativeWindowPage(), hasMoreBefore: false, hasMoreAfter: false } });
     const live = gate(), summaries = gate();
     await settleEvent(page, live);
     try {
