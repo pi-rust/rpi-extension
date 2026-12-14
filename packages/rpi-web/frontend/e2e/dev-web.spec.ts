@@ -4372,11 +4372,15 @@ test("a slow upload draws a progress ring around the attachment icon without mov
         const report = upload.onprogress;
         upload.onprogress = null;
         window.addEventListener("fixture-upload-progress", (event) => {
-          report?.call(upload, new ProgressEvent("progress", {
-            lengthComputable: true,
-            loaded: (event as CustomEvent<number>).detail,
-            total: 100,
-          }));
+          const loaded = (event as CustomEvent<number | null>).detail;
+          report?.call(
+            upload,
+            new ProgressEvent("progress", {
+              lengthComputable: loaded !== null,
+              loaded: loaded ?? 0,
+              total: loaded === null ? 0 : 100,
+            }),
+          );
         });
       }
       send.call(this, body);
@@ -4413,7 +4417,14 @@ test("a slow upload draws a progress ring around the attachment icon without mov
   });
   try {
     await requestStarted;
-    await page.evaluate(() => window.dispatchEvent(new CustomEvent("fixture-upload-progress", { detail: 40 })));
+    const reportProgress = (detail: number | null) =>
+      page.evaluate((detail) => {
+        window.dispatchEvent(new CustomEvent("fixture-upload-progress", { detail }));
+      }, detail);
+    const progress = page.locator('.composer-attachment-control [role="progressbar"]');
+    await expect(attach.locator(".spin")).toBeVisible();
+    await expect(progress).not.toHaveAttribute("aria-valuenow");
+    await reportProgress(40);
     await expect(ring).toBeVisible();
     await expect(ring).toHaveAttribute("role", "progressbar");
     await expect(ring).toHaveAttribute("aria-valuenow", "40");
@@ -4421,6 +4432,10 @@ test("a slow upload draws a progress ring around the attachment icon without mov
     await expect(attach.locator(".lucide-paperclip")).toBeVisible();
     await expect(attach).toBeDisabled();
     expect(await offset()).toBe(draftOffset);
+    await reportProgress(null);
+    await expect(attach.locator(".spin")).toBeVisible();
+    await expect(progress).not.toHaveAttribute("aria-valuenow");
+    await expect(ring).toHaveCount(0);
     // A half-sent file cannot be submitted.
     await expect(
       page.getByRole("button", { name: "Send message", exact: true }),

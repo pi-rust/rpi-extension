@@ -5211,8 +5211,8 @@ export default function App() {
       try {
         if (!current()) return;
         for (const file of batch) {
-          // Progress is per file: a batch reports the file now on the wire.
-          if (current()) setUploadProgress(0);
+          // Wait for each file’s first measurable progress event.
+          if (current()) setUploadProgress(null);
           const result = await api.upload(
             projectId,
             file,
