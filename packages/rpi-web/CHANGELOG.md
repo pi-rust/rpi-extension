@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.1.133](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.132...rpi-web-v0.1.133) - 2026-12-14
+## [0.2.0](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.132...rpi-web-v0.2.0) - 2026-12-14
 
 ### Changed
 
