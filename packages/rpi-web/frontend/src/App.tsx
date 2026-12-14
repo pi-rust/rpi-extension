@@ -1,5 +1,6 @@
 import { createPortal } from "react-dom";
 import { BrandLogo } from "./BrandLogo";
+import { writeClipboardText } from "./clipboard";
 import { startVisibleInterval } from "./visibleInterval";
 import {
   memo,
@@ -9942,22 +9943,25 @@ function MessageRow({
 }) {
   const t = (key: MessageKey) => translate(language, key);
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [copyMarkdownFailed, setCopyMarkdownFailed] = useState(false);
   const copyLabel = t(
     copiedMarkdown
       ? "copied"
-      : row.role === "user"
-        ? "copyPrompt"
-        : "copyMarkdown",
+      : copyMarkdownFailed
+        ? "copyFailed"
+        : row.role === "user"
+          ? "copyPrompt"
+          : "copyMarkdown",
   );
 
   async function copyMarkdown() {
-    try {
-      await navigator.clipboard.writeText(row.text);
-      setCopiedMarkdown(true);
-      window.setTimeout(() => setCopiedMarkdown(false), 1600);
-    } catch {
-      // Clipboard access can be denied; the message remains selectable.
-    }
+    const copied = await writeClipboardText(row.text);
+    setCopiedMarkdown(copied);
+    setCopyMarkdownFailed(!copied);
+    window.setTimeout(() => {
+      setCopiedMarkdown(false);
+      setCopyMarkdownFailed(false);
+    }, 1600);
   }
 
   return (
@@ -10437,19 +10441,20 @@ function ShellCard({
     stderr ? "stderr" : "",
   ].filter(Boolean);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1600);
+    if (!copied && !copyFailed) return;
+    const timer = window.setTimeout(() => {
+      setCopied(false);
+      setCopyFailed(false);
+    }, 1600);
     return () => window.clearTimeout(timer);
-  }, [copied]);
+  }, [copied, copyFailed]);
   async function copyCommand() {
     if (!command) return;
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopied(true);
-    } catch {
-      // Clipboard access can be denied; the command stays selectable.
-    }
+    const success = await writeClipboardText(command);
+    setCopied(success);
+    setCopyFailed(!success);
   }
   return (
     <ToolDisclosure
@@ -10481,8 +10486,8 @@ function ShellCard({
               <button
                 type="button"
                 className="shell-copy"
-                aria-label={t(copied ? "copied" : "copyCommand")}
-                title={t(copied ? "copied" : "copyCommand")}
+                aria-label={t(copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand")}
+                title={t(copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand")}
                 onClick={() => void copyCommand()}
               >
                 {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
