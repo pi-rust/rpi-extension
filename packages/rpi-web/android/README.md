@@ -13,7 +13,7 @@ Android client for rpi Web, alongside [`../frontend/`](../frontend/). **This is 
 
 ## Background session monitoring
 
-From **0.1.7 / code 8**, a run keeps being watched after the app leaves the foreground. The system WebView suspends the page once the Activity is paused, so the Web client's own event stream and completion toast stop; the shell takes over instead.
+From **0.1.6 / code 7**, a run keeps being watched after the app leaves the foreground. The system WebView suspends the page once the Activity is paused, so the Web client's own event stream and completion toast stop; the shell takes over instead.
 
 - While a run is in flight the page calls `RpiMonitor.arm({ sessionId, after, title })` on every run boundary, where `after` is the newest event it has already applied, and `RpiMonitor.disarm()` when nothing is running. In a plain browser tab the interface is absent and the page is unchanged.
 - On `onPause`, and only if a run is armed, the Activity starts `SessionMonitorService`, a `dataSync` foreground service showing a quiet ongoing notice ("rpi 正在运行 · <session title>"). An idle session starts nothing: the notice appears only while something is actually running.
