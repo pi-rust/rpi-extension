@@ -114,18 +114,19 @@ object DownloadNames {
         else -> null
     }
 
-    private fun urlFileName(url: String): String? = try {
-        val parsed = URI(url)
+    private fun urlFileName(url: String): String? {
+        val parsed = try {
+            URI(url)
+        } catch (_: Exception) {
+            return null
+        }
         val rawPath = parsed.rawPath.orEmpty()
         val last = rawPath.substringAfterLast('/', "")
-        val fromPath = percentDecode(last, StandardCharsets.UTF_8)?.let(::clean)
-        if (fromPath != null) return fromPath
-        parsed.query?.split('&')?.firstOrNull { it.startsWith("path=", ignoreCase = true) }
+        percentDecode(last, StandardCharsets.UTF_8)?.let(::clean)?.let { return it }
+        return parsed.query?.split('&')?.firstOrNull { it.startsWith("path=", ignoreCase = true) }
             ?.substringAfter('=', "")
             ?.let { percentDecode(it, StandardCharsets.UTF_8) }
             ?.let(::clean)
-    } catch (_: Exception) {
-        null
     }
 
     private fun clean(value: String?): String? {
