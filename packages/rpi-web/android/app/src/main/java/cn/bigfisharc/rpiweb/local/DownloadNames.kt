@@ -100,7 +100,7 @@ object DownloadNames {
                 bytes.add(((high shl 4) or low).toByte())
                 index += 3
             } else {
-                bytes.addAll(character.toString().toByteArray(StandardCharsets.UTF_8))
+                bytes.addAll(character.toString().toByteArray(StandardCharsets.UTF_8).asList())
                 index += 1
             }
         }
