@@ -3101,7 +3101,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-extcore"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "base64 0.22.1",
  "fs2",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "arboard",
  "base64 0.22.1",
