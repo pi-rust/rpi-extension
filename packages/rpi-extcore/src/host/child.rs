@@ -6,8 +6,28 @@ use super::*;
 #[path = "child_tests.rs"]
 mod tests;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "child_wake.rs"]
+mod wake;
+
+pub(super) struct Stop {
+    requested: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sender: Option<std::os::unix::net::UnixStream>,
+}
+
+impl Stop {
+    pub(super) fn request(&self) {
+        self.requested.store(true, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(sender) = &self.sender {
+            let _ = sender.shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
+
 pub(super) struct NativeChild {
-    stop: tokio::sync::watch::Sender<bool>,
+    stop: Arc<Stop>,
     exit: tokio::sync::watch::Receiver<Option<bool>>,
     pid: u32,
     status: Arc<StdMutex<Option<std::process::ExitStatus>>>,
@@ -20,16 +40,22 @@ impl NativeChild {
         let pid = tree.child_mut().id();
         let status = Arc::new(StdMutex::new(None));
         let observed = status.clone();
-        let (stop, stopping) = tokio::sync::watch::channel(false);
+        // Register before try_wait so an early exit cannot fall into a gap.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (sender, mut wake) = wake::Wake::new(tree.child_mut()).ok().unzip();
+        let stop = Arc::new(Stop {
+            requested: AtomicBool::new(false),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            sender,
+        });
+        let stopping = stop.clone();
         let (exited, exit) = tokio::sync::watch::channel(None);
         // A started blocking task cannot be aborted with the reader. It owns
         // cleanup AND launch exclusion until confirmed OS exit, even when every
         // request/host future is dropped or a stop_checked waiter times out.
         tokio::task::spawn_blocking(move || {
-            #[cfg(unix)]
-            let wake = child_wake(stopping.clone());
             loop {
-                if *stopping.borrow() || stopping.has_changed().is_err() {
+                if stopping.requested.load(Ordering::Acquire) {
                     break;
                 }
                 match tree.child_mut().try_wait() {
@@ -40,23 +66,16 @@ impl NativeChild {
                     Err(_) => break,
                     Ok(None) => {}
                 }
-                #[cfg(unix)]
-                if let Some((events, _)) = &wake {
-                    use std::sync::mpsc::RecvTimeoutError;
-                    // A current-thread runtime can stop driving its signal task.
-                    // Keep stop and exit observable even in that case.
-                    if events.recv_timeout(Duration::from_secs(1))
-                        == Err(RecvTimeoutError::Disconnected)
-                    {
-                        break;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(source) = &wake {
+                    match source.wait() {
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => wake = None,
                     }
-                    continue;
                 }
+                // Unsupported platform, older kernel or registration failure.
                 std::thread::sleep(Duration::from_millis(10));
-            }
-            #[cfg(unix)]
-            if let Some((_, notifier)) = wake {
-                notifier.abort();
             }
             // Includes owned group/job cleanup and leader wait.
             tree.stop();
@@ -104,14 +123,14 @@ impl NativeChild {
             None => format!("pid {}, exit status unavailable", self.pid),
         }
     }
-    pub(super) fn stop_signal(&self) -> tokio::sync::watch::Sender<bool> {
+    pub(super) fn stop_signal(&self) -> Arc<Stop> {
         self.stop.clone()
     }
     pub(super) fn exit_signal(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
         self.exit.clone()
     }
     pub(super) async fn stop_checked(&self) -> Result<(), String> {
-        self.stop.send_replace(true);
+        self.stop.request();
         Self::wait_checked(self.exit.clone()).await
     }
     pub(super) async fn wait_checked(
@@ -133,34 +152,6 @@ impl NativeChild {
 }
 impl Drop for NativeChild {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        self.stop.request();
     }
-}
-
-// Subscribe before the first try_wait. SIGCHLD is process-wide, so a wake
-// only requests a fresh check of the owned child. Never reap another PID.
-#[cfg(unix)]
-fn child_wake(
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-) -> Option<(std::sync::mpsc::Receiver<()>, tokio::task::JoinHandle<()>)> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut exits = signal(SignalKind::child()).ok()?;
-    let (wake, events) = std::sync::mpsc::sync_channel(1);
-    let notifier = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopping.wait_for(|v| *v) => break,
-                event = exits.recv() => {
-                    let Some(()) = event else { break };
-                    // A full slot already guarantees a fresh try_wait.
-                    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = wake.try_send(()) {
-                        break;
-                    }
-                }
-            }
-        }
-        // Dropping the only sender wakes the reaper, including on runtime shutdown.
-    });
-    Some((events, notifier))
 }

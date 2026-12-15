@@ -1794,7 +1794,7 @@ impl HostSession {
             writer.abort();
             let _ = writer.await;
             if let Some((stop, exit)) = child_signals {
-                stop.send_replace(true);
+                stop.request();
                 let _ = child::NativeChild::wait_checked(exit).await;
             }
         });

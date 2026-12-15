@@ -159,7 +159,7 @@ async fn observes_early_exit_stop_and_owner_drop() {
             "stop" => owner.stop_checked().await.unwrap(),
             "drop" => drop(owner),
             "reader" => {
-                owner.stop_signal().send_replace(true);
+                owner.stop_signal().request();
             }
             _ => {}
         }
@@ -183,4 +183,33 @@ async fn wakes_when_only_the_owned_process_exits() {
     NativeChild::wait_checked(owner.exit_signal())
         .await
         .unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn exit_and_stop_notify_without_the_periodic_check() {
+    use super::{wake::Wake, Stop};
+    for stop_requested in [false, true] {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped());
+        let mut tree = rpi_mcp_core::ProcessTree::spawn(&mut command).unwrap();
+        let input = tree.child_mut().stdin.take().unwrap();
+        let (sender, wake) = Wake::new(tree.child_mut()).unwrap();
+        let stop = Stop {
+            requested: false.into(),
+            sender: Some(sender),
+        };
+        if stop_requested {
+            stop.request();
+        } else {
+            drop(input);
+        }
+        // Assert a kernel notification, not eventual success via the timeout.
+        assert!(wake.wait().unwrap(), "timed out with stop={stop_requested}");
+        if stop_requested {
+            assert!(tree.child_mut().try_wait().unwrap().is_none());
+        }
+    }
 }
