@@ -168,8 +168,17 @@ test("file resolver contains paths, decodes once and validates line ranges", () 
   expect(inlineFileLink("src/main.ts:2", project)?.line).toBe(2);
   expect(inlineFileLink("./src/main.ts", project)?.path).toBe("src/main.ts");
   expect(inlineFileLink("src/Makefile", project)).toBeNull();
-  // The image endpoint shares the file endpoint's hidden-component rule.
+  // The image endpoint shares the file endpoint's hidden-component rule:
+  // uploaded browser attachments are the one browsable `.rpi` exception.
   expect(projectImageSource(".rpi/uploads/shot.png", project)).toBe("");
+  expect(
+    projectImageSource(
+      ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
+      project,
+    ),
+  ).toBe(
+    `/api/v1/projects/${project.id}/image?path=.rpi%2Fuploads%2Fb2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg`,
+  );
   expect(projectImageSource("node_modules/pkg/logo.png", project)).toBe("");
   expect(projectImageSource("assets/shot.png", project)).toBe(
     `/api/v1/projects/${project.id}/image?path=assets%2Fshot.png`,
