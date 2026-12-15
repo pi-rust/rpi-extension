@@ -207,6 +207,9 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name == "unregistered command":
             ready = (ready and "↑10 ↓5" in lines[-1]
                      and not any("Working…" in line or "Unknown theme" in line for line in lines))
+        if name == "filtered login":
+            # The selection already matches while the query is still a prefix.
+            ready = ready and f"> {keys.decode()}" in lines
         if name == "dismiss context":
             # The underlying /skills notice is visible even with the panel open.
             ready = ready and "Context — loaded resources" not in lines
