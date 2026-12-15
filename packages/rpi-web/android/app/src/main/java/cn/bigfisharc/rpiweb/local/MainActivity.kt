@@ -471,9 +471,7 @@ class MainActivity : Activity() {
         mimeType: String?,
     ) {
         val uri = Uri.parse(url)
-        val fileName = DownloadManager.Request(uri).suggestedFileName.takeUnless { it.isNullOrBlank() }
-            ?: uri.lastPathSegment?.takeUnless { it.isNullOrBlank() }
-            ?: "download"
+        val fileName = DownloadNames.resolve(contentDisposition, url)
         val request = DownloadManager.Request(uri)
             .setMimeType(mimeType?.takeUnless { it.isNullOrBlank() } ?: "application/octet-stream")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
