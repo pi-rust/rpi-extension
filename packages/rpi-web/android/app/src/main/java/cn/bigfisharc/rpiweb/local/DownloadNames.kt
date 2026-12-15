@@ -132,7 +132,8 @@ object DownloadNames {
 
     private fun clean(value: String?): String? {
         if (value.isNullOrBlank()) return null
-        val base = value.substringAfterLast('/', value).substringAfterLast('\\', value)
+        val parts = value.split('/', '\\').filter { it.isNotBlank() && it != "." && it != ".." }
+        val base = parts.lastOrNull() ?: return null
         val cleaned = buildString(base.length) {
             for (character in base) {
                 append(
@@ -144,7 +145,6 @@ object DownloadNames {
                 )
             }
         }.trim()
-        val baseName = cleaned.substringBeforeLast('.', cleaned)
-        return cleaned.takeUnless { it.isEmpty() || it == "." || baseName == ".." || baseName.startsWith("..") }
+        return cleaned.takeUnless { it.isEmpty() || it == "." || it == ".." }
     }
 }
