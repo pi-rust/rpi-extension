@@ -132,6 +132,7 @@ test("file resolver contains paths, decodes once and validates line ranges", () 
     ".rpi/uploads/a.md",
     "./.rpi/uploads/a.md",
     "/workspace/links/.rpi/uploads/a.md",
+    ".rpi/uploads/not-a-uuid-file.md",
     "src/.git/config",
     "node_modules/pkg/index.js",
     "target/debug/build.rs",
@@ -140,9 +141,19 @@ test("file resolver contains paths, decodes once and validates line ranges", () 
     "src/.env",
     ".ENV",
     ".RPI/uploads/a.md",
+    ".rpi/sessions/session-1.jsonl",
+    ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-extra/nested.jpg",
   ])
     expect(projectFileLink(source, project), source).toBeNull();
   expect(inlineFileLink(".rpi/uploads/a.md", project)).toBeNull();
+  expect(
+    projectFileLink(
+      ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
+      project,
+    ),
+  ).toEqual({
+    path: ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
+  });
   // The server's `hidden()` also rejects any `.env*` prefix, not just `.env`.
   expect(projectFileLink("src/.envoy/config.ts", project)).toBeNull();
   expect(projectFileLink("src/environment.ts", project)?.path).toBe(
