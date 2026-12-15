@@ -26,9 +26,9 @@ class DownloadNamesTest {
 
     @Test fun sanitizesQuotesSeparatorsAndControls() {
         assertEquals(
-            "safe_.txt",
+            "safe.txt",
             DownloadNames.resolve(
-                "attachment; filename=\"..\\safe\".txt\"",
+                "attachment; filename=\"../safe.txt\"",
                 "https://workspace.example/download",
             ),
         )

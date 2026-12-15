@@ -120,13 +120,14 @@ object DownloadNames {
         } catch (_: Exception) {
             return null
         }
-        val rawPath = parsed.rawPath.orEmpty()
-        val last = rawPath.substringAfterLast('/', "")
-        percentDecode(last, StandardCharsets.UTF_8)?.let(::clean)?.let { return it }
-        return parsed.query?.split('&')?.firstOrNull { it.startsWith("path=", ignoreCase = true) }
+        val pathValue = parsed.query?.split('&')?.firstOrNull { it.startsWith("path=", ignoreCase = true) }
             ?.substringAfter('=', "")
             ?.let { percentDecode(it, StandardCharsets.UTF_8) }
             ?.let(::clean)
+        if (pathValue != null) return pathValue
+        val rawPath = parsed.rawPath.orEmpty()
+        val last = rawPath.substringAfterLast('/', "")
+        return percentDecode(last, StandardCharsets.UTF_8)?.let(::clean)
     }
 
     private fun clean(value: String?): String? {
