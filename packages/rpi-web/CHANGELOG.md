@@ -2,14 +2,21 @@
 
 ## [Unreleased]
 
-### Changed
-
-- *(web)* keep file rows clean and use a single icon-only download action in the active file toolbar and file preview
-
 ### Fixed
 
 - *(web)* use direct attachment URLs for downloads so file downloads work inside the Android WebView
 - *(android)* handle HTTP download responses with DownloadManager instead of treating them as external browser links
+
+## [0.2.4-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.3-preview...rpi-web-v0.2.4-preview) - 2026-12-15
+
+### Fixed
+
+- *(web)* keep failed tool details collapsed with the failure still marked in the row summary
+- *(web)* collapse streaming thinking by default while preserving in-place updates and scrollable output when opened
+- *(web)* show the footer status time in the attached desktop live-prompt composer, and read native run timings through the desktop proxy
+- *(web)* move clone out of the desktop toolbar into the session menu
+- *(web)* make related files actionable with shared file previews, basename labels and controlled upload access
+- *(web)* keep file rows clean with a single icon-only download action in the active file toolbar
 
 ## [0.2.1-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.1-preview) - 2026-12-14
 

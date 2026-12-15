@@ -6089,9 +6089,7 @@ for (const stop of ["viewport fills", "cursor stalls", "page limit"]) {
   });
 }
 
-test("streaming thinking grows up to a bounded scrollable height", async ({
-  page,
-}) => {
+test("streaming thinking stays collapsed until opened", async ({ page }) => {
   await mockHost(page);
   await page.route(snapshotRoute, (route) =>
     route.fulfill({
@@ -6167,21 +6165,17 @@ test("streaming thinking grows up to a bounded scrollable height", async ({
   const transcript = page.locator(".transcript");
   const row = page.locator(".thinking-row-streaming");
   await expect(row).toBeVisible();
-  await expect(row.locator(".thinking-row-viewport")).toHaveCSS(
-    "overflow-y",
-    "auto",
-  );
+  await expect(row).not.toHaveAttribute("open", "");
+  await expect(row.locator(".thinking-row-viewport")).toBeHidden();
   const firstHeight = await transcript.evaluate((node) => node.scrollHeight);
-  const viewport = row.locator(".thinking-row-viewport");
-  const viewportHeight = await viewport.evaluate((node) => node.clientHeight);
-  expect(viewportHeight).toBeGreaterThan(0);
-  expect(viewportHeight).toBeLessThan(112);
   releaseUpdate();
-  await expect(row.locator(".thinking-row-viewport")).toContainText(
-    "long_line_long_line",
-  );
   const secondHeight = await transcript.evaluate((node) => node.scrollHeight);
   expect(secondHeight).toBe(firstHeight);
+  await row.locator("summary").click();
+  await expect(row).toHaveAttribute("open", "");
+  const viewport = row.locator(".thinking-row-viewport");
+  await expect(viewport).toHaveCSS("overflow-y", "auto");
+  await expect(viewport).toContainText("long_line_long_line");
   expect(await viewport.evaluate((node) => node.clientHeight)).toBe(112);
   expect(
     await viewport.evaluate((node) => node.scrollHeight > node.clientHeight),
@@ -6213,9 +6207,7 @@ test("streaming thinking grows up to a bounded scrollable height", async ({
     .toBeLessThan(24);
   releaseShort();
   await expect(viewport).toHaveText("Checking the settings UI");
-  await expect
-    .poll(() => viewport.evaluate((node) => node.clientHeight))
-    .toBe(viewportHeight);
+  expect(await viewport.evaluate((node) => node.clientHeight)).toBeLessThan(112);
 });
 
 // The indicator is out of flow, so the only thing keeping it off the transcript
@@ -7704,12 +7696,13 @@ test.describe("mobile fork regression", () => {
       await expect(button).toHaveAccessibleName("Fork from this point");
       await expect(button).toBeVisible();
       await expect(button).toBeEnabled();
-      const clone = page.getByRole("button", {
-        name: "Clone current session",
-        exact: true,
-      });
-      if (width < 768) await expect(clone).toBeHidden();
-      else await expect(clone).toBeVisible();
+      await expect(
+        page.getByRole("button", {
+          name: "Clone current session",
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      await expect(page.locator(".toolbar-clone")).toHaveCount(0);
       const bounds = await button.boundingBox();
       expect(bounds).not.toBeNull();
       // Message actions use compact icon buttons at every viewport.
@@ -7837,95 +7830,6 @@ test.describe("mobile fork regression", () => {
     });
   }
 
-  for (const outcome of ["cancel", "submit"] as const) {
-    test(`message fork unlocks when a keyboard-opened clone replaces its prompt (${outcome})`, async ({
-      page,
-    }) => {
-      await page.setViewportSize({ width: 1280, height: 844 });
-      const mock = await host(page);
-      const cloneRequests: Array<{
-        method: string;
-        source: string;
-        body: unknown;
-      }> = [];
-      await page.route("**/api/v1/sessions/*/clone", (route) => {
-        const request = route.request();
-        cloneRequests.push({
-          method: request.method(),
-          source: new URL(request.url()).pathname.split("/")[4],
-          body: request.postDataJSON(),
-        });
-        // Reuse the host's other mocked session; never contact a real clone API.
-        return route.fulfill({
-          status: 201,
-          json: { sessionId: "session-2" },
-        });
-      });
-      await page.goto("/?session=session-1");
-      await messageFork(page).click();
-      await expect(titleDialog(page)).toBeVisible();
-      await titleDialog(page).getByRole("textbox").fill("Abandoned fork title");
-      await assertLocked(page, true);
-
-      const clone = page.getByRole("button", {
-        name: "Clone current session",
-        exact: true,
-      });
-      // The modal has no focus trap/inert background. Exercise real keyboard
-      // activation of the top-bar clone, not a pointer through its backdrop.
-      await clone.focus();
-      await page.keyboard.press("Enter");
-      const cloneDialog = page.getByRole("dialog", {
-        name: "Name the cloned session",
-        exact: true,
-      });
-      await expect(cloneDialog).toBeVisible();
-      await expect(titleDialog(page)).toHaveCount(0);
-      // Replacement must settle the abandoned fork, even before clone finishes.
-      await assertLocked(page, false);
-      expect(mock.requests).toEqual([]);
-      if (outcome === "submit") {
-        await cloneDialog.getByRole("textbox").fill("Replacement clone title");
-        await cloneDialog
-          .getByRole("button", { name: "Submit", exact: true })
-          .click();
-        await expect(page).toHaveURL(/session=session-2/);
-        await expect(page.locator(".message.user")).toContainText(
-          "Transcript: session-2",
-        );
-        // The right-hand slot is per session, so navigation closes it.
-      } else {
-        await cloneDialog
-          .getByRole("button", { name: "Cancel", exact: true })
-          .click();
-        await expect(page).toHaveURL(/session=session-1/);
-      }
-      await expect(cloneDialog).toHaveCount(0);
-      await assertLocked(page, false);
-      // Retry proves the shared ref lock cleared.
-      await messageFork(page).click();
-      await expect(titleDialog(page)).toBeVisible();
-      await assertLocked(page, true);
-      await titleDialog(page)
-        .getByRole("button", { name: "Cancel", exact: true })
-        .click();
-      await assertLocked(page, false);
-      expect(mock.requests).toEqual([]);
-      expect(cloneRequests).toEqual(
-        outcome === "submit"
-          ? [
-              {
-                method: "POST",
-                source: sessionId,
-                body: { title: "Replacement clone title" },
-              },
-            ]
-          : [],
-      );
-      await expect(page.locator(".error-banner")).toHaveCount(0);
-    });
-  }
-
   for (const destination of ["project", "session"] as const) {
     test(`${destination} navigation during the title prompt sends no stale fork`, async ({
       page,
@@ -8047,12 +7951,8 @@ for (const action of ["fork", "clone"] as const) {
         .nth(1)
         .click();
     } else {
-      await page
-        .getByRole("button", {
-          name: "Clone current session",
-          exact: true,
-        })
-        .click();
+      await clickRowAction(page, "Session actions: Mock session");
+      await page.getByRole("menuitem", { name: "Clone", exact: true }).click();
     }
     await page.getByRole("dialog").getByRole("textbox").fill("Derived chat");
     await page
@@ -12415,7 +12315,7 @@ test("plan and todo disclosures start closed and reveal structured bodies in one
   await expect(todo.locator(":scope > summary")).toContainText("1/2");
 });
 
-test("a new tool error autoopens but manual collapse survives later SSE output and timing updates", async ({
+test("a new tool error stays collapsed and manual expansion survives later SSE output and timing updates", async ({
   page,
 }) => {
   await mockHost(page);
@@ -12481,7 +12381,8 @@ test("a new tool error autoopens but manual collapse survives later SSE output a
     await expect(card).toHaveJSProperty("open", false);
     releaseError();
     await expect(card).toHaveClass(/tool-error/);
-    await expect(card).toHaveJSProperty("open", true);
+    await expect(card).toHaveJSProperty("open", false);
+    await card.locator(":scope > summary").click();
     await expect(
       card.getByText("Missing file: initial failure", { exact: false }),
     ).toBeVisible();
@@ -17479,7 +17380,7 @@ test.describe("todo progress regression", () => {
         );
         await expect(live.locator(".tool-elapsed")).toHaveText("0.0s");
         const error = page.locator(".todo-card.tool-error");
-        await expect(error).toHaveJSProperty("open", true);
+        await expect(error).toHaveJSProperty("open", false);
         await expect(error.locator("summary .tool-status")).toHaveAttribute(
           "title",
           language === "zh" ? "失败" : "failed",
@@ -17867,11 +17768,12 @@ test.describe("ask tool card", () => {
         const card = cards.nth(index);
         if (entry.isError) {
           await expect(card).toHaveClass(/tool-error/);
-          await expect(card).toHaveJSProperty("open", true);
+          await expect(card).toHaveJSProperty("open", false);
           await expect(card.locator("summary .tool-status")).toHaveAttribute(
             "title",
             zh ? "失败" : "failed",
           );
+          await card.locator(":scope > summary").click();
           await expect(card.locator(".ask-result.ask-error p")).toHaveText(
             entry.output,
           );
@@ -19809,10 +19711,11 @@ test.describe("delegation tool card", () => {
         await expect(card).toHaveClass(/tool-error/);
         await expect(card).not.toHaveClass(/tool-done/);
         await expect(card.getByRole("progressbar")).toHaveCount(0);
-        await expect(card).toHaveJSProperty("open", true);
+        await expect(card).toHaveJSProperty("open", false);
         await expect(
           card.locator(":scope > summary .tool-status"),
         ).toHaveAttribute("title", failed);
+        await card.locator(":scope > summary").click();
         await expect(card.locator(".delegation-error")).toContainText(failure);
         await expect(
           card.locator(".delegation-status, .delegation-limit"),
@@ -19973,7 +19876,8 @@ test.describe("delegation tool card", () => {
           JSON.parse((await raw.locator("pre").textContent())!).output,
         ).toEqual({ content: text(output) });
         await expect(error).toHaveClass(/tool-error/);
-        await expect(error).toHaveJSProperty("open", true);
+        await expect(error).toHaveJSProperty("open", false);
+        await error.locator(":scope > summary").click();
         await expect(error.locator(".delegation-error")).toContainText(
           "subagent cancelled: parent aborted",
         );
@@ -19995,7 +19899,7 @@ test.describe("delegation tool card", () => {
           "0.0s",
         );
         await expect(error).toHaveClass(/tool-error/);
-        await expect(error).toHaveJSProperty("open", true);
+        await expect(error).toHaveJSProperty("open", false);
         expect(mutations).toEqual([]);
       } finally {
         releases.forEach((release) => release());

@@ -3669,8 +3669,7 @@ details[open] > summary:before {
   .workspace .toolbar .toolbar-actions {
     gap: 0;
   }
-  .toolbar-actions .toolbar-picker,
-  .toolbar-actions .toolbar-clone {
+  .toolbar-actions .toolbar-picker {
     display: none;
   }
   .toolbar-actions .icon-button {
@@ -4196,6 +4195,19 @@ details[open] > summary:before {
   overflow-wrap: anywhere;
 }
 .thinking-row-streaming {
+  background: transparent;
+  padding: 0;
+}
+.thinking-row-streaming > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.thinking-row-streaming > summary::-webkit-details-marker {
+  display: none;
+}
+.thinking-row-streaming[open] {
   background: var(--soft);
   padding: 6px 12px 10px;
 }
