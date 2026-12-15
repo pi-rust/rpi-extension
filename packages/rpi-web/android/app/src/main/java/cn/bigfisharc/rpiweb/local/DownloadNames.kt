@@ -115,9 +115,16 @@ object DownloadNames {
     }
 
     private fun urlFileName(url: String): String? = try {
-        val rawPath = URI(url).rawPath ?: return null
+        val parsed = URI(url)
+        val rawPath = parsed.rawPath ?: return null
         val last = rawPath.substringAfterLast('/', "")
         percentDecode(last, StandardCharsets.UTF_8)?.let(::clean)
+            ?: parsed.query?.let { query ->
+                query.split('&').firstOrNull { it.startsWith("path=", ignoreCase = true) }
+                    ?.substringAfter('=', "")
+                    ?.let { percentDecode(it, StandardCharsets.UTF_8) }
+                    ?.let(::clean)
+            }
     } catch (_: Exception) {
         null
     }
@@ -128,7 +135,7 @@ object DownloadNames {
         val cleaned = buildString(base.length) {
             for (character in base) {
                 append(
-                    if (character.code <= 0x20 || character == '"' || character == '\\' || character == '/') {
+                    if (character.code < 0x20 || character.code == 0x7f || character == '"' || character == '\\' || character == '/') {
                         '_'
                     } else {
                         character
@@ -136,6 +143,6 @@ object DownloadNames {
                 )
             }
         }.trim()
-        return cleaned.takeUnless { it.isEmpty() || it == "." || it == ".." }
+        return cleaned.takeUnless { it.isEmpty() || it == "." || it.startsWith("..") }
     }
 }
