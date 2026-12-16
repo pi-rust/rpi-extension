@@ -42,6 +42,8 @@ struct Record {
     collaborate: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     live_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    project_rules: bool,
     #[serde(default)]
     profile: Option<Profile>,
     #[serde(default)]
@@ -50,6 +52,8 @@ struct Record {
     work_report: Option<crate::collaboration::WorkReport>,
     #[serde(default)]
     write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shared_paths: Vec<String>,
     #[serde(default)]
     base: Option<String>,
     turn: u64,
@@ -117,6 +121,15 @@ pub fn checkout_path(id: Uuid) -> Result<PathBuf, String> {
         .join(id.to_string()))
 }
 
+#[cfg(unix)]
+pub fn shared_lease(project: &Path) -> Result<RegistryOwner, String> {
+    let root = agent_dir()?.join("intercom-shared-writers");
+    directory(&root, true)?;
+    let key = serde_json::to_vec(project).map_err(|_| "cannot identify shared project")?;
+    RegistryOwner::acquire(&root.join(format!("{:x}.json", Sha256::digest(key))))
+        .map_err(|_| "another shared writer owns this project or its lease is unavailable".into())
+}
+
 impl Scope {
     pub fn current(context: &Value) -> Result<Self, String> {
         let agent = agent_dir()?;
@@ -163,6 +176,7 @@ impl Scope {
             read: config.read,
             collaborate: config.collaborate,
             live_tools: config.worker_library.is_some(),
+            project_rules: config.project_rules.is_some(),
             profile: config.template.as_ref().map(|_| config.profile.clone()),
             handoff: None,
             work_report: None,
@@ -171,6 +185,7 @@ impl Scope {
                 .as_ref()
                 .map(|c| c.paths.iter().cloned().collect())
                 .unwrap_or_default(),
+            shared_paths: config.shared_paths.iter().flatten().cloned().collect(),
             base: None,
             turn: 0,
             interrupted: false,
@@ -224,6 +239,12 @@ impl Scope {
             || record.role.len() > 80
             || record.model.len() > 256
             || record.provider.len() > 128
+            || record.shared_paths.len() > 16
+            || (!record.shared_paths.is_empty() && (!record.write_paths.is_empty() || !record.read))
+            || record
+                .shared_paths
+                .iter()
+                .any(|path| crate::worktree::validate(path).is_err())
             || record.write_paths.len() > 16
             || record.write_paths.is_empty() != record.base.is_none()
             || record
@@ -282,7 +303,7 @@ impl Scope {
             match self.read(id) {
                 Ok(r) => items.push(
                     json!({"workerId":id,"role":r.profile.as_ref().map_or(&r.role,|p|&p.role),"handoff":r.handoff,"turn":r.turn,"template":r.template,"interrupted":r.interrupted,
-                    "provider":r.provider,"model":r.model,"read":r.read,"writePaths":r.write_paths,"base":r.base}),
+                    "provider":r.provider,"model":r.model,"read":r.read,"writePaths":r.write_paths,"base":r.base,"sharedPaths":r.shared_paths}),
                 ),
                 Err(_) => invalid += 1,
             }
@@ -290,9 +311,7 @@ impl Scope {
         Ok(json!({"workers":items,"unavailable":invalid,"truncated":truncated}))
     }
 
-    pub fn resume(&self, args: &Value) -> Result<Checkpoint, String> {
-        let id =
-            Uuid::parse_str(field(args, "workerId", 64)?).map_err(|_| "invalid worker UUID")?;
+    fn locked(&self, id: Uuid) -> Result<Checkpoint, String> {
         let home = self.root.join(id.to_string());
         directory(&home, false)?;
         let path = home.join(FILE);
@@ -302,6 +321,43 @@ impl Scope {
         let lease =
             RegistryOwner::acquire(&path).map_err(|_| "worker in use or cleanup pending")?;
         let record = self.read(id)?;
+        Ok(Checkpoint {
+            lease,
+            home,
+            record,
+            reopening: true,
+        })
+    }
+
+    pub fn prune(&self, id: Uuid, args: &Value) -> Result<Value, String> {
+        if args["confirm"] != true {
+            return Err("saved conversation removal requires confirm:true".into());
+        }
+        let checkpoint = self.locked(id)?;
+        if args["expectedTurn"].as_u64() != Some(checkpoint.record.turn) {
+            return Err("saved turn changed, inspect saved workers first".into());
+        }
+        if checkpoint.record.interrupted && args["acknowledgeInterrupted"] != true {
+            return Err(
+                "review the interrupted Worker before removing its saved conversation".into(),
+            );
+        }
+        // Retire all known metadata and native sessions atomically from the
+        // active namespace while the lease is held. Worktrees have a distinct root.
+        let retired = self.root.join(format!(".retired-{id}-{}", Uuid::new_v4()));
+        fs::rename(&checkpoint.home, &retired).map_err(|_| "cannot retire saved worker")?;
+        drop(checkpoint);
+        if fs::remove_dir_all(&retired).is_err() {
+            return Ok(json!({"workerId":id,"status":"cleanup_incomplete","retiredPath":retired}));
+        }
+        Ok(json!({"workerId":id,"status":"pruned"}))
+    }
+
+    pub fn resume(&self, args: &Value) -> Result<Checkpoint, String> {
+        let id =
+            Uuid::parse_str(field(args, "workerId", 64)?).map_err(|_| "invalid worker UUID")?;
+        let checkpoint = self.locked(id)?;
+        let record = &checkpoint.record;
         if args["expectedTurn"].as_u64() != Some(record.turn) {
             return Err("saved turn changed, inspect saved workers first".into());
         }
@@ -310,12 +366,7 @@ impl Scope {
                 "previous turn outcome unknown, review before acknowledging interruption".into(),
             );
         }
-        Ok(Checkpoint {
-            lease,
-            home,
-            record,
-            reopening: true,
-        })
+        Ok(checkpoint)
     }
 }
 
@@ -325,9 +376,12 @@ impl Checkpoint {
     }
     pub fn binding(&self) -> Value {
         let r = &self.record;
-        let mut args = json!({"role":r.role,"provider":r.provider,"model":r.model,"read":r.read,"collaborate":r.collaborate,"liveTools":r.live_tools});
+        let mut args = json!({"role":r.role,"provider":r.provider,"model":r.model,"read":r.read,"collaborate":r.collaborate,"liveTools":r.live_tools,"projectRules":r.project_rules});
         if !r.write_paths.is_empty() {
             args["writePaths"] = json!(r.write_paths);
+        }
+        if !r.shared_paths.is_empty() {
+            args["sharedPaths"] = json!(r.shared_paths);
         }
         args
     }
@@ -469,7 +523,9 @@ mod tests {
             read: false,
             collaborate: false,
             worker_library: None,
+            project_rules: None,
             checkout: None,
+            shared_paths: None,
         };
         let mut checkpoint = scope.create(Uuid::new_v4(), &config).unwrap();
         checkpoint.save(0, None).unwrap();

@@ -1,6 +1,7 @@
 //! A registration owns its worker roster, all native child threads and all host calls.
 mod checks;
 mod collaboration;
+mod herdr;
 #[cfg(unix)]
 mod integration;
 mod lifecycle;
@@ -45,6 +46,8 @@ struct Team {
     panel: Option<std::sync::mpsc::Sender<()>>,
     panel_thread: Option<thread::JoinHandle<()>>,
     network: collaboration::Network,
+    terminals: BTreeMap<String, herdr::View>,
+    terminal_requests: std::collections::BTreeSet<String>,
     wakes: usize,
     closing: bool,
 }
@@ -77,6 +80,7 @@ impl Team {
             worker.stop();
         }
         self.network.reset();
+        self.terminals.clear();
         self.room = None;
         self.panel = None;
         self.session = None;
@@ -98,6 +102,7 @@ impl Team {
     fn stop(&mut self, id: &str) -> Result<Value, String> {
         let worker = self.workers.remove(id).ok_or("unknown workerId")?;
         self.network.forget(id);
+        self.terminals.remove(id);
         worker.stop();
         Ok(
             json!({"workerId":id,"status":"stopping","worktree":worker.config.checkout.as_ref().map(|c|&c.root)}),
@@ -152,9 +157,24 @@ fn config(api: PluginApi, args: &Value, context: &Value, id: uuid::Uuid) -> Resu
         return Err("liveTools requires collaborate".into());
     }
     let worker_library = live_tools.then(worker_bridge::library).transpose()?;
+    let project = std::path::PathBuf::from(field(context, "cwd", 32768)?);
+    let project_rules = args
+        .get("projectRules")
+        .map_or(Some(false), Value::as_bool)
+        .ok_or("projectRules must be boolean")?
+        .then(|| templates::rules(&project))
+        .transpose()?;
     let checkout = worktree::Checkout::plan(id, args)?;
-    let read = read || checkout.is_some();
-    check_tools(api, read, checkout.is_some())?;
+    let shared_paths = args
+        .get("sharedPaths")
+        .map(worktree::write_paths)
+        .transpose()?;
+    if shared_paths.is_some() && checkout.is_some() {
+        return Err("choose sharedPaths or writePaths".into());
+    }
+    let write = shared_paths.is_some() || checkout.is_some();
+    let read = read || write;
+    check_tools(api, read, write)?;
     Ok(Config {
         profile: lifecycle::Profile::new(role),
         template: None,
@@ -164,7 +184,9 @@ fn config(api: PluginApi, args: &Value, context: &Value, id: uuid::Uuid) -> Resu
         model: model.into(),
         read,
         checkout,
-        project: field(context, "cwd", 32768)?.into(),
+        shared_paths,
+        project,
+        project_rules,
     })
 }
 
@@ -231,6 +253,10 @@ enum Op {
     Reload,
     Close,
     StartTeam,
+    Probe,
+    Activity,
+    Forget,
+    Prune,
 }
 
 // Both kinds of notifications use the same session guard and finite wake budget.
@@ -376,10 +402,16 @@ impl Owner {
         args: &Value,
     ) -> Result<Value, String> {
         if args.as_object().is_none_or(|map| {
-            map.keys()
-                .any(|key| !matches!(key.as_str(), "name" | "persist" | "collaborate" | "__rpi"))
+            map.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "name" | "persist" | "collaborate" | "projectRules" | "__rpi"
+                )
+            })
         }) {
-            return Err("team launch accepts only name, persist and collaborate".into());
+            return Err(
+                "team launch accepts only name, persist, collaborate and projectRules".into(),
+            );
         }
         let persist = args
             .get("persist")
@@ -538,6 +570,15 @@ impl Owner {
             return Ok(Value::Null);
         }
         let id = field(args, "workerId", 64)?;
+        if matches!(op, Op::Prune) {
+            let worker_id = uuid::Uuid::parse_str(id).map_err(|_| "invalid worker UUID")?;
+            if team.workers.contains_key(&worker_id.to_string()) {
+                return Err(
+                    "remove the stopped Worker from the roster before cleaning storage".into(),
+                );
+            }
+            return saved::Scope::current(&context)?.prune(worker_id, args);
+        }
         let worker = team.workers.get(id).cloned().ok_or("unknown workerId")?;
         match op {
             Op::Link => team.link(id, args),
@@ -548,7 +589,7 @@ impl Owner {
             }
             Op::Close => {
                 drop(team);
-                check_tools(api, worker.config.read, worker.config.checkout.is_some())?;
+                check_tools(api, worker.config.read, worker.config.writes())?;
                 let mut team = lock(&self.team);
                 if !team
                     .workers
@@ -594,7 +635,7 @@ impl Owner {
                     })
                     .transpose()?;
                 drop(team);
-                check_tools(api, worker.config.read, worker.config.checkout.is_some())?;
+                check_tools(api, worker.config.read, worker.config.writes())?;
                 let mut team = lock(&self.team);
                 if !team
                     .workers
@@ -652,6 +693,33 @@ impl Owner {
                 check_tools(api, true, false)?;
                 *pending = Some(worker.changes(path)?);
                 Ok(Value::Null)
+            }
+            Op::Probe => {
+                *pending = Some(worker.probe()?);
+                Ok(Value::Null)
+            }
+            Op::Activity => {
+                let after = args
+                    .get("after")
+                    .map_or(Some(0), Value::as_u64)
+                    .ok_or("after must be nonnegative")?;
+                let limit = args
+                    .get("limit")
+                    .map_or(Some(32), Value::as_u64)
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or("limit must be 1..64")?;
+                Ok(worker.activity(after, limit as usize))
+            }
+            Op::Forget => {
+                if !worker.removable() {
+                    return Err(
+                        "only a closed or failed Worker can be removed without stopping it".into(),
+                    );
+                }
+                team.network.forget(id);
+                team.terminals.remove(id);
+                team.workers.remove(id);
+                Ok(json!({"workerId":id,"status":"forgotten"}))
             }
             Op::Report => Ok(worker.view(true)),
             Op::Stop => team.stop(id),

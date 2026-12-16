@@ -123,9 +123,15 @@ fn parse(raw: &str, token: Uuid) -> Result<Option<Action>, &'static str> {
 
 #[derive(Default)]
 pub struct Network {
-    links: BTreeMap<(String, String), Uuid>,
+    links: BTreeMap<(String, String), Link>,
     questions: BTreeMap<Uuid, Question>,
     used: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    generation: Uuid,
+    steer: bool,
 }
 
 struct Question {
@@ -176,7 +182,13 @@ impl Network {
                 value
             })
             .collect();
-        json!({"remainingPeerTurns":LIMIT-self.used,"questions":questions,"links":self.links.keys().collect::<Vec<_>>()})
+        let steering: Vec<_> = self
+            .links
+            .iter()
+            .filter(|(_, link)| link.steer)
+            .map(|(pair, _)| pair)
+            .collect();
+        json!({"remainingPeerTurns":LIMIT-self.used,"questions":questions,"links":self.links.keys().collect::<Vec<_>>(),"steeringLinks":steering})
     }
     pub fn answer(&self, id: Uuid, by: &str) -> Result<&str, &'static str> {
         self.questions
@@ -197,7 +209,10 @@ pub struct Delivery {
 }
 impl Delivery {
     pub fn active(&self, team: &Team, recipient: &str) -> bool {
-        team.network.links.get(&pair(&self.sender, recipient)) == Some(&self.link)
+        team.network
+            .links
+            .get(&pair(&self.sender, recipient))
+            .is_some_and(|link| link.generation == self.link)
     }
 }
 
@@ -214,16 +229,36 @@ impl Team {
         {
             return Err("select two distinct workers with collaborate enabled".into());
         }
+        let steer = args
+            .get("steer")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("steer must be boolean")?;
         let key = pair(id, peer);
         if enabled {
-            self.network.links.entry(key).or_insert_with(Uuid::new_v4);
+            if self
+                .network
+                .links
+                .get(&key)
+                .is_none_or(|link| link.steer != steer)
+            {
+                self.network
+                    .questions
+                    .retain(|_, q| pair(&q.from, &q.to) != key);
+                self.network.links.insert(
+                    key,
+                    Link {
+                        generation: Uuid::new_v4(),
+                        steer,
+                    },
+                );
+            }
         } else {
             self.network.links.remove(&key);
             self.network
                 .questions
                 .retain(|_, q| pair(&q.from, &q.to) != key);
         }
-        Ok(json!({"workerId":id,"peerId":peer,"enabled":enabled}))
+        Ok(json!({"workerId":id,"peerId":peer,"enabled":enabled,"steer":enabled && steer}))
     }
     fn route(
         &mut self,
@@ -248,7 +283,7 @@ impl Team {
         } else {
             "message"
         };
-        let envelope =
+        let mut envelope =
             json!({"kind":kind,"from":from.id,"to":to,"messageId":id,"replyTo":reply,"text":body});
         if to != COORDINATOR {
             let link = *n
@@ -259,13 +294,17 @@ impl Team {
                 return Err("peer turn budget exhausted");
             }
             let target = self.workers.get(to).ok_or("peer unavailable")?;
-            target.enqueue_peer(
+            let delivery = Delivery {
+                sender: from.id.clone(),
+                link: link.generation,
+            };
+            let route = target.enqueue_peer(
                 envelope.to_string(),
-                Delivery {
-                    sender: from.id.clone(),
-                    link,
-                },
+                delivery,
+                link.steer,
+                question.then_some(id),
             )?;
+            envelope["delivery"] = json!(route);
             n.used += 1;
         }
         if question {
@@ -281,6 +320,7 @@ impl Team {
         if let Some(id) = reply {
             n.answered(id);
         }
+        from.record_activity("sent", kind);
         Ok(Output {
             text: envelope.to_string(),
             report: None,

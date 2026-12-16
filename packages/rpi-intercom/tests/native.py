@@ -2,6 +2,8 @@
 import argparse
 import collaboration
 import live_tools
+import shared
+import herdr_live
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -595,7 +597,7 @@ def stress(command, env, root, release, rounds):
     print(f"PASS six concurrent workers, {6 * rounds} tasks, capacity, wake accounting and cleanup")
 
 
-def smoke(rpi, extension, mess, rounds=0):
+def smoke(rpi, extension, mess, rounds=0, herdr=None):
     requests = []
     writer_results = []
     workers = []
@@ -799,6 +801,9 @@ def smoke(rpi, extension, mess, rounds=0):
             live_tools.exercise(Rpc, command, env, root, live, received, extension)
             if os.name == "posix":
                 worktree_smoke(command, env, root, received, release, writer_results)
+                shared.exercise(Rpc, command, env, root, received, release, writer_results)
+            if herdr:
+                herdr_live.exercise(Rpc, command, env, root, herdr)
             if mess:
                 peer_smoke(mess, command, env, root, received, reports)
             if rounds > 0:
@@ -816,5 +821,6 @@ if __name__ == "__main__":
     parser.add_argument("--rpi", type=Path, required=True)
     parser.add_argument("--extension", type=Path, required=True)
     parser.add_argument("--mess", type=Path, help="also test two native sessions using this rpi-mess binary")
+    parser.add_argument("--herdr", type=Path, help="run the disposable Herdr workspace checks")
     args = parser.parse_args()
-    smoke(args.rpi.resolve(), args.extension.resolve(), args.mess.resolve() if args.mess else None)
+    smoke(args.rpi.resolve(), args.extension.resolve(), args.mess.resolve() if args.mess else None, herdr=args.herdr)

@@ -4,7 +4,7 @@
 
 让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本地协作无需启动 Mess 服务。独立会话可以按需接入同一 Mess 房间。
 
-> 当前开发分支新增本地协作、团队模板、职责热重载和交接关闭，共 16 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
+> 当前开发分支新增本地协作、团队模板、职责热重载和交接关闭，共 20 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
 
 ## 从 GitHub 安装
 
@@ -111,13 +111,30 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 {"workerId":"<ID>","expectedTurn":3,"deliverAs":"steer","replyTo":"<问题 UUID>","text":"保留现有导入路径。"}
 ```
 
-消息在宿主下一次可插入输入的边界交给模型。每轮最多接收四条，`queued` 表示已入队。回合结束时撤销未消费的输入。若清理结果无法确认，扩展会关闭该 Worker，避免输入留到后续任务。同伴间直接消息仍在收件人的下一轮处理。工具提交的交接先暂存，原生回合结束后保存，子进程退出后才确认关闭。
+消息在宿主下一次可插入输入的边界交给模型。每轮最多接收四条，`queued` 表示已入队。回合结束时撤销未消费的输入。若清理结果无法确认，扩展会关闭该 Worker，避免输入留到后续任务。通过 `intercom_link` 设置 `steer:true` 可授权同伴同轮投递。收件方当前轮支持插入时使用原生队列，否则仍进下一轮队列。工具提交的交接先暂存，原生回合结束后保存，子进程退出后才确认关闭。
 
 ## 修改职责与交接
 
 1. 在空闲时调用 `intercom_configure_worker`，例如 `{"workerId":"<ID>","expectedRevision":0,"role":"测试","responsibility":"覆盖空记录","timeoutSeconds":120}`。角色、职责（最多 2000 字符，可用空字符串清除）和默认超时可单独修改。`expectedRevision` 对应最近的 `staged.revision`，没有暂存时使用 `profile.revision`。调用 `intercom_reload_worker`，传入 `workerId` 和暂存的 `expectedRevision`。应用后下一轮使用新职责，不触发模型调用。暂存仅在内存中，应用后的版本随持久 Worker 保存。模型、读写权限、协作开关和工作目录保持原值。
 2. 如需保留交接，确保 `persist:true`、状态为 `idle` 且没有暂存修改。向 `intercom_close_worker` 传入 `workerId`、`expectedTurn` 和可选 `timeoutSeconds`。这会启动一次可能计费的交接回合，并撤销同伴链接。受理后返回 `handoff.jobId`。检查 `intercom_report`，只有原生回合结束、摘要落盘并确认子进程退出后才标记 `closed`。只把可公开的信息写入摘要。
 3. 用关闭后的轮次调用 `intercom_resume`，沿用原身份和会话。重启后需回到原父会话和项目。关闭条目仍占名额，可用 `intercom_stop` 移除。超时、错误 ID、取消或崩溃可能留下 `uncertain` 和 `interrupted`，请先核查已保存的结果。若仍有失败条目，先移除，再明确确认中断后恢复。`intercom_stop` 仍可直接中止，不会请求交接。持久化格式可以读入旧版记录，旧版不保证能读回新记录。
+
+## 检查健康、活动和持久记录
+
+- `intercom_probe` 向原生子会话查询状态，请求限时两秒。`reachable` 表示正确身份的子会话响应，`unresponsive` 表示未确认响应，`disconnected` 表示已退出或正在退出。探测不启动模型。`intercom_report.health` 显示最近采样和从本次 Worker 启动起的单调时间。
+- `intercom_activity` 接收 `workerId`，可选 `after` 和 `limit`（1～64）。返回最近 64 条元数据和下一游标 `next`，`lost:true` 表示部分旧条目已淘汰。内容包括阶段、健康、工具名和投递事件。消息正文和工具参数不进入时间线。恢复后游标重新计数。
+- `intercom_forget` 从名单移除已关闭或失败的 Worker，保留持久记录。`intercom_prune` 需要 `workerId`、`expectedTurn` 和 `confirm:true`，删除指定已停止 Worker 的会话和记录。中断过的记录还需 `acknowledgeInterrupted:true`。清理先取得租约，再移出恢复目录并删除。删除失败会返回移出后的路径。工作树和共享项目文件继续保留。
+- 创建 Worker 或团队时设 `projectRules:true`，读取主会话目录的 `.rpi/intercom-rules.md`。该文件要求普通 UTF-8 文本，最多 8 KiB。本次启动的 Worker 提示会载入规则。持久 Worker 恢复时会重新读取已启用的规则文件。只有经批准的规则才应启用，规则本身不授予工具或文件权限。
+
+## 面板偏好与 Herdr 终端
+
+在 `.rpi/intercom-panel.json` 设置 `{"autoOpen":true,"placement":"footer"}`。布局可选 `both`、`sidebar` 或 `footer`，默认手动开启。可用 `/intercom panel on`、`/intercom panel on sidebar`、`/intercom panel on footer`、`/intercom panel off` 和 `/intercom panel status`。
+
+在本机 Unix Herdr 窗格中，用 `/intercom terminal open <workerId> tab` 创建独立标签页，或使用 `right`、`down` 分屏。创建时保留焦点。窗格实时展示对应原生 RPC Worker 的状态和活动。模型与工具仍在原有 RPC 子进程中执行。用 `/intercom terminal list` 查看窗格 ID。`/intercom terminal close <workerId>` 会核对窗格、终端、标签页和活动标记后关闭视图。Worker 停止或会话重置后，视图程序会退出。验收针对本机 Herdr CLI v0.9.5。原版 Herdr Core/app 共享文档布局和交互式 Worker 控制台仍有差异。
+
+## 在共享项目目录受限编辑
+
+Unix 上可在 `intercom_spawn` 中使用 `sharedPaths`，例如 `{"role":"编辑","sharedPaths":["docs/draft.md"],"persist":true}`。该模式只为列出的文件开启 `read`、`edit`、`write`，主会话也必须具备三项权限。读写通过原有文本代理校验。每个 Agent 配置目录对同一项目只允许一名共享写入 Worker，直至该 Worker 关闭。修改直接落在项目中，其他程序和人工编辑不受此租约约束。共享模式与 `writePaths` 互斥。如需按 Worker 审查差异、执行受控检查或试合并，请使用独立工作树。
 
 ## 在独立 Git 工作树里改代码
 
@@ -232,4 +249,4 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、16 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
+脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、20 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。

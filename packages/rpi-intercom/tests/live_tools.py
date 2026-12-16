@@ -8,12 +8,16 @@ import time
 class Model:
     def __init__(self):
         self.waiting = threading.Event()
+        self.dispatch = threading.Event()
         self.release = threading.Event()
         self.results = []
         self.steering = False
         self.steered = []
         self.peer_round = False
         self.mail = []
+        self.peer_waiting = threading.Event()
+        self.peer_release = threading.Event()
+        self.direct_steered = []
 
     def response(self, body, content):
         names = {item["function"]["name"] for item in body.get("tools", [])}
@@ -22,12 +26,18 @@ class Model:
         assert names == {"intercom_worker"}, names
         last = body["messages"][-1]
         if last["role"] == "tool":
+            prompt = next(msg["content"] for msg in reversed(body["messages"]) if msg["role"] == "user")
+            if isinstance(prompt, list):
+                prompt = "".join(part.get("text", "") for part in prompt)
+            if prompt.endswith("\n\npeer steering target"):
+                self.peer_waiting.set()
+                assert self.peer_release.wait(15)
+                return self.tool(dict(kind="list")), True
             self.results.append(content)
             assert "unconfirmed" not in content, content
             self.waiting.set()
             assert self.release.wait(15)
             if self.peer_round:
-                prompt = next(msg["content"] for msg in reversed(body["messages"]) if msg["role"] == "user")
                 return {"content": self.silent(prompt)}, False
             if self.steering:
                 self.steering = False
@@ -36,8 +46,16 @@ class Model:
         if content.startswith('{"from":"coordinator"'):
             self.steered.append(json.loads(content))
             return {"content": "Received the answer during the active turn."}, False
+        if content.startswith("Untrusted peer message"):
+            envelope = json.loads(content.split("\n", 1)[1])
+            self.direct_steered.append(envelope)
+            prompt = next(msg["content"] for msg in reversed(body["messages"][:-1]) if msg["role"] == "user")
+            return {"content": self.silent(prompt)}, False
         text = content.split("\n\n", 1)[1]
-        if text.startswith("live-fixture:"):
+        if text == "peer steering target":
+            request = dict(kind="list")
+        elif text.startswith("live-fixture:"):
+            assert self.dispatch.wait(10)
             request = json.loads(text.removeprefix("live-fixture:"))
         elif text.startswith("Untrusted peer message"):
             envelope = json.loads(text.split("\n", 1)[1])
@@ -77,7 +95,9 @@ def exercise(Rpc, command, env, root, model, received, extension):
     def start_action(rpc, worker, args):
         model.release.clear()
         model.waiting.clear()
+        model.dispatch.clear()
         turn = rpc.tool("send", workerId=worker, text="live-fixture:" + json.dumps(args))["turn"]
+        model.dispatch.set()
         assert model.waiting.wait(8), rpc.call("execute_command", command="/intercom", args="report " + worker)
         return turn
 
@@ -100,6 +120,10 @@ def exercise(Rpc, command, env, root, model, received, extension):
         question, = listing["collaboration"]["questions"]
         assert question["from"] == worker and question["text"] == "Can we retain old imports?"
         assert row(rpc, worker, "running", turn)["canSteer"]
+        assert rpc.tool("probe", workerId=worker)["status"] == "reachable"
+        events = rpc.tool("activity", workerId=worker)["events"]
+        assert any(e["kind"] == "tool_execution_start" and e["label"] == "intercom_worker" for e in events), events
+        assert all("Can we retain old imports" not in json.dumps(e) for e in events)
         steering = dict(workerId=worker, deliverAs="steer", replyTo=question["messageId"], text="Keep the imports")
         rpc.tool("send", expectedTurn=turn + 1, expect_error=True, **steering)
         assert rpc.tool("send", expectedTurn=turn, **steering)["status"] == "queued"
@@ -133,8 +157,11 @@ def exercise(Rpc, command, env, root, model, received, extension):
         model.release.set()
         rpc.wake(received)
         closed = row(rpc, worker, "closed", turn + 1)
+        assert rpc.tool("probe", workerId=worker)["status"] == "disconnected"
         assert closed["handoff"]["jobId"] == job["jobId"]
         assert closed["handoff"]["summary"] == "Handoff saved from a worker tool call"
+        assert rpc.tool("forget", workerId=worker)["status"] == "forgotten"
+        assert not rpc.tool("list")["workers"]
         rpc.tool("resume", workerId=worker, expectedTurn=turn + 1)
         assert row(rpc, worker, "idle", turn + 1)["liveTools"]
         peer = rpc.tool("spawn", role="live reviewer", collaborate=True, liveTools=True)["workerId"]
@@ -156,7 +183,28 @@ def exercise(Rpc, command, env, root, model, received, extension):
         assert answer["replyTo"] == ask["messageId"] and answer["text"] == "Peer answer"
         assert not rpc.tool("list")["collaboration"]["questions"]
         assert not received.is_set()
+        rpc.tool("link", workerId=worker, peerId=peer, enabled=True, steer=True)
+        target_turn = rpc.tool("send", workerId=peer, text="peer steering target")["turn"]
+        assert model.peer_waiting.wait(8)
+        source_turn = start_action(rpc, worker, dict(kind="message", to=peer, text="Receive in this turn"))
+        assert "current_turn_queued" in model.results[-1]
+        model.release.set()
+        row(rpc, worker, "idle", source_turn)
+        for _ in range(100):
+            observed = rpc.tool("activity", workerId=peer)["events"]
+            if any(e["label"] == "native_steering_queued" for e in observed):
+                break
+            time.sleep(.02)
+        else:
+            raise AssertionError(observed)
+        model.peer_release.set()
+        row(rpc, peer, "idle", target_turn)
+        arrived, = model.direct_steered
+        assert arrived["from"] == worker and arrived["text"] == "Receive in this turn"
+        print("PASS authorized peer steering in the same turn, live health and bounded activity")
         print("PASS exact worker tool, in-flight question, public report, silent clear, handoff settlement and restore, authorized peer reply")
     finally:
+        model.peer_release.set()
+        model.dispatch.set()
         model.release.set()
         rpc.close()

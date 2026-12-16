@@ -4,7 +4,7 @@
 
 Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
 
-> This development branch includes local collaboration, teams, role reloads and handoffs, with 16 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
+> This development branch includes local collaboration, teams, role reloads and handoffs, with 20 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
 
 ## Install from GitHub
 
@@ -107,13 +107,30 @@ For a coordinator reply during the active turn, read `canSteer` and `turn` from 
 {"workerId":"<ID>","expectedTurn":3,"deliverAs":"steer","replyTo":"<question UUID>","text":"Keep the existing imports."}
 ```
 
-The native host queues the text for its next steering boundary. Up to four such inputs are accepted per turn. `queued` acknowledges admission. At settlement Intercom cancels any input the child has yet to consume. Unconfirmed cleanup retires the Worker so the text cannot surface during a later assignment. Peer-to-peer deliveries still enter the recipient's next turn. A handoff submitted with the tool becomes durable after native settlement and is confirmed closed only after the child exits.
+The native host queues the text for its next steering boundary. Up to four such inputs are accepted per turn. `queued` acknowledges admission. At settlement Intercom cancels any input the child has yet to consume. Unconfirmed cleanup retires the Worker so the text cannot surface during a later assignment. To allow peer steering, set `steer:true` on `intercom_link`. Ready liveTools recipients can receive authorized peer messages in the current turn. Otherwise they use the existing next-turn queue. A handoff submitted with the tool becomes durable after native settlement and is confirmed closed only after the child exits.
 
 ## Change responsibilities and hand off
 
 1. While idle, call `intercom_configure_worker` with e.g. `{"workerId":"<ID>","expectedRevision":0,"role":"tester","responsibility":"Check empty records","timeoutSeconds":120}`. Change any of these three fields. A responsibility allows 2,000 characters or an empty string to clear it. Use `staged.revision` if present, otherwise `profile.revision`. Pass `workerId` and the new staged `expectedRevision` to `intercom_reload_worker`. The next prompt uses the updated role without starting a model turn during reload. Staging is in memory only. Persistent workers retain the applied profile. Provider, model, permissions, collaboration mode and working directory stay fixed.
 2. With `persist:true`, an idle worker and no staged changes, call `intercom_close_worker` with `workerId`, `expectedTurn` and optionally `timeoutSeconds`. This requests one potentially billable handoff turn and revokes local links. The receipt includes `handoff.jobId`. Check `intercom_report` for `closed` after native settlement, durable summary and confirmed child shutdown. Keep the summary public and free of secrets.
 3. Call `intercom_resume` with the final turn number in the original parent session and project. Closed entries occupy a slot until resumed or removed with `intercom_stop`. Timeout, wrong IDs, cancellation and crashes can leave `uncertain` and `interrupted`. Inspect saved state first, remove any failed live entry and explicitly acknowledge the interruption before recovery. `intercom_stop` still cancels without requesting a handoff. Existing checkpoints can be read by this build. Older builds may reject upgraded records.
+
+## Inspect and manage running workers
+
+- `intercom_probe` asks the native child for its session state with a two-second RPC deadline. `reachable` means the child replied with the expected identity. `unresponsive` means the RPC did not confirm reachability. `disconnected` covers an exited or stopping worker. The probe starts no model turn. `intercom_report.health` shows the most recent sample and a monotonic timestamp relative to this worker's launch.
+- `intercom_activity` takes `workerId`, optionally `after` and `limit` (1–64). It returns the last 64 metadata events with a `next` cursor. `lost:true` indicates eviction. Phases, health samples, tool names and delivery events contain no message bodies or tool arguments. The cursor starts over when a Worker is restored.
+- `intercom_forget` removes a closed or failed Worker from the live roster. Its checkpoint remains available. `intercom_prune` takes `workerId`, `expectedTurn` and `confirm:true` to remove one stopped Worker's saved transcript and records. An interrupted worker requires `acknowledgeInterrupted:true`. The operation acquires the checkpoint lease, retires the directory and removes it. A failed deletion returns the retired path. Worktree files and shared project files are retained.
+- Set `projectRules:true` when spawning a Worker or team to read `.rpi/intercom-rules.md` from the exact coordinator directory. The regular UTF-8 file may contain up to 8 KiB. Its contents are added to Worker prompts for that launch. A resume reloads the file if enabled in the checkpoint. Use only approved project rules. They cannot grant tools or filesystem authority.
+
+## Panel and Herdr terminals
+
+Project file `.rpi/intercom-panel.json` accepts `{"autoOpen":true,"placement":"footer"}`. `placement` can be `both`, `sidebar` or `footer`. Auto-open defaults to false and only renders where the host supports UI components. Use `/intercom panel on`, `/intercom panel on sidebar`, `/intercom panel on footer`, `/intercom panel off` or `/intercom panel status`.
+
+From an existing local Unix Herdr pane, run `/intercom terminal open <workerId> tab` for a dedicated tab or replace `tab` with `right` or `down` for a split. No focus change is requested. The terminal displays the same native RPC Worker's status and recent activity. Tools and prompts still run in the owned RPC child. `/intercom terminal list` shows view IDs. `/intercom terminal close <workerId>` checks the pane, terminal, tab and live view marker before closing that view. Stopping or resetting the Worker removes the projection so the viewer exits. Local Herdr CLI v0.9.5 is the validation target. Herdr Core/app document layouts and interactive child consoles are outside this integration.
+
+## Edit in the shared project directory
+
+On Unix, `intercom_spawn` can take `sharedPaths` instead of `writePaths`, e.g. `{"role":"editor","sharedPaths":["docs/draft.md"],"persist":true}`. This grants `read`, `edit` and `write` only for those paths. All three tools must also be available in the coordinator. The shared mode uses the same scoped text proxy. It preserves the parent directory identity on resume and holds a project writer lease per agent directory for the Worker's lifetime. Changes are written directly to the project. Other apps and user edits do not participate in the lease. Use worktree mode for Worker-specific diff review, configured checks, and integration.
 
 ## Edit code in a separate Git worktree
 
@@ -228,4 +245,4 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 16 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
+The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 20 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.

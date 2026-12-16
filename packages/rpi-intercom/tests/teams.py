@@ -18,6 +18,8 @@ def exercise(Rpc, command, env, root, workers, received, release):
         "teams": [{"name": "delivery", "workers": ["author", "reviewer"]}],
     }
     path.write_text(json.dumps(catalog), encoding="utf-8")
+    (settings / "intercom-rules.md").write_text("Use compact review notes.\n", encoding="utf-8")
+    (settings / "intercom-panel.json").write_text(json.dumps(dict(autoOpen=False, placement="footer")), encoding="utf-8")
     restricted = Rpc(command + ["--no-builtin-tools"], env, project)
     try:
         restricted.tool("spawn", template="author", read=True, expect_error=True)
@@ -47,7 +49,9 @@ def exercise(Rpc, command, env, root, workers, received, release):
         rpc.tool("spawn", template="author", role="override", expect_error=True)
         rpc.tool("spawn", template="author", provider="fixture", expect_error=True)
         assert not rpc.tool("list")["workers"]
-        started = rpc.tool("start_team", name="delivery", persist=True)
+        panel = rpc.call("execute_command", command="/intercom", args="panel status")
+        assert json.loads(panel["text"])["preferences"]["placement"] == "footer"
+        started = rpc.tool("start_team", name="delivery", persist=True, projectRules=True)
         assert started["status"] == "submitted", started
         assert [row["template"] for row in started["workers"]] == ["author", "reviewer"]
         a, b = [ready(row["workerId"]) for row in started["workers"]]
@@ -67,6 +71,7 @@ def exercise(Rpc, command, env, root, workers, received, release):
         rpc.wake(received)
         assert workers[-1]["model"] == "fixture-team"
         assert a["profile"]["timeoutSeconds"] == 40 and a["profile"]["revision"] == 0
+        assert "Use compact review notes." in json.dumps(workers[-1]["messages"])
         assert "Keep sections short" in json.dumps(workers[-1]["messages"])
         assert not workers[-1].get("tools")
     finally:
@@ -86,6 +91,18 @@ def exercise(Rpc, command, env, root, workers, received, release):
         restored = ready(a["workerId"])
         assert restored["profile"] == a["profile"] and restored["model"] == a["model"]
         assert restored["template"] == "author" and len(workers) == before
+        rpc.tool("forget", workerId=a["workerId"], expect_error=True)
+        rpc.tool("prune", workerId=a["workerId"], expectedTurn=1, confirm=True, expect_error=True)
+        # Shut down the parent and reopen before pruning so the lease is released.
+        rpc.close()
+        rpc = Rpc(command + ["--session", saved_session], env, project)
+        rpc.tool("prune", workerId=a["workerId"], expectedTurn=1, confirm=False, expect_error=True)
+        rpc.tool("prune", workerId=a["workerId"], expectedTurn=0, confirm=True, expect_error=True)
+        pruned = rpc.tool("prune", workerId=a["workerId"], expectedTurn=1, confirm=True)
+        assert pruned["status"] == "pruned", pruned
+        rpc.tool("resume", workerId=a["workerId"], expectedTurn=1, expect_error=True)
+        records = rpc.tool("list", saved=True)["saved"]["workers"]
+        assert [item["workerId"] for item in records] == [b["workerId"]]
         path.write_text('{"version":1,"workers":[]}', encoding="utf-8")
         assert "reason" in rpc.tool("list", templates=True)["templates"]
         rpc.tool("start_team", name="delivery", expect_error=True)

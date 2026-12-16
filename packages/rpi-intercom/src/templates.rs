@@ -75,59 +75,84 @@ impl Template {
     }
 }
 
+/// Read one fixed project policy file, without looking up ancestor settings.
+pub fn project_file(project: &Path, name: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let root = project
+        .canonicalize()
+        .map_err(|_| "project directory unavailable")?;
+    let directory = root.join(".rpi");
+    // Use the exact cwd's configuration. In particular, do not follow an
+    // ancestor config or pick up a linked .rpi directory.
+    let dir = match fs::symlink_metadata(&directory) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot inspect project .rpi directory".into()),
+    };
+    if !dir.is_dir() || directory.canonicalize().ok().as_ref() != Some(&directory) {
+        return Err("expected a real project .rpi directory".into());
+    }
+    let path = directory.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot inspect project configuration file".into()),
+    };
+    if !meta.is_file() || meta.len() > limit {
+        return Err("expected a bounded regular project configuration file".into());
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        let dir = open(
+            &directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "cannot open project .rpi directory")?;
+        openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(fs::File::from)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(&path);
+    let file = file.map_err(|_| "cannot open project configuration file")?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("expected a regular project configuration file".into());
+    }
+    let mut data = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "cannot read project configuration file")?;
+    if data.len() as u64 > limit {
+        return Err("project configuration file exceeds its byte limit".into());
+    }
+    Ok(Some(data))
+}
+
+pub fn rules(project: &Path) -> Result<String, String> {
+    let bytes = project_file(project, "intercom-rules.md", 8 * 1024)?
+        .ok_or("project .rpi/intercom-rules.md is missing")?;
+    let text = String::from_utf8(bytes).map_err(|_| "project rules must be UTF-8")?;
+    if text.trim().is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err("invalid project rules text".into());
+    }
+    Ok(text)
+}
+
 impl Catalog {
     pub fn load(project: &Path) -> Result<Option<Self>, String> {
-        let root = project
-            .canonicalize()
-            .map_err(|_| "template project unavailable")?;
-        let directory = root.join(".rpi");
-        // Use the exact cwd's configuration. In particular, do not follow an
-        // ancestor config or pick up a linked .rpi directory.
-        let dir = match fs::symlink_metadata(&directory) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("cannot inspect project .rpi directory".into()),
-        };
-        if !dir.is_dir() || directory.canonicalize().ok().as_ref() != Some(&directory) {
-            return Err("expected a real project .rpi directory".into());
-        }
-        let path = directory.join("intercom.json");
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("cannot inspect project intercom.json".into()),
-        };
-        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-            return Err("expected a regular project intercom.json of at most 32 KiB".into());
-        }
-        #[cfg(unix)]
-        let file = {
-            use rustix::fs::{open, openat, Mode, OFlags};
-            let dir = open(
-                &directory,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|_| "cannot open project .rpi directory")?;
-            openat(
-                &dir,
-                "intercom.json",
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map(fs::File::from)
-        };
-        #[cfg(not(unix))]
-        let file = fs::File::open(&path);
-        let file = file.map_err(|_| "cannot open project intercom.json")?;
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return Err("expected a regular project intercom.json".into());
-        }
-        let mut data = Vec::new();
-        file.take(MAX_CONFIG_BYTES + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| "cannot read project intercom.json")?;
-        Self::parse(&data).map(Some)
+        project_file(project, "intercom.json", MAX_CONFIG_BYTES)?
+            .as_deref()
+            .map(Self::parse)
+            .transpose()
     }
 
     fn parse(data: &[u8]) -> Result<Self, String> {

@@ -56,6 +56,10 @@ extern "C" fn execute<const SLOT: usize, const TOOL: usize>(
             Op::Reload,
             Op::Close,
             Op::StartTeam,
+            Op::Probe,
+            Op::Activity,
+            Op::Forget,
+            Op::Prune,
         ][TOOL];
         let args = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let owner = lock(&OWNERS)[SLOT].clone();
@@ -96,6 +100,7 @@ extern "C" fn poll(handle: StepHandle, _: Option<ToolPartialCb>, _: *mut c_void)
                     Op::Changes => "worker closed during review",
                     Op::Close => "handoff admission unconfirmed, inspect the worker and saved record before retrying",
                     Op::Send => "steering unconfirmed; inspect the active turn before sending again",
+                    Op::Probe => "worker disconnected during health probe",
                     Op::Reload => "reload interrupted, inspect the current revision",
                     _ => "post unconfirmed after disconnect, retry only with identical messageId and text",
                 }.into()),
@@ -185,7 +190,8 @@ fn command_text(team: &mut Team, args: &str) -> String {
         _ => concat!(
             "/intercom [list | saved | report <workerId> | stop <workerId> | panel on/off]\n",
             "/intercom resume <workerId> <turn> [ack]\n",
-            "/intercom [connect <roomId> [peerId ...] | peers | inbox | disconnect]"
+            "/intercom [connect <roomId> [peerId ...] | peers | inbox | disconnect]\n",
+            "/intercom terminal [list | open <workerId> <tab|right|down> | close <workerId>]"
         )
         .into(),
     }
@@ -220,11 +226,25 @@ rpi_plugin_sdk::string_handler! {
         let args = input["args"].as_str().unwrap_or_default();
         let text = match args.split_whitespace().collect::<Vec<_>>().as_slice() {
             items @ (["saved"] | ["resume", ..]) => saved_command(&owner,items).unwrap_or_else(|e|e),
-            ["panel", "on"] => owner.show_panel().unwrap_or_else(|e|e),
+            ["panel", "on"] => crate::panel::Preferences::current(owner.api).and_then(|p|owner.show_panel(p.placement,true)).unwrap_or_else(|e|e),
+            ["panel", "on", "sidebar"] => owner.show_panel(crate::panel::Placement::Sidebar,true).unwrap_or_else(|e|e),
+            ["panel", "on", "footer"] => owner.show_panel(crate::panel::Placement::Footer,true).unwrap_or_else(|e|e),
+            ["terminal", terminal_args @ ..] => owner.terminal(terminal_args).unwrap_or_else(|e|e),
+            ["panel", "status"] => crate::panel::Preferences::current(owner.api).map(|p|json!({"preferences":p,"enabled":lock(&owner.team).panel.is_some()}).to_string()).unwrap_or_else(|e|e),
             ["connect",room,peers @ ..] => owner.connect(room,peers).unwrap_or_else(|e|e),
             _ => command_text(&mut lock(&owner.team),args),
         };
         out.write(json!({"kind":"message","text":text,"markdown":false}).to_string());
+        0
+    }
+}
+rpi_plugin_sdk::event_handler! {
+    fn start(_event,data) {
+        if let Some(owner) = lookup(data) {
+            if let Ok(preferences) = crate::panel::Preferences::current(owner.api) {
+                if preferences.auto_open { let _ = owner.show_panel(preferences.placement,false); }
+            }
+        }
         0
     }
 }
@@ -333,6 +353,10 @@ fn register(api: &PluginApi) -> i32 {
     if rc != 0 {
         return rc;
     }
+    let rc = event(EventTag::SessionStart, start, api.user_data);
+    if rc != 0 {
+        return rc;
+    }
     for tag in [
         EventTag::SessionBeforeSwitch,
         EventTag::SessionBeforeFork,
@@ -372,6 +396,8 @@ fn register(api: &PluginApi) -> i32 {
         "role":{"type":"string","minLength":1,"maxLength":80},
         "template":{"type":"string","description":"Project template name from intercom_list with templates=true. Use instead of role."},
         "writePaths":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512},"description":"With explicit user authorization, create a detached worktree from committed HEAD. Enables read, edit and write. Only these exact repository-relative paths are writable. Checkout retained on stop. Unix only."},
+        "sharedPaths":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","maxLength":512},"description":"Unix only. With explicit user permission, allow one local Worker to read and write these files directly in the parent project. Mutually exclusive with writePaths."},
+        "projectRules":{"type":"boolean","default":false,"description":"Load approved .rpi/intercom-rules.md into Worker prompts"},
         "liveTools":{"type":"boolean","default":false,"description":"Enable a worker-only collaboration tool during the run. Requires collaborate and an operator-configured library."},
         "collaborate":{"type":"boolean","default":false,"description":"Enable settled worker questions and public work reports. Peer delivery requires an explicit intercom_link."},
         "persist":{"type":"boolean","default":false,"description":"Opt into local transcript and checkpoint retention across stop and restart, only when requested."},
@@ -420,7 +446,7 @@ fn register(api: &PluginApi) -> i32 {
         (
             "intercom_stop",
             "Remove a worker and request shutdown. Persistent workers retain their native transcript and checkpoint.",
-            id, json!(["workerId"]), callbacks::<4>()[slot],
+            id.clone(), json!(["workerId"]), callbacks::<4>()[slot],
         ),
         (
             "intercom_post",
@@ -453,13 +479,19 @@ fn register(api: &PluginApi) -> i32 {
             integrate,json!(["sources"]),callbacks::<10>()[slot],
         ),
         ("intercom_link", "Authorize or revoke bidirectional local messages between two collaborating workers. Only with permission to share data and start automatic peer turns. Links expire on stop or restart.",
-         json!({"workerId":{"type":"string"},"peerId":{"type":"string"},"enabled":{"type":"boolean"}}), json!(["workerId","peerId","enabled"]),callbacks::<11>()[slot]),
+         json!({"workerId":{"type":"string"},"peerId":{"type":"string"},"enabled":{"type":"boolean"},"steer":{"type":"boolean","description":"Allow authorized messages to enter a running liveTools turn"}}), json!(["workerId","peerId","enabled"]),callbacks::<11>()[slot]),
         ("intercom_configure_worker", "Stage a new role, responsibility or default timeout while idle. Does not change permissions or start a turn. Apply the returned revision with intercom_reload_worker.",
          json!({"workerId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"role":{"type":"string"},"responsibility":{"type":"string","maxLength":2000},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":1800}}),json!(["workerId","expectedRevision"]),callbacks::<12>()[slot]),
         ("intercom_reload_worker", "Apply the staged revision to an idle worker, preserving its conversation. No model call.",json!({"workerId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":1}}),json!(["workerId","expectedRevision"]),callbacks::<13>()[slot]),
         ("intercom_close_worker", "Request one public handoff turn for an idle persistent worker. Wait for closed in intercom_report before resume. An uncertain outcome requires inspection, never automatically retry.",json!({"workerId":{"type":"string"},"expectedTurn":{"type":"integer","minimum":0},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":1800}}),json!(["workerId","expectedTurn"]),callbacks::<14>()[slot]),
         ("intercom_start_team", "Start the named project team's worker templates without assigning work. Use only when the user requests team startup. No links or file permissions are granted. Check each worker's readiness before sending a task.",
-         json!({"name":{"type":"string"},"persist":{"type":"boolean","default":false},"collaborate":{"type":"boolean","default":false}}),json!(["name"]),callbacks::<15>()[slot]),
+         json!({"name":{"type":"string"},"persist":{"type":"boolean","default":false},"collaborate":{"type":"boolean","default":false},"projectRules":{"type":"boolean","default":false}}),json!(["name"]),callbacks::<15>()[slot]),
+        ("intercom_probe", "Ask the native Worker for its session state with a two-second deadline. Reports control-channel reachability without starting a model turn.",id.clone(),json!(["workerId"]),callbacks::<16>()[slot]),
+        ("intercom_activity", "Read recent Worker activity by cursor. Entries include phases and tool names, without tool arguments or message text.",
+         json!({"workerId":{"type":"string"},"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":64}}),json!(["workerId"]),callbacks::<17>()[slot]),
+        ("intercom_forget", "Remove a closed or failed worker from the live roster. Keeps its saved conversation and worktree.",id,json!(["workerId"]),callbacks::<18>()[slot]),
+        ("intercom_prune", "Permanently remove one stopped worker's saved conversation and local records. Only on explicit request, with confirm and the inspected expectedTurn. Worktrees are retained.",
+         json!({"workerId":{"type":"string"},"expectedTurn":{"type":"integer","minimum":0},"confirm":{"type":"boolean"},"acknowledgeInterrupted":{"type":"boolean"}}),json!(["workerId","expectedTurn","confirm"]),callbacks::<19>()[slot]),
     ];
     for (name, description, properties, required, callback) in tools {
         let parameters = json!({"type":"object","properties":properties,"required":required});
