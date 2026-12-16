@@ -75,11 +75,18 @@ impl Client {
     }
 
     async fn call(&self, args: &[&str]) -> Result<Value, String> {
+        let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let args: Vec<_> = args.iter().map(OsStr::new).collect();
-        let response: Value = serde_json::from_slice(&self.query(&args).await?)
-            .map_err(|_| "invalid Herdr response")?;
+        let output = self
+            .query(&args)
+            .await
+            .map_err(|error| format!("{operation}: {error}"))?;
+        let response: Value = serde_json::from_slice(&output)
+            .map_err(|_| format!("{operation}: invalid Herdr response"))?;
         if response.get("error").is_some_and(|e| !e.is_null()) || !response["result"].is_object() {
-            return Err("Herdr did not acknowledge the request".into());
+            return Err(format!(
+                "{operation}: Herdr did not acknowledge the request"
+            ));
         }
         Ok(response["result"].clone())
     }

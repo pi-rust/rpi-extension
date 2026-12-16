@@ -44,7 +44,9 @@ def exercise(Rpc, command, env, root, binary):
             def slash(args):
                 return rpc.call("execute_command", command="/intercom", args=args)["text"]
             for placement in ("tab", "right", "down"):
-                view = json.loads(slash(f"terminal open {worker} {placement}"))
+                opened = slash(f"terminal open {worker} {placement}")
+                assert opened.startswith("{"), (placement, opened, rpc.errors)
+                view = json.loads(opened)
                 assert view["pane"] != original
                 panes = json.loads(herdr("pane", "list", "--workspace", workspace_id))["result"]["panes"]
                 assert {p["pane_id"] for p in panes} == {original, view["pane"]}, panes
@@ -58,7 +60,9 @@ def exercise(Rpc, command, env, root, binary):
                 herdr("pane", "rename", view["pane"], "Changed by user")
                 assert "ownership changed" in slash(f"terminal close {worker}")
                 herdr("pane", "rename", view["pane"], pane["label"])
-                assert json.loads(slash(f"terminal close {worker}"))["status"] == "closed"
+                closed = slash(f"terminal close {worker}")
+                assert closed.startswith("{"), (placement, closed, rpc.errors)
+                assert json.loads(closed)["status"] == "closed"
                 remaining = json.loads(herdr("pane", "list", "--workspace", workspace_id))["result"]["panes"]
                 assert [p["pane_id"] for p in remaining] == [original]
                 assert json.loads(slash("terminal list")) == []
