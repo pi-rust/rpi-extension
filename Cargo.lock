@@ -3213,6 +3213,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpi-intercom"
+version = "0.1.0"
+dependencies = [
+ "rpi-extcore",
+ "rpi-mess-client",
+ "rpi-plugin-sdk",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rpi-langfuse"
 version = "0.4.11"
 dependencies = [
