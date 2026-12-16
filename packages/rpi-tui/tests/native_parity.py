@@ -186,6 +186,12 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name in ("selector select nested", "selector reselect current"):
             # The model label can update while the old picker still occupies the dock.
             ready = ready and marker in lines[-1] and "Select model" not in lines
+        if name in ("selector scope toggle", "selector scope restore"):
+            # Filtering, toggling the checkbox and posting the notice can
+            # paint separately. Require all three in the one-result picker.
+            checkbox = "[x]" if name == "selector scope toggle" else "[ ]"
+            ready = (ready and lines[-5] == "> par"
+                     and lines[-3].startswith(f"→ {checkbox} parity-model "))
         if name == "selector navigate":
             # The query stays visible during navigation. Wait for the
             # destination row, not just the unchanged search text.
@@ -1525,7 +1531,7 @@ def compare_selectors(host, frontend, server, *, matching_host=False):
                 check("scope focus", b"/scoped-models\r", "Cycle scope")
                 # Updating a checkbox must preserve both the row and the
                 # insertion point. Toggle back to keep the saved scope intact.
-                check("scope toggle", b"par\x1b[D\r", "[x] parity-model")
+                check("scope toggle", b"par\x1b[D\r", "fixture/parity-model added")
                 check("scope insert", b"i", "> pair")
                 check("scope restore", b"\x7f\r", "fixture/parity-model removed")
                 check("scope cancel", b"\x1b", "Ctrl+P cycle scope: fixture/missing-model")
