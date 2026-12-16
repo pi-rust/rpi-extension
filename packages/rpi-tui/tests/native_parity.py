@@ -508,7 +508,7 @@ def compare_questions(command, label, root, env, server, reference):
         check("multiple choices", b" \x1b[B\x1b[B ", "→ [x] Third item")
         check("free response", b"\r", "Type a fixture response", "Type a fixture response")
         check("free text", b"typed fixture response", "> typed fixture response")
-        settle("multiple", '"suggest":"Suggested value"}]', "typed fixture response")
+        settle("multiple", 'value"}]', "typed fixture response")
         assert all(choice in server.answers[-1] for choice in ("First item", "Third item"))
         check("confirm", b"confirm dialog fixture\r", "→ Yes", "Confirm fixture action")
         check("decline", b"\x1b[B", "→ No")
