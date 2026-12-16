@@ -211,7 +211,11 @@ impl View {
         );
         std::fs::write(&path, render(&worker, &marker))
             .map_err(|_| "cannot initialize terminal projection")?;
-        client.call(&["pane", "run", &pane, &command]).await?;
+        // Herdr's CLI acknowledges pane run with its exit status only.
+        client
+            .query(&["pane", "run", &pane, &command].map(OsStr::new))
+            .await
+            .map_err(|error| format!("pane run: {error}"))?;
         let mut view = Self {
             worker,
             path,
