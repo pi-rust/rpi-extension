@@ -4,7 +4,7 @@
 
 Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
 
-> This development branch includes local collaboration, teams, role reloads and handoffs, with 21 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
+> v0.2.0 includes 21 coordinator tools for project coordination, team templates, live collaboration and handoffs. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
 
 ## Install from GitHub
 
