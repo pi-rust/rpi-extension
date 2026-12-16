@@ -51,6 +51,17 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
 - [Native](collaboration.py) runs inside [the installed RPC suite](native.py) with the real rpi CLI and a loopback model. It additionally checks wrong reply recipients, single-use replies, queue limits, unlink/relink, permission escalation, wrong handoff IDs, interruption and timeout. This validates deterministic routing and persistence, not a particular model's probability of emitting valid JSON.
 - Local verification used Node 22.23.5 and rpi 1.1.1 on macOS arm64. Both adapters met all 14 expected observations. The GitHub workflow runs the reference job on Linux and the native suite on Linux, macOS and Windows. Unix-only checks and integration are skipped on Windows.
 
-本机在 macOS arm64、Node 22.23.5 和 rpi 1.1.1 下验证，两端均满足 14 项预期。原版实际运行上游 Runtime、配置、回环通信、报告及交接逻辑，宿主、工作树校验、启动器和 Herdr 关闭使用测试替身。原生端使用真实 CLI 和本地模拟模型。未测试真实 Herdr、跨实现互通和外部模型遵循 JSON 格式的概率。原生新增的 `changes`、`check`、`integrate` 及 Mess `post`、`inbox` 由原生套件单独覆盖。
+本机在 macOS arm64、Node 22.23.5 和 rpi 1.1.1 下验证，两端均满足 14 项预期。原版实际运行上游 Runtime、配置、回环通信、报告及交接逻辑，宿主、工作树校验、启动器和 Herdr 关闭使用测试替身。原生端使用真实 CLI 和本地模拟模型。原版适配器的 Herdr 仍使用测试替身。跨实现互通和外部模型遵循 JSON 格式的概率未纳入测试。原生新增的 `changes`、`check`、`integrate` 及 Mess `post`、`inbox` 由原生套件单独覆盖。
 
 The native-only [live tool suite](live_tools.py) checks that questions and reports are visible before settlement, a correlated coordinator answer arrives in the same Worker turn, and a tool-authored handoff closes only after settlement. The shared 14 observations still exercise the original common behaviors.
+
+## Native regression coverage / 原生专项验收
+
+| Behavior / 行为 | Assertion / 断言 | Fixture / 依据 |
+| --- | --- | --- |
+| Authorized peer steering / 授权同伴同轮投递 | The recipient consumes the linked peer input before its original turn settles / 收件方在原回合结束前收到授权消息 | [live_tools.py](live_tools.py) |
+| Health and activity / 健康与活动 | Active RPC reports reachable, a closed child reports disconnected, and activity cursors track retention / 运行中可达，关闭后失联，活动游标反映有界保留 | [live_tools.py](live_tools.py), [worker.rs](../src/worker.rs) |
+| Project rules, roster and cleanup / 项目规则、名单与清理 | The Worker prompt contains the rules, forgetting retains recovery, and pruning requires the correct saved turn and confirmation / 规则进入提示，遗忘保留恢复记录，清理校验保存轮次和确认 | [teams.py](teams.py), [live_tools.py](live_tools.py) |
+| Shared path editing / 共享目录受限编辑 | Unix reads and writes stay in the declared file scope across recovery, with a single shared writer / Unix 恢复后仍按文件清单读写，同项目执行单写入租约 | [shared.py](shared.py) |
+| Panel preferences / 面板偏好 | Project configuration chooses auto-open and component placement / 项目文件决定自动开启与组件布局 | [panel.rs](../src/panel.rs) |
+| Herdr terminal layout / Herdr 终端布局 | A real local v0.9.5 server opens a dedicated tab and both splits, displays activity and refuses closure after the pane label changes / 真实服务验证独立标签、两种分屏、活动渲染及窗格所有权保护 | [herdr_live.py](herdr_live.py) |

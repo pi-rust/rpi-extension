@@ -41,6 +41,10 @@ Ask the coordinator to create a reviewer, give it two design options, and follow
 | `intercom_post` | Send an addressed message visible to all members of a connected room. |
 | `intercom_inbox` | Read the latest 16 addressed messages. |
 | `intercom_resume` | Reopen a saved worker by `workerId` and `expectedTurn`. Wait for `idle` before sending a new task. |
+| `intercom_probe` | Query the owned native child for its health. |
+| `intercom_activity` | Read recent lifecycle, tool and delivery events by cursor. |
+| `intercom_forget` | Remove a closed or failed Worker from the live roster. |
+| `intercom_prune` | Confirm permanent removal of a stopped Worker’s saved conversation. |
 
 Use `/intercom` to list workers, `/intercom report <workerId>` to inspect one, or `/intercom stop <workerId>` to close one manually.
 
@@ -119,7 +123,7 @@ The native host queues the text for its next steering boundary. Up to four such 
 
 - `intercom_probe` asks the native child for its session state with a two-second RPC deadline. `reachable` means the child replied with the expected identity. `unresponsive` means the RPC did not confirm reachability. `disconnected` covers an exited or stopping worker. The probe starts no model turn. `intercom_report.health` shows the most recent sample and a monotonic timestamp relative to this worker's launch.
 - `intercom_activity` takes `workerId`, optionally `after` and `limit` (1–64). It returns the last 64 metadata events with a `next` cursor. `lost:true` indicates eviction. Phases, health samples, tool names and delivery events contain no message bodies or tool arguments. The cursor starts over when a Worker is restored.
-- `intercom_forget` removes a closed or failed Worker from the live roster. Its checkpoint remains available. `intercom_prune` takes `workerId`, `expectedTurn` and `confirm:true` to remove one stopped Worker's saved transcript and records. An interrupted worker requires `acknowledgeInterrupted:true`. The operation acquires the checkpoint lease, retires the directory and removes it. A failed deletion returns the retired path. Worktree files and shared project files are retained.
+- `intercom_forget` removes a closed or failed Worker from the live roster. Its checkpoint remains available. `intercom_prune` takes `workerId`, `expectedTurn` and `confirm:true` to remove one stopped Worker's saved transcript and records. An interrupted worker requires `acknowledgeInterrupted:true`. The operation retires the recovery entry under its checkpoint lease, then removes the saved directory. A failed deletion returns the retired path. Worktree files and shared project files are retained.
 - Set `projectRules:true` when spawning a Worker or team to read `.rpi/intercom-rules.md` from the exact coordinator directory. The regular UTF-8 file may contain up to 8 KiB. Its contents are added to Worker prompts for that launch. A resume reloads the file if enabled in the checkpoint. Use only approved project rules. They cannot grant tools or filesystem authority.
 
 ## Panel and Herdr terminals
@@ -246,3 +250,5 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
 ```
 
 The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 20 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
+
+On Linux or macOS, pass `--herdr /absolute/path/to/herdr` to add the isolated Herdr v0.9.5 smoke test.

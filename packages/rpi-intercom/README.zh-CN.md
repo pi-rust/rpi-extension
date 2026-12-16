@@ -45,6 +45,10 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 | `intercom_post` | 向已授权成员发送房间内公开可见的定向消息。 |
 | `intercom_inbox` | 查看最近 16 条定向消息。 |
 | `intercom_resume` | 传入 `workerId` 和 `expectedTurn` 恢复原会话。等待状态变为 `idle` 再发送新任务。 |
+| `intercom_probe` | 查询本扩展启动的原生子会话是否可达。 |
+| `intercom_activity` | 用游标读取近期阶段、工具和投递事件。 |
+| `intercom_forget` | 从当前名单移除已关闭或失败的 Worker。 |
+| `intercom_prune` | 显式确认删除已停止 Worker 的持久会话。 |
 
 手动管理可用 `/intercom` 查看列表，`/intercom report <workerId>` 查询报告，`/intercom stop <workerId>` 关闭成员。
 
@@ -96,7 +100,7 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 再用 `intercom_send` 告诉开发者评审员的 ID 和任务范围，例如“请直接问评审员空记录如何处理，得到回复后汇报建议”。对方可主动回复，主会话无需转发。发给主会话的问题可从 `intercom_list.collaboration.questions` 获取 `messageId`，调用 `intercom_send` 时填入 `replyTo`、原提问者的 `workerId` 和 `text`。只接受匹配的未答问题。同伴消息不经过 Mess，收件方的模型提供商仍会看到内容。
 
 - `collaborate` 默认关闭。开启后，每轮提示包含新的标识、可用同伴 ID 和输出格式。Worker 可以返回普通文本，也可以在回合结束时返回一个 JSON 动作。`message` 和 `question` 使用 `to` 与 `text`，收件人是同伴 ID 或 `coordinator`。`reply` 使用 `replyTo` 与 `text`。正文最多 2000 个字符。发送者由宿主绑定，消息作为不可信数据处理。每个动作需要本轮 `intercom` 标识。仅在回合结束后解析完整结果。此模式沿用原有工具白名单。
-- 同伴消息在当前回合结束后按顺序处理，每人最多排队 4 条。每次加载共享 16 次自动同伴投递额度，最多同时保留 16 个未答问题。与主会话唤醒额度分开计数。设 `enabled:false` 撤销链接，旧队列中的消息不会因重新授权而复活。已开始的回合不受影响。链接、待答问题和队列不随恢复重放。查看 `remainingPeerTurns` 和 `queued` 判断余量和排队情况。
+- 默认将同伴消息排入收件方下一轮，每人最多排队 4 条。每次加载共享 16 次自动同伴投递额度，最多同时保留 16 个未答问题。与主会话唤醒额度分开计数。设 `enabled:false` 撤销链接，旧队列中的消息不会因重新授权而复活。已开始的回合不受影响。链接、待答问题和队列不随恢复重放。查看 `remainingPeerTurns` 和 `queued` 判断余量和排队情况。
 - `report` 动作要求 `status` 为 `blocked`、`needs_decision` 或 `ready_for_review`，还需单行公开 `subject`（最多 60 字符）和 `summary`（最多 2000 字符）。`intercom_report.workReport` 保留最近一次公开报告和来源轮次，持久 Worker 会随检查点保存。面板显示状态和简短主题，自动通知只携带状态和摘要。`clear` 静默清除公开报告。`idle` 仅表示本轮结束，`ready_for_review` 仍需评审。拒绝的动作在最近一次回合结果的 `report.text` 里说明原因。
 
 ## 在 Worker 执行中协作
@@ -123,7 +127,7 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 
 - `intercom_probe` 向原生子会话查询状态，请求限时两秒。`reachable` 表示正确身份的子会话响应，`unresponsive` 表示未确认响应，`disconnected` 表示已退出或正在退出。探测不启动模型。`intercom_report.health` 显示最近采样和从本次 Worker 启动起的单调时间。
 - `intercom_activity` 接收 `workerId`，可选 `after` 和 `limit`（1～64）。返回最近 64 条元数据和下一游标 `next`，`lost:true` 表示部分旧条目已淘汰。内容包括阶段、健康、工具名和投递事件。消息正文和工具参数不进入时间线。恢复后游标重新计数。
-- `intercom_forget` 从名单移除已关闭或失败的 Worker，保留持久记录。`intercom_prune` 需要 `workerId`、`expectedTurn` 和 `confirm:true`，删除指定已停止 Worker 的会话和记录。中断过的记录还需 `acknowledgeInterrupted:true`。清理先取得租约，再移出恢复目录并删除。删除失败会返回移出后的路径。工作树和共享项目文件继续保留。
+- `intercom_forget` 从名单移除已关闭或失败的 Worker，保留持久记录。`intercom_prune` 需要 `workerId`、`expectedTurn` 和 `confirm:true`，删除指定已停止 Worker 的会话和记录。中断过的记录还需 `acknowledgeInterrupted:true`。清理先持锁撤下恢复入口，再删除保存目录。删除失败会返回残留目录的路径。工作树和共享项目文件继续保留。
 - 创建 Worker 或团队时设 `projectRules:true`，读取主会话目录的 `.rpi/intercom-rules.md`。该文件要求普通 UTF-8 文本，最多 8 KiB。本次启动的 Worker 提示会载入规则。持久 Worker 恢复时会重新读取已启用的规则文件。只有经批准的规则才应启用，规则本身不授予工具或文件权限。
 
 ## 面板偏好与 Herdr 终端
@@ -250,3 +254,5 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
 ```
 
 脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、20 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
+
+在 Linux 或 macOS 上可附加 `--herdr /Herdr/可执行文件的绝对路径`，运行隔离的 Herdr v0.9.5 窗格验收。
