@@ -1,7 +1,12 @@
 //! One thread owns one native host and its transcript for the entire conversation.
-use crate::collaboration::{self, Delivery, WorkReport};
+use crate::collaboration::{self, Action, Delivery, WorkReport};
 use crate::lifecycle::{CloseStatus, Handoff, Profile};
-use crate::{lock, saved::Checkpoint, Owner};
+use crate::{
+    lock,
+    saved::Checkpoint,
+    worker_bridge::{self, Bridge},
+    Notification, Owner,
+};
 use rpi_extcore::{
     host::{HostSession, SessionOptions},
     resources::{ResourceSelection, ResourceStartup, ResourceTools},
@@ -28,6 +33,7 @@ pub struct Config {
     pub model: String,
     pub read: bool,
     pub collaborate: bool,
+    pub worker_library: Option<PathBuf>,
     pub checkout: Option<crate::worktree::Checkout>,
 }
 
@@ -43,6 +49,19 @@ struct Review {
     tx: ReceiptSender,
 }
 type ReceiptSender = tokio::sync::oneshot::Sender<Result<Value, String>>;
+const MAX_STEERING: usize = 4;
+struct Steer {
+    message: String,
+    reply: Option<Uuid>,
+    receipt: ReceiptSender,
+}
+
+struct Steering(Arc<Mutex<State>>);
+impl Drop for Steering {
+    fn drop(&mut self) {
+        lock(&self.0).steering = None;
+    }
+}
 struct Job {
     handoff: Option<(Handoff, ReceiptSender)>,
     peer: Option<Delivery>,
@@ -72,6 +91,7 @@ struct State {
     report: Option<Value>,
     work_report: Option<WorkReport>,
     queued: u64,
+    steering: Option<mpsc::Sender<Steer>>,
     profile: Profile,
     staged: Option<Profile>,
     handoff: Option<Handoff>,
@@ -167,6 +187,7 @@ impl Worker {
                 report,
                 work_report: checkpoint.as_ref().and_then(Checkpoint::work_report),
                 queued: 0,
+                steering: None,
                 profile,
                 staged: None,
                 handoff: checkpoint.as_ref().and_then(Checkpoint::handoff),
@@ -277,6 +298,29 @@ impl Worker {
                 timeout: Duration::from_secs(timeout),
             },
         )
+    }
+
+    pub fn steer(
+        &self,
+        turn: u64,
+        message: String,
+        reply: Option<Uuid>,
+    ) -> Result<crate::Receipt, String> {
+        let (receipt, rx) = tokio::sync::oneshot::channel();
+        let state = lock(&self.state);
+        let sender = state
+            .steering
+            .as_ref()
+            .filter(|_| state.phase == Phase::Running && state.turn == turn)
+            .ok_or("steering requires the expected active liveTools turn")?;
+        sender
+            .try_send(Steer {
+                message,
+                reply,
+                receipt,
+            })
+            .map_err(|_| "steering queue full or run ended")?;
+        Ok(rx)
     }
 
     pub fn enqueue_peer(&self, text: String, delivery: Delivery) -> Result<(), &'static str> {
@@ -501,7 +545,9 @@ impl Worker {
             row["template"] = json!(template);
         }
         row["collaborate"] = json!(self.config.collaborate);
+        row["liveTools"] = json!(self.config.worker_library.is_some());
         row["queued"] = json!(state.queued);
+        row["canSteer"] = json!(state.steering.is_some() && state.phase == Phase::Running);
         if state.phase != Phase::Restoring {
             row["workReport"] = json!(state.work_report);
             row["profile"] = json!(state.profile);
@@ -640,6 +686,9 @@ impl Worker {
         } else if job.handoff.is_none() {
             role.push_str(" Return a concise final report to your coordinator.");
         }
+        if self.config.worker_library.is_some() {
+            role.push_str(" You have the intercom_worker tool. For messages, questions and public reports during work, call the tool and continue within the assignment. A submission is asynchronous. For an authorized handoff, call the tool with kind handoff and the requested jobId, then finish the turn.");
+        }
         Some((role, token))
     }
 
@@ -652,6 +701,7 @@ impl Worker {
         job: Job,
         scope: &str,
         mut store: Option<&mut Checkpoint>,
+        bridge: Option<&Bridge>,
     ) -> Result<Option<(Handoff, String)>, String> {
         if self.config.checkout.is_some() {
             self.checked_checkout().await?;
@@ -676,7 +726,18 @@ impl Worker {
         } else if let Some(checkpoint) = store.as_deref_mut() {
             checkpoint.save(turn, None)?;
         }
-        let answer = tokio::time::timeout(job.timeout, run(host, &role, &job.text))
+        let mut live = bridge.map(|bridge| LiveRun {
+            bridge,
+            worker: self,
+            owner,
+            turn,
+            handoff: handoff.as_ref().map(|job| job.job_id),
+            summary: None,
+            calls: 0,
+            store: store.as_deref_mut(),
+        });
+        let prompt = format!("You are the {role}\n\n{}", job.text);
+        let answer = tokio::time::timeout(job.timeout, run(host, prompt, live.as_mut()))
             .await
             .map_err(|_| {
                 if handoff.is_some() {
@@ -685,6 +746,7 @@ impl Worker {
                     "worker timed out and was closed"
                 }
             })??;
+        let live_summary = live.and_then(|run| run.summary);
         if let Some(store) = store {
             let state = host
                 .state()
@@ -692,7 +754,12 @@ impl Worker {
                 .map_err(|_| "worker branch unavailable")?;
             let leaf = crate::field(&state, "leafId", 512)?;
             if let Some(mut handoff) = handoff {
-                handoff.settle(&answer)?;
+                if let Some(summary) = live_summary {
+                    handoff
+                        .settle(&json!({"jobId":handoff.job_id,"summary":summary}).to_string())?;
+                } else {
+                    handoff.settle(&answer)?;
+                }
                 store.save_handoff(&handoff)?;
                 lock(&self.state).handoff = Some(handoff.clone());
                 return Ok(Some((handoff, leaf.into())));
@@ -724,7 +791,13 @@ impl Worker {
         };
         let reopening = saved_session.is_some();
         let cfg = &self.config;
-        let exact = selection(cfg.read, cfg.checkout.is_some());
+        let library = cfg.worker_library.as_ref().and_then(|path| path.to_str());
+        let exact = selection(cfg.read, cfg.checkout.is_some(), library);
+        let bridge = if library.is_some() {
+            Some(Bridge::open().await?)
+        } else {
+            None
+        };
         if *stop.borrow() {
             return Ok(());
         }
@@ -748,7 +821,7 @@ impl Worker {
             return Ok(());
         }
         // Let extcore complete its own bounded startup and cleanup, even if stop races it.
-        let host = HostSession::spawn_options(SessionOptions {
+        let options = SessionOptions {
             executable: std::env::current_exe().map_err(|e| e.to_string())?,
             project,
             session_id: self.id.clone(),
@@ -761,8 +834,14 @@ impl Worker {
             permission_gate: false,
             bypass: false,
             resources: Some(ResourceStartup::Exact(exact.clone())),
-        })
-        .await
+        };
+        let host = if let Some(bridge) = &bridge {
+            let environment = bridge.environment()?;
+            HostSession::spawn_options_with_env(options, &[(worker_bridge::ENV, &environment)])
+                .await
+        } else {
+            HostSession::spawn_options(options).await
+        }
         .map_err(|_| {
             "native worker startup failed, check the rpi executable and model configuration"
         })?;
@@ -805,7 +884,7 @@ impl Worker {
                             job
                         }
                     };
-                    settled = self.execute_job(owner, &host, job, &scope, checkpoint.as_mut()).await?;
+                    settled = self.execute_job(owner, &host, job, &scope, checkpoint.as_mut(), bridge.as_ref()).await?;
                     if settled.is_some() { break; }
                 }
                 Ok(())
@@ -864,10 +943,28 @@ impl Worker {
         let mut tools = serde_json::from_value::<Vec<String>>(body["modelEffectiveTools"].clone())
             .map_err(|_| "worker did not report active tools")?;
         tools.sort();
+        let extensions = body["loadedExtensions"]
+            .as_array()
+            .ok_or("missing worker extension observation")?;
+        let expected_tools = match &expected.tools {
+            ResourceTools::None {} => &[][..],
+            ResourceTools::Only { names } => names.as_slice(),
+            _ => return Err("invalid worker resource scope".into()),
+        };
         if observation.session_id != self.id
             || selected != *expected
-            || tools != tool_names(self.config.read, self.config.checkout.is_some())
-            || body["loadedExtensions"] != json!([])
+            || tools != expected_tools
+            || extensions.len() != expected.extensions.len()
+            || extensions
+                .iter()
+                .zip(&expected.extensions)
+                .any(|(item, path)| {
+                    item["path"]
+                        .as_str()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .as_deref()
+                        != Some(std::path::Path::new(path))
+                })
             || body["loadedSkills"] != json!([])
         {
             return Err(
@@ -891,19 +988,22 @@ pub fn tool_names(read: bool, write: bool) -> Vec<String> {
         vec![]
     }
 }
-fn selection(read: bool, write: bool) -> ResourceSelection {
+fn selection(read: bool, write: bool, library: Option<&str>) -> ResourceSelection {
+    let mut names = tool_names(read, write);
+    if library.is_some() {
+        names.push(worker_bridge::TOOL.into());
+        names.sort();
+    }
     ResourceSelection {
         version: 1,
         main_package: None,
         skills: vec![],
-        extensions: vec![],
+        extensions: library.into_iter().map(str::to_owned).collect(),
         instructions: vec![],
-        tools: if read || write {
-            ResourceTools::Only {
-                names: tool_names(read, write),
-            }
-        } else {
+        tools: if names.is_empty() {
             ResourceTools::None {}
+        } else {
+            ResourceTools::Only { names }
         },
     }
 }
@@ -916,26 +1016,192 @@ fn bounded(text: &str) -> &str {
     &text[..end]
 }
 
-async fn run(host: &HostSession, role: &str, text: &str) -> Result<String, String> {
-    let prompt = format!("You are the {role}\n\n{text}");
+struct LiveRun<'a> {
+    bridge: &'a Bridge,
+    worker: &'a Arc<Worker>,
+    owner: &'a Arc<Owner>,
+    turn: u64,
+    handoff: Option<Uuid>,
+    summary: Option<String>,
+    calls: usize,
+    store: Option<&'a mut Checkpoint>,
+}
+
+impl LiveRun<'_> {
+    async fn steer(&self, host: &HostSession, request: Steer) -> Result<Option<String>, String> {
+        if request.receipt.is_closed() {
+            return Ok(None);
+        }
+        if let Some(question) = request.reply {
+            let team = lock(&self.owner.team);
+            if team.network.answer(question, collaboration::COORDINATOR)
+                != Ok(self.worker.id.as_str())
+            {
+                let _ = request
+                    .receipt
+                    .send(Err("unknown, answered or misaddressed question".into()));
+                return Ok(None);
+            }
+        }
+        let envelope = json!({"from":"coordinator","kind":if request.reply.is_some(){"reply"}else{"message"},"replyTo":request.reply,"text":request.message});
+        let response = host
+            .send_timeout(
+                json!({"type":"queue_message","message":envelope.to_string(),"deliverAs":"steer"}),
+                Duration::from_secs(2),
+            )
+            .await
+            .map_err(|_| "steering acknowledgement unconfirmed; worker closed")?;
+        if response["success"] == false {
+            let _ = request
+                .receipt
+                .send(Err("native host rejected steering".into()));
+            return Ok(None);
+        }
+        let data = &response["data"];
+        let entry = crate::field(data, "entryId", 256)?;
+        if response["success"] != true || data["accepted"] != true || data["queue"] != "steer" {
+            return Err("invalid steering acknowledgement; worker closed".into());
+        }
+        if let Some(question) = request.reply {
+            lock(&self.owner.team).network.answered(question);
+        }
+        let _ = request.receipt.send(Ok(
+            json!({"workerId":self.worker.id,"turn":self.turn,"status":"queued","entryId":entry}),
+        ));
+        Ok(Some(entry.into()))
+    }
+
+    fn call(&mut self, args: Value) -> Result<Value, String> {
+        if self.calls >= worker_bridge::MAX_CALLS {
+            return Err("worker tool call budget exhausted for this turn".into());
+        }
+        self.calls += 1;
+        let action: Action = serde_json::from_value(args).map_err(|_| "invalid worker action")?;
+        let mut team = lock(&self.owner.team);
+        let source = self.worker;
+        if team.closing
+            || !team
+                .workers
+                .get(&source.id)
+                .is_some_and(|active| Arc::ptr_eq(active, source))
+        {
+            return Err("worker is no longer active".into());
+        }
+        if let Action::Handoff { job_id, summary } = action {
+            if self.handoff != Some(job_id)
+                || self.summary.is_some()
+                || !collaboration::text(&summary, 2000)
+            {
+                return Err("unexpected, duplicate or invalid handoff".into());
+            }
+            self.summary = Some(summary);
+            return Ok(json!({"status":"staged","jobId":job_id}));
+        }
+        if self.handoff.is_some() {
+            return Err("only a handoff summary is accepted on a closing turn".into());
+        }
+        if matches!(action, Action::List {}) {
+            return Ok(json!({"workerId":source.id,"peers":team.network.peers(&source.id)}));
+        }
+        let changes_report = matches!(action, Action::Report { .. } | Action::Clear {});
+        let previous = lock(&source.state).work_report.clone();
+        let output = team.apply_action(source, self.turn, action, previous)?;
+        if changes_report {
+            if let Some(store) = self.store.as_deref_mut() {
+                store.save_work_report(output.report.clone())?;
+            }
+            lock(&source.state).work_report = output.report;
+        }
+        drop(team);
+        if !output.silent {
+            self.owner.deliver(
+                Notification::LiveWorker(source.clone(), self.turn),
+                json!({"workerId":source.id,"turn":self.turn,"text":output.text}),
+            );
+        }
+        Ok(json!({"status":"accepted","result":output.text}))
+    }
+}
+
+async fn run(
+    host: &HostSession,
+    prompt: String,
+    mut live: Option<&mut LiveRun<'_>>,
+) -> Result<String, String> {
     let mut run = host
         .begin_prompt(prompt)
         .await
         .map_err(|_| "native worker did not accept the request")?;
+    let (mut steering, _scope) = if let Some(live) = live.as_ref().filter(|r| {
+        r.handoff.is_none()
+            && host.supports_command("queue_message")
+            && host.supports_command("cancel_queued")
+    }) {
+        let (tx, rx) = mpsc::channel(MAX_STEERING);
+        lock(&live.worker.state).steering = Some(tx);
+        (Some(rx), Some(Steering(live.worker.state.clone())))
+    } else {
+        (None, None)
+    };
+    let mut queued = Vec::new();
     loop {
-        let event = run
-            .events
-            .recv()
-            .await
-            .map_err(|_| "lost native worker events")?;
+        let event = if let Some(bridge) = &mut live {
+            tokio::select! {
+                biased;
+                event = run.events.recv() => event,
+                Some(steer) = async {
+                    match &mut steering {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if queued.len() >= MAX_STEERING {
+                        let _ = steer.receipt.send(Err("steering limit reached for this turn".into()));
+                    } else if let Some(id) = bridge.steer(host, steer).await? {
+                        queued.push(id);
+                    }
+                    continue;
+                }
+                stream = bridge.bridge.accept() => {
+                    let mut stream = stream.map_err(|_|"worker bridge unavailable")?;
+                    if let Ok(args) = bridge.bridge.request(&mut stream).await {
+                        let result = bridge.call(args);
+                        Bridge::respond(stream, result).await;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            run.events.recv().await
+        }
+        .map_err(|_| "lost native worker events")?;
         match run.tracker.observe(&event, false).outcome {
             None => continue,
             Some(Ok(RunOutcome::Completed)) => {
+                drop(_scope);
+                for id in queued {
+                    let reply = host
+                        .command(
+                            "cancel_queued",
+                            json!({"entryId":id}),
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .map_err(|_| "steering cleanup unconfirmed; worker closed")?;
+                    if reply["entryId"] != id
+                        || !matches!(
+                            reply["outcome"].as_str(),
+                            Some("cancelled" | "alreadyconsumed" | "alreadycleared")
+                        )
+                    {
+                        return Err("invalid steering cleanup receipt; worker closed".into());
+                    }
+                }
                 return event["finalText"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
-                    .ok_or_else(|| "worker settled without a report".into())
+                    .ok_or_else(|| "worker settled without a report".into());
             }
             Some(Ok(RunOutcome::Cancelled)) => return Err("worker cancelled".into()),
             Some(Ok(RunOutcome::TokenLimit)) => {
@@ -960,6 +1226,7 @@ mod tests {
             handoff: None,
             work_report: None,
             queued: 0,
+            steering: None,
             notification: "none",
             last_check: None,
             integration_cancel: None,
@@ -1034,7 +1301,7 @@ mod tests {
     #[test]
     fn workers_have_exact_scope_and_cannot_recurse() {
         for read in [true, false] {
-            let scope = selection(read, false);
+            let scope = selection(read, false, None);
             assert!(scope.extensions.is_empty() && scope.skills.is_empty());
             assert!(scope.main_package.is_none());
             assert_eq!(

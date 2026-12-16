@@ -40,6 +40,8 @@ struct Record {
     read: bool,
     #[serde(default)]
     collaborate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live_tools: bool,
     #[serde(default)]
     profile: Option<Profile>,
     #[serde(default)]
@@ -160,6 +162,7 @@ impl Scope {
             model: config.model.clone(),
             read: config.read,
             collaborate: config.collaborate,
+            live_tools: config.worker_library.is_some(),
             profile: config.template.as_ref().map(|_| config.profile.clone()),
             handoff: None,
             work_report: None,
@@ -206,6 +209,7 @@ impl Scope {
                 .work_report
                 .as_ref()
                 .is_some_and(|r| !record.collaborate || !r.valid(record.turn))
+            || (record.live_tools && !record.collaborate)
             || record.turn >= u64::MAX - 1
             || record.profile.as_ref().is_some_and(|p| !p.valid())
             || record.handoff.as_ref().is_some_and(|h| {
@@ -321,7 +325,7 @@ impl Checkpoint {
     }
     pub fn binding(&self) -> Value {
         let r = &self.record;
-        let mut args = json!({"role":r.role,"provider":r.provider,"model":r.model,"read":r.read,"collaborate":r.collaborate});
+        let mut args = json!({"role":r.role,"provider":r.provider,"model":r.model,"read":r.read,"collaborate":r.collaborate,"liveTools":r.live_tools});
         if !r.write_paths.is_empty() {
             args["writePaths"] = json!(r.write_paths);
         }
@@ -359,6 +363,17 @@ impl Checkpoint {
     }
     pub fn work_report(&self) -> Option<crate::collaboration::WorkReport> {
         self.record.work_report.clone()
+    }
+    pub fn save_work_report(
+        &mut self,
+        value: Option<crate::collaboration::WorkReport>,
+    ) -> Result<(), String> {
+        let previous = std::mem::replace(&mut self.record.work_report, value);
+        if let Err(error) = self.flush() {
+            self.record.work_report = previous;
+            return Err(error);
+        }
+        Ok(())
     }
     pub fn set_work_report(&mut self, value: Option<crate::collaboration::WorkReport>) {
         self.record.work_report = value;
@@ -453,6 +468,7 @@ mod tests {
             project: agent.path().into(),
             read: false,
             collaborate: false,
+            worker_library: None,
             checkout: None,
         };
         let mut checkpoint = scope.create(Uuid::new_v4(), &config).unwrap();

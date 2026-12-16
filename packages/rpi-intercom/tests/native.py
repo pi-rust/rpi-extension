@@ -1,6 +1,7 @@
 """Run intercom in the real RPC host against a loopback model with a private profile."""
 import argparse
 import collaboration
+import live_tools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -606,6 +607,7 @@ def smoke(rpi, extension, mess, rounds=0):
     resume = threading.Event()
     provider_errors = []
     collab = collaboration.CollaborationModel()
+    live = live_tools.Model()
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -621,7 +623,10 @@ def smoke(rpi, extension, mess, rounds=0):
                     content = "".join(part.get("text", "") for part in content)
                 is_call = last["role"] == "user" and content.startswith("fixture:")
                 writer = {tool["function"]["name"] for tool in body.get("tools", [])} == {"read", "edit", "write"}
-                if writer and last["role"] == "user" and "writer-fixture:" in content:
+                response = live.response(body, content)
+                if response is not None:
+                    delta, is_call = response
+                elif writer and last["role"] == "user" and "writer-fixture:" in content:
                     assert release.wait(timeout=10)
                     request = json.loads(content.split("writer-fixture:", 1)[1])
                     is_call = True
@@ -699,7 +704,7 @@ def smoke(rpi, extension, mess, rounds=0):
                 "defaultModel": "fixture", "defaultThinkingLevel": "off"}), encoding="utf-8")
             env = {key: value for key, value in os.environ.items()
                    if not key.endswith(("_API_KEY", "_AUTH_TOKEN")) and key not in
-                   ("RPI_SESSION_ID", "RPI_EXTENSIONS_DIR", "RPI_PROVIDER", "RPI_MODEL", "RPI_INTERCOM_CHECKS")}
+                   ("RPI_SESSION_ID", "RPI_EXTENSIONS_DIR", "RPI_PROVIDER", "RPI_MODEL", "RPI_INTERCOM_CHECKS", "RPI_INTERCOM_WORKER_EXTENSION", "RPI_INTERCOM_WORKER_BRIDGE")}
             env.update(RPI_CODING_AGENT_DIR=str(agent), RPI_OFFLINE="1", TMPDIR=str(root), TEMP=str(root), TMP=str(root))
             command = [str(rpi), "--mode", "rpc", "--offline", "--local-only", "--extension", str(extension),
                        "--session-dir", str(root / "sessions"), "--no-builtin-tools", "--no-skills",
@@ -791,6 +796,7 @@ def smoke(rpi, extension, mess, rounds=0):
             recovery_smoke(command, env, root, workers, received, release, started)
             collaboration.exercise(Rpc, command, env, root, collab, received, reports)
             teams.exercise(Rpc, command, env, root, workers, received, release)
+            live_tools.exercise(Rpc, command, env, root, live, received, extension)
             if os.name == "posix":
                 worktree_smoke(command, env, root, received, release, writer_results)
             if mess:

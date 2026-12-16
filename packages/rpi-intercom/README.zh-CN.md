@@ -95,9 +95,23 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 
 再用 `intercom_send` 告诉开发者评审员的 ID 和任务范围，例如“请直接问评审员空记录如何处理，得到回复后汇报建议”。对方可主动回复，主会话无需转发。发给主会话的问题可从 `intercom_list.collaboration.questions` 获取 `messageId`，调用 `intercom_send` 时填入 `replyTo`、原提问者的 `workerId` 和 `text`。只接受匹配的未答问题。同伴消息不经过 Mess，收件方的模型提供商仍会看到内容。
 
-- `collaborate` 默认关闭。开启后，每轮提示包含新的标识、可用同伴 ID 和输出格式。Worker 可以返回普通文本，也可以在回合结束时返回一个 JSON 动作。`message` 和 `question` 使用 `to` 与 `text`，收件人是同伴 ID 或 `coordinator`。`reply` 使用 `replyTo` 与 `text`。正文最多 2000 个字符。发送者由宿主绑定，消息作为不可信数据处理。每个动作需要本轮 `intercom` 标识。不会解析中途的流式片段，也不增加子进程工具权限。
+- `collaborate` 默认关闭。开启后，每轮提示包含新的标识、可用同伴 ID 和输出格式。Worker 可以返回普通文本，也可以在回合结束时返回一个 JSON 动作。`message` 和 `question` 使用 `to` 与 `text`，收件人是同伴 ID 或 `coordinator`。`reply` 使用 `replyTo` 与 `text`。正文最多 2000 个字符。发送者由宿主绑定，消息作为不可信数据处理。每个动作需要本轮 `intercom` 标识。仅在回合结束后解析完整结果。此模式沿用原有工具白名单。
 - 同伴消息在当前回合结束后按顺序处理，每人最多排队 4 条。每次加载共享 16 次自动同伴投递额度，最多同时保留 16 个未答问题。与主会话唤醒额度分开计数。设 `enabled:false` 撤销链接，旧队列中的消息不会因重新授权而复活。已开始的回合不受影响。链接、待答问题和队列不随恢复重放。查看 `remainingPeerTurns` 和 `queued` 判断余量和排队情况。
 - `report` 动作要求 `status` 为 `blocked`、`needs_decision` 或 `ready_for_review`，还需单行公开 `subject`（最多 60 字符）和 `summary`（最多 2000 字符）。`intercom_report.workReport` 保留最近一次公开报告和来源轮次，持久 Worker 会随检查点保存。面板显示状态和简短主题，自动通知只携带状态和摘要。`clear` 静默清除公开报告。`idle` 仅表示本轮结束，`ready_for_review` 仍需评审。拒绝的动作在最近一次回合结果的 `report.text` 里说明原因。
+
+## 在 Worker 执行中协作
+
+启动 rpi 前，将 `RPI_INTERCOM_WORKER_EXTENSION` 设置为可信 Intercom 动态库的绝对路径，使用与主会话加载的同一构建。以 `{"role":"评审","collaborate":true,"liveTools":true}` 创建单个 Worker。添加 `persist:true` 可保存该选项，恢复时仍需配置库路径。
+
+子会话仅加载 `intercom_worker` 与明确获准的读写工具。Worker 可在执行中查询授权同伴、发消息、提问、回复、提交或清除公开报告，以及按请求提交交接。父子进程用每名 Worker 独有的本机连接验证身份，通道只在获准回合中受理请求。每轮最多 16 次工具调用，同伴和主会话的通知仍适用各自限额。工具回执异步，Worker 可以在等答复时继续获准的工作。结果不明确时先查看状态。
+
+要让主会话在当前轮回复，先用 `intercom_report` 确认 `canSteer` 和 `turn`，再从 `intercom_list` 获取问题的 `messageId`：
+
+```json
+{"workerId":"<ID>","expectedTurn":3,"deliverAs":"steer","replyTo":"<问题 UUID>","text":"保留现有导入路径。"}
+```
+
+消息在宿主下一次可插入输入的边界交给模型。每轮最多接收四条，`queued` 表示已入队。回合结束时撤销未消费的输入。若清理结果无法确认，扩展会关闭该 Worker，避免输入留到后续任务。同伴间直接消息仍在收件人的下一轮处理。工具提交的交接先暂存，原生回合结束后保存，子进程退出后才确认关闭。
 
 ## 修改职责与交接
 

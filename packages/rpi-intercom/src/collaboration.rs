@@ -1,4 +1,4 @@
-//! Local, opt-in messages from a settled native child. A model never supplies
+//! Local, opt-in messages from a native child. A model never supplies
 //! its sender identity, a transport address or permission to start a peer.
 use crate::{lock, worker::Worker, Owner, Team};
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,13 @@ impl WorkReport {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Action {
+pub enum Action {
+    List {},
+    Handoff {
+        #[serde(rename = "jobId")]
+        job_id: Uuid,
+        summary: String,
+    },
     Report {
         status: Status,
         subject: String,
@@ -118,8 +124,14 @@ fn parse(raw: &str, token: Uuid) -> Result<Option<Action>, &'static str> {
 #[derive(Default)]
 pub struct Network {
     links: BTreeMap<(String, String), Uuid>,
-    questions: BTreeMap<Uuid, (String, String)>,
+    questions: BTreeMap<Uuid, Question>,
     used: usize,
+}
+
+struct Question {
+    from: String,
+    to: String,
+    text: String,
 }
 
 fn pair(a: &str, b: &str) -> (String, String) {
@@ -132,7 +144,7 @@ fn pair(a: &str, b: &str) -> (String, String) {
 impl Network {
     pub fn forget(&mut self, id: &str) {
         self.links.retain(|(a, b), _| a != id && b != id);
-        self.questions.retain(|_, (a, b)| a != id && b != id);
+        self.questions.retain(|_, q| q.from != id && q.to != id);
     }
     pub fn reset(&mut self) {
         self.links.clear();
@@ -156,15 +168,21 @@ impl Network {
         let questions: Vec<_> = self
             .questions
             .iter()
-            .map(|(id, (from, to))| json!({"messageId":id,"from":from,"to":to}))
+            .map(|(id, q)| {
+                let mut value = json!({"messageId":id,"from":q.from,"to":q.to});
+                if q.to == COORDINATOR {
+                    value["text"] = json!(q.text);
+                }
+                value
+            })
             .collect();
         json!({"remainingPeerTurns":LIMIT-self.used,"questions":questions,"links":self.links.keys().collect::<Vec<_>>()})
     }
     pub fn answer(&self, id: Uuid, by: &str) -> Result<&str, &'static str> {
         self.questions
             .get(&id)
-            .filter(|(_, to)| to == by)
-            .map(|(from, _)| from.as_str())
+            .filter(|q| q.to == by)
+            .map(|q| q.from.as_str())
             .ok_or("unknown, answered or misaddressed question")
     }
     pub fn answered(&mut self, id: Uuid) {
@@ -201,7 +219,9 @@ impl Team {
             self.network.links.entry(key).or_insert_with(Uuid::new_v4);
         } else {
             self.network.links.remove(&key);
-            self.network.questions.retain(|_, (a, b)| pair(a, b) != key);
+            self.network
+                .questions
+                .retain(|_, q| pair(&q.from, &q.to) != key);
         }
         Ok(json!({"workerId":id,"peerId":peer,"enabled":enabled}))
     }
@@ -249,7 +269,14 @@ impl Team {
             n.used += 1;
         }
         if question {
-            n.questions.insert(id, (from.id.clone(), to.into()));
+            n.questions.insert(
+                id,
+                Question {
+                    from: from.id.clone(),
+                    to: to.into(),
+                    text: body.into(),
+                },
+            );
         }
         if let Some(id) = reply {
             n.answered(id);
@@ -259,6 +286,57 @@ impl Team {
             report: None,
             silent: to != COORDINATOR,
         })
+    }
+}
+
+impl Team {
+    pub fn apply_action(
+        &mut self,
+        source: &Arc<Worker>,
+        turn: u64,
+        action: Action,
+        previous: Option<WorkReport>,
+    ) -> Result<Output, &'static str> {
+        let mut delivery = match action {
+            Action::List {} | Action::Handoff { .. } => {
+                return Err("action requires the live worker tool")
+            }
+            Action::Report {
+                status,
+                subject,
+                summary,
+            } => {
+                let report = WorkReport {
+                    turn,
+                    status,
+                    subject,
+                    summary,
+                };
+                if !report.valid(turn) {
+                    return Err("invalid public subject or summary");
+                }
+                return Ok(Output {
+                    text: json!({"status":report.status,"summary":report.summary}).to_string(),
+                    report: Some(report),
+                    silent: false,
+                });
+            }
+            Action::Clear {} => {
+                return Ok(Output {
+                    text: "Public report cleared".into(),
+                    report: None,
+                    silent: true,
+                })
+            }
+            Action::Message { to, text } => self.route(source, &to, &text, false, None)?,
+            Action::Question { to, text } => self.route(source, &to, &text, true, None)?,
+            Action::Reply { reply_to, text } => {
+                let to = self.network.answer(reply_to, &source.id)?.to_owned();
+                self.route(source, &to, &text, false, Some(reply_to))?
+            }
+        };
+        delivery.report = previous;
+        Ok(delivery)
     }
 }
 
@@ -289,43 +367,7 @@ impl Owner {
             {
                 return Err("sender stopped");
             }
-            let mut delivery = match action {
-                Action::Report {
-                    status,
-                    subject,
-                    summary,
-                } => {
-                    let report = WorkReport {
-                        turn,
-                        status,
-                        subject,
-                        summary,
-                    };
-                    if !report.valid(turn) {
-                        return Err("invalid public subject or summary");
-                    }
-                    return Ok(Output {
-                        text: json!({"status":report.status,"summary":report.summary}).to_string(),
-                        report: Some(report),
-                        silent: false,
-                    });
-                }
-                Action::Clear {} => {
-                    return Ok(Output {
-                        text: "Public report cleared".into(),
-                        report: None,
-                        silent: true,
-                    })
-                }
-                Action::Message { to, text } => team.route(source, &to, &text, false, None)?,
-                Action::Question { to, text } => team.route(source, &to, &text, true, None)?,
-                Action::Reply { reply_to, text } => {
-                    let to = team.network.answer(reply_to, &source.id)?.to_owned();
-                    team.route(source, &to, &text, false, Some(reply_to))?
-                }
-            };
-            delivery.report = previous.clone();
-            Ok(delivery)
+            team.apply_action(source, turn, action, previous.clone())
         })();
         result.unwrap_or_else(|e| ordinary(format!("Collaboration action rejected: {e}")))
     }
@@ -366,7 +408,14 @@ mod tests {
     fn correlation_is_receiver_bound_and_single_use() {
         let mut n = Network::default();
         let id = Uuid::new_v4();
-        n.questions.insert(id, ("alice".into(), "bob".into()));
+        n.questions.insert(
+            id,
+            Question {
+                from: "alice".into(),
+                to: "bob".into(),
+                text: "question".into(),
+            },
+        );
         assert!(n.answer(id, "carol").is_err());
         assert_eq!(n.answer(id, "bob"), Ok("alice"));
         n.answered(id);

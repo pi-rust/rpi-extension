@@ -91,9 +91,23 @@ First obtain permission to share content across providers and start potentially 
 
 Use `intercom_send` to give the developer the reviewer's ID and a bounded task such as “Ask the reviewer directly how to handle empty records, then report your recommendation.” The reviewer can reply without coordinator forwarding. For a question addressed to the coordinator, look up `messageId` in `intercom_list` under `collaboration.questions`. Pass it as `replyTo` with the sender's `workerId` and your `text` to `intercom_send`. Only matching open questions accept replies. Local messages stay out of Mess but can reach the recipient's provider.
 
-- `collaborate` defaults to false. Each enabled prompt includes a fresh `intercom` identifier, authorized peer IDs and response instructions. Workers may return normal text or one JSON action at settlement. `message` and `question` take `to` (peer ID or `coordinator`) and `text`. `reply` takes `replyTo` and `text`. Text is limited to 2,000 characters. The parent binds the sender and requires the current turn identifier. Peer data is untrusted. Streaming fragments never trigger actions and no tools are added to the child.
+- `collaborate` defaults to false. Each enabled prompt includes a fresh `intercom` identifier, authorized peer IDs and response instructions. Workers may return normal text or one JSON action at settlement. `message` and `question` take `to` (peer ID or `coordinator`) and `text`. `reply` takes `replyTo` and `text`. Text is limited to 2,000 characters. The parent binds the sender and requires the current turn identifier. Peer data is untrusted. Streaming fragments never trigger actions. This mode adds no tools to the child.
 - Up to four messages wait in order per busy worker. Each registration permits 16 automatic peer deliveries and at most 16 open questions, separately from coordinator wakeups. Inspect `remainingPeerTurns` and `queued`. Set `enabled:false` to revoke a link. Re-linking cannot revive old queued messages. Already running turns continue. Links, questions and queues do not replay after recovery.
 - A `report` action includes `status` (`blocked`, `needs_decision` or `ready_for_review`), a public one-line `subject` (60 characters) and `summary` (2,000 characters). `intercom_report` exposes the latest `workReport` and its turn. Persistent workers save it with their checkpoint. The panel shows status and a short subject. The automatic report conveys status and summary without the subject. `clear` silently retires the public report. `idle` means the turn ended. A request for review still requires evaluation. Rejected actions explain the rejection in `report.text`.
+
+## Collaborate during a Worker turn
+
+Set `RPI_INTERCOM_WORKER_EXTENSION` to the absolute path of the trusted Intercom library before starting rpi. Use the same build that the coordinator loads. Then launch an individual Worker with `{"role":"reviewer","collaborate":true,"liveTools":true}`. Add `persist:true` to retain the choice on resume. Keep the library available and the environment variable set when restoring that Worker.
+
+The child loads the exact `intercom_worker` tool and any explicitly selected read/write tools. The coordinator's management tools and other extensions stay out of the child. The tool can list linked peers, send a message, ask or answer a question, publish or clear a work report, or submit the requested handoff. A per-child loopback connection authenticates both ends. The bridge participates only during an admitted run. It accepts up to 16 calls per run and retains the existing peer and coordinator notification limits. Call receipts are asynchronous. A worker can continue its authorized work while waiting for an answer. Unconfirmed actions should be checked before repeating them.
+
+For a coordinator reply during the active turn, read `canSteer` and `turn` from `intercom_report` and use the question's `messageId` from `intercom_list`:
+
+```json
+{"workerId":"<ID>","expectedTurn":3,"deliverAs":"steer","replyTo":"<question UUID>","text":"Keep the existing imports."}
+```
+
+The native host queues the text for its next steering boundary. Up to four such inputs are accepted per turn. `queued` acknowledges admission. At settlement Intercom cancels any input the child has yet to consume. Unconfirmed cleanup retires the Worker so the text cannot surface during a later assignment. Peer-to-peer deliveries still enter the recipient's next turn. A handoff submitted with the tool becomes durable after native settlement and is confirmed closed only after the child exits.
 
 ## Change responsibilities and hand off
 

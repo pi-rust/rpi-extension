@@ -95,6 +95,7 @@ extern "C" fn poll(handle: StepHandle, _: Option<ToolPartialCb>, _: *mut c_void)
                     Op::Check => "check cancelled or worker closed, inspect the worktree before retrying",
                     Op::Changes => "worker closed during review",
                     Op::Close => "handoff admission unconfirmed, inspect the worker and saved record before retrying",
+                    Op::Send => "steering unconfirmed; inspect the active turn before sending again",
                     Op::Reload => "reload interrupted, inspect the current revision",
                     _ => "post unconfirmed after disconnect, retry only with identical messageId and text",
                 }.into()),
@@ -291,6 +292,9 @@ extern "C" fn finish(data: *mut c_void) -> i32 {
 }
 
 fn register(api: &PluginApi) -> i32 {
+    if std::env::var_os(crate::worker_bridge::ENV).is_some() {
+        return crate::worker_bridge::register(api);
+    }
     let (Some(lifecycle), Some(tool), Some(cmd), Some(event)) = (
         api.register_plugin_lifecycle,
         api.register_tool,
@@ -356,6 +360,9 @@ fn register(api: &PluginApi) -> i32 {
     send["fromWorkerId"] = json!({"type":"string","description":"Optional local worker whose successful report should accompany this task. Requires fromTurn."});
     send["fromTurn"] = json!({"type":"integer","minimum":1,"description":"Exact source report turn. Requires fromWorkerId."});
     send["replyTo"] = json!({"type":"string","description":"Open question UUID addressed to the coordinator by this worker"});
+    send["deliverAs"] = json!({"type":"string","enum":["steer"],"description":"Explicitly deliver at the next native boundary of an active liveTools turn"});
+    send["expectedTurn"] =
+        json!({"type":"integer","minimum":1,"description":"Required only for deliverAs=steer"});
     let post = json!({
         "roomId":{"type":"string"},"peerId":{"type":"string"},
         "messageId":{"type":"string","description":"A new UUID. Reuse only with the same room, peer and text after an uncertain post."},
@@ -365,6 +372,7 @@ fn register(api: &PluginApi) -> i32 {
         "role":{"type":"string","minLength":1,"maxLength":80},
         "template":{"type":"string","description":"Project template name from intercom_list with templates=true. Use instead of role."},
         "writePaths":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512},"description":"With explicit user authorization, create a detached worktree from committed HEAD. Enables read, edit and write. Only these exact repository-relative paths are writable. Checkout retained on stop. Unix only."},
+        "liveTools":{"type":"boolean","default":false,"description":"Enable a worker-only collaboration tool during the run. Requires collaborate and an operator-configured library."},
         "collaborate":{"type":"boolean","default":false,"description":"Enable settled worker questions and public work reports. Peer delivery requires an explicit intercom_link."},
         "persist":{"type":"boolean","default":false,"description":"Opt into local transcript and checkpoint retention across stop and restart, only when requested."},
         "model":{"type":"string","description":"Exact model ID, requires provider"},
