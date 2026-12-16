@@ -4,6 +4,8 @@
 
 让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本地协作无需启动 Mess 服务。独立会话可以按需接入同一 Mess 房间。
 
+> 当前开发分支新增本地协作、职责热重载和交接关闭，共 15 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
+
 ## 从 GitHub 安装
 
 ```sh
@@ -28,10 +30,14 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 | 工具 | 用法 |
 | --- | --- |
 | `intercom_spawn` | 指定 `role`，长度为 1～80 个 UTF-8 字节。默认沿用当前模型，也可以同时指定 `provider` 和 `model`。指定 `persist: true` 可在本机保存。创建后立即返回 `workerId`，启动仍可能失败。 |
-| `intercom_send` | 传入 `workerId`、`text` 和可选的 `timeoutSeconds`。消息最多 16000 个 UTF-8 字节，超时范围为 1～1800 秒，默认 300 秒。启动时可提交第一条任务。每个 Worker 同时只接收一条任务。`submitted` 表示本地已受理。发送结果不明时先查报告。 |
+| `intercom_send` | 传入 `workerId`、`text` 和可选的 `timeoutSeconds`。消息最多 16000 个 UTF-8 字节，超时范围为 1～1800 秒，默认 300 秒。启动时可提交第一条任务。同一时间只运行一个回合。忙时拒绝主会话的新任务。`submitted` 表示本地已受理。发送结果不明时先查报告。 |
 | `intercom_list` | 查看成员、轮次、通知状态和剩余自动回报次数。`saved: true` 另列出本项目、当前父会话的保存记录。 |
 | `intercom_report` | 按 `workerId` 查询最近一次已结束的报告。对照 `turn` 判断是否属于当前任务。新报告会覆盖旧报告。 |
 | `intercom_stop` | 按 `workerId` 请求中止并移除成员。`stopping` 表示后台正在回收。持久 Worker 的记录会保留。 |
+| `intercom_link` | 显式建立或撤销两个本地 Worker 的双向授权。 |
+| `intercom_configure_worker` | 按版本号暂存职责、角色或默认超时。 |
+| `intercom_reload_worker` | 在空闲时应用暂存版本，沿用当前会话。 |
+| `intercom_close_worker` | 请求持久 Worker 提交交接摘要，在确认回合结束后关闭。 |
 | `intercom_changes` | 查看空闲工作树 Worker 的改动列表，或传入 `path` 查看单个文件的未暂存差异。 |
 | `intercom_check` | 在空闲 Worker 的工作树中执行已配置的测试或构建。 |
 | `intercom_integrate` | 预览选定文件的冲突，并按预览摘要生成独立候选工作树。 |
@@ -52,6 +58,26 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 只转交来源 Worker 最近一次成功的报告。如果报告已被覆盖、执行失败或轮次不符，调用会被拒绝。接收方不会得到来源会话的完整历史，报告不会发到 Mess 房间。转交可能把内容交给另一家模型供应商。
 
 用 `/intercom panel on` 开启终端页脚和右栏，`/intercom panel off` 关闭。右栏至少需要 100 列，显示角色、短 ID、运行状态、轮次、通知状态、房间连接与收件箱数量。面板只读取本地状态，不显示消息正文。没有组件支持时仍可使用 `/intercom list`。
+
+## 本地 Worker 对话与公开报告
+
+先确认允许两个模型交换内容并自动启动可能计费的回合。创建两名 Worker，例如分别向 `intercom_spawn` 传入 `{"role":"开发","collaborate":true,"persist":true}` 和 `{"role":"评审","collaborate":true}`。待双方可用后，调用 `intercom_link`。
+
+```json
+{"workerId":"<开发 ID>","peerId":"<评审 ID>","enabled":true}
+```
+
+再用 `intercom_send` 告诉开发者评审员的 ID 和任务范围，例如“请直接问评审员空记录如何处理，得到回复后汇报建议”。对方可主动回复，主会话无需转发。发给主会话的问题可从 `intercom_list.collaboration.questions` 获取 `messageId`，调用 `intercom_send` 时填入 `replyTo`、原提问者的 `workerId` 和 `text`。只接受匹配的未答问题。同伴消息不经过 Mess，收件方的模型提供商仍会看到内容。
+
+- `collaborate` 默认关闭。开启后，每轮提示包含新的标识、可用同伴 ID 和输出格式。Worker 可以返回普通文本，也可以在回合结束时返回一个 JSON 动作。`message` 和 `question` 使用 `to` 与 `text`，收件人是同伴 ID 或 `coordinator`。`reply` 使用 `replyTo` 与 `text`。正文最多 2000 个字符。发送者由宿主绑定，消息作为不可信数据处理。每个动作需要本轮 `intercom` 标识。不会解析中途的流式片段，也不增加子进程工具权限。
+- 同伴消息在当前回合结束后按顺序处理，每人最多排队 4 条。每次加载共享 16 次自动同伴投递额度，最多同时保留 16 个未答问题。与主会话唤醒额度分开计数。设 `enabled:false` 撤销链接，旧队列中的消息不会因重新授权而复活。已开始的回合不受影响。链接、待答问题和队列不随恢复重放。查看 `remainingPeerTurns` 和 `queued` 判断余量和排队情况。
+- `report` 动作要求 `status` 为 `blocked`、`needs_decision` 或 `ready_for_review`，还需单行公开 `subject`（最多 60 字符）和 `summary`（最多 2000 字符）。`intercom_report.workReport` 保留最近一次公开报告和来源轮次，持久 Worker 会随检查点保存。面板显示状态和简短主题，自动通知只携带状态和摘要。`clear` 静默清除公开报告。`idle` 仅表示本轮结束，`ready_for_review` 仍需评审。拒绝的动作在最近一次回合结果的 `report.text` 里说明原因。
+
+## 修改职责与交接
+
+1. 在空闲时调用 `intercom_configure_worker`，例如 `{"workerId":"<ID>","expectedRevision":0,"role":"测试","responsibility":"覆盖空记录","timeoutSeconds":120}`。角色、职责（最多 2000 字符，可用空字符串清除）和默认超时可单独修改。`expectedRevision` 对应最近的 `staged.revision`，没有暂存时使用 `profile.revision`。调用 `intercom_reload_worker`，传入 `workerId` 和暂存的 `expectedRevision`。应用后下一轮使用新职责，不触发模型调用。暂存仅在内存中，应用后的版本随持久 Worker 保存。模型、读写权限、协作开关和工作目录保持原值。
+2. 如需保留交接，确保 `persist:true`、状态为 `idle` 且没有暂存修改。向 `intercom_close_worker` 传入 `workerId`、`expectedTurn` 和可选 `timeoutSeconds`。这会启动一次可能计费的交接回合，并撤销同伴链接。受理后返回 `handoff.jobId`。检查 `intercom_report`，只有原生回合结束、摘要落盘并确认子进程退出后才标记 `closed`。只把可公开的信息写入摘要。
+3. 用关闭后的轮次调用 `intercom_resume`，沿用原身份和会话。重启后需回到原父会话和项目。关闭条目仍占名额，可用 `intercom_stop` 移除。超时、错误 ID、取消或崩溃可能留下 `uncertain` 和 `interrupted`，请先核查已保存的结果。若仍有失败条目，先移除，再明确确认中断后恢复。`intercom_stop` 仍可直接中止，不会请求交接。持久化格式可以读入旧版记录，旧版不保证能读回新记录。
 
 ## 在独立 Git 工作树里改代码
 
@@ -166,4 +192,4 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、11 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
+脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、15 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。

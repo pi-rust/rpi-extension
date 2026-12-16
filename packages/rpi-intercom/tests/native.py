@@ -1,5 +1,6 @@
 """Run intercom in the real RPC host against a loopback model with a private profile."""
 import argparse
+import collaboration
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -603,6 +604,7 @@ def smoke(rpi, extension, mess, rounds=0):
     busy = threading.Event()
     resume = threading.Event()
     provider_errors = []
+    collab = collaboration.CollaborationModel()
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -643,6 +645,8 @@ def smoke(rpi, extension, mess, rounds=0):
                     reports.append(content)
                     received.set()
                     delta = {"content": "Report received."}
+                elif content.startswith("You are the matrix-"):
+                    delta = {"content": collab.answer(content, body)}
                 elif content.startswith("You are the stress-"):
                     assert release.wait(timeout=15)
                     delta = {"content": content.split("\n\n")[-1]}
@@ -667,7 +671,10 @@ def smoke(rpi, extension, mess, rounds=0):
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     # A stopped client can abort the response on Windows (WSAECONNABORTED).
                     interrupted = {"wait", "stop during execution", "interrupted work", "crash fixture"}
-                    if content.rsplit("\n\n", 1)[-1] not in interrupted:
+                    task = content.rsplit("\n\n", 1)[-1]
+                    cancelled_close = (content.startswith("You are the matrix-") and len(collab.closes) >= 3
+                                       and task.startswith("Stop doing project work."))
+                    if task not in interrupted and not cancelled_close:
                         raise
             except BaseException as error:
                 provider_errors.append(repr(error))
@@ -780,6 +787,7 @@ def smoke(rpi, extension, mess, rounds=0):
                 rpc.close()
             assert not list(root.glob("rpi-intercom-*")), list(root.iterdir())
             recovery_smoke(command, env, root, workers, received, release, started)
+            collaboration.exercise(Rpc, command, env, root, collab, received, reports)
             if os.name == "posix":
                 worktree_smoke(command, env, root, received, release, writer_results)
             if mess:

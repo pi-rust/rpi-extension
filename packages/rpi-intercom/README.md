@@ -4,6 +4,8 @@
 
 Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
 
+> This development branch includes local collaboration, role reloads and handoffs, with 15 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
+
 ## Install from GitHub
 
 ```sh
@@ -19,15 +21,19 @@ cargo build --locked -p rpi-intercom
 rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 ```
 
-Ask the coordinator to create a reviewer, give it two design options, and follow up with the same reviewer about the trade-offs. Workers receive only the role and messages you send them. Include the relevant context. Stop the worker after checking the result.
+Ask the coordinator to create a reviewer, give it two design options, and follow up with the same reviewer about the trade-offs. Workers do not inherit the parent conversation. Include the relevant context. Stop the worker after checking the result.
 
 | Tool | Usage |
 | --- | --- |
 | `intercom_spawn` | Pass `role` (1–80 UTF-8 bytes). Optionally specify both `provider` and `model`, or use the current binding. `read` and `persist` default to false. Returns a `workerId` immediately. Startup can still fail. |
-| `intercom_send` | Pass `workerId`, `text` (1–16,000 UTF-8 bytes) and optional `timeoutSeconds` (1–1,800, default 300). One outstanding turn per worker, including during startup. `submitted` confirms local acceptance. Check the report before retrying an uncertain send. |
+| `intercom_send` | Pass `workerId`, `text` (1–16,000 UTF-8 bytes) and optional `timeoutSeconds` (1–1,800, default 300). One active turn per worker. Coordinator submissions are rejected while busy. `submitted` confirms local acceptance. Check the report before retrying an uncertain send. |
 | `intercom_list` | Show workers, current turns, notification status and remaining automatic reports. Set `saved: true` to include saved workers for this project and parent session. |
 | `intercom_report` | Read the latest settled report by `workerId`. Compare its `turn` with the submitted turn. Older reports can be replaced. |
 | `intercom_stop` | Remove a worker by `workerId` and request cancellation. `stopping` acknowledges background cleanup. Persistent workers retain their records. |
+| `intercom_link` | Grant or revoke a bidirectional link between two local workers. |
+| `intercom_configure_worker` | Stage a role, responsibility or default timeout by revision. |
+| `intercom_reload_worker` | Apply a staged revision while idle in the existing conversation. |
+| `intercom_close_worker` | Ask a persistent worker for a handoff and close after settlement. |
 | `intercom_changes` | List changes for an idle worktree worker or pass `path` to inspect one unstaged patch. |
 | `intercom_check` | Run a configured test or build in an idle worker checkout. |
 | `intercom_integrate` | Preview file conflicts and create a separate candidate from a reviewed digest. |
@@ -48,6 +54,26 @@ To pass a local worker’s report to another worker, include `fromWorkerId` and 
 The latest report must match the requested turn and be successful. Forwarding sends only that report and the new instructions to the target worker’s provider. It never posts the report to a room.
 
 `/intercom panel on` adds a footer and, on terminals at least 100 columns wide, a sidebar with worker roles, short IDs, state, turn, notification status and room counts. The panel reads local state without displaying message bodies. Use `/intercom panel off` to hide it or `/intercom list` on hosts without components.
+
+## Direct local questions and public reports
+
+First obtain permission to share content across providers and start potentially billable peer turns. Call `intercom_spawn` twice, for example with `{"role":"developer","collaborate":true,"persist":true}` and `{"role":"reviewer","collaborate":true}`. Once both are available, call `intercom_link`.
+
+```json
+{"workerId":"<developer ID>","peerId":"<reviewer ID>","enabled":true}
+```
+
+Use `intercom_send` to give the developer the reviewer's ID and a bounded task such as “Ask the reviewer directly how to handle empty records, then report your recommendation.” The reviewer can reply without coordinator forwarding. For a question addressed to the coordinator, look up `messageId` in `intercom_list` under `collaboration.questions`. Pass it as `replyTo` with the sender's `workerId` and your `text` to `intercom_send`. Only matching open questions accept replies. Local messages stay out of Mess but can reach the recipient's provider.
+
+- `collaborate` defaults to false. Each enabled prompt includes a fresh `intercom` identifier, authorized peer IDs and response instructions. Workers may return normal text or one JSON action at settlement. `message` and `question` take `to` (peer ID or `coordinator`) and `text`. `reply` takes `replyTo` and `text`. Text is limited to 2,000 characters. The parent binds the sender and requires the current turn identifier. Peer data is untrusted. Streaming fragments never trigger actions and no tools are added to the child.
+- Up to four messages wait in order per busy worker. Each registration permits 16 automatic peer deliveries and at most 16 open questions, separately from coordinator wakeups. Inspect `remainingPeerTurns` and `queued`. Set `enabled:false` to revoke a link. Re-linking cannot revive old queued messages. Already running turns continue. Links, questions and queues do not replay after recovery.
+- A `report` action includes `status` (`blocked`, `needs_decision` or `ready_for_review`), a public one-line `subject` (60 characters) and `summary` (2,000 characters). `intercom_report` exposes the latest `workReport` and its turn. Persistent workers save it with their checkpoint. The panel shows status and a short subject. The automatic report conveys status and summary without the subject. `clear` silently retires the public report. `idle` means the turn ended. A request for review still requires evaluation. Rejected actions explain the rejection in `report.text`.
+
+## Change responsibilities and hand off
+
+1. While idle, call `intercom_configure_worker` with e.g. `{"workerId":"<ID>","expectedRevision":0,"role":"tester","responsibility":"Check empty records","timeoutSeconds":120}`. Change any of these three fields. A responsibility allows 2,000 characters or an empty string to clear it. Use `staged.revision` if present, otherwise `profile.revision`. Pass `workerId` and the new staged `expectedRevision` to `intercom_reload_worker`. The next prompt uses the updated role without starting a model turn during reload. Staging is in memory only. Persistent workers retain the applied profile. Provider, model, permissions, collaboration mode and working directory stay fixed.
+2. With `persist:true`, an idle worker and no staged changes, call `intercom_close_worker` with `workerId`, `expectedTurn` and optionally `timeoutSeconds`. This requests one potentially billable handoff turn and revokes local links. The receipt includes `handoff.jobId`. Check `intercom_report` for `closed` after native settlement, durable summary and confirmed child shutdown. Keep the summary public and free of secrets.
+3. Call `intercom_resume` with the final turn number in the original parent session and project. Closed entries occupy a slot until resumed or removed with `intercom_stop`. Timeout, wrong IDs, cancellation and crashes can leave `uncertain` and `interrupted`. Inspect saved state first, remove any failed live entry and explicitly acknowledge the interruption before recovery. `intercom_stop` still cancels without requesting a handoff. Existing checkpoints can be read by this build. Older builds may reject upgraded records.
 
 ## Edit code in a separate Git worktree
 
@@ -162,4 +188,4 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 11 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
+The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 15 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
