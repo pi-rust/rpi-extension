@@ -185,9 +185,13 @@ def exercise(Rpc, command, env, root, model, received, reports):
         assert seen == CASE["observations"], seen
         print("PASS native shared behavior matrix", json.dumps(seen, sort_keys=True))
         model.close_mode = "invalid"
+        pause()
         rpc.tool("close_worker", workerId=a, expectedTurn=turn+1)
+        assert model.started.wait(10)
+        model.release.set()
+        failed = row(a, "failed")
+        assert failed["handoff"]["status"] == "uncertain" and "invalid handoff" in failed["report"]["text"]
         rpc.wake(received)
-        assert row(a, "failed")["handoff"]["status"] == "uncertain"
         rpc.tool("stop", workerId=a)
         rpc.tool("resume", workerId=a, expectedTurn=turn+2, expect_error=True)
         rpc.tool("resume", workerId=a, expectedTurn=turn+2, acknowledgeInterrupted=True)
