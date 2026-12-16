@@ -7,6 +7,8 @@ pub mod control;
 pub mod http;
 pub mod jsonrpc;
 mod kit;
+mod modern;
+pub use modern::MODERN_PROTOCOL_VERSION;
 mod process;
 /// Owned platform primitives for trusted local native operations.
 pub use process::{ProcessTree, SharedFileLock};

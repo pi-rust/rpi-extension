@@ -6,6 +6,7 @@ use crate::connection::{
 };
 use crate::control::{Control, Deadline};
 use crate::http::HttpTransport;
+use crate::modern;
 use crate::{
     ConfiguredHttp, ConfiguredStdio, DiscoveryLimits, McpConfig, McpServerConfig, Request,
     Response, ServerInfo, StdioTransport, Tool,
@@ -76,6 +77,7 @@ impl Transport {
 struct Session {
     transport: Transport,
     info: ServerInfo,
+    metadata: Option<Value>,
     next_id: u64,
     failed: bool,
     catalog: Option<ToolCatalog>,
@@ -113,29 +115,40 @@ impl Session {
                 notifications.cloned(),
             )?),
             McpServerConfig::Http(s) => Transport::Http(match access {
-                SessionAccess::Legacy { .. } => {
+                SessionAccess::Managed(_) => {
                     HttpTransport::with_user_agent(s, &identity.user_agent())?
                 }
                 _ => HttpTransport::configured(s, &identity.user_agent())?,
             }),
         };
         transport.operation_deadline(operation_deadline);
-        if matches!(access, SessionAccess::Legacy { .. }) {
+        if matches!(access, SessionAccess::Managed(_)) {
             transport.startup_deadline(timeout, end);
         } else {
             transport.timeout(timeout);
         }
-        let info = parse_initialize(transport.request(
-            &initialize_request(1, &identity.name, &identity.version),
-            control,
-        )?)?;
-        if let Transport::Http(http) = &mut transport {
-            http.version = Some(info.protocol_version.clone());
-        }
-        transport.notify(control)?;
+        let metadata = access.modern().then(|| modern::metadata(identity));
+        let info = if let Some(meta) = &metadata {
+            if let Transport::Http(http) = &mut transport {
+                http.enable_modern(config)?;
+            }
+            let request = Request::new(1, "server/discover", Some(json!({"_meta":meta})));
+            modern::discover(transport.request(&request, control)?)?
+        } else {
+            let info = parse_initialize(transport.request(
+                &initialize_request(1, &identity.name, &identity.version),
+                control,
+            )?)?;
+            if let Transport::Http(http) = &mut transport {
+                http.version = Some(info.protocol_version.clone());
+            }
+            transport.notify(control)?;
+            info
+        };
         Ok(Self {
             transport,
             info,
+            metadata,
             next_id: 2,
             failed: false,
             catalog: None,
@@ -148,6 +161,13 @@ impl Session {
         params: Value,
         control: &Control,
     ) -> Result<Response, String> {
+        let mut params = params;
+        if let Some(meta) = &self.metadata {
+            if matches!(method, "resources/subscribe" | "resources/unsubscribe") {
+                return Err("subscriptions/listen is not supported for MCP 2026-07-28".into());
+            }
+            params["_meta"] = meta.clone();
+        }
         let id = self.next_id;
         self.next_id = self
             .next_id
@@ -159,12 +179,22 @@ impl Session {
         if response.is_err() {
             self.failed = true;
         }
-        response
+        if self.metadata.is_some() {
+            modern::validate(response?)
+        } else {
+            response
+        }
+    }
+    fn prepare_tools(&mut self, tools: &mut Vec<Tool>) {
+        if let Transport::Http(http) = &mut self.transport {
+            http.prepare_tools(tools);
+        }
     }
     fn refresh_catalog(&mut self, control: &Control) -> Result<(), String> {
         let revision = self.transport.catalog_revision();
         self.catalog = None;
-        let tools = self.tools(control)?;
+        let mut tools = self.tools(control)?;
+        self.prepare_tools(&mut tools);
         self.catalog = Some(ToolCatalog {
             tools,
             revision,
@@ -174,11 +204,12 @@ impl Session {
     }
 
     fn checked_tool(&mut self, name: &str, control: &Control) -> Result<&Tool, String> {
-        let fresh = self.catalog.as_ref().is_some_and(|catalog| {
-            catalog.revision == self.transport.catalog_revision()
-                && catalog.saved.elapsed() < Duration::from_secs(30)
-                && catalog.tools.iter().any(|tool| tool.name == name)
-        });
+        let fresh = self.metadata.is_none()
+            && self.catalog.as_ref().is_some_and(|catalog| {
+                catalog.revision == self.transport.catalog_revision()
+                    && catalog.saved.elapsed() < Duration::from_secs(30)
+                    && catalog.tools.iter().any(|tool| tool.name == name)
+            });
         if !fresh {
             self.refresh_catalog(control)?;
         }
@@ -225,6 +256,7 @@ impl Session {
     }
 }
 struct TypedTarget<'a> {
+    modern: bool,
     key: &'a str,
     name: &'a str,
     config: McpServerConfig,
@@ -234,6 +266,7 @@ struct TypedTarget<'a> {
 impl<'a> From<&'a ConfiguredStdio> for TypedTarget<'a> {
     fn from(target: &'a ConfiguredStdio) -> Self {
         Self {
+            modern: target.modern,
             key: &target.key,
             name: &target.name,
             config: McpServerConfig::Stdio(target.config.clone()),
@@ -245,6 +278,7 @@ impl<'a> From<&'a ConfiguredStdio> for TypedTarget<'a> {
 impl<'a> From<&'a ConfiguredHttp> for TypedTarget<'a> {
     fn from(target: &'a ConfiguredHttp) -> Self {
         Self {
+            modern: target.modern,
             key: &target.key,
             name: &target.name,
             config: McpServerConfig::Http(target.config.clone()),
@@ -255,21 +289,32 @@ impl<'a> From<&'a ConfiguredHttp> for TypedTarget<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct ServerTimeouts {
+struct SessionSettings {
+    modern: bool,
     startup: u64,
     request: u64,
 }
 
 enum SessionAccess<'a> {
-    Legacy { startup_timeout: u64 },
-    Discover,
+    Managed(SessionSettings),
+    Discover { modern: bool },
     Existing(&'a Arc<()>),
+}
+
+impl SessionAccess<'_> {
+    fn modern(&self) -> bool {
+        matches!(
+            self,
+            Self::Managed(SessionSettings { modern: true, .. }) | Self::Discover { modern: true }
+        )
+    }
 }
 
 // Keep the last configuration even after a failed transport is dropped, so
 // a config edit cannot replay the old server's subscriptions onto a new server.
 #[derive(Default)]
 struct ConnectionState {
+    modern: bool,
     config: Option<McpServerConfig>,
     session: Option<Session>,
 }
@@ -470,13 +515,13 @@ impl McpRuntime {
             control,
             None,
             &self.state.identity,
-            &SessionAccess::Legacy {
-                startup_timeout: timeouts.startup,
-            },
+            &SessionAccess::Managed(timeouts),
             Some(deadline),
         )?;
         session.transport.timeout(timeouts.request);
-        session.tools(control)
+        let mut tools = session.tools(control)?;
+        session.prepare_tools(&mut tools);
+        Ok(tools)
     }
 
     pub fn resources(
@@ -518,6 +563,7 @@ impl McpRuntime {
         // A failed rediscovery must not leave the old catalog callable.
         *admission = None;
         let mut catalog = Catalog::new(limits)?;
+        catalog.modern = target.modern;
         let list_failure = match &target.config {
             McpServerConfig::Stdio(_) => "MCP stdio tools/list failed",
             McpServerConfig::Http(_) => "MCP configured tools/list failed",
@@ -528,7 +574,9 @@ impl McpRuntime {
             target.timeout,
             control,
             None,
-            SessionAccess::Discover,
+            SessionAccess::Discover {
+                modern: target.modern,
+            },
             |session, control, _| {
                 let mut cursor = None;
                 loop {
@@ -547,6 +595,7 @@ impl McpRuntime {
                     }
                 }
                 control.check()?;
+                session.prepare_tools(&mut catalog.tools);
                 *admission = Some(session.generation.clone());
                 Ok(DiscoveredServer {
                     name: target.name.into(),
@@ -896,7 +945,7 @@ impl State {
         context: &CoreRequestContext,
         params: &Value,
         tool: Option<&str>,
-    ) -> Result<(String, String, McpServerConfig, ServerTimeouts), String> {
+    ) -> Result<(String, String, McpServerConfig, SessionSettings), String> {
         let target = self.resolve_target(context, params, tool)?;
         let (key, name, config, _) = &target;
         if !config.is_enabled() {
@@ -911,15 +960,15 @@ impl State {
         context: &CoreRequestContext,
         params: &Value,
         tool: Option<&str>,
-    ) -> Result<(String, String, McpServerConfig, ServerTimeouts), String> {
+    ) -> Result<(String, String, McpServerConfig, SessionSettings), String> {
         let scope = context.scope.clone();
-        let (name, identity, mut config, config_path, startup_timeout) =
+        let (name, identity, mut config, config_path, controls) =
             if params.get("configPath").is_some() {
                 if params.get("url").is_some() {
                     return Err("specify configPath/server or url, not both".into());
                 }
                 let name = crate::kit::string_param(params, "server")?;
-                let (path, config, startup_timeout) =
+                let (path, config, controls) =
                     self.load_config(context, params, Some((&name, tool)))?;
                 let server = config
                     .servers
@@ -931,7 +980,7 @@ impl State {
                     path.to_string_lossy().into_owned(),
                     server,
                     Some(path),
-                    startup_timeout,
+                    controls,
                 )
             } else {
                 if params.get("server").is_some() {
@@ -946,7 +995,16 @@ impl State {
                     timeout: 60,
                     exposure: Default::default(),
                 });
-                ("http".into(), url, config, None, None)
+                (
+                    "http".into(),
+                    url,
+                    config,
+                    None,
+                    crate::config::ServerControls {
+                        modern: modern::selected(params.get("protocolVersion"))?,
+                        ..Default::default()
+                    },
+                )
             };
         let key = serde_json::to_string(&(scope, identity, &name)).map_err(|e| e.to_string())?;
         let default_timeout = match &config {
@@ -982,8 +1040,9 @@ impl State {
             key,
             name,
             config,
-            ServerTimeouts {
-                startup: startup_timeout.unwrap_or(15).min(timeout),
+            SessionSettings {
+                startup: controls.startup.unwrap_or(15).min(timeout),
+                modern: controls.modern,
                 request: timeout,
             },
         ))
@@ -994,15 +1053,15 @@ impl State {
         context: &CoreRequestContext,
         params: &Value,
         target: Option<(&str, Option<&str>)>,
-    ) -> Result<(PathBuf, McpConfig, Option<u64>), String> {
+    ) -> Result<(PathBuf, McpConfig, crate::config::ServerControls), String> {
         let path = self.config_file(context, params)?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("read MCP config: {e}"))?;
         let config = McpConfig::parse(&text)?;
-        let startup_timeout = match target {
+        let controls = match target {
             Some((server, tool)) => crate::config::server_controls(&text, server, tool)?,
-            None => None,
+            None => Default::default(),
         };
-        Ok((path, config, startup_timeout))
+        Ok((path, config, controls))
     }
 
     fn config_file(
@@ -1098,7 +1157,7 @@ impl State {
         self: &Arc<Self>,
         key: String,
         config: McpServerConfig,
-        timeouts: ServerTimeouts,
+        timeouts: SessionSettings,
         control: &Control,
         skip_restore_uri: Option<&str>,
         run: impl FnOnce(&mut Session, &Control, bool) -> Result<T, String>,
@@ -1109,9 +1168,7 @@ impl State {
             timeouts.request,
             control,
             skip_restore_uri,
-            SessionAccess::Legacy {
-                startup_timeout: timeouts.startup,
-            },
+            SessionAccess::Managed(timeouts),
             run,
         )
     }
@@ -1175,7 +1232,10 @@ impl State {
                 );
             }
         }
-        if state.config.as_ref() != Some(&config) {
+        if state.config.as_ref() != Some(&config)
+            || (!matches!(access, SessionAccess::Existing(_)) && state.modern != access.modern())
+        {
+            state.modern = access.modern();
             self.clear_subscriptions(&key);
             state.session.take();
             state.config = Some(config.clone());
@@ -1186,7 +1246,7 @@ impl State {
         let new_connection = state.session.is_none();
         if new_connection {
             let startup_timeout = match access {
-                SessionAccess::Legacy { startup_timeout } => startup_timeout,
+                SessionAccess::Managed(settings) => settings.startup,
                 _ => timeout,
             };
             let mut session = Session::start(
@@ -1199,7 +1259,7 @@ impl State {
                 None,
             )
             .map_err(|error| match access {
-                SessionAccess::Legacy { .. } => error,
+                SessionAccess::Managed(_) => error,
                 _ => "MCP configured initialization failed".into(),
             })?;
             session.transport.timeout(timeout);
@@ -1219,7 +1279,7 @@ impl State {
         let result = run(session, &control, new_connection);
         if session.failed
             || (result.is_err()
-                && !matches!(access, SessionAccess::Legacy { .. })
+                && !matches!(access, SessionAccess::Managed(_))
                 && matches!(config, McpServerConfig::Http(_)))
         {
             // Typed HTTP also retires on decoded JSON-RPC/protocol errors from
@@ -1767,6 +1827,7 @@ mod tests {
         previous_config.command = "different-command".into();
         let entry = Arc::new(Entry {
             session: Mutex::new(ConnectionState {
+                modern: false,
                 config: Some(McpServerConfig::Stdio(previous_config.clone())),
                 session: None,
             }),

@@ -262,6 +262,14 @@ impl StdioTransport {
                     .map_err(|e| format!("decode MCP response: {e}"))?;
                 validate_message(&value)?;
                 if value.get("method").is_some() {
+                    if value.get("id").is_some()
+                        && request.params.as_ref().is_some_and(|p| {
+                            p["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                                == crate::MODERN_PROTOCOL_VERSION
+                        })
+                    {
+                        return Err("unexpected MCP 2026-07-28 server request".into());
+                    }
                     if let Some(reply) = client_reply(&value) {
                         self.write(&reply, &deadline)?;
                     }

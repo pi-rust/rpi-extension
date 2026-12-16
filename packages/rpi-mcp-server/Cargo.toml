@@ -28,6 +28,7 @@ name = "rpi-mcp-bridge"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 rpi-extcore = { path = "../rpi-extcore", version = "0.2.26" }
 rpi-plugin-sdk = { workspace = true, features = ["stdio"] }
 rpi-stdio = { path = "../rpi-stdio", version = "0.1.1" }

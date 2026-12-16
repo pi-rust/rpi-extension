@@ -1010,3 +1010,55 @@ async fn check_immediate_cancellation(tool: &str, run_command: &str) {
         "prompt cancelled"
     );
 }
+
+#[tokio::test]
+async fn modern_stdio_checks_every_request_and_never_unlocks_legacy_calls() {
+    let mut harness = Harness::new();
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}});
+    for (id, method) in [
+        (1, "tools/list"),
+        (2, "server/discover"),
+        (3, "resources/list"),
+        (4, "resources/templates/list"),
+        (5, "ping"),
+    ] {
+        harness.push(request(id, method, json!({"_meta":meta})));
+    }
+    harness.push(request(6, "tools/list", json!({})));
+    harness.push(request(
+        7,
+        "server/discover",
+        json!({"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}),
+    ));
+    harness.push(request(
+        8,
+        "tools/call",
+        json!({"name":"rpi_state","_meta":meta}),
+    ));
+    let (frames, _) = harness
+        .run(|cmd| {
+            (cmd["type"] == "get_state").then(|| {
+                json!({
+                    "type":"response","id":cmd["id"],"success":true,"data":{"model":"fixture"}
+                })
+            })
+        })
+        .await;
+    assert_eq!(frames.len(), 8, "{frames:#?}");
+    for frame in &frames[..4] {
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["cacheScope"], "private");
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "rpi-mcp-server"
+        );
+    }
+    assert_eq!(frames[1]["result"]["supportedVersions"][0], "2026-07-28");
+    assert_eq!(frames[4]["error"]["code"], -32601);
+    assert_eq!(frames[5]["error"]["code"], -32600);
+    assert_eq!(frames[6]["error"]["code"], -32602);
+    assert_eq!(frames[7]["result"]["resultType"], "complete");
+    assert_eq!(frames[7]["result"]["structuredContent"]["model"], "fixture");
+}

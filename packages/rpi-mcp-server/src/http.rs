@@ -4,6 +4,8 @@
 //! Each request carries its own reply channel. The session channel carries
 //! resource updates for standalone GET readers.
 
+mod modern;
+
 use crate::protocol::{serve_frames, Frame, ReplySink, MAX_FRAME};
 use crate::{McpServer, ServerOptions};
 use axum::{
@@ -648,6 +650,26 @@ async fn handle_post(State(state): State<AppState>, headers: HeaderMap, body: By
     if let Err(error) = state.check_access(&headers) {
         return error.into_response();
     }
+    let parsed = match parse_frames(&body) {
+        Ok(frames) if modern::applies(&headers, &frames) => {
+            let response = if body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+                modern::post(
+                    &state,
+                    &headers,
+                    frames.into_iter().next().unwrap_or_default(),
+                )
+                .await
+            } else {
+                modern::fault(
+                    &Value::Null,
+                    -32600,
+                    "MCP 2026-07-28 requires one request per POST",
+                )
+            };
+            return with_cors(&state, &headers, response);
+        }
+        other => other,
+    };
     if let Some(version) = header(&headers, "mcp-protocol-version") {
         if !crate::protocol::supports_protocol(version) {
             return (
@@ -679,7 +701,7 @@ async fn handle_post(State(state): State<AppState>, headers: HeaderMap, body: By
         return resume_stream(&session, resume, &state, &headers);
     }
 
-    let frames = match parse_frames(&body) {
+    let frames = match parsed {
         Ok(frames) => frames,
         Err(error) => return error.into_response(),
     };
@@ -1059,7 +1081,7 @@ fn insert_cors(headers: &mut HeaderMap, origin: &str) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         header::HeaderValue::from_static(
-            "content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id",
+            "content-type, accept, authorization, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name, last-event-id",
         ),
     );
     headers.insert(

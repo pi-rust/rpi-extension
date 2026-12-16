@@ -176,7 +176,13 @@ Host custom-message formatting, turn-boundary timing, active-session environment
 fallbacks and the decision to retry after a host switches sessions belong to the
 embedding adapter, not this crate.
 
-## Existing protocol behavior
+## MCP 2026-07-28
+
+Set `protocolVersion` to `2026-07-28` in a named server configuration or on each direct URL request. For typed targets call `ConfiguredHttp::with_modern_protocol()` or `ConfiguredStdio::with_modern_protocol()` before discovery. Changing the protocol invalidates earlier admission. The default remains the legacy handshake.
+
+The runtime sends `server/discover` and includes client metadata on each request. It accepts completed results, handles HTTP JSON and POST SSE, and reports `input_required` without repeating tool calls. HTTP mirrors `Mcp-Method`, `Mcp-Name` and up to 128 valid `x-mcp-header` annotations per tool. Invalid annotations exclude that tool. Treat mirrored arguments as visible to intermediaries and avoid logging sensitive headers. Modern connections do not send legacy subscribe requests or session DELETE.
+
+## Legacy protocol behavior
 
 - Persistent stdio and Streamable HTTP, initialized notification and negotiated
   protocol/session headers; supported versions: 2024-11-05, 2025-03-26, 2025-06-18.

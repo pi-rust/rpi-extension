@@ -4,6 +4,12 @@
 
 面向 Rust 嵌入方的 MCP 客户端。一个 `McpRuntime` 实例拥有连接、请求关联、取消、资源订阅和更新队列。不同实例各自拥有状态，需要共用连接时显式传递 `Arc<McpRuntime>`。
 
+## MCP 2026-07-28
+
+在单个服务配置中设置 `"protocolVersion":"2026-07-28"`，直连 URL 时每次请求都传该字段。内存目标可在发现前调用 `ConfiguredHttp::with_modern_protocol()` 或 `ConfiguredStdio::with_modern_protocol()`。切换协议后需要重新发现，省略配置时沿用旧版握手。
+
+新版从 `server/discover` 开始，每次请求携带客户端元数据。HTTP 支持 JSON 和 POST SSE 响应，自动设置 `Mcp-Method`、`Mcp-Name` 和每个工具最多 128 个 `x-mcp-header` 参数头。无效标注会使该工具从目录中排除。代理可能看到这些参数，请避免记录敏感请求头。遇到 `input_required` 会返回错误，不自动重放调用。新版暂不支持订阅。
+
 ## 选择 API
 
 - 从配置或 URL 接入时，用 `list`、`call` 或 `resources`，并传入指定 `scope` 与 `cwd` 的 `CoreRequestContext`。

@@ -115,6 +115,14 @@ or full-fidelity resource representation.
 {"mcpServers":{"playwright":{"command":"node","args":["server.js","--extension"],"timeout":60},"remote":{"url":"http://localhost:8931/mcp","headers":{}}}}
 ```
 
+Set `protocolVersion` on each server that uses [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28). For example, with a compatible bridge installed and a separate HTTP listener running, use the following configuration.
+
+```json
+{"mcpServers":{"local":{"command":"rpi-mcp-bridge","protocolVersion":"2026-07-28"},"remote":{"url":"http://127.0.0.1:8080/mcp","protocolVersion":"2026-07-28"}}}
+```
+
+For a direct `url`, pass `"protocolVersion":"2026-07-28"` on each `mcp_list`, `mcp_call` or `mcp_resource` invocation. Named servers take the setting from configuration. The runtime starts with `server/discover`, supports tools and resource list/read, and reports unsupported interactive results without replaying a call. Omit the setting for a legacy peer that uses `initialize` or needs resource subscriptions. Raw `mcp_request` keeps its existing diagnostic behavior.
+
 The adapter resolves omitted `configPath` in this order:
 
 1. `RPI_MCP_CONFIG`, resolved against the host workspace when relative.
@@ -296,7 +304,7 @@ Requests/responses are limited to 16 MiB. Discovery is limited to 100 pages and
 limited to 64 entries; close unused entries to free capacity. The last 8 KiB of
 server stderr is attached to stdio transport errors.
 
-Streamable HTTP supports JSON and incremental SSE responses, initialized
+Legacy Streamable HTTP supports JSON and incremental SSE responses, initialized
 notifications, negotiated protocol/session headers, session expiration and DELETE
 cleanup. JSON-RPC responses are matched by ID. Server ping requests are answered;
 other client requests return method-not-supported. Supported negotiated versions

@@ -111,7 +111,19 @@ fn main() {
             assert_eq!(reply["id"], "server-ping");
             assert_eq!(reply["result"], json!({}));
         }
+        if mode("--modern") {
+            let meta = &request["params"]["_meta"];
+            assert_eq!(
+                meta["io.modelcontextprotocol/protocolVersion"],
+                "2026-07-28"
+            );
+            assert!(meta["io.modelcontextprotocol/clientCapabilities"].is_object());
+            assert!(meta["io.modelcontextprotocol/clientInfo"]["name"].is_string());
+        }
         let result = match method {
+            "server/discover" if mode("--modern") => {
+                json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"resources":{}}})
+            }
             "initialize" => {
                 json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"rpi-fake-mcp","version":"1"}})
             }
@@ -297,7 +309,7 @@ fn main() {
             }
             _ => json!({}),
         };
-        let result = if mode("--process-info") && method == "tools/call" {
+        let mut result = if mode("--process-info") && method == "tools/call" {
             let mut result = result;
             result["structuredContent"] = json!({
                 "pid":std::process::id(),
@@ -308,6 +320,13 @@ fn main() {
         } else {
             result
         };
+        if mode("--modern") {
+            result["resultType"] = json!("complete");
+            if method != "tools/call" {
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("private");
+            }
+        }
         if writeln!(
             stdout,
             "{}",

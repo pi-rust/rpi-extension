@@ -302,3 +302,28 @@ fn timed_out_typed_call_does_not_cancel_caller_or_reconnect() {
     assert_eq!(f.records(), before);
     drop(rt);
 }
+
+#[test]
+fn modern_stdio_config_and_typed_target_use_discovery_without_initialize() {
+    let fixture = Fixture::new(&["--modern"], 5);
+    let rt = McpRuntime::new();
+    let target = fixture.target.clone().with_modern_protocol();
+    let control = Control::default();
+    let found = rt.discover_stdio(&target, limits(), &control).unwrap();
+    assert_eq!(found.info.protocol_version, "2026-07-28");
+    let result = rt
+        .call_stdio(&target, "echo", json!({"value":"ok"}), &control)
+        .unwrap();
+    assert_eq!(result["content"][0]["text"], "echo:ok");
+    let config = fixture.dir.join("modern.json");
+    fs::write(&config,json!({"mcpServers":{"fixture":{
+        "command":env!("CARGO_BIN_EXE_fake_mcp_server"),"args":["--modern"],"protocolVersion":"2026-07-28"
+    }}}).to_string()).unwrap();
+    let server = rt
+        .discover_from_config(config.to_str().unwrap(), "fixture")
+        .unwrap();
+    assert_eq!(server.info.protocol_version, "2026-07-28");
+    assert_eq!(fixture.requests("initialize"), 0);
+    assert_eq!(fixture.requests("server/discover"), 1);
+    rt.shutdown_connections();
+}
