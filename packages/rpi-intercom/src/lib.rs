@@ -1,7 +1,9 @@
 //! A registration owns its worker roster, all native child threads and all host calls.
 mod checks;
+mod collaboration;
 #[cfg(unix)]
 mod integration;
+mod lifecycle;
 mod panel;
 mod plugin;
 mod room;
@@ -40,6 +42,7 @@ struct Team {
     room_thread: Option<thread::JoinHandle<()>>,
     panel: Option<std::sync::mpsc::Sender<()>>,
     panel_thread: Option<thread::JoinHandle<()>>,
+    network: collaboration::Network,
     wakes: usize,
     closing: bool,
 }
@@ -71,6 +74,7 @@ impl Team {
         for (_, worker) in std::mem::take(&mut self.workers) {
             worker.stop();
         }
+        self.network.reset();
         self.room = None;
         self.panel = None;
         self.session = None;
@@ -85,11 +89,13 @@ impl Team {
     }
     fn list(&self) -> Value {
         json!({"workers":self.workers.values().map(|w|w.view(false)).collect::<Vec<_>>(),
+            "collaboration":self.network.summary(),
             "room":self.room.as_ref().map(|binding|binding.room.summary()),
             "remainingAutoReports":MAX_WAKES.saturating_sub(self.wakes)})
     }
     fn stop(&mut self, id: &str) -> Result<Value, String> {
         let worker = self.workers.remove(id).ok_or("unknown workerId")?;
+        self.network.forget(id);
         worker.stop();
         Ok(
             json!({"workerId":id,"status":"stopping","worktree":worker.config.checkout.as_ref().map(|c|&c.root)}),
@@ -140,6 +146,10 @@ fn config(api: PluginApi, args: &Value, context: &Value, id: uuid::Uuid) -> Resu
     check_tools(api, read, checkout.is_some())?;
     Ok(Config {
         role: role.into(),
+        collaborate: args
+            .get("collaborate")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("collaborate must be boolean")?,
         provider: provider.into(),
         model: model.into(),
         read,
@@ -187,6 +197,10 @@ enum Op {
     Changes,
     Check,
     Integrate,
+    Link,
+    Configure,
+    Reload,
+    Close,
 }
 
 // Both kinds of notifications use the same session guard and finite wake budget.
@@ -275,6 +289,14 @@ impl Owner {
         };
         let mut team = lock(&self.team);
         team.bind(session)?;
+        if restoring
+            && team
+                .workers
+                .get(&id.to_string())
+                .is_some_and(|w| w.closed())
+        {
+            team.workers.remove(&id.to_string());
+        }
         if team.workers.contains_key(&id.to_string()) {
             return Err("worker already listed, stop it before resuming".into());
         }
@@ -380,16 +402,48 @@ impl Owner {
         let id = field(args, "workerId", 64)?;
         let worker = team.workers.get(id).cloned().ok_or("unknown workerId")?;
         match op {
-            Op::Send => {
-                let text = task_text(&team, id, args)?;
-                let timeout = args
-                    .get("timeoutSeconds")
-                    .map_or(Some(300), Value::as_u64)
-                    .filter(|v| (1..=1800).contains(v))
-                    .ok_or("timeoutSeconds must be 1..1800")?;
+            Op::Link => team.link(id, args),
+            Op::Configure => worker.configure(args),
+            Op::Reload => {
+                *pending = Some(worker.reload(args)?);
+                Ok(Value::Null)
+            }
+            Op::Close => {
                 drop(team);
                 check_tools(api, worker.config.read, worker.config.checkout.is_some())?;
-                let team = lock(&self.team);
+                let mut team = lock(&self.team);
+                if !team
+                    .workers
+                    .get(id)
+                    .is_some_and(|w| Arc::ptr_eq(&worker, w))
+                {
+                    return Err("worker stopped during admission".into());
+                }
+                *pending = Some(worker.close(args)?);
+                team.network.forget(id);
+                Ok(Value::Null)
+            }
+            Op::Send => {
+                let mut text = task_text(&team, id, args)?;
+                let reply = args
+                    .get("replyTo")
+                    .map(|v| {
+                        v.as_str()
+                            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                            .ok_or("invalid replyTo")
+                    })
+                    .transpose()?;
+                let timeout = args
+                    .get("timeoutSeconds")
+                    .map(|v| {
+                        v.as_u64()
+                            .filter(|n| (1..=1800).contains(n))
+                            .ok_or("timeoutSeconds must be 1..1800")
+                    })
+                    .transpose()?;
+                drop(team);
+                check_tools(api, worker.config.read, worker.config.checkout.is_some())?;
+                let mut team = lock(&self.team);
                 if !team
                     .workers
                     .get(id)
@@ -397,7 +451,18 @@ impl Owner {
                 {
                     return Err("worker stopped during admission".into());
                 }
+                if let Some(question) = reply {
+                    if team.network.answer(question, collaboration::COORDINATOR)? != id {
+                        return Err("wrong reply recipient".into());
+                    }
+                    text =
+                        json!({"from":"coordinator","kind":"reply","replyTo":question,"text":text})
+                            .to_string();
+                }
                 let turn = worker.submit(text, timeout)?;
+                if let Some(question) = reply {
+                    team.network.answered(question);
+                }
                 Ok(
                     json!({"workerId":id,"turn":turn,"status":"submitted","autoReportAvailable":team.wakes<MAX_WAKES}),
                 )

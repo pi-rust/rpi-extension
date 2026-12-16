@@ -22,7 +22,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 NAME = "rpi-intercom"
 VERSION = tomllib.loads((PACKAGE / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 TOOLS = {"intercom_" + name for name in (
-    "spawn", "send", "list", "report", "stop", "post", "inbox", "resume", "changes", "check", "integrate")}
+    "configure_worker", "reload_worker", "close_worker", "link", "spawn", "send", "list", "report", "stop", "post", "inbox", "resume", "changes", "check", "integrate")}
 
 
 def digest(path):
@@ -107,7 +107,7 @@ def installed(rpi, library, mess, rounds):
                 assert "0 workers" in rpc.call("execute_command", command="/intercom")["text"]
             finally:
                 rpc.close()
-            print("PASS installed library, exact resource selection, 11 tools and /intercom", flush=True)
+            print(f"PASS installed library, exact resource selection, {len(TOOLS)} tools and /intercom", flush=True)
             smoke(rpi, path, mess, rounds)
         finally:
             manage("extension", "remove", NAME)

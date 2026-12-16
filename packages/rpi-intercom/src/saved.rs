@@ -1,5 +1,9 @@
 //! Private, opt-in worker checkpoints. Native rpi owns every transcript entry.
-use crate::{field, worker::Config};
+use crate::{
+    field,
+    lifecycle::{CloseStatus, Handoff, Profile},
+    worker::Config,
+};
 use rpi_extcore::{history, registry::RegistryOwner};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,6 +36,14 @@ struct Record {
     provider: String,
     model: String,
     read: bool,
+    #[serde(default)]
+    collaborate: bool,
+    #[serde(default)]
+    profile: Option<Profile>,
+    #[serde(default)]
+    handoff: Option<Handoff>,
+    #[serde(default)]
+    work_report: Option<crate::collaboration::WorkReport>,
     #[serde(default)]
     write_paths: Vec<String>,
     #[serde(default)]
@@ -144,6 +156,10 @@ impl Scope {
             provider: config.provider.clone(),
             model: config.model.clone(),
             read: config.read,
+            collaborate: config.collaborate,
+            profile: None,
+            handoff: None,
+            work_report: None,
             write_paths: config
                 .checkout
                 .as_ref()
@@ -177,13 +193,23 @@ impl Scope {
         if bytes.len() as u64 > LIMIT {
             return Err("oversized checkpoint".into());
         }
-        let record: Record =
+        let mut record: Record =
             serde_json::from_slice(&bytes).map_err(|_| "invalid worker checkpoint")?;
         if record.version != 1
             || record.parent != self.parent
             || record.project != self.project
             || record.worker_id != id
+            || record
+                .work_report
+                .as_ref()
+                .is_some_and(|r| !record.collaborate || !r.valid(record.turn))
             || record.turn >= u64::MAX - 1
+            || record.profile.as_ref().is_some_and(|p| !p.valid())
+            || record.handoff.as_ref().is_some_and(|h| {
+                !h.valid(record.turn)
+                    || (matches!(h.status, CloseStatus::Requested | CloseStatus::Settled)
+                        && !record.interrupted)
+            })
             || record.role.len() > 80
             || record.model.len() > 256
             || record.provider.len() > 128
@@ -220,6 +246,9 @@ impl Scope {
         } else if (record.turn > 0) != record.interrupted {
             return Err("inconsistent checkpoint turn".into());
         }
+        if let Some(h) = record.handoff.as_mut() {
+            h.recover();
+        }
         Ok(record)
     }
 
@@ -241,7 +270,7 @@ impl Scope {
             };
             match self.read(id) {
                 Ok(r) => items.push(
-                    json!({"workerId":id,"role":r.role,"turn":r.turn,"interrupted":r.interrupted,
+                    json!({"workerId":id,"role":r.profile.as_ref().map_or(&r.role,|p|&p.role),"handoff":r.handoff,"turn":r.turn,"interrupted":r.interrupted,
                     "provider":r.provider,"model":r.model,"read":r.read,"writePaths":r.write_paths,"base":r.base}),
                 ),
                 Err(_) => invalid += 1,
@@ -285,11 +314,44 @@ impl Checkpoint {
     }
     pub fn binding(&self) -> Value {
         let r = &self.record;
-        let mut args = json!({"role":r.role,"provider":r.provider,"model":r.model,"read":r.read});
+        let mut args = json!({"role":r.role,"provider":r.provider,"model":r.model,"read":r.read,"collaborate":r.collaborate});
         if !r.write_paths.is_empty() {
             args["writePaths"] = json!(r.write_paths);
         }
         args
+    }
+    pub fn profile(&self) -> Option<Profile> {
+        self.record.profile.clone()
+    }
+    pub fn reload(&mut self, profile: Profile) -> Result<(), String> {
+        let old = self.record.profile.replace(profile);
+        if let Err(e) = self.flush() {
+            self.record.profile = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn handoff(&self) -> Option<Handoff> {
+        self.record.handoff.clone()
+    }
+    pub fn finish_handoff(
+        &mut self,
+        job: Handoff,
+        report: &Value,
+        leaf: &str,
+    ) -> Result<(), String> {
+        self.record.handoff = Some(job.clone());
+        self.save(job.turn, Some((report, leaf)))
+    }
+    pub fn save_handoff(&mut self, job: &Handoff) -> Result<(), String> {
+        self.record.handoff = Some(job.clone());
+        self.save(job.turn, None)
+    }
+    pub fn work_report(&self) -> Option<crate::collaboration::WorkReport> {
+        self.record.work_report.clone()
+    }
+    pub fn set_work_report(&mut self, value: Option<crate::collaboration::WorkReport>) {
+        self.record.work_report = value;
     }
     pub fn base(&self) -> Option<&str> {
         self.record.base.as_deref()
@@ -340,6 +402,14 @@ impl Checkpoint {
         self.record.turn = turn;
         self.record.interrupted = turn > 0 && report.is_none();
         self.record.report = report.cloned();
+        if report.is_some() {
+            if let Some(profile) = &self.record.profile {
+                self.record.role = profile.role.clone();
+            }
+        }
+        self.flush()
+    }
+    fn flush(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec(&self.record).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > LIMIT {
             return Err("oversized checkpoint".into());
@@ -371,6 +441,7 @@ mod tests {
             provider: "test".into(),
             project: agent.path().into(),
             read: false,
+            collaborate: false,
             checkout: None,
         };
         let mut checkpoint = scope.create(Uuid::new_v4(), &config).unwrap();
@@ -410,6 +481,58 @@ mod tests {
         assert!(scope.read(id).is_err());
     }
 
+    #[test]
+    fn legacy_checkpoint_defaults_and_persistent_public_report() {
+        let (_agent, scope, mut checkpoint) = setup();
+        let id = checkpoint.id();
+        let path = checkpoint.home.join(FILE);
+        let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for key in ["profile", "handoff", "workReport", "collaborate"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        fs::write(&path, old.to_string()).unwrap();
+        let legacy = scope.read(id).unwrap();
+        assert!(!legacy.collaborate && legacy.profile.is_none() && legacy.handoff.is_none());
+        checkpoint.record.collaborate = true;
+        checkpoint.set_work_report(Some(crate::collaboration::WorkReport {
+            turn: 1,
+            status: crate::collaboration::Status::Blocked,
+            subject: "tests".into(),
+            summary: "waiting".into(),
+        }));
+        let report = json!({"workerId":id,"turn":1,"role":"reviewer","ok":true,"text":"waiting","truncated":false});
+        checkpoint.save(1, Some((&report, "leaf"))).unwrap();
+        let next = Profile::new("reviewer")
+            .stage(&json!({"expectedRevision":0,"role":"new"}))
+            .unwrap();
+        checkpoint.reload(next).unwrap();
+        let loaded = scope.read(id).unwrap();
+        assert_eq!(loaded.profile.unwrap().role, "new");
+        assert_eq!(loaded.report.unwrap()["role"], "reviewer");
+        assert_eq!(loaded.work_report.unwrap().summary, "waiting");
+        checkpoint.set_work_report(None);
+        checkpoint.save(2, None).unwrap();
+        assert!(scope.read(id).unwrap().work_report.is_none());
+    }
+
+    #[test]
+    fn crash_after_summary_requires_review_and_cannot_claim_closed() {
+        let (_agent, scope, mut checkpoint) = setup();
+        let id = checkpoint.id();
+        let mut request = Handoff::request(1);
+        checkpoint.save_handoff(&request).unwrap();
+        request
+            .settle(&json!({"jobId":request.job_id,"summary":"preserved"}).to_string())
+            .unwrap();
+        checkpoint.save_handoff(&request).unwrap();
+        drop(checkpoint);
+        let mut args = json!({"workerId":id,"expectedTurn":1});
+        assert!(scope.resume(&args).is_err());
+        args["acknowledgeInterrupted"] = json!(true);
+        let saved = scope.resume(&args).unwrap().handoff().unwrap();
+        assert_eq!(saved.status, CloseStatus::Uncertain);
+        assert_eq!(saved.summary.as_deref(), Some("preserved"));
+    }
     #[test]
     fn corrupt_oversized_and_misplaced_records_fail_closed() {
         let (agent, scope, checkpoint) = setup();

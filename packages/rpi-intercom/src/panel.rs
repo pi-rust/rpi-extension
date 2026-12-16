@@ -32,14 +32,28 @@ impl Frame {
         for worker in team.workers.values() {
             let row = worker.view(false);
             let status = row["status"].as_str().unwrap_or("unknown");
-            running += usize::from(matches!(status, "running" | "checking" | "integrating"));
-            let _ = writeln!(body, "{}  {}", &worker.id[..8], label(&worker.config.role));
+            running += usize::from(matches!(
+                status,
+                "running" | "checking" | "integrating" | "closing"
+            ));
+            let _ = writeln!(
+                body,
+                "{}  {}",
+                &worker.id[..8],
+                label(row["role"].as_str().unwrap_or_default())
+            );
             let _ = writeln!(
                 body,
                 "  {status} · turn {} · {}",
                 row["turn"],
                 row["notification"].as_str().unwrap_or("none")
             );
+            if let (Some(status), Some(subject)) = (
+                row["workReport"]["status"].as_str(),
+                row["workReport"]["subject"].as_str(),
+            ) {
+                let _ = writeln!(body, "  {status} · {}", label(subject));
+            }
         }
         if team.workers.is_empty() {
             body.push_str("No local workers\n");
