@@ -148,6 +148,16 @@ def exercise(Rpc, command, env, root, model, received, extension):
         model.release.set()
         rpc.wake(received)
         row(rpc, worker, "idle", turn)
+        turn = start_action(rpc, worker, dict(kind="report_status"))
+        current = row(rpc, worker, "running", turn)
+        presence = current["presence"]
+        assert presence == dict(workerId=worker, turn=turn, status="running", elapsedMs=presence["elapsedMs"])
+        assert not received.is_set() and current["workReport"] is None
+        assert any(event["kind"] == "presence" and event["turn"] == turn
+                   for event in rpc.tool("activity", workerId=worker)["events"])
+        model.release.set()
+        rpc.wake(received)
+        assert row(rpc, worker, "idle", turn)["presence"] == presence
         model.release.clear()
         model.waiting.clear()
         job = rpc.tool("close_worker", workerId=worker, expectedTurn=turn)["handoff"]
@@ -163,7 +173,8 @@ def exercise(Rpc, command, env, root, model, received, extension):
         assert rpc.tool("forget", workerId=worker)["status"] == "forgotten"
         assert not rpc.tool("list")["workers"]
         rpc.tool("resume", workerId=worker, expectedTurn=turn + 1)
-        assert row(rpc, worker, "idle", turn + 1)["liveTools"]
+        restored = row(rpc, worker, "idle", turn + 1)
+        assert restored["liveTools"] and restored["presence"] is None
         peer = rpc.tool("spawn", role="live reviewer", collaborate=True, liveTools=True)["workerId"]
         row(rpc, peer, "idle", 0)
         model.peer_round = True
@@ -202,6 +213,7 @@ def exercise(Rpc, command, env, root, model, received, extension):
         arrived, = model.direct_steered
         assert arrived["from"] == worker and arrived["text"] == "Receive in this turn"
         print("PASS authorized peer steering in the same turn, live health and bounded activity")
+        print("PASS silent authenticated Worker presence and no presence replay after restore")
         print("PASS exact worker tool, in-flight question, public report, silent clear, handoff settlement and restore, authorized peer reply")
     finally:
         model.peer_release.set()

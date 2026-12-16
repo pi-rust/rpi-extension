@@ -51,6 +51,7 @@ impl WorkReport {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     List {},
+    ReportStatus {},
     Handoff {
         #[serde(rename = "jobId")]
         job_id: Uuid,
@@ -338,7 +339,7 @@ impl Team {
         previous: Option<WorkReport>,
     ) -> Result<Output, &'static str> {
         let mut delivery = match action {
-            Action::List {} | Action::Handoff { .. } => {
+            Action::List {} | Action::ReportStatus {} | Action::Handoff { .. } => {
                 return Err("action requires the live worker tool")
             }
             Action::Report {

@@ -1,6 +1,7 @@
 """Run intercom in the real RPC host against a loopback model with a private profile."""
 import argparse
 import collaboration
+import coordination
 import live_tools
 import shared
 import herdr_live
@@ -798,6 +799,7 @@ def smoke(rpi, extension, mess, rounds=0, herdr=None):
             recovery_smoke(command, env, root, workers, received, release, started)
             collaboration.exercise(Rpc, command, env, root, collab, received, reports)
             teams.exercise(Rpc, command, env, root, workers, received, release)
+            coordination.exercise(Rpc, command, env, root, workers)
             live_tools.exercise(Rpc, command, env, root, live, received, extension)
             if os.name == "posix":
                 worktree_smoke(command, env, root, received, release, writer_results)

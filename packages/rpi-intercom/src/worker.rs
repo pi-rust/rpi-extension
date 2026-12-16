@@ -165,6 +165,7 @@ impl Activity {
 struct State {
     activity: Activity,
     health: Option<Value>,
+    presence: Option<Value>,
     phase: Phase,
     turn: u64,
     report: Option<Value>,
@@ -246,6 +247,7 @@ impl Worker {
         config: Config,
         checkpoint: Option<Checkpoint>,
         owner: Arc<Owner>,
+        coordinator: Option<Arc<crate::coordination::Coordinator>>,
     ) -> Result<(Arc<Self>, thread::JoinHandle<()>), String> {
         let (tx, rx) = mpsc::channel(4);
         let (review, reviews) = mpsc::channel(1);
@@ -279,6 +281,7 @@ impl Worker {
                 phase,
                 activity,
                 health: None,
+                presence: None,
                 turn,
                 report,
                 work_report: checkpoint.as_ref().and_then(Checkpoint::work_report),
@@ -296,6 +299,7 @@ impl Worker {
         let handle = thread::Builder::new()
             .name("intercom-worker".into())
             .spawn(move || {
+                let _coordinator = coordinator;
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -729,7 +733,7 @@ impl Worker {
         let state = lock(&self.state);
         let mut row = json!({"workerId":self.id,"role":state.profile.role,"provider":self.config.provider,
             "model":self.config.model,"read":self.config.read,"persist":self.persistent,"turn":state.turn,
-            "status":state.phase.label(), "health":state.health, "notification":state.notification});
+            "status":state.phase.label(), "health":state.health, "presence":state.presence, "notification":state.notification});
         if let Some(template) = &self.config.template {
             row["template"] = json!(template);
         }
@@ -1381,6 +1385,17 @@ impl LiveRun<'_> {
         if matches!(action, Action::List {}) {
             return Ok(json!({"workerId":source.id,"peers":team.network.peers(&source.id)}));
         }
+        if matches!(action, Action::ReportStatus {}) {
+            let mut state = lock(&source.state);
+            if state.phase != Phase::Running || state.turn != self.turn {
+                return Err("Worker turn changed before reporting status".into());
+            }
+            let presence = json!({"workerId":source.id,"turn":self.turn,"status":state.phase.label(),
+                "elapsedMs":state.activity.start.elapsed().as_millis()});
+            state.presence = Some(presence.clone());
+            state.record("presence", "reported");
+            return Ok(presence);
+        }
         let changes_report = matches!(action, Action::Report { .. } | Action::Clear {});
         let previous = lock(&source.state).work_report.clone();
         let output = team.apply_action(source, self.turn, action, previous)?;
@@ -1510,6 +1525,7 @@ mod tests {
             phase,
             activity: Activity::default(),
             health: None,
+            presence: None,
             turn: 0,
             report: None,
             profile: Profile::new("test"),

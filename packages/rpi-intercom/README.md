@@ -4,7 +4,7 @@
 
 Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
 
-> This development branch includes local collaboration, teams, role reloads and handoffs, with 20 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
+> This development branch includes local collaboration, teams, role reloads and handoffs, with 21 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
 
 ## Install from GitHub
 
@@ -45,6 +45,7 @@ Ask the coordinator to create a reviewer, give it two design options, and follow
 | `intercom_activity` | Read recent lifecycle, tool and delivery events by cursor. |
 | `intercom_forget` | Remove a closed or failed Worker from the live roster. |
 | `intercom_prune` | Confirm permanent removal of a stopped Worker’s saved conversation. |
+| `intercom_activate` | Explicitly enable coordination and claim the coordinator lease for this project. |
 
 Use `/intercom` to list workers, `/intercom report <workerId>` to inspect one, or `/intercom stop <workerId>` to close one manually.
 
@@ -59,6 +60,12 @@ To pass a local worker’s report to another worker, include `fromWorkerId` and 
 The latest report must match the requested turn and be successful. Forwarding sends only that report and the new instructions to the target worker’s provider. It never posts the report to a room.
 
 `/intercom panel on` adds a footer and, on terminals at least 100 columns wide, a sidebar with worker roles, short IDs, state, turn, notification status and room counts. The panel reads local state without displaying message bodies. Use `/intercom panel off` to hide it or `/intercom list` on hosts without components.
+
+## Activate a project coordinator
+
+Run `/intercom project activate` in the coordinator's launch directory, or explicitly request `intercom_activate`. The first successful activation creates `.rpi/intercom-coordination.json` and acquires an exclusive local filesystem lease. Later sessions can claim the lease after the current coordinator releases it or exits. Activation leaves the Worker roster idle. `/intercom project status` reports whether the project is enabled and whether this session holds the lease.
+
+When the file is present, only the lease holder can launch, resume, or start a team of local Workers. Existing conversations stay with their original parent sessions. Stop any Workers owned by this session and wait for cleanup before claiming or using `/intercom project release`. The activation file persists after release. The lease applies to the exact canonical launch directory on the local machine. Subdirectories and worktrees have their own scope. A new coordinator uses its own roster and native sessions.
 
 ## Start a project team
 
@@ -118,6 +125,8 @@ The native host queues the text for its next steering boundary. Up to four such 
 1. While idle, call `intercom_configure_worker` with e.g. `{"workerId":"<ID>","expectedRevision":0,"role":"tester","responsibility":"Check empty records","timeoutSeconds":120}`. Change any of these three fields. A responsibility allows 2,000 characters or an empty string to clear it. Use `staged.revision` if present, otherwise `profile.revision`. Pass `workerId` and the new staged `expectedRevision` to `intercom_reload_worker`. The next prompt uses the updated role without starting a model turn during reload. Staging is in memory only. Persistent workers retain the applied profile. Provider, model, permissions, collaboration mode and working directory stay fixed.
 2. With `persist:true`, an idle worker and no staged changes, call `intercom_close_worker` with `workerId`, `expectedTurn` and optionally `timeoutSeconds`. This requests one potentially billable handoff turn and revokes local links. The receipt includes `handoff.jobId`. Check `intercom_report` for `closed` after native settlement, durable summary and confirmed child shutdown. Keep the summary public and free of secrets.
 3. Call `intercom_resume` with the final turn number in the original parent session and project. Closed entries occupy a slot until resumed or removed with `intercom_stop`. Timeout, wrong IDs, cancellation and crashes can leave `uncertain` and `interrupted`. Inspect saved state first, remove any failed live entry and explicitly acknowledge the interruption before recovery. `intercom_stop` still cancels without requesting a handoff. Existing checkpoints can be read by this build. Older builds may reject upgraded records.
+
+`intercom_worker` also accepts `{"kind":"report_status"}`. It records the authenticated Worker ID, current turn, runtime phase and elapsed time under `presence` in `intercom_list` and `intercom_report`. The observation is silent and stays in memory until the Worker is removed or restored. Use the phase and health fields for current state.
 
 ## Inspect and manage running workers
 
@@ -249,6 +258,6 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 20 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
+The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 21 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
 
 On Linux or macOS, pass `--herdr /absolute/path/to/herdr` to add the isolated Herdr v0.9.5 smoke test.

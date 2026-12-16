@@ -60,6 +60,7 @@ extern "C" fn execute<const SLOT: usize, const TOOL: usize>(
             Op::Activity,
             Op::Forget,
             Op::Prune,
+            Op::Activate,
         ][TOOL];
         let args = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let owner = lock(&OWNERS)[SLOT].clone();
@@ -190,6 +191,7 @@ fn command_text(team: &mut Team, args: &str) -> String {
         _ => concat!(
             "/intercom [list | saved | report <workerId> | stop <workerId> | panel on/off]\n",
             "/intercom resume <workerId> <turn> [ack]\n",
+            "/intercom project [activate | status | release]\n",
             "/intercom [connect <roomId> [peerId ...] | peers | inbox | disconnect]\n",
             "/intercom terminal [list | open <workerId> <tab|right|down> | close <workerId>]"
         )
@@ -229,6 +231,8 @@ rpi_plugin_sdk::string_handler! {
             ["panel", "on"] => crate::panel::Preferences::current(owner.api).and_then(|p|owner.show_panel(p.placement,true)).unwrap_or_else(|e|e),
             ["panel", "on", "sidebar"] => owner.show_panel(crate::panel::Placement::Sidebar,true).unwrap_or_else(|e|e),
             ["panel", "on", "footer"] => owner.show_panel(crate::panel::Placement::Footer,true).unwrap_or_else(|e|e),
+            ["project", operation] => crate::action(owner.api, rpi_plugin_sdk::RuntimeActionId::GetExecutionContext,json!({}))
+                .and_then(|context|owner.project(&context,operation)).map(|value|value.to_string()).unwrap_or_else(|e|e),
             ["terminal", terminal_args @ ..] => owner.terminal(terminal_args).unwrap_or_else(|e|e),
             ["panel", "status"] => crate::panel::Preferences::current(owner.api).map(|p|json!({"preferences":p,"enabled":lock(&owner.team).panel.is_some()}).to_string()).unwrap_or_else(|e|e),
             ["connect",room,peers @ ..] => owner.connect(room,peers).unwrap_or_else(|e|e),
@@ -492,6 +496,8 @@ fn register(api: &PluginApi) -> i32 {
         ("intercom_forget", "Remove a closed or failed worker from the live roster. Keeps its saved conversation and worktree.",id,json!(["workerId"]),callbacks::<18>()[slot]),
         ("intercom_prune", "Permanently remove one stopped worker's saved conversation and local records. Only on explicit request, with confirm and the inspected expectedTurn. Worktrees are retained.",
          json!({"workerId":{"type":"string"},"expectedTurn":{"type":"integer","minimum":0},"confirm":{"type":"boolean"},"acknowledgeInterrupted":{"type":"boolean"}}),json!(["workerId","expectedTurn","confirm"]),callbacks::<19>()[slot]),
+        ("intercom_activate", "Enable project coordination and claim the local coordinator lease for this session. Use only when the user requests activation. No workers are launched. An existing coordinator retains ownership.",
+         json!({}),json!([]),callbacks::<20>()[slot]),
     ];
     for (name, description, properties, required, callback) in tools {
         let parameters = json!({"type":"object","properties":properties,"required":required});

@@ -1,12 +1,12 @@
 # Pi Intercom behavioral comparison / Pi Intercom 行为对照
 
-The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/blob/d918e95053e49fefb0e928cacd7dd07849db28f5/src/index.ts). The native implementation has [20 parent tools](../src/plugin.rs). Both adapters consume [the same inputs and 14 expected observations](matrix.json). Matching the observations verifies the specified outcomes only. It does not establish wire, API or terminal compatibility.
+The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/blob/d918e95053e49fefb0e928cacd7dd07849db28f5/src/index.ts). The native implementation has [21 parent tools](../src/plugin.rs). Both adapters consume [the same inputs and 14 expected observations](matrix.json). Matching the observations verifies the specified outcomes only. It does not establish wire, API or terminal compatibility.
 
 原版固定为 `d918e95053e49fefb0e928cacd7dd07849db28f5`。两端使用同一份输入和 14 项预期观察值。下表按原版 21 个工具逐项记录。工具名均省略 `intercom_`。双端表示共享断言覆盖部分行为，单端表示只有原生回归，未覆盖表示没有共同验收。
 
 | Reference / 原版 | Native / 原生入口 | Evidence / 验收范围 | Difference / 差异 |
 | --- | --- | --- | --- |
-| `activate` | Extension loading | 未覆盖 / none | 无项目激活文件和协调者选举 / No shared activation file or election |
+| `activate` | `activate`, `/intercom project` | 单端 / native | 原生使用本机租约选出协调者，名单仍由父会话持有 / Local lease elects a coordinator, rosters remain session-owned |
 | `configure_models` | `.rpi/intercom.json` templates | 单端 / native | 模板有项目和成员默认值，通过文件配置，无协调者模型切换 / File-based defaults for template workers |
 | `create_worker` | `spawn` | 单端 / native | 原生直接启动 RPC 子进程 / No anonymous launcher registration |
 | `configure_worker` | `configure_worker` | 双端 / stagedBeforeReload | 暂存版本保存在内存 / Staged profile is in memory, no port or branch edits |
@@ -16,7 +16,7 @@ The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/
 | `list` | `list` | 单端 / native | 按父会话和项目隔离 / Scoped live roster and optional saved entries |
 | `request_status` | `probe` | 单端 / native | 向实际子会话查询 / Probes the owned native child |
 | `report_work` | `intercom_worker` or settled `report` / `clear` | 双端 / reportedStatuses, subjectInNotification, clearNotified | 原生可在回合内通过工具提交，清除后为 null / Original stores a clear tombstone |
-| `report_status` | Lifecycle observation | 未覆盖 / none | 无独立状态上报端点 / No worker presence tool |
+| `report_status` | `intercom_worker` with `kind: report_status` | 单端 / native | 已授权 Worker 在当前回合静默上报，由父会话保留最新观测 / Active authorized Workers publish a silent observation to their parent |
 | `stop_worker` | `stop` | 单端 / native | 原版禁用，原生可取消 / Native cancellation is active |
 | `close_worker` | `close_worker` | 双端 / prematureClose, duplicateClosedTwice | 原版重复请求复用任务，原生拒绝重复且验证 RPC 退出 / Native refuses duplicates and confirms child shutdown |
 | `report_handoff` | worker tool or settled handoff | 双端 / handoffRetained | 原生核对任务 ID 和回合结束 / Native validates job ID and settlement, no pane proof |
@@ -65,3 +65,5 @@ The native-only [live tool suite](live_tools.py) checks that questions and repor
 | Shared path editing / 共享目录受限编辑 | Unix reads and writes stay in the declared file scope across recovery, with a single shared writer / Unix 恢复后仍按文件清单读写，同项目执行单写入租约 | [shared.py](shared.py) |
 | Panel preferences / 面板偏好 | Project configuration chooses auto-open and component placement / 项目文件决定自动开启与组件布局 | [panel.rs](../src/panel.rs) |
 | Herdr terminal layout / Herdr 终端布局 | A real local v0.9.5 server opens a dedicated tab and both splits, displays activity and refuses closure after the pane label changes / 真实服务验证独立标签、两种分屏、活动渲染及窗格所有权保护 | [herdr_live.py](herdr_live.py) |
+| Project coordination / 项目协调 | Two real native sessions race to activate, exactly one wins, and the lease can be claimed after release or shutdown / 两个原生会话同时激活时只有一个成功，主动释放或退出后可重新申领 | [coordination.py](coordination.py) |
+| Worker presence / Worker 状态上报 | Status appears before settlement, stays silent, and clears on resume / 回合内可见，静默上报，恢复时清除 | [live_tools.py](live_tools.py) |

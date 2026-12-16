@@ -239,9 +239,9 @@ pub fn register(api: &PluginApi) -> i32 {
     };
     let schema = StableToolSchema {
         name: StbString::from_string(TOOL.into()),
-        description: StbString::from_string("Use list for authorized peers, message or question with to and text, reply with replyTo and text, report with status, subject and summary, clear to retire a report, or handoff with jobId and summary on request. Questions are asynchronous. Continue authorized work after the receipt. Never disclose secrets.".into()),
+        description: StbString::from_string("Use list for authorized peers, report_status for a silent runtime observation, message or question with to and text, reply with replyTo and text, report with status, subject and summary, clear to retire a report, or handoff with jobId and summary on request. Questions are asynchronous. Continue authorized work after the receipt. Never disclose secrets.".into()),
         parameters: StbString::from_string(json!({"type":"object","additionalProperties":false,"required":["kind"],"properties":{
-            "kind":{"type":"string","enum":["list","message","question","reply","report","clear","handoff"]},
+            "kind":{"type":"string","enum":["list","message","question","reply","report","report_status","clear","handoff"]},
             "to":{"type":"string"}, "text":{"type":"string","maxLength":2000}, "replyTo":{"type":"string"},
             "status":{"type":"string","enum":["blocked","needs_decision","ready_for_review"]},
             "subject":{"type":"string","maxLength":60}, "summary":{"type":"string","maxLength":2000},

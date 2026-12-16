@@ -4,7 +4,7 @@
 
 让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本地协作无需启动 Mess 服务。独立会话可以按需接入同一 Mess 房间。
 
-> 当前开发分支新增本地协作、团队模板、职责热重载和交接关闭，共 20 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
+> 当前开发分支新增本地协作、团队模板、职责热重载和交接关闭，共 21 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
 
 ## 从 GitHub 安装
 
@@ -49,6 +49,7 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 | `intercom_activity` | 用游标读取近期阶段、工具和投递事件。 |
 | `intercom_forget` | 从当前名单移除已关闭或失败的 Worker。 |
 | `intercom_prune` | 显式确认删除已停止 Worker 的持久会话。 |
+| `intercom_activate` | 显式启用项目协调，并尝试取得本项目的协调者租约。 |
 
 手动管理可用 `/intercom` 查看列表，`/intercom report <workerId>` 查询报告，`/intercom stop <workerId>` 关闭成员。
 
@@ -63,6 +64,12 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 只转交来源 Worker 最近一次成功的报告。如果报告已被覆盖、执行失败或轮次不符，调用会被拒绝。接收方不会得到来源会话的完整历史，报告不会发到 Mess 房间。转交可能把内容交给另一家模型供应商。
 
 用 `/intercom panel on` 开启终端页脚和右栏，`/intercom panel off` 关闭。右栏至少需要 100 列，显示角色、短 ID、运行状态、轮次、通知状态、房间连接与收件箱数量。面板只读取本地状态，不显示消息正文。没有组件支持时仍可使用 `/intercom list`。
+
+## 激活项目协调者
+
+在主会话启动目录运行 `/intercom project activate`，或显式要求调用 `intercom_activate`。首次成功时创建 `.rpi/intercom-coordination.json` 并取得本机文件租约。协调者主动释放或退出后，其他会话可以接手。激活本身不启动 Worker。`/intercom project status` 显示项目是否已启用、当前会话是否持有租约。
+
+启用后，只有租约持有者能启动、恢复本地 Worker 或启动团队。已有对话仍归各自的父会话。若当前会话已有 Worker，先停止并等待清理，再激活或执行 `/intercom project release`。主动释放后保留激活文件。作用范围是本机的实际启动目录，子目录和独立工作树各自独立。接手的协调者使用自己的名单和原生会话。
 
 ## 启动项目团队
 
@@ -122,6 +129,8 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 1. 在空闲时调用 `intercom_configure_worker`，例如 `{"workerId":"<ID>","expectedRevision":0,"role":"测试","responsibility":"覆盖空记录","timeoutSeconds":120}`。角色、职责（最多 2000 字符，可用空字符串清除）和默认超时可单独修改。`expectedRevision` 对应最近的 `staged.revision`，没有暂存时使用 `profile.revision`。调用 `intercom_reload_worker`，传入 `workerId` 和暂存的 `expectedRevision`。应用后下一轮使用新职责，不触发模型调用。暂存仅在内存中，应用后的版本随持久 Worker 保存。模型、读写权限、协作开关和工作目录保持原值。
 2. 如需保留交接，确保 `persist:true`、状态为 `idle` 且没有暂存修改。向 `intercom_close_worker` 传入 `workerId`、`expectedTurn` 和可选 `timeoutSeconds`。这会启动一次可能计费的交接回合，并撤销同伴链接。受理后返回 `handoff.jobId`。检查 `intercom_report`，只有原生回合结束、摘要落盘并确认子进程退出后才标记 `closed`。只把可公开的信息写入摘要。
 3. 用关闭后的轮次调用 `intercom_resume`，沿用原身份和会话。重启后需回到原父会话和项目。关闭条目仍占名额，可用 `intercom_stop` 移除。超时、错误 ID、取消或崩溃可能留下 `uncertain` 和 `interrupted`，请先核查已保存的结果。若仍有失败条目，先移除，再明确确认中断后恢复。`intercom_stop` 仍可直接中止，不会请求交接。持久化格式可以读入旧版记录，旧版不保证能读回新记录。
+
+Worker 也可通过 `intercom_worker` 提交 `{"kind":"report_status"}`。主会话在 `intercom_list` 或 `intercom_report` 的 `presence` 中看到已验证的 Worker ID、轮次、当时的运行阶段和启动后耗时。这条记录不唤醒主会话，Worker 移除或恢复后清空。当前状态以阶段和健康字段为准。
 
 ## 检查健康、活动和持久记录
 
@@ -253,6 +262,6 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、20 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
+脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、21 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
 
 在 Linux 或 macOS 上可附加 `--herdr /Herdr/可执行文件的绝对路径`，运行隔离的 Herdr v0.9.5 窗格验收。

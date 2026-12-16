@@ -1,6 +1,7 @@
 //! A registration owns its worker roster, all native child threads and all host calls.
 mod checks;
 mod collaboration;
+mod coordination;
 mod herdr;
 #[cfg(unix)]
 mod integration;
@@ -38,6 +39,7 @@ struct Owner {
 #[derive(Default)]
 struct Team {
     session: Option<String>,
+    coordinator: Option<Arc<coordination::Coordinator>>,
     workers: BTreeMap<String, Arc<Worker>>,
     threads: Vec<thread::JoinHandle<()>>,
     notifications: Vec<thread::JoinHandle<()>>,
@@ -84,6 +86,7 @@ impl Team {
         self.room = None;
         self.panel = None;
         self.session = None;
+        self.coordinator = None;
         self.reap();
     }
     fn reserve_wake(&mut self) -> bool {
@@ -257,6 +260,7 @@ enum Op {
     Activity,
     Forget,
     Prune,
+    Activate,
 }
 
 // Both kinds of notifications use the same session guard and finite wake budget.
@@ -356,6 +360,7 @@ impl Owner {
         };
         let mut team = lock(&self.team);
         team.bind(session)?;
+        team.require_coordinator(context)?;
         if restoring
             && team
                 .workers
@@ -388,7 +393,8 @@ impl Owner {
         cfg: Config,
         checkpoint: Option<saved::Checkpoint>,
     ) -> Result<Value, String> {
-        let (worker, thread) = Worker::start(id, cfg, checkpoint, self.clone())?;
+        let (worker, thread) =
+            Worker::start(id, cfg, checkpoint, self.clone(), team.coordinator.clone())?;
         team.threads.push(thread);
         let view = worker.view(false);
         team.workers.insert(worker.id.clone(), worker);
@@ -430,6 +436,7 @@ impl Owner {
             .collect::<Result<Vec<_>, String>>()?;
         let mut team = lock(&self.team);
         team.bind(field(context, "sessionId", 512)?)?;
+        team.require_coordinator(context)?;
         if team.workers.len() + members.len() > MAX_WORKERS
             || team.threads.len() + members.len() > MAX_WORKERS
         {
@@ -494,6 +501,9 @@ impl Owner {
             || meta["sessionId"].as_str().is_some_and(|id| id != session)
         {
             return Err("invalid parent session".into());
+        }
+        if matches!(op, Op::Activate) {
+            return self.project(&context, "activate");
         }
         if matches!(op, Op::StartTeam) {
             return self.start_team(api, &context, args);
