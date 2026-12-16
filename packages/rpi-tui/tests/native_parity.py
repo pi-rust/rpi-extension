@@ -240,6 +240,12 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name == "filtered login":
             # The selection already matches while the query is still a prefix.
             ready = ready and f"> {keys.decode()}" in lines
+        if name in ("filter later skill", "filter later template"):
+            # /skills already lists the target behind the picker. Match the
+            # selected result only after the full filter has been entered.
+            query = keys.removeprefix(b"\x15").decode()
+            ready = (f"> {query}" in lines
+                     and any(row.startswith("→ ") and marker in row for row in lines))
         if name in ("dismiss context", "trusted skills close", "untrusted skills close",
                     "trusted skills close after failure", "close large context"):
             # The previous /skills or /reload notice remains visible behind /context.
