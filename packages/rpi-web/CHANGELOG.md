@@ -2,21 +2,18 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- *(web)* use direct attachment URLs for downloads so file downloads work inside the Android WebView
-- *(android)* handle HTTP download responses with DownloadManager instead of treating them as external browser links
-
-## [0.2.4-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.3-preview...rpi-web-v0.2.4-preview) - 2026-12-15
+## [0.2.4](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.3...rpi-web-v0.2.4) - 2026-12-16
 
 ### Fixed
 
-- *(web)* keep failed tool details collapsed with the failure still marked in the row summary
-- *(web)* collapse streaming thinking by default while preserving in-place updates and scrollable output when opened
-- *(web)* show the footer status time in the attached desktop live-prompt composer, and read native run timings through the desktop proxy
-- *(web)* move clone out of the desktop toolbar into the session menu
-- *(web)* make related files actionable with shared file previews, basename labels and controlled upload access
-- *(web)* keep file rows clean with a single icon-only download action in the active file toolbar
+- *(web)* keep failed tool details collapsed with the failure still marked in the row summary ([#496](https://github.com/pi-rust/rpi-extension/pull/496))
+- *(web)* collapse streaming thinking by default while preserving in-place updates and scrollable output when opened ([#499](https://github.com/pi-rust/rpi-extension/pull/499))
+- *(web)* show the footer status time in the attached desktop live-prompt composer, and read native run timings through the desktop proxy ([#498](https://github.com/pi-rust/rpi-extension/pull/498))
+- *(web)* move clone out of the desktop toolbar into the session menu ([#495](https://github.com/pi-rust/rpi-extension/pull/495))
+- *(web)* make related files actionable with shared file previews, basename labels and controlled upload access ([#500](https://github.com/pi-rust/rpi-extension/pull/500))
+- *(web)* keep file rows clean with a single icon-only download action in the active file toolbar ([#494](https://github.com/pi-rust/rpi-extension/pull/494))
+- *(web)* use direct attachment URLs for downloads so file downloads work inside the Android WebView ([#494](https://github.com/pi-rust/rpi-extension/pull/494))
+- *(android)* handle HTTP download responses with DownloadManager instead of treating them as external browser links ([#494](https://github.com/pi-rust/rpi-extension/pull/494))
 
 ## [0.2.1-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.1-preview) - 2026-12-14
 
