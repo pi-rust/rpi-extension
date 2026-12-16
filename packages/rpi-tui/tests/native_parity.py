@@ -240,8 +240,9 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name == "filtered login":
             # The selection already matches while the query is still a prefix.
             ready = ready and f"> {keys.decode()}" in lines
-        if name == "dismiss context":
-            # The underlying /skills notice is visible even with the panel open.
+        if name in ("dismiss context", "trusted skills close", "untrusted skills close",
+                    "trusted skills close after failure", "close large context"):
+            # The previous /skills or /reload notice remains visible behind /context.
             ready = ready and "Context — loaded resources" not in lines
         if name == "settled question":
             ready = ready and "↑20 ↓10" in lines[-1] and any('✓ ask_user "' in line for line in lines)
