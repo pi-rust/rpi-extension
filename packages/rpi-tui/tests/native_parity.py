@@ -116,6 +116,16 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = (ready and "↑10 ↓5" in lines[-1]
                      and not any("Usage: /import" in row or "Unknown export format" in row
                                  for row in lines))
+        if name in ("--mini close", "--no-session close", "--mini close settings", "--no-session close settings"):
+            # The startup list stays visible behind both pickers. Wait for the
+            # empty editor to return before comparing the restored dock.
+            ready = (ready and lines[-5] == "─" * size[1] and lines[-4] == ""
+                     and not any("Resume session" in row or "Cycle scope" in row for row in lines))
+        if name == "shell recorded":
+            # The journal entry can paint alongside the expanded command and
+            # its busy notices until user_shell_finished retires them.
+            ready = (ready and not any(row.strip() == "probe-25" or "before forking a session" in row
+                                       for row in lines))
         # Notices can paint before the corresponding dock update.
         if name == "--mini refuse switch":
             ready = ready and "Resume session" not in lines
@@ -1751,7 +1761,8 @@ def compare_shell(host, frontend, port):
                 terminal.wait_screen("(fixture) parity-model")
 
                 def check(name, keys, marker):
-                    check_frame(reference, label, terminal, f"shell {name}", keys, marker, live=True)
+                    check_frame(reference, label, terminal, f"shell {name}", keys, marker,
+                                live=name not in ("recorded", "cancelled"))
 
                 # A burst of unbracketed input should reach the same command as
                 # a pasted line. Hold it open until both card views are captured.
