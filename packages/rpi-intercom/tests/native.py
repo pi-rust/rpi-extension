@@ -661,10 +661,14 @@ def smoke(rpi, extension, mess, rounds=0):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # cancellation and timeout disconnect the worker
+                try:
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # A stopped client can abort the response on Windows (WSAECONNABORTED).
+                    interrupted = {"wait", "stop during execution", "interrupted work", "crash fixture"}
+                    if content.rsplit("\n\n", 1)[-1] not in interrupted:
+                        raise
             except BaseException as error:
                 provider_errors.append(repr(error))
                 self.send_error(500)
