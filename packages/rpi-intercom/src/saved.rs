@@ -33,6 +33,8 @@ struct Record {
     project: PathBuf,
     worker_id: Uuid,
     role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template: Option<String>,
     provider: String,
     model: String,
     read: bool,
@@ -152,12 +154,13 @@ impl Scope {
             parent: self.parent.clone(),
             project: self.project.clone(),
             worker_id: id,
-            role: config.role.clone(),
+            role: config.profile.role.clone(),
+            template: config.template.clone(),
             provider: config.provider.clone(),
             model: config.model.clone(),
             read: config.read,
             collaborate: config.collaborate,
-            profile: None,
+            profile: config.template.as_ref().map(|_| config.profile.clone()),
             handoff: None,
             work_report: None,
             write_paths: config
@@ -210,6 +213,10 @@ impl Scope {
                     || (matches!(h.status, CloseStatus::Requested | CloseStatus::Settled)
                         && !record.interrupted)
             })
+            || record
+                .template
+                .as_deref()
+                .is_some_and(|name| !crate::templates::valid_name(name))
             || record.role.len() > 80
             || record.model.len() > 256
             || record.provider.len() > 128
@@ -270,7 +277,7 @@ impl Scope {
             };
             match self.read(id) {
                 Ok(r) => items.push(
-                    json!({"workerId":id,"role":r.profile.as_ref().map_or(&r.role,|p|&p.role),"handoff":r.handoff,"turn":r.turn,"interrupted":r.interrupted,
+                    json!({"workerId":id,"role":r.profile.as_ref().map_or(&r.role,|p|&p.role),"handoff":r.handoff,"turn":r.turn,"template":r.template,"interrupted":r.interrupted,
                     "provider":r.provider,"model":r.model,"read":r.read,"writePaths":r.write_paths,"base":r.base}),
                 ),
                 Err(_) => invalid += 1,
@@ -319,6 +326,9 @@ impl Checkpoint {
             args["writePaths"] = json!(r.write_paths);
         }
         args
+    }
+    pub fn template(&self) -> Option<String> {
+        self.record.template.clone()
     }
     pub fn profile(&self) -> Option<Profile> {
         self.record.profile.clone()
@@ -436,7 +446,8 @@ mod tests {
         let agent = tempdir().unwrap();
         let scope = Scope::open(agent.path(), "parent", agent.path()).unwrap();
         let config = Config {
-            role: "reviewer".into(),
+            profile: Profile::new("reviewer"),
+            template: None,
             model: "fixture".into(),
             provider: "test".into(),
             project: agent.path().into(),

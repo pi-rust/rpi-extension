@@ -9,6 +9,7 @@ import queue
 import subprocess
 import sys
 import tempfile
+import teams
 import threading
 import time
 
@@ -690,8 +691,9 @@ def smoke(rpi, extension, mess, rounds=0):
             agent.mkdir()
             (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
                 "api": "openai-completions", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
-                "apiKey": "fixture-only", "models": [{"id": "fixture", "name": "fixture",
-                    "reasoning": False, "input": ["text"], "contextWindow": 32768, "maxTokens": 1024}]
+                "apiKey": "fixture-only", "models": [{"id": name, "name": name,
+                    "reasoning": False, "input": ["text"], "contextWindow": 32768, "maxTokens": 1024}
+                    for name in ("fixture", "fixture-team", "fixture-role")]
             }}}), encoding="utf-8")
             (agent / "settings.json").write_text(json.dumps({"defaultProvider": "fixture",
                 "defaultModel": "fixture", "defaultThinkingLevel": "off"}), encoding="utf-8")
@@ -788,6 +790,7 @@ def smoke(rpi, extension, mess, rounds=0):
             assert not list(root.glob("rpi-intercom-*")), list(root.iterdir())
             recovery_smoke(command, env, root, workers, received, release, started)
             collaboration.exercise(Rpc, command, env, root, collab, received, reports)
+            teams.exercise(Rpc, command, env, root, workers, received, release)
             if os.name == "posix":
                 worktree_smoke(command, env, root, received, release, writer_results)
             if mess:

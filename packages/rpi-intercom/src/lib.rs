@@ -8,6 +8,7 @@ mod panel;
 mod plugin;
 mod room;
 mod saved;
+mod templates;
 mod worker;
 mod worktree;
 use rpi_plugin_sdk::{PluginApi, RuntimeActionId};
@@ -131,10 +132,7 @@ fn config(api: PluginApi, args: &Value, context: &Value, id: uuid::Uuid) -> Resu
             field(&context["model"], "id", 256)?,
         )
     };
-    if [provider, model]
-        .iter()
-        .any(|v| v.starts_with('-') || v.chars().any(char::is_control))
-    {
+    if !templates::valid_model(provider, 128) || !templates::valid_model(model, 256) {
         return Err("invalid model or provider".into());
     }
     let read = match args.get("read") {
@@ -145,7 +143,8 @@ fn config(api: PluginApi, args: &Value, context: &Value, id: uuid::Uuid) -> Resu
     let read = read || checkout.is_some();
     check_tools(api, read, checkout.is_some())?;
     Ok(Config {
-        role: role.into(),
+        profile: lifecycle::Profile::new(role),
+        template: None,
         collaborate: args
             .get("collaborate")
             .map_or(Some(false), Value::as_bool)
@@ -156,6 +155,25 @@ fn config(api: PluginApi, args: &Value, context: &Value, id: uuid::Uuid) -> Resu
         checkout,
         project: field(context, "cwd", 32768)?.into(),
     })
+}
+
+fn project_templates(context: &Value) -> Result<Option<templates::Catalog>, String> {
+    templates::Catalog::load(std::path::Path::new(field(context, "cwd", 32768)?))
+}
+
+fn template_config(
+    api: PluginApi,
+    context: &Value,
+    id: uuid::Uuid,
+    catalog: &templates::Catalog,
+    template: &str,
+    args: &Value,
+) -> Result<Config, String> {
+    let (resolved, profile) = catalog.resolve(template, args)?;
+    let mut cfg = config(api, &resolved, context, id)?;
+    cfg.profile = profile;
+    cfg.template = Some(template.into());
+    Ok(cfg)
 }
 
 fn check_tools(api: PluginApi, read: bool, write: bool) -> Result<(), String> {
@@ -201,6 +219,7 @@ enum Op {
     Configure,
     Reload,
     Close,
+    StartTeam,
 }
 
 // Both kinds of notifications use the same session guard and finite wake budget.
@@ -281,11 +300,20 @@ impl Owner {
         // ownership after validating the saved binding in this invocation.
         let (id, cfg, store) = if restoring {
             let store = saved::Scope::current(context)?.resume(args)?;
-            let cfg = config(api, &store.binding(), context, store.id())?;
+            let mut cfg = config(api, &store.binding(), context, store.id())?;
+            cfg.template = store.template();
             (store.id(), cfg, Some(store))
         } else {
             let id = uuid::Uuid::new_v4();
-            (id, config(api, args, context, id)?, None)
+            let cfg = if let Some(template) = args.get("template") {
+                let template = template.as_str().ok_or("template must be a name")?;
+                let catalog =
+                    project_templates(context)?.ok_or("project .rpi/intercom.json is missing")?;
+                template_config(api, context, id, &catalog, template, args)?
+            } else {
+                config(api, args, context, id)?
+            };
+            (id, cfg, None)
         };
         let mut team = lock(&self.team);
         team.bind(session)?;
@@ -311,10 +339,90 @@ impl Owner {
             (None, None | Some(Value::Bool(false))) => None,
             _ => return Err("persist must be boolean".into()),
         };
+        self.start_worker(&mut team, id, cfg, checkpoint)
+    }
+
+    fn start_worker(
+        self: &Arc<Self>,
+        team: &mut Team,
+        id: uuid::Uuid,
+        cfg: Config,
+        checkpoint: Option<saved::Checkpoint>,
+    ) -> Result<Value, String> {
         let (worker, thread) = Worker::start(id, cfg, checkpoint, self.clone())?;
         team.threads.push(thread);
-        team.workers.insert(worker.id.clone(), worker.clone());
-        Ok(worker.view(false))
+        let view = worker.view(false);
+        team.workers.insert(worker.id.clone(), worker);
+        Ok(view)
+    }
+
+    fn start_team(
+        self: &Arc<Self>,
+        api: PluginApi,
+        context: &Value,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if args.as_object().is_none_or(|map| {
+            map.keys()
+                .any(|key| !matches!(key.as_str(), "name" | "persist" | "collaborate" | "__rpi"))
+        }) {
+            return Err("team launch accepts only name, persist and collaborate".into());
+        }
+        let persist = args
+            .get("persist")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("persist must be boolean")?;
+        let name = field(args, "name", 48)?;
+        let catalog = project_templates(context)?.ok_or("project .rpi/intercom.json is missing")?;
+        let members = catalog.team(name)?;
+        let prepared = members
+            .iter()
+            .map(|member| {
+                let id = uuid::Uuid::new_v4();
+                let cfg = template_config(api, context, id, &catalog, member, args)?;
+                Ok((id, cfg))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut team = lock(&self.team);
+        team.bind(field(context, "sessionId", 512)?)?;
+        if team.workers.len() + members.len() > MAX_WORKERS
+            || team.threads.len() + members.len() > MAX_WORKERS
+        {
+            return Err("team exceeds available worker capacity".into());
+        }
+        if team.workers.values().any(|worker| {
+            worker
+                .config
+                .template
+                .as_ref()
+                .is_some_and(|t| members.contains(t))
+        }) {
+            return Err(
+                "team already has a listed member; inspect or stop it before starting the team"
+                    .into(),
+            );
+        }
+        let scope = persist
+            .then(|| saved::Scope::current(context))
+            .transpose()?;
+        let mut workers = Vec::with_capacity(members.len());
+        for (id, cfg) in prepared {
+            let template = cfg.template.clone();
+            let result = scope
+                .as_ref()
+                .map(|scope| scope.create(id, &cfg))
+                .transpose()
+                .and_then(|checkpoint| self.start_worker(&mut team, id, cfg, checkpoint));
+            match result {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    return Ok(
+                        json!({"name":name,"status":"incomplete","workers":workers,"failedTemplate":template,"error":error}),
+                    )
+                }
+            }
+        }
+        Ok(json!({"name":name,"status":"submitted","workers":workers}))
     }
 
     fn execute(
@@ -342,6 +450,9 @@ impl Owner {
         {
             return Err("invalid parent session".into());
         }
+        if matches!(op, Op::StartTeam) {
+            return self.start_team(api, &context, args);
+        }
         if matches!(op, Op::Spawn | Op::Resume) {
             return self.launch(api, &context, args, matches!(op, Op::Resume));
         }
@@ -364,6 +475,17 @@ impl Owner {
             *pending = Some(integration::submit(&team, project, args, check)?);
             return Ok(Value::Null);
         }
+        let templates = if matches!(op, Op::List) && args["templates"] == true {
+            Some(match project_templates(&context) {
+                Ok(Some(catalog)) => catalog.summary(),
+                Ok(None) => {
+                    json!({"workers":[],"teams":[],"reason":"project .rpi/intercom.json is missing"})
+                }
+                Err(error) => json!({"workers":[],"teams":[],"reason":error}),
+            })
+        } else {
+            None
+        };
         let saved = if matches!(op, Op::List) && args["saved"] == true {
             Some(saved::Scope::current(&context)?.list()?)
         } else {
@@ -382,6 +504,9 @@ impl Owner {
         if matches!(op, Op::List) {
             let mut list = team.list();
             list["checks"] = json!(checks);
+            if let Some(templates) = templates {
+                list["templates"] = templates;
+            }
             if let Some(saved) = saved {
                 list["saved"] = saved;
             }

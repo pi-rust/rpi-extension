@@ -4,7 +4,7 @@
 
 Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
 
-> This development branch includes local collaboration, role reloads and handoffs, with 15 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
+> This development branch includes local collaboration, teams, role reloads and handoffs, with 16 coordinator tools. The published v0.1.0 has 11 tools. Use the source build below to try these changes. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
 
 ## Install from GitHub
 
@@ -30,6 +30,7 @@ Ask the coordinator to create a reviewer, give it two design options, and follow
 | `intercom_list` | Show workers, current turns, notification status and remaining automatic reports. Set `saved: true` to include saved workers for this project and parent session. |
 | `intercom_report` | Read the latest settled report by `workerId`. Compare its `turn` with the submitted turn. Older reports can be replaced. |
 | `intercom_stop` | Remove a worker by `workerId` and request cancellation. `stopping` acknowledges background cleanup. Persistent workers retain their records. |
+| `intercom_start_team` | Submit a named team from `.rpi/intercom.json` without assigning work. |
 | `intercom_link` | Grant or revoke a bidirectional link between two local workers. |
 | `intercom_configure_worker` | Stage a role, responsibility or default timeout by revision. |
 | `intercom_reload_worker` | Apply a staged revision while idle in the existing conversation. |
@@ -54,6 +55,31 @@ To pass a local worker’s report to another worker, include `fromWorkerId` and 
 The latest report must match the requested turn and be successful. Forwarding sends only that report and the new instructions to the target worker’s provider. It never posts the report to a room.
 
 `/intercom panel on` adds a footer and, on terminals at least 100 columns wide, a sidebar with worker roles, short IDs, state, turn, notification status and room counts. The panel reads local state without displaying message bodies. Use `/intercom panel off` to hide it or `/intercom list` on hosts without components.
+
+## Start a project team
+
+Place `.rpi/intercom.json` in the directory where you start the coordinator. Use a regular file of at most 32 KiB. Intercom reads this file only when you ask to see or use templates.
+
+```json
+{
+  "version": 1,
+  "model": {"provider": "openai", "id": "gpt-5"},
+  "workers": [
+    {"name": "author", "role": "Developer", "responsibility": "Implement the approved patch", "timeoutSeconds": 180},
+    {"name": "reviewer", "role": "Reviewer", "responsibility": "Review changed behavior and tests"}
+  ],
+  "teams": [{"name": "delivery", "workers": ["author", "reviewer"]}]
+}
+```
+
+Use model IDs and providers configured in your rpi installation. A worker template can set its own `model` object. `intercom_spawn` with a `template` accepts an explicit `provider` and `model` pair that takes precedence over the template and project defaults. If no model is configured for a template, the worker inherits the coordinator's model. Manual `intercom_spawn` with a `role` uses its existing model selection.
+
+1. Call `intercom_list` with `{"templates":true}` to see available templates and ordered team members.
+2. Call `intercom_start_team` with `{"name":"delivery","persist":true}` to submit the whole team, or use `intercom_spawn` with `{"template":"reviewer"}` for one member. Team launch accepts `persist` and `collaborate` as explicit options. Add read or write permissions only through an individual `intercom_spawn`. Create peer links separately with `intercom_link`.
+3. Check each returned Worker for `idle` before assigning work. Startup alone makes no model calls. The team shares the existing six-worker limit. Admission rejects a team if one of its templates is already listed or capacity is insufficient. `incomplete` identifies the members admitted before an immediate launch error. Each admitted worker may still report a separate startup failure.
+4. Use `intercom_list` with `{"saved":true}` to find a persistent member by `template` and `workerId`, then recover it with `intercom_resume`. Recovery keeps that member's saved model and applied profile even if the template changes or is removed. Starting a team creates new members.
+
+Names start with a lowercase ASCII letter and use up to 48 lowercase letters, digits or hyphens. The catalog allows up to 16 worker templates and 16 teams, with at most six distinct members per team. Template settings are data. Keep credentials in rpi provider settings and only launch templates from trusted projects.
 
 ## Direct local questions and public reports
 
@@ -188,4 +214,4 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 15 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
+The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 16 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.

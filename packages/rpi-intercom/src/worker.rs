@@ -21,7 +21,8 @@ pub const MAX_TEXT: usize = 16000;
 pub const REPORT_LIMIT: usize = 8192;
 
 pub struct Config {
-    pub role: String,
+    pub profile: Profile,
+    pub template: Option<String>,
     pub project: PathBuf,
     pub provider: String,
     pub model: String,
@@ -147,7 +148,7 @@ impl Worker {
         let profile = checkpoint
             .as_ref()
             .and_then(Checkpoint::profile)
-            .unwrap_or_else(|| Profile::new(&config.role));
+            .unwrap_or_else(|| config.profile.clone());
         let worker = Arc::new(Self {
             id: id.to_string(),
             persistent: checkpoint.is_some(),
@@ -496,6 +497,9 @@ impl Worker {
                 Phase::Reloading=>"reloading",Phase::Closing=>"closing",Phase::Closed=>"closed",
                 Phase::Checking => "checking", Phase::Failed => "failed", Phase::Stopping => "stopping",
             }, "notification":state.notification});
+        if let Some(template) = &self.config.template {
+            row["template"] = json!(template);
+        }
         row["collaborate"] = json!(self.config.collaborate);
         row["queued"] = json!(state.queued);
         if state.phase != Phase::Restoring {

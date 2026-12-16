@@ -22,7 +22,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 NAME = "rpi-intercom"
 VERSION = tomllib.loads((PACKAGE / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 TOOLS = {"intercom_" + name for name in (
-    "configure_worker", "reload_worker", "close_worker", "link", "spawn", "send", "list", "report", "stop", "post", "inbox", "resume", "changes", "check", "integrate")}
+    "start_team", "configure_worker", "reload_worker", "close_worker", "link", "spawn", "send", "list", "report", "stop", "post", "inbox", "resume", "changes", "check", "integrate")}
 
 
 def digest(path):

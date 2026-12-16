@@ -1,13 +1,13 @@
 # Pi Intercom behavioral comparison / Pi Intercom 行为对照
 
-The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/blob/d918e95053e49fefb0e928cacd7dd07849db28f5/src/index.ts). The native implementation has [15 parent tools](../src/plugin.rs). Both adapters consume [the same inputs and 14 expected observations](matrix.json). Matching the observations verifies the specified outcomes only. It does not establish wire, API or terminal compatibility.
+The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/blob/d918e95053e49fefb0e928cacd7dd07849db28f5/src/index.ts). The native implementation has [16 parent tools](../src/plugin.rs). Both adapters consume [the same inputs and 14 expected observations](matrix.json). Matching the observations verifies the specified outcomes only. It does not establish wire, API or terminal compatibility.
 
 原版固定为 `d918e95053e49fefb0e928cacd7dd07849db28f5`。两端使用同一份输入和 14 项预期观察值。下表按原版 21 个工具逐项记录。工具名均省略 `intercom_`。双端表示共享断言覆盖部分行为，单端表示只有原生回归，未覆盖表示没有共同验收。
 
 | Reference / 原版 | Native / 原生入口 | Evidence / 验收范围 | Difference / 差异 |
 | --- | --- | --- | --- |
 | `activate` | Extension loading | 未覆盖 / none | 无项目激活文件和协调者选举 / No shared activation file or election |
-| `configure_models` | `spawn` | 未覆盖 / none | 按人指定模型，缺少项目默认值 / Per-worker choice only |
+| `configure_models` | `.rpi/intercom.json` templates | 单端 / native | 模板有项目和成员默认值，通过文件配置，无协调者模型切换 / File-based defaults for template workers |
 | `create_worker` | `spawn` | 单端 / native | 原生直接启动 RPC 子进程 / No anonymous launcher registration |
 | `configure_worker` | `configure_worker` | 双端 / stagedBeforeReload | 暂存版本保存在内存 / Staged profile is in memory, no port or branch edits |
 | `reload_worker` | `reload_worker` | 双端 / passiveReload, busyReloadRejected | 忙时原版会清除已加载职责，原生保留旧版 / Native retains the active profile on refusal |

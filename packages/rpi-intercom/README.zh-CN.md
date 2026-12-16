@@ -4,7 +4,7 @@
 
 让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本地协作无需启动 Mess 服务。独立会话可以按需接入同一 Mess 房间。
 
-> 当前开发分支新增本地协作、职责热重载和交接关闭，共 15 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
+> 当前开发分支新增本地协作、团队模板、职责热重载和交接关闭，共 16 个主会话工具。已发布的 v0.1.0 仍为 11 个工具。请使用下方源码构建步骤验证新增能力。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
 
 ## 从 GitHub 安装
 
@@ -34,6 +34,7 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 | `intercom_list` | 查看成员、轮次、通知状态和剩余自动回报次数。`saved: true` 另列出本项目、当前父会话的保存记录。 |
 | `intercom_report` | 按 `workerId` 查询最近一次已结束的报告。对照 `turn` 判断是否属于当前任务。新报告会覆盖旧报告。 |
 | `intercom_stop` | 按 `workerId` 请求中止并移除成员。`stopping` 表示后台正在回收。持久 Worker 的记录会保留。 |
+| `intercom_start_team` | 按 `.rpi/intercom.json` 提交一个团队，任务另行分配。 |
 | `intercom_link` | 显式建立或撤销两个本地 Worker 的双向授权。 |
 | `intercom_configure_worker` | 按版本号暂存职责、角色或默认超时。 |
 | `intercom_reload_worker` | 在空闲时应用暂存版本，沿用当前会话。 |
@@ -58,6 +59,31 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 只转交来源 Worker 最近一次成功的报告。如果报告已被覆盖、执行失败或轮次不符，调用会被拒绝。接收方不会得到来源会话的完整历史，报告不会发到 Mess 房间。转交可能把内容交给另一家模型供应商。
 
 用 `/intercom panel on` 开启终端页脚和右栏，`/intercom panel off` 关闭。右栏至少需要 100 列，显示角色、短 ID、运行状态、轮次、通知状态、房间连接与收件箱数量。面板只读取本地状态，不显示消息正文。没有组件支持时仍可使用 `/intercom list`。
+
+## 启动项目团队
+
+在主会话启动目录放置 `.rpi/intercom.json`。文件必须是普通文件，上限 32 KiB。查看或使用模板时才读取它。
+
+```json
+{
+  "version": 1,
+  "model": {"provider": "openai", "id": "gpt-5"},
+  "workers": [
+    {"name": "author", "role": "开发", "responsibility": "实现已获批准的改动", "timeoutSeconds": 180},
+    {"name": "reviewer", "role": "评审", "responsibility": "审查行为变化和测试"}
+  ],
+  "teams": [{"name": "delivery", "workers": ["author", "reviewer"]}]
+}
+```
+
+模型填写当前 rpi 已配置的供应商和模型 ID。成员模板可单独配置 `model`。使用 `intercom_spawn` 选择模板时，可以同时传入 `provider` 和 `model` 覆盖默认绑定。优先级依次是调用参数、成员模板、项目默认值、主会话模型。以 `role` 创建的普通 Worker 沿用原有模型选择方式。
+
+1. 调用 `intercom_list` 并传入 `{"templates":true}`，查看模板和有序团队成员。
+2. 调用 `intercom_start_team` 并传入 `{"name":"delivery","persist":true}` 启动团队。也可用 `{"template":"reviewer"}` 调用 `intercom_spawn` 启动一人。团队启动可显式指定 `persist` 和 `collaborate`。读写权限只能通过单人创建时显式开启，同伴授权仍通过 `intercom_link` 建立。
+3. 等待成员变为 `idle` 后再分配任务。启动本身不调用模型。团队共用六人容量。已列出同一模板成员或容量不足时，整组启动会被拒绝。如果即时启动过程中有一人失败，`incomplete` 会列出已提交的成员及失败项。已提交的成员也可能随后启动失败，可逐一查看报告。
+4. 调用 `intercom_list` 并传入 `{"saved":true}`，按 `template` 和 `workerId` 找到持久成员，再用 `intercom_resume` 恢复。即使模板改变或被删除，原成员仍使用保存的模型和生效配置。再次启动团队会创建新成员。
+
+名称以小写 ASCII 字母开头，最多 48 个小写字母、数字或连字符。一个目录最多配置 16 个成员模板和 16 个团队，每组最多六个不同成员。凭据保留在 rpi 的供应商设置中。仅启动可信项目的模板。
 
 ## 本地 Worker 对话与公开报告
 
@@ -192,4 +218,4 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、15 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
+脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、16 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。

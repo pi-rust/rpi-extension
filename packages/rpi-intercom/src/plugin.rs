@@ -55,6 +55,7 @@ extern "C" fn execute<const SLOT: usize, const TOOL: usize>(
             Op::Configure,
             Op::Reload,
             Op::Close,
+            Op::StartTeam,
         ][TOOL];
         let args = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let owner = lock(&OWNERS)[SLOT].clone();
@@ -362,6 +363,7 @@ fn register(api: &PluginApi) -> i32 {
     });
     let spawn = json!({
         "role":{"type":"string","minLength":1,"maxLength":80},
+        "template":{"type":"string","description":"Project template name from intercom_list with templates=true. Use instead of role."},
         "writePaths":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512},"description":"With explicit user authorization, create a detached worktree from committed HEAD. Enables read, edit and write. Only these exact repository-relative paths are writable. Checkout retained on stop. Unix only."},
         "collaborate":{"type":"boolean","default":false,"description":"Enable settled worker questions and public work reports. Peer delivery requires an explicit intercom_link."},
         "persist":{"type":"boolean","default":false,"description":"Opt into local transcript and checkpoint retention across stop and restart, only when requested."},
@@ -389,8 +391,8 @@ fn register(api: &PluginApi) -> i32 {
     let tools = [
         (
             "intercom_spawn",
-            "Start a conversational background rpi worker without assigning work. Use intercom_send next. Defaults to the current model and no tools. Only enable read or writePaths with user authorization. No OS sandbox. Stop when finished.",
-            spawn, json!(["role"]), callbacks::<0>()[slot],
+            "Start a conversational background rpi worker by role or project template without assigning work. Use intercom_send next. Defaults to the current model and no tools. Only enable read or writePaths with user authorization. No OS sandbox. Stop when finished.",
+            spawn, json!([]), callbacks::<0>()[slot],
         ),
         (
             "intercom_send",
@@ -400,7 +402,7 @@ fn register(api: &PluginApi) -> i32 {
         (
             "intercom_list",
             "List workers, configured project checks, remaining automatic reports and connected room agents. Directory membership does not indicate online presence.",
-            json!({"saved":{"type":"boolean","description":"Include saved workers for this session and project"}}), json!([]), callbacks::<2>()[slot],
+            json!({"saved":{"type":"boolean","description":"Include saved workers for this session and project"},"templates":{"type":"boolean","description":"Read the project team and worker template catalog"}}), json!([]), callbacks::<2>()[slot],
         ),
         (
             "intercom_report",
@@ -448,6 +450,8 @@ fn register(api: &PluginApi) -> i32 {
          json!({"workerId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"role":{"type":"string"},"responsibility":{"type":"string","maxLength":2000},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":1800}}),json!(["workerId","expectedRevision"]),callbacks::<12>()[slot]),
         ("intercom_reload_worker", "Apply the staged revision to an idle worker, preserving its conversation. No model call.",json!({"workerId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":1}}),json!(["workerId","expectedRevision"]),callbacks::<13>()[slot]),
         ("intercom_close_worker", "Request one public handoff turn for an idle persistent worker. Wait for closed in intercom_report before resume. An uncertain outcome requires inspection, never automatically retry.",json!({"workerId":{"type":"string"},"expectedTurn":{"type":"integer","minimum":0},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":1800}}),json!(["workerId","expectedTurn"]),callbacks::<14>()[slot]),
+        ("intercom_start_team", "Start the named project team's worker templates without assigning work. Use only when the user requests team startup. No links or file permissions are granted. Check each worker's readiness before sending a task.",
+         json!({"name":{"type":"string"},"persist":{"type":"boolean","default":false},"collaborate":{"type":"boolean","default":false}}),json!(["name"]),callbacks::<15>()[slot]),
     ];
     for (name, description, properties, required, callback) in tools {
         let parameters = json!({"type":"object","properties":properties,"required":required});
