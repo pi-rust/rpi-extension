@@ -78,7 +78,10 @@ def installed(rpi, library, mess, rounds):
         try:
             resource, = manage("extension", "inspect", NAME)["resources"]
             path = Path(resource["path"]).resolve(strict=True)
-            assert path.is_relative_to(project) and resource["version"] == VERSION
+            # Windows canonical paths from Rust can use the extended-length
+            # prefix even when Python spells the same directory as a drive path.
+            assert any(parent.samefile(project) for parent in path.parents), (path, project)
+            assert resource["version"] == VERSION, resource["version"]
             assert resource["installed"] and resource["name"] == NAME
             # On macOS the host may sign the installed copy again.
             assert resource["observed"]["files"][0]["sha256"] == digest(path)
@@ -98,7 +101,7 @@ def installed(rpi, library, mess, rounds):
             try:
                 state = rpc.call("get_resource_state")
                 loaded, = state["loadedExtensions"]
-                assert Path(loaded["path"]).resolve() == path
+                assert Path(loaded["path"]).samefile(path), (loaded["path"], path)
                 assert {t for t in state["modelEffectiveTools"] if t.startswith("intercom_")} == TOOLS
                 assert "intercom" in {c["name"] for c in rpc.call("get_commands")["commands"]}
                 assert "0 workers" in rpc.call("execute_command", command="/intercom")["text"]
