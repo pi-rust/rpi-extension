@@ -342,13 +342,15 @@ impl Scope {
                 "review the interrupted Worker before removing its saved conversation".into(),
             );
         }
-        // Retire all known metadata and native sessions atomically from the
-        // active namespace while the lease is held. Worktrees have a distinct root.
-        let retired = self.root.join(format!(".retired-{id}-{}", Uuid::new_v4()));
-        fs::rename(&checkpoint.home, &retired).map_err(|_| "cannot retire saved worker")?;
+        // Remove the resume entry while holding its lease. Windows can refuse
+        // to rename the whole directory while its lock file is open.
+        let home = checkpoint.home.clone();
+        let tombstone = home.join(format!(".retired-{}", Uuid::new_v4()));
+        fs::rename(checkpoint.lease.path(), &tombstone)
+            .map_err(|e| format!("cannot retire saved worker checkpoint: {e}"))?;
         drop(checkpoint);
-        if fs::remove_dir_all(&retired).is_err() {
-            return Ok(json!({"workerId":id,"status":"cleanup_incomplete","retiredPath":retired}));
+        if fs::remove_dir_all(&home).is_err() {
+            return Ok(json!({"workerId":id,"status":"cleanup_incomplete","retiredPath":home}));
         }
         Ok(json!({"workerId":id,"status":"pruned"}))
     }
