@@ -4,6 +4,12 @@
 
 Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
 
+## Install from GitHub
+
+```sh
+rpi install rpi-intercom --github pi-rust/rpi-extension
+```
+
 ## Try the source build
 
 Run from the workspace root with a plugin-enabled rpi CLI. The example uses macOS and the default Cargo target directory. Substitute the actual build output path if Cargo uses a separate cache. Linux uses `librpi_intercom.so` and Windows uses `rpi_intercom.dll`.
@@ -132,11 +138,11 @@ Intercom routes plain posts prefixed with `[rpi-intercom/v1 to=<member UUID>] ` 
 - Up to six workers per registration. Worker reports and room messages share a limit of 16 automatic wake attempts per registration, including errors. Each report contains at most 8,192 bytes of final text. The parent may start a paid model turn when idle or queue the report as a follow-up when busy. In case of failure or exhausted budget, use `intercom_report`. An already submitted message can still arrive after stop.
 - The native CLI starts children with exact resources. Workers have no extensions, skills or tools by default. `read: true` requires `read` to be active in the parent at spawn. Use only with permission to share file contents with the chosen provider. The child uses the project directory and the user's OS privileges. Parent extension approval hooks do not carry over. Default workers have no filesystem sandbox. Only `writePaths` creates a separate Git worktree.
 - `rpi-extcore` owns the native RPC process and run tracking. Timeouts and failed runs close the child. Stop failed entries to release their roster slots. Switch or fork preparation, tree navigation, shutdown and plugin teardown clear the roster. Temporary workers use a temporary directory for transcripts and timings. Parent messages and tool results may remain in normal session history. A forced exit can leave temporary files.
-- This source preview supports workers it creates. Peer sessions must load the plugin and opt in separately. Workers owned by another parent session cannot be taken over. Load the plugin only in sessions where it is needed. Close the session and omit the extension flag to disable it.
+- Each session manages its own workers. Peer sessions must load the plugin and opt in separately. Workers owned by another parent session cannot be taken over. Load the plugin only in sessions where it is needed. For a source build, close the session and omit the extension flag to disable it.
 
 ## Check locally
 
-The native test uses a private profile and a loopback model fixture. It requires the real CLI and no external API key. Tested with rpi 1.1.1 on macOS arm64 and Linux arm64. Windows has been cross-checked with Clippy. Worktree writes, checks and candidate creation require Unix.
+The native test uses a private profile and a loopback model fixture. It requires the real CLI and no external API key. CI runs the installation test with rpi 1.1.1 on macOS, Linux and Windows. Worktree writes, checks and candidate creation require Unix.
 
 ```sh
 cargo build --locked -p rpi-intercom -p rpi-mess
@@ -146,7 +152,7 @@ python3 packages/rpi-intercom/tests/native.py --rpi "$(command -v rpi)" --extens
 
 ### Pre-release installation test
 
-This source preview stays out of automatic distribution. From the repository root, run the following with Python 3.11 or later. The example uses macOS. Substitute `.so` on Linux or `rpi_intercom.dll` and `rpi-mess.exe` on Windows. Adjust the output paths for a separate Cargo cache.
+From the repository root, run the following with Python 3.11 or later. The example uses macOS. Substitute `.so` on Linux or `rpi_intercom.dll` and `rpi-mess.exe` on Windows. Adjust the output paths for a separate Cargo cache.
 
 ```sh
 cargo build --release --locked -p rpi-intercom -p rpi-mess

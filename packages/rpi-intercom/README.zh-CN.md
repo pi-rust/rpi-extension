@@ -4,6 +4,12 @@
 
 让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本地协作无需启动 Mess 服务。独立会话可以按需接入同一 Mess 房间。
 
+## 从 GitHub 安装
+
+```sh
+rpi install rpi-intercom --github pi-rust/rpi-extension
+```
+
 ## 本地试用
 
 在仓库根目录构建。下面以 macOS 和 Cargo 默认输出目录为例。若启用了独立构建缓存，请使用实际产物路径。Linux 的文件名为 `librpi_intercom.so`，Windows 为 `rpi_intercom.dll`。
@@ -136,11 +142,11 @@ Intercom 使用带 `[rpi-intercom/v1 to=<成员 UUID>] ` 前缀的普通房间�
 - 每次加载最多同时保留 6 个 Worker，Worker 报告和房间消息共享 16 次自动唤醒尝试，包含失败报告。每条报告正文最多 8192 字节。主会话空闲时可自动开始新一轮，忙碌时排队。自动回报可能产生模型费用。投递失败或次数用完后仍可手动查询。关闭前已进入宿主队列的通知可能稍后到达。
 - 默认不加载工具、技能或扩展。创建时指定 `read: true` 要求父会话已启用 `read`。只在获准把文件内容交给对应模型时开启。子进程使用项目目录和当前用户权限，父会话的扩展审批钩子不会自动继承。默认模式没有文件系统沙箱。只有指定 `writePaths` 才会创建独立 Git 工作树。
 - `rpi-extcore` 负责原生 RPC 进程与运行状态。超时或执行失败会关闭子进程，失败记录需手动移除以释放名额。准备切换会话、准备分叉、切换会话树、关闭或卸载时清空成员。临时 Worker 的对话与计时文件保存在临时目录，强制退出可能留下临时文件。主会话历史里仍可保留消息和工具结果。
-- 该源码预览版管理自己创建的 Worker。独立会话需分别加载扩展并显式连接。不能接管其他会话的 Worker。关闭当前会话并在下次启动时去掉扩展参数即可停用。
+- 每个会话只管理自己创建的 Worker。独立会话需分别加载扩展并显式连接。不能接管其他会话的 Worker。使用源码构建时，关闭当前会话并在下次启动时去掉扩展参数即可停用。
 
 ## 验证
 
-原生测试使用真实 CLI、临时配置和本机模拟模型，无需外部 API Key。已在 macOS arm64 和 Linux arm64 使用 rpi 1.1.1 验证。Windows 目标完成交叉静态检查，工作树写入、检查和试合并仍要求 Unix。
+原生测试使用真实 CLI、临时配置和本机模拟模型，无需外部 API Key。CI 使用 rpi 1.1.1 在 macOS、Linux 和 Windows 上执行安装验收。工作树写入、检查和试合并仍要求 Unix。
 
 ```sh
 cargo build --locked -p rpi-intercom -p rpi-mess
@@ -150,7 +156,7 @@ python3 packages/rpi-intercom/tests/native.py --rpi "$(command -v rpi)" --extens
 
 ### 发布前安装验收
 
-此包仍为源码预览版，未加入自动发布目录。在仓库根目录使用 Python 3.11 或更新版本运行以下命令。示例为 macOS，Linux 请将扩展名改为 `.so`，Windows 请使用 `rpi_intercom.dll` 和 `rpi-mess.exe`。若 Cargo 使用独立缓存，替换成实际产物路径。
+在仓库根目录使用 Python 3.11 或更新版本运行以下命令。示例为 macOS，Linux 请将扩展名改为 `.so`，Windows 请使用 `rpi_intercom.dll` 和 `rpi-mess.exe`。若 Cargo 使用独立缓存，替换成实际产物路径。
 
 ```sh
 cargo build --release --locked -p rpi-intercom -p rpi-mess
