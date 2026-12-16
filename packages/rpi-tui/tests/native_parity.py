@@ -121,10 +121,10 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             # empty editor to return before comparing the restored dock.
             ready = (ready and lines[-5] == "─" * size[1] and lines[-4] == ""
                      and not any("Resume session" in row or "Cycle scope" in row for row in lines))
-        if name == "shell recorded":
-            # The journal entry can paint alongside the expanded command and
-            # its busy notices until user_shell_finished retires them.
-            ready = (ready and not any(row.strip() == "probe-25" or "before forking a session" in row
+        if name in ("shell recorded", "shell cancelled"):
+            # Both outcomes can paint the journal entry alongside the live
+            # command card until user_shell_finished retires it and its notices.
+            ready = (ready and not any(row.lstrip().startswith("$ ") or "before forking a session" in row
                                        for row in lines))
         # Notices can paint before the corresponding dock update.
         if name == "--mini refuse switch":
