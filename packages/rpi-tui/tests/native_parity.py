@@ -200,6 +200,14 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             # Restored messages can paint before the new session's footer.
             # The resume picker can even show the same message as a preview.
             ready = ready and "(fixture) parity-model" in lines[-1]
+        if name == "regular follow-up":
+            # Token totals can update before the previous /usage notice retires.
+            ready = (ready and not any("cache hit ratio" in line for line in lines)
+                     and sum("Native branch response tree fixture second" in line for line in lines) == 1)
+        if name == "cancel removal":
+            # The saved-key notice is already visible behind the logout picker.
+            ready = ready and not any("Log out provider" in row or "Enter removes" in row
+                                      for row in lines)
         if name == "regular recall":
             ready = ready and sum("tree fixture second" in line for line in lines) >= 3
         if name == "resume clear filter":
@@ -623,7 +631,14 @@ def compare_session_filter(host, frontend, server, *, matching_host=False):
                     terminal.send(b"/new\r")
                     terminal.wait_screen("Started new session")
                 offset = len(terminal.output)
-                terminal.send((text + "\r").encode())
+                # Keep the seed together, then verify the exact input reached
+                # the tree fixture before waiting on its completion marker.
+                count = len(server.prompts)
+                terminal.send(b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+                deadline = time.monotonic() + 20
+                while len(server.prompts) == count and time.monotonic() < deadline:
+                    terminal.receive(.05)
+                assert server.prompts[count:] == [text], (index, text, server.prompts[count:])
                 terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
             terminal.quit()
 
