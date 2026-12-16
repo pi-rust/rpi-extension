@@ -200,6 +200,12 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             # Restored messages can paint before the new session's footer.
             # The resume picker can even show the same message as a preview.
             ready = ready and "(fixture) parity-model" in lines[-1]
+        if name == "completed skill":
+            # The final answer can paint before the native history page replaces
+            # the activation and busy notices with the committed skill input.
+            ready = (ready and any("Private skill marker SNAPSHOT" in row for row in lines)
+                     and not any("Activating context-check" in row or "A run is already in progress" in row
+                                 for row in lines))
         if name == "regular follow-up":
             # Token totals can update before the previous /usage notice retires.
             ready = (ready and not any("cache hit ratio" in line for line in lines)
