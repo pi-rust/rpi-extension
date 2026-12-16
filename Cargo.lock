@@ -3285,12 +3285,11 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
- "eventsource-stream",
  "fs2",
  "futures-util",
- "reqwest 0.12.28",
  "rpi-a2a-core",
  "rpi-extcore",
+ "rpi-mess-client",
  "rpi-node-core",
  "rpi-node-discovery",
  "rpi-plugin-sdk",
@@ -3301,6 +3300,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "rpi-mess-client"
+version = "0.1.0"
+dependencies = [
+ "eventsource-stream",
+ "futures-util",
+ "reqwest 0.12.28",
+ "rpi-node-core",
+ "rpi-node-discovery",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "url",
  "uuid",
 ]

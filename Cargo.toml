@@ -24,6 +24,7 @@ members = [
     "packages/rpi-edit-diagnostics",
     "packages/rpi-im-message",
     "packages/rpi-mess",
+    "packages/rpi-mess-client",
     "packages/rpi-office",
     "packages/rpi-server",
     "packages/rpi-acp",
