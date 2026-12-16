@@ -1,4 +1,5 @@
 //! Persistent connections scoped to the host session and configuration identity.
+pub(crate) mod listen;
 use crate::configured::{validate_tool_name, Catalog};
 use crate::connection::{
     initialize_request, initialized_notification, parse_initialize, response_result,
@@ -19,6 +20,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Per-operation callback for user-reviewed form elicitation. It must honor
+/// cancellation and cannot reenter the locked connection.
+pub type InputHandler<'a> = dyn FnMut(&Value, &Control) -> Result<Value, String> + 'a;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredServer {
@@ -78,6 +83,9 @@ struct Session {
     transport: Transport,
     info: ServerInfo,
     metadata: Option<Value>,
+    schemas: crate::schema::Schemas,
+    listeners: HashMap<String, listen::Listener>,
+    notifications: Option<SyncSender<Value>>,
     next_id: u64,
     failed: bool,
     catalog: Option<ToolCatalog>,
@@ -131,6 +139,8 @@ impl Session {
         let info = if let Some(meta) = &metadata {
             if let Transport::Http(http) = &mut transport {
                 http.enable_modern(config)?;
+            } else if let Transport::Stdio(t) = &transport {
+                t.enable_modern();
             }
             let request = Request::new(1, "server/discover", Some(json!({"_meta":meta})));
             modern::discover(transport.request(&request, control)?)?
@@ -149,6 +159,9 @@ impl Session {
             transport,
             info,
             metadata,
+            schemas: Default::default(),
+            notifications: notifications.cloned(),
+            listeners: HashMap::new(),
             next_id: 2,
             failed: false,
             catalog: None,
@@ -161,29 +174,65 @@ impl Session {
         params: Value,
         control: &Control,
     ) -> Result<Response, String> {
-        let mut params = params;
+        self.interactive(method, params, control, None)
+    }
+    fn interactive(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        control: &Control,
+        mut handler: Option<&mut InputHandler<'_>>,
+    ) -> Result<Response, String> {
         if let Some(meta) = &self.metadata {
-            if matches!(method, "resources/subscribe" | "resources/unsubscribe") {
-                return Err("subscriptions/listen is not supported for MCP 2026-07-28".into());
+            if method == "tools/call" {
+                self.schemas.arguments(&params)?;
             }
             params["_meta"] = meta.clone();
+            if handler.is_some() {
+                params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] =
+                    json!({"form":{}});
+            }
         }
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or("MCP request ID exhausted")?;
-        let response = self
-            .transport
-            .request(&Request::new(id, method, Some(params)), control);
-        if response.is_err() {
-            self.failed = true;
+        for round in 0..=8 {
+            control.check()?;
+            let id = self.next_id;
+            self.next_id = id.checked_add(1).ok_or("MCP request ID exhausted")?;
+            let request = Request::new(id, method, Some(params));
+            let response = match self.transport.request(&request, control) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+            };
+            if self.metadata.is_none() {
+                return Ok(response);
+            }
+            let Some(result) = response
+                .result
+                .as_ref()
+                .filter(|v| v["resultType"] == "input_required")
+            else {
+                let response = modern::validate(response)?;
+                if method == "tools/call" {
+                    if let Some(result) = &response.result {
+                        self.schemas
+                            .output(request.params.as_ref().expect("request params"), result)?;
+                    }
+                }
+                return Ok(response);
+            };
+            if !matches!(method, "tools/call" | "resources/read" | "prompts/get") || round == 8 {
+                return Err("invalid or excessive MCP input rounds".into());
+            }
+            let next = modern::continuation(result, control, handler.as_deref_mut())?;
+            params = request.params.expect("request params");
+            let map = params.as_object_mut().ok_or("invalid request params")?;
+            map.remove("requestState");
+            map.remove("inputResponses");
+            map.extend(next.as_object().expect("continuation fields").clone());
         }
-        if self.metadata.is_some() {
-            modern::validate(response?)
-        } else {
-            response
-        }
+        Err("MCP input limit reached".into())
     }
     fn prepare_tools(&mut self, tools: &mut Vec<Tool>) {
         if let Transport::Http(http) = &mut self.transport {
@@ -224,6 +273,7 @@ impl Session {
         let mut cursor = None;
         let mut seen = HashSet::new();
         let mut bytes = 0;
+        let mut schemas = crate::schema::Schemas::default();
         for _ in 0..100 {
             let params = cursor
                 .as_ref()
@@ -231,18 +281,28 @@ impl Session {
                 .unwrap_or_else(|| json!({}));
             let result = response_result(self.request("tools/list", params, control)?)?;
             let page = crate::tool_list(&result)?;
-            bytes += serde_json::to_vec(&page)
-                .map_err(|e| format!("encode MCP tool catalog: {e}"))?
-                .len();
+            bytes += if self.metadata.is_some() {
+                serde_json::to_vec(&result["tools"])
+            } else {
+                serde_json::to_vec(&page)
+            }
+            .map_err(|e| format!("encode MCP tool catalog: {e}"))?
+            .len();
             if bytes > crate::control::MAX_MESSAGE {
                 return Err("MCP tool catalog exceeded the combined 16 MiB limit".into());
+            }
+            if self.metadata.is_some() {
+                schemas.page(&result)?;
             }
             tools.extend(page);
             if tools.len() > 16_384 {
                 return Err("MCP tool list exceeded 16384 tools".into());
             }
             match result.get("nextCursor") {
-                None => return Ok(tools),
+                None => {
+                    self.schemas = schemas;
+                    return Ok(tools);
+                }
                 Some(Value::String(next)) => {
                     if !seen.insert(next.clone()) {
                         return Err("MCP tools/list returned a repeated pagination cursor".into());
@@ -487,6 +547,28 @@ impl McpRuntime {
     ) -> Result<Value, String> {
         self.state.call_checked(context, params, control, validate)
     }
+    /// Like `call_checked`, advertising form input only for this invocation.
+    pub fn call_with_input(
+        &self,
+        context: &CoreRequestContext,
+        params: &Value,
+        control: &Control,
+        validate: impl FnOnce(&Tool, &Value) -> Result<(), String>,
+        handler: &mut InputHandler<'_>,
+    ) -> Result<Value, String> {
+        self.state
+            .call_with_catalog(context, params, control, true, validate, Some(handler))
+    }
+    pub fn resources_with_input(
+        &self,
+        context: &CoreRequestContext,
+        params: &Value,
+        control: &Control,
+        handler: &mut InputHandler<'_>,
+    ) -> Result<Value, String> {
+        self.state
+            .resources_interactive(context, params, control, Some(handler))
+    }
     pub fn list(
         &self,
         context: &CoreRequestContext,
@@ -564,6 +646,7 @@ impl McpRuntime {
         *admission = None;
         let mut catalog = Catalog::new(limits)?;
         catalog.modern = target.modern;
+        let mut schemas = crate::schema::Schemas::default();
         let list_failure = match &target.config {
             McpServerConfig::Stdio(_) => "MCP stdio tools/list failed",
             McpServerConfig::Http(_) => "MCP configured tools/list failed",
@@ -590,11 +673,15 @@ impl McpRuntime {
                         .and_then(response_result)
                         .map_err(|_| list_failure)?;
                     cursor = catalog.page(&result)?;
+                    if target.modern {
+                        schemas.page(&result)?;
+                    }
                     if cursor.is_none() {
                         break;
                     }
                 }
                 control.check()?;
+                session.schemas = schemas;
                 session.prepare_tools(&mut catalog.tools);
                 *admission = Some(session.generation.clone());
                 Ok(DiscoveredServer {
@@ -885,7 +972,7 @@ impl State {
         params: &Value,
         control: &Control,
     ) -> Result<Value, String> {
-        self.call_with_catalog(context, params, control, false, |_, _| Ok(()))
+        self.call_with_catalog(context, params, control, false, |_, _| Ok(()), None)
     }
 
     fn call_checked(
@@ -895,7 +982,7 @@ impl State {
         control: &Control,
         validate: impl FnOnce(&Tool, &Value) -> Result<(), String>,
     ) -> Result<Value, String> {
-        self.call_with_catalog(context, params, control, true, validate)
+        self.call_with_catalog(context, params, control, true, validate, None)
     }
 
     fn call_with_catalog(
@@ -905,6 +992,7 @@ impl State {
         control: &Control,
         use_cached: bool,
         validate: impl FnOnce(&Tool, &Value) -> Result<(), String>,
+        handler: Option<&mut InputHandler<'_>>,
     ) -> Result<Value, String> {
         control.check()?;
         let tool = crate::kit::string_param(params, "tool")?;
@@ -931,10 +1019,11 @@ impl State {
                 }
                 validate(session.checked_tool(&tool, control)?, &arguments)?;
                 let request = tools_call_request(0, &tool, arguments);
-                response_result(session.request(
+                response_result(session.interactive(
                     "tools/call",
                     request.params.unwrap_or_else(|| json!({})),
                     control,
+                    handler,
                 )?)
             },
         )
@@ -1295,6 +1384,15 @@ impl State {
         params: &Value,
         control: &Control,
     ) -> Result<Value, String> {
+        self.resources_interactive(context, params, control, None)
+    }
+    fn resources_interactive(
+        self: &Arc<Self>,
+        context: &CoreRequestContext,
+        params: &Value,
+        control: &Control,
+        handler: Option<&mut InputHandler<'_>>,
+    ) -> Result<Value, String> {
         control.check()?;
         let action = params
             .get("action")
@@ -1366,9 +1464,8 @@ impl State {
                     // stops local delivery and a read cannot outlive the purge.
                     self.remove_subscription(&key, &uri, None);
                     retired = true;
-                    let result = session
-                        .request("resources/unsubscribe", json!({"uri": uri}), control)
-                        .and_then(response_result);
+                    let result =
+                        session.subscription_request("resources/unsubscribe", &uri, control);
                     // A rejected unsubscribe can leave the remote registration alive
                     // after local delivery is retired. Reconnect rather than reusing
                     // that mismatched state; other URIs will be restored normally.
@@ -1388,7 +1485,7 @@ impl State {
             return Ok(json!({"server": name, "uri": uri, "unsubscribed": true}));
         }
         if action == "subscribe" {
-            if matches!(&config, McpServerConfig::Http(_)) {
+            if !timeout.modern && matches!(&config, McpServerConfig::Http(_)) {
                 return Err(
                 "mcp_resource subscribe is not supported for HTTP servers yet (no push channel)"
                     .into(),
@@ -1405,17 +1502,21 @@ impl State {
                     // subscribed. A fresh transport skips restoration for this URI
                     // and needs exactly one RPC below, with its new local lifetime
                     // installed before any early notification can arrive.
-                    let already_subscribed =
-                        !new_connection && self.subscription(&key, &uri).is_some();
+                    let already_subscribed = !new_connection
+                        && self.subscription(&key, &uri).is_some()
+                        && (!timeout.modern
+                            || session
+                                .listeners
+                                .get(&uri)
+                                .is_some_and(listen::Listener::alive));
                     // Register before the RPC so early notifications are accepted, while
                     // holding the connection lock so subscribe/unsubscribe stay ordered.
                     let token = self.add_subscription(&key, &uri);
                     if already_subscribed {
                         return Ok(json!({}));
                     }
-                    let subscribed = session
-                        .request("resources/subscribe", json!({"uri": uri}), control)
-                        .and_then(response_result);
+                    let subscribed =
+                        session.subscription_request("resources/subscribe", &uri, control);
                     if subscribed.is_err() {
                         self.remove_subscription(&key, &uri, Some(&token));
                     }
@@ -1433,17 +1534,23 @@ impl State {
             control,
             None,
             |session, control, _| {
-                let result = response_result(session.request(
+                let result = response_result(session.interactive(
                     "resources/read",
                     json!({"uri": uri}),
                     control,
+                    handler,
                 )?)?;
                 Ok(json!({"server": name, "uri": uri, "text": resource_text(&result)}))
             },
         )
     }
 
-    fn read_resource_by_key(self: &Arc<Self>, key: &str, uri: &str) -> Result<String, String> {
+    fn read_resource_by_key(
+        self: &Arc<Self>,
+        key: &str,
+        uri: &str,
+        source: &Value,
+    ) -> Result<String, String> {
         let entry = self
             .sessions()
             .lock()
@@ -1455,6 +1562,14 @@ impl State {
         let deadline = Deadline::new(120, "resources/read", &control);
         let mut state = lock_until(&entry.session, &deadline)?;
         let session = state.session.as_mut().ok_or("MCP connection is closed")?;
+        if session.metadata.is_some()
+            && !session
+                .listeners
+                .get(uri)
+                .is_some_and(|l| source["params"]["_meta"][listen::SUB_ID] == l.id)
+        {
+            return Err("stale or unrelated MCP subscription".into());
+        }
         let result = session
             .request("resources/read", json!({"uri": uri}), &control)
             .and_then(response_result);
@@ -1521,7 +1636,19 @@ impl State {
     }
 
     fn dispatch_notification(self: &Arc<Self>, key: &str, value: &Value) {
-        self.dispatch_notification_with(key, value, |key, uri| self.read_resource_by_key(key, uri));
+        if value["method"] == "notifications/cancelled" {
+            if let Some(id) = value["params"]["requestId"].as_u64() {
+                self.end_listener(key, id);
+            }
+            return;
+        }
+        if let Some(id) = value["result"]["_meta"][listen::SUB_ID].as_u64() {
+            self.end_listener(key, id);
+            return;
+        }
+        self.dispatch_notification_with(key, value, |key, uri| {
+            self.read_resource_by_key(key, uri, value)
+        });
     }
 
     fn spawn_dispatcher(
@@ -1578,11 +1705,7 @@ impl State {
             uris
         };
         for uri in uris {
-            response_result(session.request(
-                "resources/subscribe",
-                json!({"uri":uri}),
-                control,
-            )?)?;
+            session.subscription_request("resources/subscribe", &uri, control)?;
         }
         Ok(())
     }

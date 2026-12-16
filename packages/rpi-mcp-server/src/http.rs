@@ -260,6 +260,7 @@ impl StreamState {
 
 /// One HTTP session: its native server, inbound queue and outbound broadcast.
 struct HttpSession {
+    server: Arc<McpServer>,
     id: String,
     inbound: mpsc::Sender<Frame>,
     updates: broadcast::Sender<Value>,
@@ -304,8 +305,14 @@ impl HttpSession {
             Arc::clone(&notification_log),
             stop.subscribe(),
         );
-        let task = tokio::spawn(serve_frames(server, inbound_rx, stop_rx, notifications));
+        let task = tokio::spawn(serve_frames(
+            server.clone(),
+            inbound_rx,
+            stop_rx,
+            notifications,
+        ));
         Arc::new(Self {
+            server,
             id: uuid::Uuid::new_v4().to_string(),
             inbound,
             updates,
@@ -427,6 +434,8 @@ struct SessionEntry {
 
 #[derive(Clone)]
 pub struct AppState {
+    changes: watch::Sender<u64>,
+    listeners: Arc<tokio::sync::Semaphore>,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     factory: SessionFactory,
     token: Option<String>,
@@ -500,6 +509,7 @@ impl AppState {
     }
 
     async fn shutdown_all(&self) {
+        self.changes.send_replace(u64::MAX);
         let sessions: Vec<Arc<HttpSession>> = self
             .sessions
             .lock()
@@ -1310,6 +1320,8 @@ where
 {
     let state = AppState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        changes: watch::channel(0).0,
+        listeners: Arc::new(tokio::sync::Semaphore::new(64)),
         factory,
         token: options.token.clone(),
         allow_origins: Arc::new(options.allow_origins.clone()),
@@ -1412,6 +1424,8 @@ mod tests {
     fn state(token: Option<&str>, origins: &[&str]) -> AppState {
         AppState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            changes: watch::channel(0).0,
+            listeners: Arc::new(tokio::sync::Semaphore::new(64)),
             factory: Arc::new(|| Box::pin(async { Err("unused".to_string()) })),
             token: token.map(str::to_string),
             allow_origins: Arc::new(origins.iter().map(|value| value.to_string()).collect()),

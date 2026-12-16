@@ -13,6 +13,8 @@ mod process;
 /// Owned platform primitives for trusted local native operations.
 pub use process::{ProcessTree, SharedFileLock};
 mod runtime;
+mod schema;
+pub use schema::valid_form;
 pub mod transport;
 pub use config::{Exposure, HttpServer, McpConfig, McpServerConfig, StdioServer};
 pub use configured::{ConfiguredHttp, ConfiguredStdio, DiscoveryLimits};
@@ -26,7 +28,7 @@ pub use jsonrpc::{
     call_result_text, tool_list, ErrorObject, Notification, Request, Response, Tool,
 };
 pub use runtime::{
-    ClientIdentity, CoreRequestContext, DiscoveredServer, McpRuntime, ResourceUpdate,
+    ClientIdentity, CoreRequestContext, DiscoveredServer, InputHandler, McpRuntime, ResourceUpdate,
     ResourceUpdateBatch,
 };
 pub use transport::{http_request, StdioTransport};

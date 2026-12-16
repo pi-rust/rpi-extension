@@ -27,10 +27,7 @@ pub(crate) fn validate(response: Response) -> Result<Response, String> {
         match result["resultType"].as_str() {
             Some("complete") => (),
             Some("input_required") => {
-                return Err(
-                    "MCP server requires additional input; multi-round requests are not enabled"
-                        .into(),
-                )
+                return Err("unexpected MCP input_required for a non-interactive request".into())
             }
             _ => return Err("missing or unsupported MCP resultType".into()),
         }
@@ -55,6 +52,51 @@ pub(crate) fn discover(response: Response) -> Result<ServerInfo, String> {
         name: info["name"].as_str().unwrap_or("unknown").into(),
         version: info["version"].as_str().unwrap_or("unknown").into(),
     })
+}
+
+/// Construct only the next round. Neither local tool parameters nor earlier
+/// rounds can supply a continuation token or answers on another invocation.
+pub(crate) fn continuation(
+    result: &Value,
+    control: &crate::Control,
+    handler: Option<&mut crate::InputHandler<'_>>,
+) -> Result<Value, String> {
+    let mut next = json!({});
+    if let Some(state) = result.get("requestState") {
+        next["requestState"] = json!(state.as_str().ok_or("invalid MCP requestState")?);
+    }
+    if let Some(requests) = result.get("inputRequests") {
+        let requests = requests
+            .as_object()
+            .filter(|r| !r.is_empty() && r.len() <= 16)
+            .ok_or("invalid MCP inputRequests")?;
+        let handler = handler.ok_or("MCP client has no interactive input handler")?;
+        for request in requests.values() {
+            let params = &request["params"];
+            if request["method"] != "elicitation/create"
+                || params.get("mode").is_some_and(|v| v != "form")
+                || !params["message"].is_string()
+                || !params["requestedSchema"].is_object()
+            {
+                return Err("MCP server requested an undeclared input capability".into());
+            }
+        }
+        let mut responses = json!({});
+        for (key, request) in requests {
+            control.check()?;
+            let answer = handler(&request["params"], control)?;
+            match answer["action"].as_str() {
+                Some("accept") if answer["content"].is_object() => (),
+                Some("cancel" | "decline") => (),
+                _ => return Err("invalid MCP elicitation answer".into()),
+            }
+            responses[key] = answer;
+        }
+        next["inputResponses"] = responses;
+    } else if result.get("requestState").is_none() {
+        return Err("MCP input_required has neither inputRequests nor requestState".into());
+    }
+    Ok(next)
 }
 
 #[cfg(test)]

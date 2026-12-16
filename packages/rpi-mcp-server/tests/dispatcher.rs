@@ -1062,3 +1062,35 @@ async fn modern_stdio_checks_every_request_and_never_unlocks_legacy_calls() {
     assert_eq!(frames[7]["result"]["resultType"], "complete");
     assert_eq!(frames[7]["result"]["structuredContent"]["model"], "fixture");
 }
+
+#[tokio::test]
+async fn modern_stdio_subscriptions_acknowledge_filter_and_cancel_by_typed_id() {
+    let mut harness = Harness::new();
+    for id in [json!(1), json!("1")] {
+        harness.push(json!({"jsonrpc":"2.0","id":id,"method":"subscriptions/listen","params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+            "notifications":{"toolsListChanged":true,"resourceSubscriptions":["rpi://session/state","mem://unknown"]}
+        }}));
+    }
+    harness
+        .push(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    harness.inject(100, json!({"type":"agent_settled","outcome":"completed"}));
+    let (frames, _) = harness.run(|_| None).await;
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    for (frame, id) in frames.iter().zip([json!(1), json!("1")]) {
+        assert_eq!(frame["method"], "notifications/subscriptions/acknowledged");
+        assert_eq!(
+            frame["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            id
+        );
+        assert_eq!(
+            frame["params"]["notifications"],
+            json!({"resourceSubscriptions":["rpi://session/state"]})
+        );
+    }
+    assert_eq!(frames[2]["method"], "notifications/resources/updated");
+    assert_eq!(
+        frames[2]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        "1"
+    );
+}

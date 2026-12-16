@@ -75,31 +75,76 @@ pub(super) async fn post(state: &AppState, headers: &HeaderMap, frame: Value) ->
         };
         return (status, axum::Json(reply)).into_response();
     }
-    // Reuse the session cap and shutdown registry. Never route via a client
-    // session ID or expose the private worker ID in the HTTP response.
-    let session = match state.create().await {
-        Ok(session) => session,
-        Err(error) => return error.into_response(),
-    };
-    let worker = Worker {
-        state,
-        session: &session,
-    };
+    if method == "subscriptions/listen" {
+        return listen(state, id.clone(), params);
+    }
+    let changed = method == "tools/call"
+        && matches!(
+            params["name"].as_str(),
+            Some("rpi_prompt" | "rpi_compact" | "rpi_set_model" | "rpi_set_thinking_level")
+        );
     let (tx, mut rx) = broadcast::channel(1);
     let deadline = Instant::now() + REQUEST_DEADLINE;
+    let session = if let Some(token) = params["requestState"].as_str() {
+        // A continuation is never allowed to fall through to a new invocation.
+        let sessions = state.sessions.lock().expect("sessions");
+        let Some(entry) = sessions
+            .values()
+            .find(|e| e.session.server.has_round(token))
+        else {
+            return fault(id, -32602, "unknown or expired requestState");
+        };
+        if entry
+            .session
+            .server
+            .resume(id, params, ReplySink::Json(tx))
+            .is_err()
+        {
+            return fault(id, -32602, "invalid continuation");
+        }
+        entry.session.touch();
+        entry.session.clone()
+    } else {
+        let session = match state.create().await {
+            Ok(session) => session,
+            Err(error) => return error.into_response(),
+        };
+        if session
+            .inbound
+            .try_send(Frame {
+                text: frame.to_string(),
+                reply_to: Some(ReplySink::Json(tx)),
+            })
+            .is_err()
+        {
+            state.remove(&session.id).await;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        session
+    };
+    let mut worker = Worker {
+        state,
+        session: &session,
+        parked: false,
+    };
     let mut stop = session.stop.subscribe();
-    let result = async {
-        forward_frames(
-            session.inbound.clone(),
-            vec![frame],
-            ReplySink::Json(tx),
-            deadline,
-            stop.clone(),
-        )
-        .await?;
-        recv_outbound(&mut rx, deadline, &mut stop).await
+    let result = recv_outbound(&mut rx, deadline, &mut stop).await;
+    if let Ok(reply) = &result {
+        if reply["result"]["resultType"] == "input_required" {
+            // The native dialog timeout revokes the token. Release the worker
+            // when that happens even if the client never retries.
+            let token = reply["result"]["requestState"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            park(state, &session, token);
+            worker.parked = true;
+            return axum::Json(reply).into_response();
+        }
+        if changed && reply.get("result").is_some() {
+            state.changes.send_modify(|n| *n = n.saturating_add(1));
+        }
     }
-    .await;
     session.shutdown().await;
     drop(worker);
     match result {
@@ -108,12 +153,79 @@ pub(super) async fn post(state: &AppState, headers: &HeaderMap, frame: Value) ->
     }
 }
 
+fn park(state: &AppState, session: &Arc<HttpSession>, token: String) {
+    let state = state.clone();
+    let session = session.clone();
+    let mut stop = session.stop.subscribe();
+    let accepted = session.server.acceptance(&token);
+    tokio::spawn(async move {
+        if let Some(mut accepted) = accepted {
+            tokio::select! {
+                _=session_ended(&mut stop)=>return,
+                result=accepted.changed()=>if result.is_ok() && *accepted.borrow() {return;},
+            }
+        }
+        state.remove(&session.id).await;
+    });
+}
+
+fn listen(state: &AppState, id: Value, params: &Value) -> Response {
+    let Ok(uris) = modern::filter(params) else {
+        return fault(&id, -32602, "invalid notifications filter");
+    };
+    let Ok(permit) = state.listeners.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let changes = state.changes.subscribe();
+    let queue = std::collections::VecDeque::from([modern::ack(&id, &uris)]);
+    let stream = futures_util::stream::unfold(
+        (queue, changes, permit, false),
+        move |(mut queue, mut changes, permit, mut closed)| {
+            let id = id.clone();
+            let uris = uris.clone();
+            async move {
+                loop {
+                    if let Some(frame) = queue.pop_front() {
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(format!("data: {frame}\n\n")),
+                            (queue, changes, permit, closed),
+                        ));
+                    }
+                    if closed {
+                        return None;
+                    }
+                    if changes.changed().await.is_err() || *changes.borrow_and_update() == u64::MAX
+                    {
+                        queue.extend(modern::end(&id));
+                        closed = true;
+                    } else {
+                        queue.extend(uris.iter().map(|uri| modern::update(&id, uri)));
+                    }
+                }
+            }
+        },
+    );
+    (
+        [
+            ("content-type", "text/event-stream"),
+            ("cache-control", "no-store"),
+            ("x-accel-buffering", "no"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 struct Worker<'a> {
+    parked: bool,
     state: &'a AppState,
     session: &'a HttpSession,
 }
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
+        if self.parked {
+            return;
+        }
         // A client may disconnect while the handler is awaiting a native reply.
         self.session.stop.send_replace(true);
         self.state

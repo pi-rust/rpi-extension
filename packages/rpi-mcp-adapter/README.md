@@ -121,7 +121,9 @@ Set `protocolVersion` on each server that uses [MCP 2026-07-28](https://modelcon
 {"mcpServers":{"local":{"command":"rpi-mcp-bridge","protocolVersion":"2026-07-28"},"remote":{"url":"http://127.0.0.1:8080/mcp","protocolVersion":"2026-07-28"}}}
 ```
 
-For a direct `url`, pass `"protocolVersion":"2026-07-28"` on each `mcp_list`, `mcp_call` or `mcp_resource` invocation. Named servers take the setting from configuration. The runtime starts with `server/discover`, supports tools and resource list/read, and reports unsupported interactive results without replaying a call. Omit the setting for a legacy peer that uses `initialize` or needs resource subscriptions. Raw `mcp_request` keeps its existing diagnostic behavior.
+For a direct `url`, pass `"protocolVersion":"2026-07-28"` on each `mcp_list`, `mcp_call` or `mcp_resource` invocation. Named servers take the setting from configuration. The runtime starts with `server/discover`. Omit the setting for a legacy peer that uses `initialize`.
+
+During a modern tool call or explicit resource read, the server may return `input_required`. The adapter can display a form through the native host. Review the server name and requested fields, then choose Send, Edit, Decline or cancel. Enter a JSON object for a multi-field form. Keep credentials out of forms. Missing UI or a changed active session cancels the interaction. The adapter never opens a URL or offers sampling or roots to a server. Only the current operation can use its opaque continuation. Transport failures never trigger an automatic tool retry. Raw `mcp_request` keeps its existing diagnostic behavior.
 
 The adapter resolves omitted `configPath` in this order:
 
@@ -258,9 +260,10 @@ dispatcher thread. Closing or shutting down first drains in-flight operations,
 then purges their subscriptions and queued updates. The stopped connection stays
 registered until its dispatcher exits, so late work cannot reach a replacement.
 
-This works for stdio servers today; HTTP/SSE push is not wired yet. Direct-URL
-`subscribe` is excluded by the schema; a configured HTTP server is also rejected
-at runtime. Subscribe registers notifications but does not perform an initial
+MCP 2026-07-28 supports resource updates over stdio and HTTP. Each URI uses a
+`subscriptions/listen` request. Success requires an acknowledgment for that URI.
+Unsubscribe cancels the request ID on stdio or closes its HTTP response stream.
+Legacy subscriptions require stdio. Subscribe registers notifications but does not perform an initial
 read: call `read` explicitly if needed. The 64-update queue and superseding reads
 are not a lossless event log. Updates may be dropped after session changes,
 unsubscribe, close, configuration replacement, or shutdown. Close/shutdown clear

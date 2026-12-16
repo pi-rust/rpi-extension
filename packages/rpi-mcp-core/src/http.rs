@@ -1,4 +1,5 @@
 //! Streamable HTTP: session headers, JSON/SSE responses and cancellable I/O.
+mod listen;
 mod metadata;
 use crate::control::{Control, Deadline, MAX_MESSAGE};
 use crate::jsonrpc::{Notification, Request, Response};
@@ -483,6 +484,7 @@ fn check_raw_response(value: &Value, id: &Value) -> Result<(), String> {
 /// Incremental SSE decoder: arbitrary byte boundaries, CR/LF/CRLF and multiline data.
 #[derive(Default)]
 struct SseDecoder {
+    frame_bytes: usize,
     buffer: Vec<u8>,
     data: Vec<String>,
     first: bool,
@@ -492,6 +494,10 @@ impl SseDecoder {
     fn feed(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
         let mut events = Vec::new();
         for &byte in bytes {
+            self.frame_bytes += 1;
+            if self.frame_bytes > MAX_MESSAGE {
+                return Err("MCP SSE event exceeded the 16 MiB limit".into());
+            }
             if self.skip_lf {
                 self.skip_lf = false;
                 if byte == b'\n' {
@@ -507,6 +513,7 @@ impl SseDecoder {
                     line = line.trim_start_matches('\u{feff}').into();
                 }
                 if line.is_empty() {
+                    self.frame_bytes = 0;
                     if !self.data.is_empty() {
                         events.push(self.data.join("\n"));
                         self.data.clear();
