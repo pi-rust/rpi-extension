@@ -450,17 +450,6 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Result<Vec<Value>, S
     Ok(contents)
 }
 
-const JSON_SCHEMA_META_DECLARATIONS: &[&str] = &[
-    "$schema",
-    "$id",
-    "$anchor",
-    "$dynamicAnchor",
-    "$vocabulary",
-    "$comment",
-    "$defs",
-    "definitions",
-];
-
 fn wire_parameters(schema: &Value) -> Value {
     const TOP_LEVEL_COMBINATORS: [&str; 7] =
         ["allOf", "anyOf", "oneOf", "not", "if", "then", "else"];
@@ -594,19 +583,6 @@ fn rewrite_const_as_enum(schema: &Value) -> Value {
         }
     }
     walk(schema, false)
-}
-
-fn sanitize_for_openapi(schema: &Value) -> Value {
-    match schema {
-        Value::Array(values) => Value::Array(values.iter().map(sanitize_for_openapi).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| !JSON_SCHEMA_META_DECLARATIONS.contains(&key.as_str()))
-                .map(|(key, value)| (key.clone(), sanitize_for_openapi(value)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
 }
 
 const UNSUPPORTED_STRICT_SCHEMA_KEYS: &[&str] = &[
@@ -755,11 +731,4 @@ pub fn supports_strict_mode(model: &Model) -> bool {
         }
     }
     gemini_major_version(&model.id).is_some_and(|major| major >= 3)
-}
-
-/// Keep the sanitized parameters helper referenced for callers that request
-/// OpenAPI `parameters` in future Cloud Code Assist paths.
-#[allow(dead_code)]
-pub fn openapi_schema(value: &Value) -> Value {
-    sanitize_for_openapi(value)
 }

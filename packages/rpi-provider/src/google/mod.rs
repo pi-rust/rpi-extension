@@ -237,7 +237,7 @@ async fn run_stream(
             }
         };
         if event.event.as_deref() == Some("error") {
-            return Err(fail(ErrorReason::Error, event.data));
+            return Err(fail(ErrorReason::Error, error_detail(&event.data)));
         }
         let data = event.data.trim();
         if data.is_empty() || data == "[DONE]" {
@@ -299,21 +299,42 @@ async fn send_once(
     if status.is_success() {
         return Ok(response);
     }
-    let mut message = response.text().await.unwrap_or_default();
-    if message.len() > 16 * 1024 {
-        message.truncate(16 * 1024);
-    }
+    let body = response.text().await.unwrap_or_default();
+    let detail = error_detail(&body);
     Err(AiError::Http {
         status: Some(status.as_u16()),
-        message: if message.trim().is_empty() {
+        message: if detail.is_empty() {
             status
                 .canonical_reason()
                 .unwrap_or("Google request failed")
                 .to_owned()
         } else {
-            message
+            detail
         },
     })
+}
+
+/// Prefer the JSON `error.message` Google returns, keeping the raw body otherwise,
+/// capped without splitting a UTF-8 character.
+fn error_detail(body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["error"]["message"].as_str().map(str::to_owned))
+        .filter(|message| !message.trim().is_empty());
+    let message = message.unwrap_or_else(|| body.to_owned());
+    truncate_utf8(message, 16 * 1024)
+}
+
+fn truncate_utf8(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
 }
 
 fn create(

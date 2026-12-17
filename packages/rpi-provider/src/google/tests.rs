@@ -442,3 +442,19 @@ async fn provider_streams_over_loopback_with_google_headers_and_path() {
     assert_eq!(message.usage.total_tokens, 7);
     assert!(matches!(&message.content[0], Content::Text(block) if block.text == "hello"));
 }
+
+#[test]
+fn error_detail_prefers_the_json_message_and_caps_without_splitting_utf8() {
+    let json_body =
+        r#"{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}"#;
+    assert_eq!(super::error_detail(json_body), "API key not valid.");
+    assert_eq!(super::error_detail("   "), "   ");
+    let raw = "x".repeat(16 * 1024 + 5);
+    assert_eq!(super::error_detail(&raw), "x".repeat(16 * 1024));
+    // 16384 is not a character boundary for a 3-byte character, so the cap
+    // backs off to 16383 bytes and the body stays valid UTF-8.
+    let wide = "错".repeat(7_000);
+    let capped = super::error_detail(&wide);
+    assert_eq!(capped.len(), 16_383);
+    assert!(capped.chars().all(|c| c == '错'));
+}
