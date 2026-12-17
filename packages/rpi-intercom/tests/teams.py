@@ -56,6 +56,17 @@ def exercise(Rpc, command, env, root, workers, received, release):
         assert [row["template"] for row in started["workers"]] == ["author", "reviewer"]
         a, b = [ready(row["workerId"]) for row in started["workers"]]
         assert [a["model"], b["model"]] == ["fixture-team", "fixture-role"]
+        ordered = sorted([a["workerId"], b["workerId"]])
+        first = rpc.tool("worker_status", limit=1, probe=True)
+        assert first["total"] == 2 and first["nextOffset"] == 1
+        assert first["workers"][0]["workerId"] == ordered[0]
+        assert first["workers"][0]["probe"]["status"] == "reachable"
+        last = rpc.tool("worker_status", offset=first["nextOffset"], limit=1)
+        assert last["nextOffset"] is None and last["workers"][0]["workerId"] == ordered[1]
+        assert last["workers"][0]["health"] is None and "probe" not in last["workers"][0]
+        assert not rpc.tool("worker_status", offset=3)["workers"]
+        assert rpc.tool("worker_status", workerId=b["workerId"])["total"] == 1
+        rpc.tool("worker_status", limit=21, expect_error=True)
         assert not any(row["read"] or row["collaborate"] or "worktree" in row for row in (a, b))
         assert not rpc.tool("list")["collaboration"]["links"] and len(workers) == before
         rpc.tool("start_team", name="delivery", expect_error=True)

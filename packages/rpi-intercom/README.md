@@ -2,9 +2,9 @@
 
 [简体中文](README.zh-CN.md)
 
-Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Local workers require no Mess server. Independent sessions can opt into an existing Mess room.
+Run background workers from one native rpi conversation. Each worker has a private RPC child and keeps its own context across questions. The parent gets a bounded report when the worker settles. Independent local sessions can opt into private messaging. Mess rooms remain available for cross-machine collaboration.
 
-> v0.2.0 includes 21 coordinator tools for project coordination, team templates, live collaboration and handoffs. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
+> v0.2.0 includes 21 coordinator tools for project coordination, team templates, live collaboration and handoffs. The development build adds three local messaging tools and paged Worker status. See the [21-tool comparison and shared test scenarios](tests/PARITY.md).
 
 ## Install from GitHub
 
@@ -42,6 +42,7 @@ Ask the coordinator to create a reviewer, give it two design options, and follow
 | `intercom_inbox` | Read the latest 16 addressed messages. |
 | `intercom_resume` | Reopen a saved worker by `workerId` and `expectedTurn`. Wait for `idle` before sending a new task. |
 | `intercom_probe` | Query the owned native child for its health. |
+| `intercom_worker_status` | Page through local Worker state and optionally probe only that page. |
 | `intercom_activity` | Read recent lifecycle, tool and delivery events by cursor. |
 | `intercom_forget` | Remove a closed or failed Worker from the live roster. |
 | `intercom_prune` | Confirm permanent removal of a stopped Worker’s saved conversation. |
@@ -130,6 +131,8 @@ The native host queues the text for its next steering boundary. Up to four such 
 
 ## Inspect and manage running workers
 
+`intercom_worker_status` reads the live roster in Worker ID order. Use `offset`, `limit` (1–20) and the returned `nextOffset`, or pass one `workerId`. Set `probe:true` to check only the returned Workers concurrently. Each row reports the sampled connectivity separately from the phase captured when the page was built. Polling these tools does not start model turns.
+
 - `intercom_probe` asks the native child for its session state with a two-second RPC deadline. `reachable` means the child replied with the expected identity. `unresponsive` means the RPC did not confirm reachability. `disconnected` covers an exited or stopping worker. The probe starts no model turn. `intercom_report.health` shows the most recent sample and a monotonic timestamp relative to this worker's launch.
 - `intercom_activity` takes `workerId`, optionally `after` and `limit` (1–64). It returns the last 64 metadata events with a `next` cursor. `lost:true` indicates eviction. Phases, health samples, tool names and delivery events contain no message bodies or tool arguments. The cursor starts over when a Worker is restored.
 - `intercom_forget` removes a closed or failed Worker from the live roster. Its checkpoint remains available. `intercom_prune` takes `workerId`, `expectedTurn` and `confirm:true` to remove one stopped Worker's saved transcript and records. An interrupted worker requires `acknowledgeInterrupted:true`. The operation retires the recovery entry under its checkpoint lease, then removes the saved directory. A failed deletion returns the retired path. Worktree files and shared project files are retained.
@@ -217,7 +220,19 @@ The native transcript, timings and `worker.json` stay under `<agent-dir>/interco
 
 Restore uses the saved model and resource selection and rechecks the parent's active tools. Missing or ambiguous transcripts, wrong identities, project mismatches and a changed native branch tip for a saved report fail recovery. Keep the original files while investigating failures.
 
-## Connect independent sessions
+## Private messages between local sessions
+
+Available in the development build. Load Intercom in each independent session, then opt in with `/intercom dm on <label>`. Sessions can use different projects and agent configurations under the same operating-system account. Labels and temporary peer IDs are visible to other opted-in sessions in that account.
+
+1. Run `/intercom dm sessions` on each side. Use `/intercom dm allow <peerId>` on both sides to authorize the connection.
+2. Run `/intercom dm choose` in a host with selector and editor support, select the recipient, and enter the message on the line below the prefilled command. You can also run `/intercom dm send <peerId> <text>` directly.
+3. Read incoming messages with `/intercom dm inbox`. Use `/intercom dm revoke <peerId>` to stop further delivery from or to that peer, or `/intercom dm off` to withdraw the session and clear its inbox. Restarting or switching native sessions clears authorization and assigns a new peer ID when enabled again.
+
+The tools `intercom_dm_sessions`, `intercom_dm_send` and `intercom_dm_inbox` provide the same listing, sending and reading operations. Send only when authorized by the user. `delivered` means the live recipient accepted the message into its last 24 entries. The recipient starts no model turn automatically. Viewing the inbox through a model tool can expose the messages to its model provider. The tool accepts up to 4,096 UTF-8 bytes per message and deduplicates identical IDs while retained. For an uncertain receipt, check the recipient inbox before retrying.
+
+Intercom authenticates both endpoints on the loopback interface. The discovery directory contains labels, transient endpoint IDs and connection credentials. By default it is `.rpi-intercom-dm` under the current user's home on Unix or local app data on Windows. Operators can set `RPI_INTERCOM_DM_DIR` to an absolute private local directory shared by the participating rpi processes. On Windows, use a directory accessible only to the intended account. Message bodies stay in the live recipient inbox and do not enter the discovery directory or Mess.
+
+## Connect independent sessions via Mess
 
 **All room members can read addressed messages.** Mess retains room history. Allow only trusted peers to wake your model. Messages may reach a model provider and incur charges. Keep credentials and private content out of the room.
 
@@ -258,6 +273,6 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 21 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
+The script uses the release archive writer and verifies the extracted library hash. It imports a project snapshot with `rpi import extension` and checks the registry, actual loaded path, 25 model tools and `/intercom`. On macOS the installer can re-sign the library, so the test verifies its installed digest and signature separately. It uses a private loopback model fixture and temporary room and removes the project snapshot after testing. `--rounds 20` adds 20 rounds for each of six workers. Use `0` to skip the concurrency test.
 
 On Linux or macOS, pass `--herdr /absolute/path/to/herdr` to add the isolated Herdr v0.9.5 smoke test.

@@ -3216,6 +3216,8 @@ dependencies = [
 name = "rpi-intercom"
 version = "0.2.0"
 dependencies = [
+ "fs2",
+ "hmac",
  "rpi-extcore",
  "rpi-mess-client",
  "rpi-plugin-sdk",

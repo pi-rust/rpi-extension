@@ -2,9 +2,9 @@
 
 [English](README.md)
 
-让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本地协作无需启动 Mess 服务。独立会话可以按需接入同一 Mess 房间。
+让主会话创建常驻的本机 Worker。每个 Worker 都有独立的 rpi 进程，追问时保留自己的上下文。每轮结束后，扩展把最终答复发回主会话。本机独立会话可以主动开启私聊。跨机器协作仍可使用 Mess 房间。
 
-> v0.2.0 提供 21 个主会话工具，支持项目协调、团队模板、回合内协作和交接。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
+> v0.2.0 提供 21 个主会话工具，支持项目协调、团队模板、回合内协作和交接。开发版另有三项同机私聊工具，以及分页的 Worker 状态查询。参见[原版 21 项工具对照与双端验收](tests/PARITY.md)。
 
 ## 从 GitHub 安装
 
@@ -46,6 +46,7 @@ rpi --local-only --extension "$PWD/target/debug/librpi_intercom.dylib"
 | `intercom_inbox` | 查看最近 16 条定向消息。 |
 | `intercom_resume` | 传入 `workerId` 和 `expectedTurn` 恢复原会话。等待状态变为 `idle` 再发送新任务。 |
 | `intercom_probe` | 查询本扩展启动的原生子会话是否可达。 |
+| `intercom_worker_status` | 分页查看本地 Worker 状态，可选同时探测当前页成员。 |
 | `intercom_activity` | 用游标读取近期阶段、工具和投递事件。 |
 | `intercom_forget` | 从当前名单移除已关闭或失败的 Worker。 |
 | `intercom_prune` | 显式确认删除已停止 Worker 的持久会话。 |
@@ -134,6 +135,8 @@ Worker 也可通过 `intercom_worker` 提交 `{"kind":"report_status"}`。主会
 
 ## 检查健康、活动和持久记录
 
+`intercom_worker_status` 按 Worker ID 顺序查询名单。可指定 `offset`、`limit`（1～20），并用返回的 `nextOffset` 继续读取，也可用 `workerId` 查看单个成员。设 `probe:true` 时只并行探测当前页，探测结果与读取页面时的运行阶段分别返回。查询不会启动模型回合。
+
 - `intercom_probe` 向原生子会话查询状态，请求限时两秒。`reachable` 表示正确身份的子会话响应，`unresponsive` 表示未确认响应，`disconnected` 表示已退出或正在退出。探测不启动模型。`intercom_report.health` 显示最近采样和从本次 Worker 启动起的单调时间。
 - `intercom_activity` 接收 `workerId`，可选 `after` 和 `limit`（1～64）。返回最近 64 条元数据和下一游标 `next`，`lost:true` 表示部分旧条目已淘汰。内容包括阶段、健康、工具名和投递事件。消息正文和工具参数不进入时间线。恢复后游标重新计数。
 - `intercom_forget` 从名单移除已关闭或失败的 Worker，保留持久记录。`intercom_prune` 需要 `workerId`、`expectedTurn` 和 `confirm:true`，删除指定已停止 Worker 的会话和记录。中断过的记录还需 `acknowledgeInterrupted:true`。清理先持锁撤下恢复入口，再删除保存目录。删除失败会返回残留目录的路径。工作树和共享项目文件继续保留。
@@ -221,7 +224,19 @@ export RPI_INTERCOM_CHECKS='{
 
 重新打开时沿用已保存的模型和工具范围，重新核对父会话的工具权限。原生记录缺失、存在多个候选文件、身份或工作目录不符，或已保存报告对应的分支末端发生变化时，恢复会失败。保留原文件，先核对失败原因。
 
-## 连接独立会话
+## 同机独立会话私聊
+
+开发版支持无房间的一对一私聊。两个独立会话分别加载 Intercom，并运行 `/intercom dm on <会话标签>`。同一操作系统账号下，不同项目和不同 Agent 配置目录的会话也能互相发现。主动开启后，标签和临时会话 ID 会出现在该账号的私聊目录里。
+
+1. 两端分别运行 `/intercom dm sessions`，再用 `/intercom dm allow <对方 ID>` 双向授权。
+2. 支持选择器和编辑器的终端可运行 `/intercom dm choose`，选中收件会话后，在预填命令的下一行输入正文并提交。也可直接用 `/intercom dm send <对方 ID> <正文>`。
+3. 收件方用 `/intercom dm inbox` 查看消息。`/intercom dm revoke <对方 ID>` 可撤销收发权限，`/intercom dm off` 会撤下会话并清空收件箱。重启或切换会话后，重新开启会分配新 ID，双方需重新授权。
+
+`intercom_dm_sessions`、`intercom_dm_send`、`intercom_dm_inbox` 分别用于查询、发送和读取。`delivered` 表示收件会话已将消息放入内存收件箱，最近保留 24 条。收到消息不会自动调用模型，经模型工具读取时内容可能进入模型供应商上下文。单条上限 4096 个 UTF-8 字节，消息仍在收件箱时可用原 ID 和原正文去重。发送结果不明时，先查收件箱。
+
+连接使用本机回环并验证双方身份。发现目录只记录标签、临时 ID 和连接凭据，消息正文留在收件会话的内存中。Unix 默认使用用户主目录下的 `.rpi-intercom-dm`，Windows 默认使用当前用户本地应用数据目录。可通过 `RPI_INTERCOM_DM_DIR` 指定双方共用的本机绝对路径，目录须仅向参与会话的操作系统账号开放。
+
+## 通过 Mess 连接独立会话
 
 **定向消息对房间内所有成员可见。** 消息会保存在 Mess 历史中。只让可信的 Agent 触发模型，避免发送密钥或私密文件。接收方可能把消息交给模型供应商，并产生调用费用。
 
@@ -262,6 +277,6 @@ python3 -Bu packages/rpi-intercom/tests/installed.py \
   --mess "$PWD/target/release/rpi-mess" --rounds 20
 ```
 
-脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、21 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
+脚本复用发布归档工具，在临时项目中解包并核对 SHA-256，再用 `rpi import extension` 安装，检查已登记的库、实际加载路径、25 个模型工具和 `/intercom`。macOS 安装器可能重新签名，脚本会单独验证安装后的签名与登记摘要。测试使用独立的本机模拟模型和临时房间，结束后移除项目快照。`--rounds 20` 会额外启动 6 名 Worker，各执行 20 轮。设为 `0` 可跳过并发测试。
 
 在 Linux 或 macOS 上可附加 `--herdr /Herdr/可执行文件的绝对路径`，运行隔离的 Herdr v0.9.5 窗格验收。

@@ -1,6 +1,6 @@
 # Pi Intercom behavioral comparison / Pi Intercom 行为对照
 
-The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/blob/d918e95053e49fefb0e928cacd7dd07849db28f5/src/index.ts). The native implementation has [21 parent tools](../src/plugin.rs). Both adapters consume [the same inputs and 14 expected observations](matrix.json). Matching the observations verifies the specified outcomes only. It does not establish wire, API or terminal compatibility.
+The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/blob/d918e95053e49fefb0e928cacd7dd07849db28f5/src/index.ts). The native implementation has [25 parent tools](../src/plugin.rs). Both adapters consume [the same inputs and 14 expected observations](matrix.json). Matching the observations verifies the specified outcomes only. It does not establish wire, API or terminal compatibility.
 
 原版固定为 `d918e95053e49fefb0e928cacd7dd07849db28f5`。两端使用同一份输入和 14 项预期观察值。下表按原版 21 个工具逐项记录。工具名均省略 `intercom_`。双端表示共享断言覆盖部分行为，单端表示只有原生回归，未覆盖表示没有共同验收。
 
@@ -11,8 +11,8 @@ The reference is [Pi Intercom 0.15.2](https://github.com/mbundgaard/pi-intercom/
 | `create_worker` | `spawn` | 单端 / native | 原生直接启动 RPC 子进程 / No anonymous launcher registration |
 | `configure_worker` | `configure_worker` | 双端 / stagedBeforeReload | 暂存版本保存在内存 / Staged profile is in memory, no port or branch edits |
 | `reload_worker` | `reload_worker` | 双端 / passiveReload, busyReloadRejected | 忙时原版会清除已加载职责，原生保留旧版 / Native retains the active profile on refusal |
-| `send` | `send`, `link`, `intercom_worker` | 双端 / unconfiguredPeerRejected, busyRecipientGotQuestion, answerReturned, coordinatorGotQuestion | 原版按名字投递。原生按 ID 关联回复，同伴同轮需链接授权，其他走下一轮 / Linked peers may explicitly enable live steering |
-| `worker_status` | `list`, `report`, `probe`, `activity` | 单端 / native | 单 Worker RPC 探测及游标活动 / Per-worker RPC health and paged activity |
+| `send` | `send`, `link`, `intercom_worker` | 双端 / unconfiguredPeerRejected, busyRecipientGotQuestion, answerReturned, coordinatorGotQuestion | 原版按名字投递。原生按 ID 关联回复，同伴同轮需链接授权，其他走下一轮 / Linked workers may explicitly enable live steering. Independently launched local sessions use a separate private inbox. |
+| `worker_status` | `worker_status`, `activity` | 单端 / native | 按页查询并可选探测当前页，按 Worker ID 定位 / Paged roster with optional active probes for just that page |
 | `list` | `list` | 单端 / native | 按父会话和项目隔离 / Scoped live roster and optional saved entries |
 | `request_status` | `probe` | 单端 / native | 向实际子会话查询 / Probes the owned native child |
 | `report_work` | `intercom_worker` or settled `report` / `clear` | 双端 / reportedStatuses, subjectInNotification, clearNotified | 原生可在回合内通过工具提交，清除后为 null / Original stores a clear tombstone |
@@ -67,3 +67,13 @@ The native-only [live tool suite](live_tools.py) checks that questions and repor
 | Herdr terminal layout / Herdr 终端布局 | A real local v0.9.5 server opens a dedicated tab and both splits, displays activity and refuses closure after the pane label changes / 真实服务验证独立标签、两种分屏、活动渲染及窗格所有权保护 | [herdr_live.py](herdr_live.py) |
 | Project coordination / 项目协调 | Two real native sessions race to activate, exactly one wins, and the lease can be claimed after release or shutdown / 两个原生会话同时激活时只有一个成功，主动释放或退出后可重新申领 | [coordination.py](coordination.py) |
 | Worker presence / Worker 状态上报 | Status appears before settlement, stays silent, and clears on resume / 回合内可见，静默上报，恢复时清除 | [live_tools.py](live_tools.py) |
+| Paged Worker status / Worker 分页状态 | Probe samples only the current page, and later pages retain their cached health / 主动探测只查询当前页，后续页面仍显示原有健康记录 | [teams.py](teams.py) |
+| Local private messages / 同机私聊 | Multiple native root sessions with separate projects and agent directories discover each other, select a recipient, authorize both ways and deliver to a private inbox / 独立原生会话跨项目和 Agent 目录发现，通过选择器定向，双方授权后投递 | [direct.py](direct.py) |
+
+## Remaining differences / 仍有差异
+
+- The same-machine, no-room request in [issue #482](https://github.com/pi-rust/rpi-extension/issues/482#issuecomment-7758924319) is covered by the native fixture. The private inbox uses an opt-in, same-account directory and its own transport. It does not directly interoperate with upstream Pi Intercom.
+- Upstream worker registration can attach independently launched terminals to a shared project roster. Native Worker ownership stays with the original parent. Herdr renders native Worker activity, while Core/app shared layouts and interactive Worker consoles remain separate capabilities.
+- Upstream coordinator model defaults and configuration edits through tools differ from the native file-based Worker templates. An exact Worker ID filters the native status page. The shared matrix currently verifies 14 behaviors, with native-only regressions listed above. Long-duration and external-model evaluations are separate from these fixtures.
+
+同机无房间私聊已纳入原生验收。原版协议直连、外部终端登记到共享 Worker 名单、Herdr Core/app 共享布局与交互式 Worker 控制台仍有差异。原版协调者模型默认值和工具改写配置，在原生端对应文件配置的 Worker 模板，状态查询按 Worker ID 定位。双端 14 项断言的范围未变，数小时稳定性和真实外部模型仍待验收。

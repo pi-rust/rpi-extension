@@ -27,6 +27,8 @@ crate-type = ["cdylib", "rlib"]
 rpi-mess-client = { path = "../rpi-mess-client", version = "0.1.0" }
 rpi-extcore = { path = "../rpi-extcore", version = "0.2.27" }
 rpi-plugin-sdk = { workspace = true, features = ["process"] }
+fs2 = "0.4"
+hmac = "0.12"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -35,7 +37,7 @@ tokio = { workspace = true, features = ["macros"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints]
 workspace = true

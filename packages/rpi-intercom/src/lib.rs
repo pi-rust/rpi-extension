@@ -2,6 +2,7 @@
 mod checks;
 mod collaboration;
 mod coordination;
+mod direct;
 mod herdr;
 #[cfg(unix)]
 mod integration;
@@ -44,7 +45,9 @@ struct Team {
     threads: Vec<thread::JoinHandle<()>>,
     notifications: Vec<thread::JoinHandle<()>>,
     room: Option<room::Binding>,
+    direct: Option<direct::Binding>,
     room_thread: Option<thread::JoinHandle<()>>,
+    status_thread: Option<thread::JoinHandle<()>>,
     panel: Option<std::sync::mpsc::Sender<()>>,
     panel_thread: Option<thread::JoinHandle<()>>,
     network: collaboration::Network,
@@ -64,7 +67,11 @@ impl Team {
         Ok(())
     }
     fn reap(&mut self) {
-        for handle in [&mut self.room_thread, &mut self.panel_thread] {
+        for handle in [
+            &mut self.room_thread,
+            &mut self.panel_thread,
+            &mut self.status_thread,
+        ] {
             if handle.as_ref().is_some_and(thread::JoinHandle::is_finished) {
                 if let Some(thread) = handle.take() {
                     let _ = thread.join();
@@ -84,6 +91,7 @@ impl Team {
         self.network.reset();
         self.terminals.clear();
         self.room = None;
+        self.direct = None;
         self.panel = None;
         self.session = None;
         self.coordinator = None;
@@ -102,6 +110,73 @@ impl Team {
             "room":self.room.as_ref().map(|binding|binding.room.summary()),
             "remainingAutoReports":MAX_WAKES.saturating_sub(self.wakes)})
     }
+    fn worker_status(
+        &mut self,
+        args: &Value,
+        pending: &mut Option<Receipt>,
+    ) -> Result<Value, String> {
+        let offset = args
+            .get("offset")
+            .map_or(Some(0), Value::as_u64)
+            .ok_or("offset must be a nonnegative integer")?;
+        let limit = args
+            .get("limit")
+            .map_or(Some(10), Value::as_u64)
+            .filter(|limit| (1..=20).contains(limit))
+            .ok_or("limit must be between 1 and 20")?;
+        let probe = args
+            .get("probe")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("probe must be boolean")?;
+        let roster: Vec<_> = if args.get("workerId").is_some() {
+            let id = field(args, "workerId", 64)?;
+            vec![self.workers.get(id).ok_or("unknown workerId")?]
+        } else {
+            self.workers.values().collect()
+        };
+        let total = roster.len() as u64;
+        let page =
+            &roster[offset.min(total) as usize..(offset.saturating_add(limit)).min(total) as usize];
+        let next = offset.saturating_add(page.len() as u64);
+        let mut result = json!({"workers":page.iter().map(|worker|worker.view(false)).collect::<Vec<_>>(),
+            "offset":offset,"nextOffset":(next < total).then_some(next),"total":total});
+        if !probe || page.is_empty() {
+            return Ok(result);
+        }
+        if self.status_thread.is_some() {
+            return Err("another Worker status probe is in progress".into());
+        }
+        let probes: Vec<_> = page.iter().map(|worker| worker.probe()).collect();
+        let (mut receipt, rx) = tokio::sync::oneshot::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| e.to_string())?;
+        self.status_thread = Some(thread::Builder::new().name("intercom-status".into()).spawn(move || {
+            runtime.block_on(async {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                tokio::select! {
+                    _ = receipt.closed() => {},
+                    _ = async {
+                        for (index, probe) in probes.into_iter().enumerate() {
+                            let sample = match probe {
+                                Ok(rx) => match tokio::time::timeout_at(deadline, rx).await {
+                                    Ok(Ok(Ok(sample))) => sample,
+                                    Ok(Ok(Err(error))) => json!({"status":"unconfirmed","error":error}),
+                                    _ => json!({"status":"unconfirmed"}),
+                                },
+                                Err(error) => json!({"status":"unconfirmed","error":error}),
+                            };
+                            result["workers"][index]["probe"] = sample;
+                        }
+                    } => { let _ = receipt.send(Ok(result)); }
+                }
+            });
+        }).map_err(|e|e.to_string())?);
+        *pending = Some(rx);
+        Ok(Value::Null)
+    }
+
     fn stop(&mut self, id: &str) -> Result<Value, String> {
         let worker = self.workers.remove(id).ok_or("unknown workerId")?;
         self.network.forget(id);
@@ -261,6 +336,10 @@ enum Op {
     Forget,
     Prune,
     Activate,
+    DmSessions,
+    DmSend,
+    DmInbox,
+    WorkerStatus,
 }
 
 // Both kinds of notifications use the same session guard and finite wake budget.
@@ -566,6 +645,24 @@ impl Owner {
                 list["saved"] = saved;
             }
             return Ok(list);
+        }
+        if matches!(op, Op::WorkerStatus) {
+            return team.worker_status(args, pending);
+        }
+        if matches!(op, Op::DmSessions | Op::DmInbox | Op::DmSend) {
+            let dm = team
+                .direct
+                .as_ref()
+                .ok_or("enable local messaging with /intercom dm on <label>")?;
+            return match op {
+                Op::DmSessions => Ok(dm.peers()),
+                Op::DmInbox => Ok(dm.inbox()),
+                _ => dm.send(
+                    direct::id(field(args, "peerId", 36)?)?,
+                    direct::id(field(args, "messageId", 36)?)?,
+                    field(args, "text", direct::TEXT_LIMIT)?,
+                ),
+            };
         }
         if matches!(op, Op::Inbox | Op::Post) {
             let room = &team
