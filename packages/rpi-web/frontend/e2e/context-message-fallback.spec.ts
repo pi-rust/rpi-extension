@@ -205,6 +205,9 @@ test("mobile output uses the TUI branch total and rounding", async ({
       "rpi-web-footer-metrics",
       JSON.stringify(["input", "output", "cached", "cache", "context"]),
     );
+    // This row deliberately omits session work; record the explicit removal
+    // so the returned preference does not regrow it (legacy rows gain it).
+    localStorage.setItem("rpi-web-footer-metrics-work-removed", "1");
   });
   const branch = { output: 321_522 };
   await mockHostWithoutContext(page, { branch });
@@ -248,6 +251,8 @@ for (const [name, stats, expected] of [
         "rpi-web-footer-metrics",
         JSON.stringify(["output"]),
       );
+      // Deliberate removal of session work; see the mobile output fixture.
+      localStorage.setItem("rpi-web-footer-metrics-work-removed", "1");
     });
     await mockHostWithoutContext(page, { stats });
     const diagnostics = page.waitForResponse(
