@@ -320,7 +320,7 @@ impl Binding {
         }
         Ok(
             json!({"kind":"editor","title":format!("Private message to {}", target.label),
-            "initialText":format!("/intercom dm send {peer}\n")}),
+            "initialText":format!("\n/intercom dm send {peer}")}),
         )
     }
 

@@ -50,11 +50,11 @@ def exercise(Rpc, command, env, root, received):
         target, = [item for item in picker["items"] if item["label"] == "Recipient"]
         editor = left.call("execute_command", command="/intercom",
                            args=json.dumps(dict(action="select", value=target["value"])))
-        assert editor["kind"] == "editor" and editor["initialText"] == f"/intercom dm send {b}\n"
+        assert editor["kind"] == "editor" and editor["initialText"] == f"\n/intercom dm send {b}"
         assert not show(right, "inbox")["messages"], "choosing a session sent a message"
         text = "private content between A and B"
         result = left.call("execute_command", command="/intercom",
-                           args=json.dumps(dict(action="edit", text=editor["initialText"] + text)))
+                           args=json.dumps(dict(action="edit", text=text + editor["initialText"])))
         response = json.loads(result["text"])
         assert response["status"] == "delivered"
         inbox = show(right, "inbox")["messages"]

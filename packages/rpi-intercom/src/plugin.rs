@@ -239,10 +239,13 @@ fn direct_args(args: &str) -> Option<String> {
             .as_str()?
             .strip_prefix("dm:")
             .map(|id| format!("compose {id}")),
-        "edit" | "input" => callback["text"]
-            .as_str()?
-            .strip_prefix("/intercom dm send ")
-            .map(|text| format!("send {text}")),
+        "edit" | "input" => {
+            // The original terminal editor places the cursor at the start.
+            // Keep the recipient in the last line of the draft.
+            let (text, footer) = callback["text"].as_str()?.rsplit_once('\n')?;
+            let peer = crate::direct::id(footer.strip_prefix("/intercom dm send ")?).ok()?;
+            Some(format!("send {peer} {text}"))
+        }
         _ => None,
     }
 }

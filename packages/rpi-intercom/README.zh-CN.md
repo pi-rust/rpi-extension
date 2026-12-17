@@ -229,7 +229,7 @@ export RPI_INTERCOM_CHECKS='{
 开发版支持无房间的一对一私聊。两个独立会话分别加载 Intercom，并运行 `/intercom dm on <会话标签>`。同一操作系统账号下，不同项目和不同 Agent 配置目录的会话也能互相发现。主动开启后，标签和临时会话 ID 会出现在该账号的私聊目录里。
 
 1. 两端分别运行 `/intercom dm sessions`，再用 `/intercom dm allow <对方 ID>` 双向授权。
-2. 支持选择器和编辑器的终端可运行 `/intercom dm choose`，选中收件会话后，在预填命令的下一行输入正文并提交。也可直接用 `/intercom dm send <对方 ID> <正文>`。
+2. 支持选择器和编辑器的终端可运行 `/intercom dm choose`，选中收件会话后，在预填收件人行上方输入正文并提交。也可直接用 `/intercom dm send <对方 ID> <正文>`。
 3. 收件方用 `/intercom dm inbox` 查看消息。`/intercom dm revoke <对方 ID>` 可撤销收发权限，`/intercom dm off` 会撤下会话并清空收件箱。重启或切换会话后，重新开启会分配新 ID，双方需重新授权。
 
 `intercom_dm_sessions`、`intercom_dm_send`、`intercom_dm_inbox` 分别用于查询、发送和读取。`delivered` 表示收件会话已将消息放入内存收件箱，最近保留 24 条。收到消息不会自动调用模型，经模型工具读取时内容可能进入模型供应商上下文。单条上限 4096 个 UTF-8 字节，消息仍在收件箱时可用原 ID 和原正文去重。发送结果不明时，先查收件箱。
