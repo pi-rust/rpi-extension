@@ -51,7 +51,16 @@ fn apply_file(path: &Path) -> Result<(), String> {
     })?;
     let layout = ThemeLayout::parse(root.get("layout"))
         .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
-    let mut parsed = ThemeJson::parse(&text)
+    let mut native_root = root.clone();
+    if let Some(obj) = native_root.as_object_mut() {
+        // The pinned native ThemeJson predates the `layout` key; strip it so
+        // colors still go through the native parser while the extension owns
+        // layout application below.
+        obj.remove("layout");
+    }
+    let native_text = serde_json::to_string(&native_root)
+        .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
+    let mut parsed = ThemeJson::parse(&native_text)
         .and_then(|json| json.to_theme())
         .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
     if let Some(x) = layout.tool_panel_padding_x {
@@ -201,8 +210,8 @@ mod layout_entry_tests {
         let applied = theme::theme();
         assert_eq!(applied.spacing.tool_panel_padding_x, 5);
         assert_eq!(applied.spacing.tool_panel_padding_y, 3);
-        assert_eq!(applied.border_style, NativeBorderStyle::Double);
-        assert_eq!(applied.corner_style, NativeCornerStyle::Rounded);
+        assert!(matches!(applied.border_style, NativeBorderStyle::Double));
+        assert!(matches!(applied.corner_style, NativeCornerStyle::Rounded));
         std::fs::remove_dir_all(&dir).ok();
     }
 
