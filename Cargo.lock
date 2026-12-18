@@ -3579,7 +3579,7 @@ dependencies = [
  "rpi-durable",
  "rpi-extcore",
  "rpi-plugin-sdk",
- "rpi-tui 1.2.1",
+ "rpi-tui 1.3.0",
  "semver",
  "serde",
  "serde_json",
@@ -3590,8 +3590,8 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
-version = "1.2.1"
-source = "git+https://github.com/bigfish1913/pi-rust.git?rev=4cc622cac4957cb8e76c18cbc3452e0a83c61e3f#4cc622cac4957cb8e76c18cbc3452e0a83c61e3f"
+version = "1.3.0"
+source = "git+https://github.com/DavidHinton-xcpc/pi-rust.git?rev=30195d0685b9456b10e010e2dbc73c22f87c03a9#30195d0685b9456b10e010e2dbc73c22f87c03a9"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
