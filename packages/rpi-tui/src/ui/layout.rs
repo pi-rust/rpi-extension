@@ -5,6 +5,11 @@
 //! `layout`, which values are legal, and what the effective border characters
 //! are. Keeping the parser in the extension means the frontend can validate
 //! layout errors without waiting for a main-repo release.
+//!
+//! `BorderChars` is the extension-side contract for consumers that render
+//! their own borders; the pinned native renderer currently reads the style
+//! enums directly, so the resolved chars are used by tests and external users.
+#![allow(dead_code)]
 
 use serde_json::Value;
 
