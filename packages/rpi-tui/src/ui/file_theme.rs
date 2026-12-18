@@ -39,8 +39,11 @@ fn apply_file(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        // Keep the native frontend's exact wording: parity tests and existing
+        // users match on "cannot read theme file" when a watched file is gone.
+        format!("cannot read theme file {}: {error}", path.display())
+    })?;
     // The extension owns the `layout` contract: validate and resolve it here
     // before handing the palette over to the pinned native renderer.
     let root: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
