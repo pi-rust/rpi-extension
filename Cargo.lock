@@ -3080,7 +3080,7 @@ dependencies = [
 [[package]]
 name = "rpi-durable"
 version = "1.2.1"
-source = "git+https://github.com/bigfish1913/pi-rust.git?rev=95dc200cea3036c89ac900e168b00b4b071d308f#95dc200cea3036c89ac900e168b00b4b071d308f"
+source = "git+https://github.com/bigfish1913/pi-rust.git?rev=4cc622cac4957cb8e76c18cbc3452e0a83c61e3f#4cc622cac4957cb8e76c18cbc3452e0a83c61e3f"
 dependencies = [
  "fs2",
  "serde",
@@ -3101,13 +3101,14 @@ dependencies = [
 
 [[package]]
 name = "rpi-extcore"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "base64 0.22.1",
  "fs2",
  "futures-util",
  "nix",
  "rpi-mcp-core",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -3212,6 +3213,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpi-intercom"
+version = "0.2.0"
+dependencies = [
+ "rpi-extcore",
+ "rpi-mess-client",
+ "rpi-plugin-sdk",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rpi-langfuse"
 version = "0.4.11"
 dependencies = [
@@ -3244,8 +3261,10 @@ dependencies = [
 name = "rpi-mcp-core"
 version = "0.1.6"
 dependencies = [
+ "base64 0.22.1",
  "fs2",
  "glob",
+ "jsonschema",
  "nix",
  "reqwest 0.12.28",
  "rpi-plugin-sdk",
@@ -3260,9 +3279,11 @@ name = "rpi-mcp-server"
 version = "0.1.11"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "reqwest 0.12.28",
  "rpi-extcore",
+ "rpi-mcp-core",
  "rpi-plugin-sdk",
  "rpi-stdio",
  "serde",
@@ -3280,12 +3301,11 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
- "eventsource-stream",
  "fs2",
  "futures-util",
- "reqwest 0.12.28",
  "rpi-a2a-core",
  "rpi-extcore",
+ "rpi-mess-client",
  "rpi-node-core",
  "rpi-node-discovery",
  "rpi-plugin-sdk",
@@ -3296,6 +3316,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "rpi-mess-client"
+version = "0.1.0"
+dependencies = [
+ "eventsource-stream",
+ "futures-util",
+ "reqwest 0.12.28",
+ "rpi-node-core",
+ "rpi-node-discovery",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "url",
  "uuid",
 ]
@@ -3529,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3553,7 +3590,7 @@ dependencies = [
 [[package]]
 name = "rpi-tui"
 version = "1.2.1"
-source = "git+https://github.com/bigfish1913/pi-rust.git?rev=95dc200cea3036c89ac900e168b00b4b071d308f#95dc200cea3036c89ac900e168b00b4b071d308f"
+source = "git+https://github.com/bigfish1913/pi-rust.git?rev=4cc622cac4957cb8e76c18cbc3452e0a83c61e3f#4cc622cac4957cb8e76c18cbc3452e0a83c61e3f"
 dependencies = [
  "base64 0.22.1",
  "crossterm",

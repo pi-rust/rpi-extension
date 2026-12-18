@@ -188,7 +188,8 @@ class Terminal:
                     self.process.kill()
                     self.process.wait(timeout=5)
         finally:
-            os.close(self.master)
+            if self.master is not None:
+                os.close(self.master)
             os.close(self.slave)
 
     def resize(self, rows, columns):
@@ -1176,7 +1177,19 @@ def verify_loaded_resources(host, tui, root, env, server, version):
         terminal.send(b"\x15")
         complete_at = len(terminal.output)
         terminal.send(b"/ctchk")
-        terminal.wait_for(b"/skill:context-check", offset=complete_at, timeout=25)
+        # The popup may already show the same row from the earlier draft, and
+        # the diff renderer then only patches the editor cells. Assert the
+        # completion on screen instead of requiring the whole row in bytes.
+        from tui_screen import screen
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            lines, _ = screen(terminal.output, *terminal.size)
+            if (any("→ /skill:context-check" in line for line in lines)
+                    and any(line.strip() == "/ctchk" for line in lines)):
+                break
+            terminal.receive(0.1)
+        else:
+            raise AssertionError(f"missing /skill:context-check completion: {lines!r}")
         submit(b"\t second instructions\r")
         complete_at = len(terminal.output)
         terminal.send("/greet-fix尾\x1b[D\t".encode())
@@ -1288,7 +1301,7 @@ def verify_tree_reload(host, tui, root, env, server):
         terminal.quit()
 
 
-def verify_signal_cleanup(host, tui, root, env):
+def verify_signal_cleanup(host, tui, root, env, *, hangup=False):
     wrapper = root / "record-native-pid"
     pid_file = root / "native.pid"
     wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$$" > "$TEST_RPC_PID"\nexec "$TEST_RPI" "$@"\n')
@@ -1298,10 +1311,19 @@ def verify_signal_cleanup(host, tui, root, env):
         terminal.wait_for(b"(fixture) parity-model", timeout=60)
         pid = int(pid_file.read_text())
         terminal.wait_for(b"\x1b]7501;state=idle", visible=False, timeout=20)
-        terminal.process.send_signal(signal.SIGTERM)
-        terminal.finish(0)
-        terminal.assert_restored()
-        assert b"\x1b]7501;state=clear" in terminal.output
+        if hangup:
+            # No controlling tty or SIGHUP. The reader must detect a closed
+            # master and report input failure even when stderr is gone too.
+            terminal.send(b"before-hangup")
+            terminal.wait_screen("before-hangup")
+            os.close(terminal.master)
+            terminal.master = None
+            assert terminal.process.wait(timeout=10) == 1
+        else:
+            terminal.process.send_signal(signal.SIGTERM)
+            terminal.finish(0)
+            terminal.assert_restored()
+            assert b"\x1b]7501;state=clear" in terminal.output
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1948,6 +1970,8 @@ def main():
                                          queue_drafts=args.queue)
                     print("PASS authenticated stock TCP RPC startup, commands and remote cleanup", flush=True)
 
+                verify_signal_cleanup(host, tui, root, env, hangup=True)
+                print("PASS terminal hangup exits without SIGHUP", flush=True)
                 verify_signal_cleanup(host, tui, root, env)
                 print("PASS SIGTERM restores the terminal and reaps the RPC child", flush=True)
 

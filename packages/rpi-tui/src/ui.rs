@@ -172,6 +172,7 @@ pub struct Screen {
     login_args: Mutex<Option<Editor>>,
     submissions: mpsc::Receiver<String>,
     input: Option<TerminalInput>,
+    input_wake: Arc<tokio::sync::Notify>,
     header: Arc<Container>,
     setup: Arc<Container>,
     rows: Arc<Container>,
@@ -587,6 +588,7 @@ impl Screen {
         terminal.set_layout_root(Some(side.workspace.clone()));
         terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
+        let input_wake = Arc::new(tokio::sync::Notify::new());
         let mut screen = Self {
             fullscreen,
             show_images: AtomicBool::new(true),
@@ -609,6 +611,7 @@ impl Screen {
             login_args: Mutex::default(),
             submissions,
             input: None,
+            input_wake: input_wake.clone(),
             header,
             setup,
             rows,
@@ -645,8 +648,12 @@ impl Screen {
         screen.terminal.start_render_scheduler();
         screen.terminal.start_readerless();
         screen.input = Some(
-            TerminalInput::start(screen.terminal.clone(), terminal_progress)
-                .map_err(|error| error.to_string())?,
+            TerminalInput::start(
+                screen.terminal.clone(),
+                terminal_progress,
+                screen.input_wake.clone(),
+            )
+            .map_err(|error| error.to_string())?,
         );
         match preferences {
             Ok(preferences) => {
@@ -925,8 +932,12 @@ impl Screen {
     fn resume_terminal_input(&mut self) -> Result<(), String> {
         self.terminal.resume();
         self.input = Some(
-            TerminalInput::start(self.terminal.clone(), self.terminal_progress)
-                .map_err(|error| format!("Could not restart terminal input: {error}"))?,
+            TerminalInput::start(
+                self.terminal.clone(),
+                self.terminal_progress,
+                self.input_wake.clone(),
+            )
+            .map_err(|error| format!("Could not restart terminal input: {error}"))?,
         );
         Ok(())
     }
@@ -1717,10 +1728,7 @@ impl Screen {
     pub(crate) fn copy_text(&self, text: &str) -> Result<(), String> {
         let remote =
             remote_terminal() || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|v| v == "1");
-        let headless = cfg!(target_os = "linux")
-            && ["DISPLAY", "WAYLAND_DISPLAY", "TERMUX_VERSION"]
-                .iter()
-                .all(|k| std::env::var_os(k).is_none());
+        let headless = linux_needs_osc52_clipboard();
         if remote || headless {
             let configured = std::env::var("RPI_OSC52_MAX_ENCODED_LENGTH").ok();
             let result = osc52_sequence(text, configured.as_deref())
@@ -1931,6 +1939,13 @@ impl Screen {
             *self.login_args.lock().unwrap() = Some(Editor::simple());
         }
         accepted
+    }
+
+    /// Wakeup handle the input reader notifies after queueing an event.
+    /// A permit raised between waits is retained, so a keystroke that lands
+    /// before the host loop registers the waiter cannot be lost.
+    pub(crate) fn input_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.input_wake.clone()
     }
 
     pub(crate) fn clear_completion(&self) {
@@ -2406,7 +2421,11 @@ struct TerminalInput {
 }
 
 impl TerminalInput {
-    fn start(terminal: Arc<TuiAltScreen>, progress: bool) -> io::Result<Self> {
+    fn start(
+        terminal: Arc<TuiAltScreen>,
+        progress: bool,
+        waking: Arc<tokio::sync::Notify>,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (sender, events) = mpsc::sync_channel(64);
@@ -2426,7 +2445,7 @@ impl TerminalInput {
                 }
                 #[cfg(windows)]
                 if let Err(error) =
-                    windows_paste::read_loop(&terminal, &mut filter, &stopping, &sender)
+                    windows_paste::read_loop(&terminal, &mut filter, &stopping, &sender, &waking)
                 {
                     let _ = sender.send(Err(error));
                 }
@@ -2438,6 +2457,7 @@ impl TerminalInput {
                             if sender.send(Ok(event)).is_err() {
                                 return;
                             }
+                            waking.notify_one();
                         }
                         Err(error) => {
                             let _ = sender.send(Err(error));
@@ -2500,6 +2520,23 @@ fn remote_terminal_with(has_env: impl FnMut(&str) -> bool) -> bool {
 
 fn remote_terminal() -> bool {
     remote_terminal_with(|key| std::env::var_os(key).is_some())
+}
+
+/// On Linux the native clipboard backend (`arboard`) is X11-only: it is built
+/// without Wayland data control. Without a non-empty DISPLAY — headless
+/// containers, or pure Wayland without XWayland — the terminal's OSC 52
+/// sequence is the only usable clipboard route. Matching the native TUI, an
+/// empty DISPLAY counts as missing and Termux keeps its own clipboard.
+fn linux_needs_osc52_clipboard() -> bool {
+    linux_needs_osc52_clipboard_with(|key| std::env::var_os(key))
+}
+
+fn linux_needs_osc52_clipboard_with(
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    cfg!(target_os = "linux")
+        && lookup("DISPLAY").is_none_or(|value| value.is_empty())
+        && lookup("TERMUX_VERSION").is_none_or(|value| value.is_empty())
 }
 
 fn osc52_sequence(text: &str, configured: Option<&str>) -> Option<String> {
@@ -2598,6 +2635,31 @@ mod editor_tests {
             assert!(remote_terminal_with(|key| key == marker), "{marker}");
         }
         assert!(!remote_terminal_with(|key| key == "PI_CLIPBOARD_OSC52"));
+    }
+
+    #[test]
+    fn linux_needs_osc52_clipboard_uses_nonempty_x11_display_and_termux() {
+        let check = |display: Option<&str>, termux: Option<&str>| {
+            linux_needs_osc52_clipboard_with(|key| match key {
+                "DISPLAY" => display.map(Into::into),
+                "TERMUX_VERSION" => termux.map(Into::into),
+                _ => None,
+            })
+        };
+        if cfg!(target_os = "linux") {
+            assert!(check(None, None), "headless Linux needs OSC 52");
+            assert!(check(Some(""), None), "an empty DISPLAY is not X11");
+            assert!(
+                check(Some(":0"), None) == false,
+                "X11 keeps the native clipboard"
+            );
+            assert!(
+                check(None, Some("0.118.0")) == false,
+                "Termux keeps its own clipboard"
+            );
+        } else {
+            assert!(!check(None, None));
+        }
     }
 
     #[test]

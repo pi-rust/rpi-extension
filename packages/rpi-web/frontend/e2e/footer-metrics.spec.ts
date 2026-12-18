@@ -2,7 +2,6 @@ import { expect, test } from "@playwright/test";
 import {
   FOOTER_METRICS_STORAGE_KEY,
   normalizeFooterMetrics,
-  restoreSessionWork,
 } from "../src/footerMetrics";
 
 // Pure helpers: the browser-local preference that decides which composer
@@ -39,30 +38,4 @@ test("a stored record cannot add an unknown readout or lose the canonical order"
 test("the storage key is the one the composer reads", () => {
   // The UI test asserts the persisted record by key; keep them one constant.
   expect(FOOTER_METRICS_STORAGE_KEY).toBe("rpi-web-footer-metrics");
-});
-
-test("a preference saved while session work was gone regains it once", () => {
-  // Rows written between the readout's removal (2026-12-08) and its return
-  // (#498) cannot hold an explicit choice about it; without the restore the
-  // stale row shadows the new default forever and the footer keeps losing
-  // the time readout after every upgrade.
-  expect(restoreSessionWork(["cache", "context"])).toEqual([
-    "cache",
-    "context",
-    "work",
-  ]);
-  expect(restoreSessionWork([])).toEqual(["work"]);
-  // A row that already carries the readout stays untouched.
-  expect(restoreSessionWork(["work"])).toEqual(["work"]);
-  expect(restoreSessionWork(["context", "work", "cache"])).toEqual([
-    "cache",
-    "context",
-    "work",
-  ]);
-  // The restore keeps the canonical order and drops nothing else.
-  expect(restoreSessionWork(["tools", "cache"])).toEqual([
-    "cache",
-    "work",
-    "tools",
-  ]);
 });

@@ -2,9 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- *(web)* restore the default composer footer readouts from Settings while preserving explicitly saved selections on upgrade
+
 ### Fixed
 
-- *(web)* restore the session work time readout for preferences saved while it was not configurable, so a stale stored row no longer shadows the returned default footer
 - *(web)* use direct attachment URLs for downloads so file downloads work inside the Android WebView
 - *(android)* handle HTTP download responses with DownloadManager instead of treating them as external browser links
 

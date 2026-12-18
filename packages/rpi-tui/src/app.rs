@@ -119,9 +119,16 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
     let service = match options.host_socket {
         Some(socket) => Service::with_local_host_socket(config, socket).await,
         None => {
+            let attached = matches!(options.open, Open::Area(_) | Open::SelectedArea { .. });
             let mut startup = options.launch.native;
-            startup.local_user_shell =
-                !matches!(options.open, Open::Area(_) | Open::SelectedArea { .. });
+            startup.local_user_shell = !attached;
+            // The TUI owns the terminal while this process's RPC child runs.
+            // Forwarding the child's raw stderr would paint over the
+            // alt-screen frame and over any open dialog. A shared Host socket
+            // or area owns its own child and requires default startup options.
+            if options.host_socket.is_none() && !attached {
+                startup.suppress_child_stderr = true;
+            }
             Service::with_native_launch(config, startup, options.launch.child)
         }
     }
@@ -480,6 +487,10 @@ async fn run_session(
     }
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The input reader wakes this loop as soon as it queues a key, so the
+    // editor and the host completion lookup react without waiting for the
+    // 16 ms repaint tick (the native TUI's key thread runs synchronously).
+    let input_wake = screen.input_wake();
     let mut editor_tick = tokio::time::interval(Duration::from_millis(100));
     editor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_tick = tokio::time::interval(Duration::from_secs(1));
@@ -527,7 +538,7 @@ async fn run_session(
                 let branch=tokio::task::spawn_blocking(move ||crate::footer::git_branch(&cwd)).await.unwrap_or_default();
                 if state.git_branch!=branch {state.git_branch=branch;state.render_status(screen);}
             }
-            _ = tick.tick() => {
+            _ = async { tokio::select! { _ = tick.tick() => {}, _ = input_wake.notified() => {} } } => {
                 let input = if let Some(menu) = state.sessions.as_mut().filter(|_| state.dialogs.is_empty()) {
                     screen.poll_picker(menu)?
                 } else {
@@ -583,10 +594,15 @@ async fn run_session(
                         Err(error) => screen.notice(&error),
                     }
                 }
+                // Publish the editor and refresh its menu right after the key
+                // that changed it. `publish_editor` skips unchanged drafts, so
+                // the idle 16 ms ticks cost only a comparison.
+                if state.share_editor {
+                    state.publish_editor(session, screen).await;
+                }
             }
             _ = editor_tick.tick() => {
                 screen.tick_working();
-                if state.share_editor {state.publish_editor(session, screen).await;}
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
