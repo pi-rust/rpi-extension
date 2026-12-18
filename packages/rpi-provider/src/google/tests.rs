@@ -212,9 +212,23 @@ fn request_thinking_uses_budget_or_level_per_model() {
     let body = build_request(&pro, &context, &custom, false).unwrap();
     assert_eq!(
         body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-        50
+        128
     );
-    let body = build_request(&pro, &context, &options(ThinkingLevel::Off), false).unwrap();
+    custom.thinking_budgets.as_mut().unwrap().medium = Some(50_000);
+    let body = build_request(&pro, &context, &custom, false).unwrap();
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        32_768
+    );
+    for off in [options(ThinkingLevel::Off), SimpleStreamOptions::default()] {
+        let body = build_request(&pro, &context, &off, false).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget":128,"includeThoughts":false})
+        );
+    }
+    let flash25 = model("gemini-2.5-flash");
+    let body = build_request(&flash25, &context, &options(ThinkingLevel::Off), false).unwrap();
     assert_eq!(
         body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
         0

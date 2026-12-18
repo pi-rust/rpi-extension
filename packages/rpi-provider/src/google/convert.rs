@@ -229,6 +229,11 @@ fn thinking_config(model: &Model, options: &SimpleStreamOptions) -> Option<Value
 }
 
 fn disabled_thinking_config(model: &Model) -> Value {
+    // Gemini 2.5 Pro cannot turn thinking off. Keep thoughts out of the
+    // response and use its minimum valid budget instead.
+    if model.id.to_ascii_lowercase().contains("gemini-2.5-pro") {
+        return json!({"thinkingBudget": 128, "includeThoughts": false});
+    }
     if !uses_thinking_level(&model.id) {
         return json!({"thinkingBudget": 0});
     }
@@ -285,7 +290,12 @@ fn google_budget(model: &Model, level: ThinkingLevel, custom: Option<ThinkingBud
         ThinkingLevel::Off => None,
     });
     if let Some(Some(value)) = budget {
-        return value.min(i64::MAX as u64) as i64;
+        let (minimum, maximum) = if model.id.to_ascii_lowercase().contains("gemini-2.5-pro") {
+            (128, 32_768)
+        } else {
+            (0, i64::MAX as u64)
+        };
+        return value.clamp(minimum, maximum) as i64;
     }
     let id = model.id.as_str();
     let budgets = if id.contains("2.5-pro") {
