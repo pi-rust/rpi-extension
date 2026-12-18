@@ -6,8 +6,6 @@ const historicalMessage = (page: Page, index: number) =>
   transcript(page)
     .locator(".message")
     .getByText(`Historical native body ${index}`, { exact: true });
-const historyPages = (page: Page) =>
-  page.getByRole("navigation", { name: translate("en", "historyContextPagination"), exact: true });
 const latestMessages = (page: Page) =>
   page.getByRole("button", { name: translate("en", "jumpToBottom"), exact: true });
 
@@ -129,9 +127,14 @@ async function installHost(page: Page): Promise<Host> {
       for (const item of held) item.release();
     },
   };
-  await page.addInitScript(() =>
-    localStorage.setItem("rpi-web-language", "en"),
-  );
+  await page.addInitScript(() => {
+    localStorage.setItem("rpi-web-language", "en");
+    // This suite budgets history pages by rendered height, and its tool-only
+    // fixtures are 48 adjacent calls. Pin the flat layout: grouping them into
+    // one row would shrink each page and trigger the viewport-fill reads the
+    // assertions below account for one page at a time.
+    localStorage.setItem("rpi-web-tool-message-display", "flat");
+  });
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -1362,10 +1365,15 @@ test("native summary pagination is single-flight, exclusive and pins its branch 
   await expect(earlier(page)).toHaveCount(0);
 });
 for (const width of [1280, 390]) {
-test(`native historical click replaces the main transcript with bounded pages at ${width}px`, async ({ page, host }) => {
+test(`native historical click extends the main transcript with contiguous pages at ${width}px`, async ({ page, host }) => {
   await page.setViewportSize({ width, height: 860 });
   enableNative(host);
-  host.windows.push({ data: nativeWindowPage() }, { data: nativeWindowPage(12, 3, false) }, { data: nativeWindowPage() });
+  host.windows.push(
+    { data: nativeWindowPage() },
+    { data: nativeWindowPage(12, 3, false) },
+    { data: { ...nativeWindowPage(), hasMoreBefore: false } },
+    { data: { ...nativeWindowPage(), hasMoreBefore: false, hasMoreAfter: false } },
+  );
   await open(page, 10);
   await nodes(page).first().click();
   await expect(transcript(page)).toHaveAttribute("data-history-window", "true");
@@ -1374,27 +1382,33 @@ test(`native historical click replaces the main transcript with bounded pages at
   await expect(transcript(page).locator("[data-transcript-row]")).toHaveCount(3);
   await expect(transcript(page)).not.toContainText("Question native 19");
   expect(host.queryReads[1].params).toEqual({ limit: "48", anchorId: "native-10", leafId: "native-pinned-leaf" });
-  await expect(historyPages(page)).toBeVisible();
+  const windowReads = () => host.queryReads.filter(read => read.type === "message-window");
+  await expect(page.locator(".history-window-status button")).toHaveCount(0);
+  await expect(transcript(page)).not.toHaveAttribute("aria-busy", "true");
   await page.screenshot({ path: test.info().outputPath(`native-inline-history-${width}.png`) });
-  await historyPages(page).getByRole("button", { name: "Later page", exact: true }).click();
-  await expect(historicalMessage(page, 14)).toBeVisible();
-  await expect(historicalMessage(page, 10)).toHaveCount(0);
-  await expect(transcript(page).locator("[data-transcript-row]")).toHaveCount(3);
-  await expect(historyPages(page).getByRole("button", { name: "Later page", exact: true })).toBeDisabled();
-  expect(host.queryReads[2].params).toEqual({ limit: "48", afterId: "native-11", leafId: "native-pinned-leaf" });
-  await historyPages(page).getByRole("button", { name: "Earlier page", exact: true }).click();
+  await transcript(page).evaluate(element => {
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  await expect.poll(() => windowReads().length).toBeGreaterThanOrEqual(2);
+  await expect(historicalMessage(page, 9)).toBeVisible();
   await expect(historicalMessage(page, 10)).toBeVisible();
-  await expect(historicalMessage(page, 14)).toHaveCount(0);
-  expect(host.queryReads[3].params).toEqual({ limit: "48", beforeId: "native-12", leafId: "native-pinned-leaf" });
-  await expect(transcript(page).locator("[data-transcript-row]")).toHaveCount(3);
+  expect(windowReads()[1].params).toEqual({ limit: "48", beforeId: "native-9", leafId: "native-pinned-leaf" });
+  await transcript(page).evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    element.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  await expect.poll(() => windowReads().some(read => read.params.afterId === "native-11")).toBe(true);
+  await expect(historicalMessage(page, 14)).toBeVisible();
+  await expect(historicalMessage(page, 10)).toBeVisible();
+  await expect(page.locator(".history-window-status button")).toHaveCount(0);
+  await expect(page.locator(".history-window-status")).toBeEmpty();
   expect(host.reads).toHaveLength(0);
   await latestMessages(page).click();
   await expect(transcript(page)).not.toHaveAttribute("data-history-window", "true");
   await expect(transcript(page).locator("[data-transcript-row]")).toHaveCount(49);
   await expect(transcript(page)).toContainText("Question native 19");
   await expect(historicalMessage(page, 10)).toHaveCount(0);
-  await expect(historyPages(page)).toHaveCount(0);
-  expect(host.queryReads).toHaveLength(4);
 });
 }
 for (const width of [1280, 390]) {
@@ -1425,14 +1439,16 @@ test("native local timeline selection cancels pending historical paging", async 
   await open(page, 10);
   await nodes(page).first().click();
   await expect(historicalMessage(page, 10)).toBeVisible();
-  await historyPages(page).getByRole("button", { name: "Later page", exact: true }).click();
+  await transcript(page).evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    element.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
   await expect.poll(() => host.queryReads.filter(read => read.type === "message-window").length).toBe(2);
   await page.locator('.timeline-node[aria-label*="Native question 11"]').click();
   held.release();
   await settle(page);
   await expect(historicalMessage(page, 11)).toBeVisible();
   await expect(historicalMessage(page, 14)).toHaveCount(0);
-  await expect(historyPages(page).getByRole("button", { name: "Later page", exact: true })).toBeEnabled();
   expect(host.queryReads.filter(read => read.type === "message-window")).toHaveLength(2);
   expect(host.reads).toHaveLength(0);
 });
@@ -1638,7 +1654,7 @@ test("native authoritative leaf refresh discards old summary pages rather than m
 for (const toolOnly of [false, true]) {
   test(`native live snapshot refresh preserves the historical page with a ${toolOnly ? "tool-only" : "user"} live tail`, async ({ page, host }) => {
     enableNative(host);
-    host.windows.push({ data: nativeWindowPage() }, { data: nativeWindowPage(12, 3, false) });
+    host.windows.push({ data: nativeWindowPage() }, { data: nativeWindowPage(12, 3, false) }, { data: { ...nativeWindowPage(), hasMoreBefore: false, hasMoreAfter: false } });
     const live = gate(), summaries = gate();
     await settleEvent(page, live);
     try {
@@ -1646,7 +1662,10 @@ for (const toolOnly of [false, true]) {
       const main = transcript(page);
       await expect(main).toHaveAttribute("data-history-window", "true");
       await expect(historicalMessage(page, 10)).toBeVisible();
-      await historyPages(page).getByRole("button", { name: "Later page", exact: true }).click();
+      await main.evaluate(element => {
+        element.scrollTop = element.scrollHeight;
+        element.dispatchEvent(new Event("scroll", { bubbles: true }));
+      });
       await expect(historicalMessage(page, 14)).toBeVisible();
       await main.evaluate(element => { element.dataset.testInstance = "pinned-transcript"; });
       host.initial = { messages: toolOnly ? tools("live-tail") : users("native", 21).slice(-1), firstId: "live-tail-cursor", hasMore: true };
@@ -1657,17 +1676,17 @@ for (const toolOnly of [false, true]) {
       await expect(main).toHaveAttribute("data-history-window", "true");
       await expect(main).toHaveAttribute("data-test-instance", "pinned-transcript");
       await expect(historicalMessage(page, 14)).toBeVisible();
-      await expect(main.locator("[data-transcript-row]")).toHaveCount(3);
+      await expect(main.locator("[data-transcript-row]")).toHaveCount(6);
       await expect(main).not.toContainText(toolOnly ? "src/file-0.ts" : "Question native 20");
-      expect(host.queryReads.filter(read => read.type === "message-window")).toHaveLength(2);
+      await expect.poll(() => host.queryReads.filter(read => read.type === "message-window").length).toBeLessThanOrEqual(3);
       summaries.release();
-      await expect(nodes(page)).toHaveCount(10);
+      await expect(nodes(page)).toHaveCount(12);
       await settle(page);
       await expect(main).toHaveAttribute("data-history-window", "true");
       await expect(main).toHaveAttribute("data-test-instance", "pinned-transcript");
       await expect(historicalMessage(page, 14)).toBeVisible();
-      await expect(main.locator("[data-transcript-row]")).toHaveCount(3);
-      expect(host.queryReads.filter(read => read.type === "message-window")).toHaveLength(2);
+      await expect(main.locator("[data-transcript-row]")).toHaveCount(6);
+      expect(host.queryReads.filter(read => read.type === "message-window").length).toBeLessThanOrEqual(3);
       expect(host.queryReads.filter(read => read.type === "message-window").every(read => read.params.leafId === "native-pinned-leaf")).toBe(true);
       await latestMessages(page).click();
       await expect(main).not.toHaveAttribute("data-history-window", "true");
@@ -1678,7 +1697,7 @@ for (const toolOnly of [false, true]) {
       if (!toolOnly) await expect(main).toContainText("Question native 20");
       await expect(nodes(page).last()).toHaveAttribute("aria-label", /Native question 20/);
       expect(host.reads).toHaveLength(0);
-      expect(host.queryReads.filter(read => read.type === "message-window")).toHaveLength(2);
+      expect(host.queryReads.filter(read => read.type === "message-window").length).toBeLessThanOrEqual(3);
     } finally { live.release(); summaries.release(); }
   });
 }

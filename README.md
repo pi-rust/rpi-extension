@@ -35,12 +35,16 @@ workspace. The submission page also provides a downloadable
 
 Before submitting:
 
-1. Add a root `rpi-extension.json` with `name`, `version`, `type: "extension"`,
-   `targets`, and a complete install command such as
-   `rpi install rpi-your-extension --github OWNER/REPO`.
-2. Provide an installable package: a Cargo `cdylib` for source builds, or
-   platform-specific prebuilt libraries in GitHub Releases (recommended). Use
-   release tags in the `<name>-v<version>` format.
+1. Add `rpi-extension.json` to the default branch at the repository root. Set
+   `name`, `description` (Chinese), `descriptionEn` (English), `version`, and
+   `type: "extension"`. The catalog generates the install command; `nameEn` is
+   an optional English display-name override.
+2. Publish a `<name>-v<version>` GitHub Release with platform archives and its
+   own `rpi-extension.json` install manifest. Verify it with
+   `rpi install rpi-your-extension --github OWNER/REPO`, which installs the latest
+   stable release.
+   For source-only submissions, set `build: "source"` in the root manifest,
+   provide a matching root Cargo `cdylib` crate, and verify `rpi install --path .`.
 3. Add the `rpi-extension` GitHub repository topic so the catalog discovery task
    can find it. Community repositories enter a review queue; automatic approval
    and the official badge are reserved for the official repositories.
@@ -73,6 +77,7 @@ rpi
 | [rpi-mcp-adapter](packages/rpi-mcp-adapter/README.md) | Discover/call tools and manage resources with `mcp_list`, `mcp_call`, `mcp_resource`; raw diagnostics with `mcp_request` |
 | [rpi-mcp-server](packages/rpi-mcp-server/README.md) | Publish the agent as an MCP server with `--mcp`, or run the standalone `rpi-mcp-bridge` |
 | [rpi-subagents](packages/rpi-subagents/README.md) | Delegate work with `delegate_task` |
+| [rpi-intercom](packages/rpi-intercom/README.md) | Edit, check and combine worker changes in separate Git worktrees, resume workers and connect Mess peers |
 | [rpi-host](packages/rpi-host/README.md) | Optional source-only `host` tool for an explicitly configured shared Host: queries, submit/receipts and guarded lifecycle control; no subprocess fallback |
 | [rpi-codemode](packages/rpi-codemode/README.md) | Compose native tools with bounded JavaScript, lossless business JSON and explicit exact native-result selection within inline limits; published/prebuilt extension, requires the companion ToolProgram v1 capabilities |
 | [rpi-workflow](packages/rpi-workflow/README.md) | Create, revise, check, and run versioned project workflows over rpi tools |
@@ -314,7 +319,6 @@ into the `rpi` host:
 
 ```powershell
 rpi install rpi-todo --github pi-rust/rpi-extension
-rpi install rpi-todo --github pi-rust/rpi-extension --version 0.3.4
 ```
 
 To install GitHub prebuilt archives from this repository, specify `--github`:

@@ -426,6 +426,57 @@ pub struct NativeStartupOptions {
     pub extension_dirs: Vec<PathBuf>,
     pub skills: Vec<PathBuf>,
     pub prompt_templates: Vec<PathBuf>,
+    /// Do not forward the RPC child's raw stderr to this process's stderr.
+    /// A terminal frontend (the TUI) owns the terminal while the child runs;
+    /// forwarding child diagnostics would paint over the alt-screen frame and
+    /// over any open dialog. Diagnostics still collect in the bounded tail.
+    pub suppress_child_stderr: bool,
+}
+
+/// Options for an owned interactive launch. Request timeouts apply to each
+/// child. A name (including an empty name that clears a saved one) is applied
+/// only once, skipping the source when the caller opens it to make a fork.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeLaunch {
+    pub name: Option<String>,
+    pub name_fork: bool,
+    pub timeout_seconds: Option<u64>,
+    pub stream_idle_seconds: Option<u64>,
+}
+
+impl NativeLaunch {
+    pub(crate) fn for_child(&mut self, fork: bool) -> Self {
+        Self {
+            name: if fork == self.name_fork {
+                self.name.take()
+            } else {
+                None
+            },
+            timeout_seconds: self.timeout_seconds,
+            stream_idle_seconds: self.stream_idle_seconds,
+            name_fork: false,
+        }
+    }
+
+    fn append_to(&self, command: &mut tokio::process::Command) {
+        if let Some(name) = &self.name {
+            native_value(command, "--name", name);
+        }
+        if let Some(seconds) = self.timeout_seconds {
+            command.arg("--timeout").arg(seconds.to_string());
+        }
+        if let Some(seconds) = self.stream_idle_seconds {
+            command
+                .arg("--stream-idle-timeout")
+                .arg(seconds.to_string());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForkPosition {
+    At,
+    Before,
 }
 
 impl NativeStartupOptions {
@@ -619,7 +670,10 @@ pub struct HostSession {
 // Shared with the reader and finalizer, without retaining the owning session.
 struct HostRuntime {
     execution: Arc<StdMutex<ExecutionAdmission>>,
-    raw_events: broadcast::Sender<Value>,
+    // Raw prompt traffic has a much larger ring than projected events. A
+    // session opened only for history or configuration needs no such ring.
+    raw_events: OnceLock<broadcast::Sender<Value>>,
+    raw_capacity: usize,
     events: broadcast::Sender<BufferedEvent>,
     pending: Pending,
     state: Arc<RwLock<HostState>>,
@@ -635,6 +689,14 @@ struct HostRuntime {
 }
 
 impl HostRuntime {
+    fn send_raw(&self, value: &Value) {
+        if let Some(sender) = self.raw_events.get() {
+            if sender.receiver_count() != 0 {
+                let _ = sender.send(value.clone());
+            }
+        }
+    }
+
     fn file_io(&self) -> Option<Arc<crate::file_io::FileIOService>> {
         self.file_io_bridge
             .lock()
@@ -723,7 +785,7 @@ impl HostRuntime {
         .await;
         *closed = true;
         self.closed_signal.send_replace(true);
-        let _ = self.raw_events.send(json!({"type":"host_closed"}));
+        self.send_raw(&json!({"type":"host_closed"}));
         self.fail_pending();
     }
 
@@ -1135,16 +1197,53 @@ impl HostSession {
         .await
     }
 
+    /// Launch an owned RPC child with caller-supplied, process-local environment.
+    /// These values are never stored in session options or written to the transcript.
+    pub async fn spawn_options_with_env(
+        options: SessionOptions,
+        environment: &[(&str, &str)],
+    ) -> Result<Arc<Self>, String> {
+        let reopening = options.saved_session.is_some();
+        Self::spawn_transport(
+            options,
+            &NativeStartupOptions::default(),
+            &NativeLaunch::default(),
+            None,
+            None,
+            reopening,
+            environment,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
     /// Launch an owned RPC child with explicit native CLI settings.
     pub async fn spawn_options_with_startup(
-        mut options: SessionOptions,
+        options: SessionOptions,
         startup: &NativeStartupOptions,
         fork_cut: Option<&str>,
         reopening: bool,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_positioned(
+            options,
+            startup,
+            &NativeLaunch::default(),
+            fork_cut.map(|id| (id, ForkPosition::At)),
+            reopening,
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_positioned(
+        mut options: SessionOptions,
+        startup: &NativeStartupOptions,
+        launch: &NativeLaunch,
+        fork_cut: Option<(&str, ForkPosition)>,
+        reopening: bool,
+    ) -> Result<Arc<Self>, String> {
         startup.validate_resources(options.resources.as_ref())?;
         startup.apply(&mut options);
-        Self::spawn_transport(options, startup, fork_cut, None, reopening)
+        Self::spawn_transport(options, startup, launch, fork_cut, None, reopening, &[])
             .await
             .map_err(Into::into)
     }
@@ -1191,17 +1290,25 @@ impl HostSession {
         match Self::spawn_transport(
             options.clone(),
             &startup,
+            &NativeLaunch::default(),
             None,
             Some((area, "--native-host")),
             false,
+            &[],
         )
         .await
         {
-            Err(TransportStartError::AreaFlagUnsupported(_)) => {
-                Self::spawn_transport(options, &startup, None, Some((area, "--host")), false)
-                    .await
-                    .map_err(Into::into)
-            }
+            Err(TransportStartError::AreaFlagUnsupported(_)) => Self::spawn_transport(
+                options,
+                &startup,
+                &NativeLaunch::default(),
+                None,
+                Some((area, "--host")),
+                false,
+                &[],
+            )
+            .await
+            .map_err(Into::into),
             result => result.map_err(Into::into),
         }
     }
@@ -1209,9 +1316,11 @@ impl HostSession {
     async fn spawn_transport(
         mut options: SessionOptions,
         startup: &NativeStartupOptions,
-        fork_cut: Option<&str>,
+        launch: &NativeLaunch,
+        fork_cut: Option<(&str, ForkPosition)>,
         area: Option<(&str, &str)>,
         reopening: bool,
+        environment: &[(&str, &str)],
     ) -> Result<Arc<Self>, TransportStartError> {
         let launch_guard = if area.is_none() {
             Some(startup::LaunchGuard::acquire(&options)?)
@@ -1220,6 +1329,7 @@ impl HostSession {
         };
         let resource_file = resources::StartupFile::prepare(&options).await?;
         let mut command = crate::process::background_command(&options.executable);
+        command.envs(environment.iter().copied());
         if let Some((name, flag)) = area {
             if name.is_empty() {
                 command.arg(flag);
@@ -1232,6 +1342,13 @@ impl HostSession {
         // mutation. Old native ignores this and advertises legacy semantics;
         // new native emits correlated autonomous settlements only on opt-in.
         command.env("RPI_RPC_EXECUTION_LIFECYCLE", "correlated-v1");
+        // Private RPC children are owned by this controller. An area bridge
+        // may launch a shared daemon, which must outlive this client.
+        if area.is_none() {
+            command.env("RPI_RPC_CANCEL_ON_EOF", "1");
+        } else {
+            command.env_remove("RPI_RPC_CANCEL_ON_EOF");
+        }
         command.env_remove("RPI_RPC_LOCAL_USER_SHELL");
         if startup.api_key.is_some() {
             command.arg("--rpc-startup-credential");
@@ -1254,11 +1371,12 @@ impl HostSession {
             command.arg("--session").arg(path);
         } else if let Some(source) = &options.fork_source {
             command.arg("--fork").arg(source);
-            if let Some(entry) = fork_cut {
-                // `at` includes the selected message, matching a message-level
-                // fork action that must keep the assistant reply it started from.
-                command.arg("--fork-entry").arg(entry);
-                command.arg("--fork-position").arg("at");
+            if let Some((entry, position)) = fork_cut {
+                native_value(&mut command, "--fork-entry", entry);
+                command.arg("--fork-position").arg(match position {
+                    ForkPosition::At => "at",
+                    ForkPosition::Before => "before",
+                });
             }
         } else {
             command.arg("--session-id").arg(&options.session_id);
@@ -1273,6 +1391,7 @@ impl HostSession {
             native_value(&mut command, "--provider", provider);
         }
         startup.append_to(&mut command);
+        launch.append_to(&mut command);
         crate::process::configure_permission_gate(
             &mut command,
             options.bypass,
@@ -1322,7 +1441,11 @@ impl HostSession {
         )
         .map_err(|e| e.to_string())?;
         let child_owner = child::NativeChild::start(child, launch_guard);
-        let diagnostics = startup::StderrCapture::start(stderr, child_owner.exit_signal());
+        let diagnostics = startup::StderrCapture::start(
+            stderr,
+            child_owner.exit_signal(),
+            !startup.suppress_child_stderr,
+        );
         let mut reader = BufReader::new(stdout);
         // A saved journal may need a full replay to initialize its indexes.
         // Keep new-child startup bounded separately from saved restore and area creation.
@@ -1469,7 +1592,6 @@ impl HostSession {
             )))?;
         timings.set_session(session_id);
 
-        let (raw_events, _) = broadcast::channel(16_384);
         let (events, _) = broadcast::channel(512);
         let (commands, outbound) = mpsc::channel::<Outbound>(32);
         let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
@@ -1495,7 +1617,8 @@ impl HostSession {
         let seq = Arc::new(AtomicU64::new(0));
         let runtime = Arc::new(HostRuntime {
             execution: Arc::new(StdMutex::new(ExecutionAdmission::from_ready(&ready))),
-            raw_events: raw_events.clone(),
+            raw_events: OnceLock::new(),
+            raw_capacity: 16_384,
             events: events.clone(),
             pending: pending.clone(),
             state: state.clone(),
@@ -1649,7 +1772,7 @@ impl HostSession {
                         .as_mut()
                         .unwrap()
                         .response(&mut value);
-                    let _ = raw_events.send(value.clone());
+                    runtime.send_raw(&value);
                     if value["success"] == true
                         && value["data"]["accepted"] == true
                         && value["data"]["disposition"] != "queued"
@@ -1686,7 +1809,7 @@ impl HostSession {
                         .as_mut()
                         .unwrap()
                         .event(&mut value);
-                    let _ = raw_events.send(value.clone());
+                    runtime.send_raw(&value);
                     publish_with_execution(
                         &events_reader,
                         &history_reader,
@@ -1704,7 +1827,7 @@ impl HostSession {
             writer.abort();
             let _ = writer.await;
             if let Some((stop, exit)) = child_signals {
-                stop.send_replace(true);
+                stop.request();
                 let _ = child::NativeChild::wait_checked(exit).await;
             }
         });
@@ -1879,7 +2002,10 @@ impl HostSession {
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<Value> {
-        self.runtime.raw_events.subscribe()
+        self.runtime
+            .raw_events
+            .get_or_init(|| broadcast::channel(self.runtime.raw_capacity).0)
+            .subscribe()
     }
 
     pub async fn notify(&self, mut value: Value) -> Result<(), String> {
@@ -1960,7 +2086,6 @@ impl HostSession {
     ) -> (Arc<Self>, TestEvents) {
         let (commands, outbound) = mpsc::channel(32);
         let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
-        let (raw_events, _) = broadcast::channel(capacity);
         let execution = ExecutionAdmission::from_ready(&ready);
         let changes = Arc::new(HostChanges::default());
         let (turn_end, turn_end_observer) =
@@ -1987,7 +2112,8 @@ impl HostSession {
             configuration_owner: Mutex::new(std::sync::Weak::new()),
             runtime: Arc::new(HostRuntime {
                 execution: Arc::new(StdMutex::new(execution)),
-                raw_events,
+                raw_events: OnceLock::new(),
+                raw_capacity: capacity,
                 events: broadcast::channel(capacity).0,
                 pending,
                 state: Arc::new(RwLock::new(HostState {
@@ -2663,14 +2789,17 @@ impl HostSession {
             .as_object_mut()
             .ok_or_else(|| format!("{kind}: params must be an object"))?;
         object.insert("type".into(), json!(kind));
-        let response = self.send_timeout(params, timeout).await?;
+        let mut response = self.send_timeout(params, timeout).await?;
         if response["success"] != true {
             return Err(format!(
                 "{kind}: {}",
                 response["error"].as_str().unwrap_or("invalid RPC response")
             ));
         }
-        Ok(response["data"].clone())
+        Ok(response
+            .get_mut("data")
+            .map(Value::take)
+            .unwrap_or_default())
     }
 }
 
@@ -2764,7 +2893,11 @@ impl TestEvents {
                 }
             }
         }
-        let result = match self.0.runtime.raw_events.send(value) {
+        let result = match self.0.runtime.raw_events.get() {
+            Some(sender) => sender.send(value),
+            None => Err(broadcast::error::SendError(value)),
+        };
+        let result = match result {
             Err(_) if delivered => Ok(0),
             result => result,
         };
@@ -2924,6 +3057,25 @@ mod tests {
     include!("host_file_io_tests.rs");
     include!("host_retirement_tests.rs");
     include!("host_execution_tests.rs");
+
+    #[tokio::test]
+    async fn raw_ring_is_lazy_and_reused_across_subscriptions() {
+        let (stdin, _peer) = tokio::io::duplex(1024);
+        let (session, events) = HostSession::test_connection(stdin, 16);
+        events.send_projected(json!({"type":"progress"})).await;
+        assert!(session.runtime.raw_events.get().is_none());
+        assert_eq!(session.history(None).await.len(), 1);
+        let mut first = session.subscribe_raw();
+        let mut second = session.subscribe_raw();
+        session
+            .runtime
+            .send_raw(&json!({"type":"progress","index":1}));
+        assert_eq!(first.try_recv().unwrap()["index"], 1);
+        assert_eq!(second.try_recv().unwrap()["index"], 1);
+        drop(first);
+        session.terminate().await;
+        assert_eq!(second.try_recv().unwrap()["type"], "host_closed");
+    }
 
     #[tokio::test]
     async fn child_binding_identity_uses_launch_metadata_not_a_ready_wire_field() {
@@ -3165,7 +3317,7 @@ mod tests {
         );
         for (index, raw) in frames.iter().enumerate() {
             // Same ordering as the native reader: raw first, projection second.
-            session.runtime.raw_events.send(raw.clone()).unwrap();
+            session.runtime.send_raw(raw);
             publish(
                 &session.runtime.events,
                 &session.runtime.history,

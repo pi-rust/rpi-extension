@@ -171,10 +171,10 @@ advertising `maxAppendSystemPromptBytes`.
 
 When the native host **loads the `rpi-web` extension**, its `BeforeAgentStart`
 hook appends a short file-reference guide to the current system prompt on each
-run. It preserves the entire original prompt and other extensions' additions;
-a marker prevents duplicate sections. Missing/malformed prompt envelopes are
-left unchanged. The initial native process directory is included as JSON-quoted
-path data, not inferred from the browser or a shell's temporary `cd`.
+run. The guide preserves the host's original prompt and any additions from
+other extensions. The host's default prompt supplies the session working
+directory. A marker prevents duplicate sections, and the hook skips missing
+or malformed prompt envelopes.
 
 The guide asks the model to use verified project-root-relative paths for the
 main checkout, absolute paths for other Git worktrees, and standard Markdown
@@ -203,9 +203,10 @@ python3 packages/rpi-web/scripts/verify-file-links.py \
   --extension /absolute/path/to/built/librpi_web_extension.dylib
 ```
 
-Use the platform's built library suffix (`.dll` on Windows). The script creates
-an isolated profile, temporary transcripts and deterministic local model; it
-neither installs the extension nor restarts a running service.
+Use the platform's built library suffix (`.dll` on Windows). On Unix, run the
+script again with `--shared-host` to verify the working directories of two
+projects served by one isolated native host. The script uses a temporary
+profile, temporary transcripts and a deterministic loopback model.
 
 ### Idle session timeout
 
@@ -548,6 +549,10 @@ rpi-web --project /work/project-a --add-project /work/project-b --add-project /w
 ```
 
 Sessions are grouped by project. New sessions use the selected project as the tools' working directory; forks and clones retain their source project. Session menus support rename, tags, pin, archive, and restore. Archiving retains history and does not cancel a running task. Sidebar search filters project names, session titles, tags, and ids; tag and status selectors provide narrower views.
+
+When tool messages are grouped, the summary counts calls by extension category.
+Expand the group to see the individual calls and their results. During file
+uploads, the ring around the attachment icon shows progress for the current file.
 
 ### Composer footer and runtime details
 

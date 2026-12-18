@@ -227,6 +227,25 @@ impl Writer {
         .await
     }
 
+    /// Tell the client that an autonomous run started or ended, on the same
+    /// ordered path as the run's output (`_rpi/external_run`).
+    pub(crate) async fn notify_external_run_state(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        state: &str,
+        error: Option<&str>,
+    ) -> std::io::Result<()> {
+        let mut params = json!({"sessionId":session_id,"runId":run_id,"state":state});
+        if let Some(error) = error {
+            params["error"] = json!(error.chars().take(500).collect::<String>());
+        }
+        self.write_configuration(
+            &json!({"jsonrpc":"2.0","method":"_rpi/external_run","params":params}),
+        )
+        .await
+    }
+
     /// Usage frames alone share the configuration transport's fail-closed deadline.
     async fn write_context_usage(&self, value: &Value) -> std::io::Result<()> {
         // Keep ownership outside select: timeout closes the connection before
@@ -256,22 +275,10 @@ impl Writer {
         id: &Value,
         result: Value,
         session_id: &str,
-        compact_available: bool,
+        session: &Session,
     ) {
         self.respond(id, result).await;
-        if compact_available {
-            self.notify(
-                "session/update",
-                json!({
-                    "sessionId": session_id,
-                    "update": {"sessionUpdate":"available_commands_update", "availableCommands":[{
-                        "name":"compact", "description":"Compact the conversation context",
-                        "input":{"hint":"Optional instructions"}
-                    }]}
-                }),
-            )
-            .await;
-        }
+        session.announce_commands(self, session_id, true).await;
     }
 
     /// Answer a JSON-RPC request with an error.
@@ -1329,7 +1336,6 @@ where
                                 "[rpi-acp] session {session_id}: config options unavailable: {error}"
                             ),
                         }
-                        let compact_available = session.compact_available();
                         sessions
                             .lock()
                             .await
@@ -1338,7 +1344,7 @@ where
                             result["configOptions"] = config["configOptions"].clone();
                         }
                         writer
-                            .respond_session(&id, result, &session_id, compact_available)
+                            .respond_session(&id, result, &session_id, &session)
                             .await;
                         session
                             .initial_context_usage(&writer, &session_id, &state)
@@ -1592,7 +1598,6 @@ where
                                         "[rpi-acp] session {session_id}: config options unavailable: {error}"
                                     ),
                                 }
-                                let compact_available = session.compact_available();
                                 session.preserve_transcript();
                                 sessions
                                     .lock()
@@ -1602,7 +1607,7 @@ where
                                     result["configOptions"] = config["configOptions"].clone();
                                 }
                                 writer
-                                    .respond_session(&id, result, session_id, compact_available)
+                                    .respond_session(&id, result, session_id, &session)
                                     .await;
                                 session
                                     .initial_context_usage(&writer, session_id, &state)

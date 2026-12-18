@@ -11,6 +11,20 @@
   margin-block: 0;
   border-bottom-color: light-dark(#ecece8, #333331);
 }
+/* Tool rows keep no margin of their own so that a run of adjacent calls shares
+   one divider per row. That leaves the divider flush against the next block
+   when the run ends, so the room is added before whatever follows instead.
+   A sibling that is itself a tool row is excluded, which keeps the
+   shared-divider run intact in the flat layout.
+
+   The gap matches the room above a tool row (a message's bottom margin) and is
+   measured from the divider, because the divider is the ink the reader sees at
+   the bottom of the row. e2e/tool-row-spacing.spec.ts pins both. */
+.workspace
+  .transcript-row:has(> .tool-card)
+  + .transcript-row:not(:has(> .tool-card)) {
+  margin-block-start: var(--transcript-tool-gap, 24px);
+}
 .workspace .transcript-row .tool-card > summary {
   display: grid;
   grid-template-columns: var(--tool-status-width) minmax(0, 1fr) minmax(0, auto) 14px;
@@ -475,4 +489,42 @@
 .structured-tool-facts dd {
   margin: 0;
   user-select: text;
+}
+
+.settings-row-tool-display .project-mode {
+  width: 176px;
+  margin-bottom: 0;
+}
+.settings-row-tool-display .project-mode button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* Grouped tool activity: one summary row for a run of adjacent tool calls. */
+.workspace .transcript-row > .grouped-tool-card {
+  margin-block: 0;
+}
+.workspace .grouped-tool-card .grouped-tool-detail {
+  padding-inline-start: 0;
+  border-left: 0;
+}
+.workspace .grouped-tool-card > summary .tool-action {
+  font-weight: 500;
+}
+.grouped-tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.grouped-tool-item + .grouped-tool-item {
+  border-block-start: 1px solid var(--line);
+}
+/* A member keeps its own disclosure, but not the outer card's indent. */
+.workspace .grouped-tool-item .tool-card > summary {
+  padding-inline: 4px;
+}
+.workspace .grouped-tool-item .tool-card > .tool-detail {
+  padding-inline-start: 18px;
 }

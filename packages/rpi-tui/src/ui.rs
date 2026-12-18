@@ -1,16 +1,27 @@
 //! Terminal presentation and input. Native session state lives in extcore.
 
+mod ask;
+mod assistant;
+mod brand;
+mod command;
 mod completion;
+pub(crate) use completion::merge_path_candidates;
+mod document;
+mod file_theme;
+mod help;
 mod images;
 mod keybindings;
 mod panels;
+mod provider;
+mod side;
 mod tools;
+mod welcome;
 #[cfg(any(windows, test))]
 mod windows_paste;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,19 +32,20 @@ use crossterm::event::{
     MouseEventKind,
 };
 use rpi_tui::{
-    bash_execution::{BashExecutionComponent, BashTruncation},
-    display_context::{self, DisplayContext},
+    bash_execution::BashExecutionComponent,
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
-    theme,
-    theme_json::ThemeJson,
-    AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container, Editor,
-    EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown, ProcessTerminal,
-    ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
+    theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container,
+    Editor, EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown,
+    ProcessTerminal, ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack,
+    TUI,
 };
 use serde_json::Value;
 
-use crate::appearance::{resolve_theme, Preferences, ThemeChoice};
+use crate::appearance::{resolve_theme, themes, Preferences, ThemeChoice};
+use crate::options_picker::PickerView;
+use crate::session_menu::SessionMenu;
+use assistant::AssistantRow;
 use images::{ImageBudget, StagedImages};
 use tools::{safe_excerpt, ToolRow};
 
@@ -41,9 +53,16 @@ pub enum Input {
     Submit { text: String, follow_up: bool },
     Interrupt,
     Escape,
-    Older,
+    History(HistoryStep),
     Dequeue,
     Shortcut(Shortcut),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryStep {
+    Older,
+    Newer,
+    Latest,
 }
 
 #[derive(Clone, Copy)]
@@ -53,9 +72,12 @@ pub(crate) enum Shortcut {
     },
     Thinking,
     CompleteCommand,
+    ResolveCompletion(KeyEvent),
     ExtensionKey(KeyEvent),
-    SideFocus,
     ChooseModel,
+    BrowsePage {
+        older: bool,
+    },
     ExternalEditor,
     ToggleToolOutputs,
     ToggleThinkingVisibility,
@@ -85,31 +107,91 @@ impl Draft {
     }
 }
 
+struct StartupLogo;
+
+impl Component for StartupLogo {
+    fn render(&self, width: usize) -> Vec<String> {
+        brand::lockup(width)
+    }
+
+    fn invalidate(&self) {}
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A command's transient rows retire together when the native run settles.
+/// Never mark committed custom messages, even when styled like a notice.
+struct NoticeRow(Arc<dyn Component>);
+
+impl Component for NoticeRow {
+    fn render(&self, width: usize) -> Vec<String> {
+        self.0.render(width)
+    }
+    fn invalidate(&self) {
+        self.0.invalidate();
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+// The pre-session picker has no chat pane, footer or text-input caret.
+// It shares the same selection and filter as the in-session /session menu.
+struct ResumeFilter(Arc<PickerView>);
+impl Component for ResumeFilter {
+    fn render(&self, width: usize) -> Vec<String> {
+        Text::new(format!("  Filter: {}", safe_text(&self.0.query())), 0, 0).render(width)
+    }
+    fn invalidate(&self) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub struct Screen {
     fullscreen: bool,
-    display: Arc<DisplayContext>,
+    active_theme: Mutex<file_theme::Active>,
+    discover_themes: bool,
+    launch_theme: Option<String>,
+    theme_choices: Vec<ThemeChoice>,
+    editor_padding: usize,
+    verbose: bool,
     show_images: AtomicBool,
     hide_thinking: AtomicBool,
     tool_outputs_expanded: bool,
     auto_copy: AtomicBool,
     terminal_progress: bool,
     terminal: Arc<TuiAltScreen>,
+    session_layout: Arc<rpi_tui::HStack>,
+    side: Mutex<side::Side>,
     editor: Arc<Editor>,
     bindings: Arc<Keybindings>,
     prompt_recall: Mutex<PromptRecall>,
+    login_args: Mutex<Option<Editor>>,
     submissions: mpsc::Receiver<String>,
     input: Option<TerminalInput>,
+    input_wake: Arc<tokio::sync::Notify>,
+    header: Arc<Container>,
+    setup: Arc<Container>,
     rows: Arc<Container>,
+    durable_notice: Arc<Container>,
+    has_notices: AtomicBool,
     search: AltScreenSearch,
     completion: completion::Completion,
     panels: Mutex<panels::Panels>,
+    document: Arc<document::Document>,
     shortcut_names: Mutex<std::collections::HashSet<String>>,
     claimed_keys: Mutex<std::collections::HashSet<KeyCode>>,
     replay_key: Mutex<Option<KeyEvent>>,
+    key_sequence: AtomicUsize,
     search_bar: Arc<SearchBar>,
-    status: Arc<Text>,
+    pending: Arc<Container>,
+    status: Arc<Container>,
+    title_working: Mutex<Option<bool>>,
     footer: Arc<crate::footer::Footer>,
-    dialog: Arc<Text>,
+    dialog: Arc<Container>,
     editor_slot: Arc<Container>,
     question: Mutex<Option<Question>>,
     attachments: Mutex<StagedImages>,
@@ -118,8 +200,9 @@ pub struct Screen {
     clipboard: Mutex<Option<arboard::Clipboard>>,
     user_shell: Option<Arc<BashExecutionComponent>>,
     assistant: Option<usize>,
-    assistants: Vec<AssistantRow>,
+    assistants: Vec<Arc<AssistantRow>>,
     tools: HashMap<String, ToolRow>,
+    history_tools: Vec<Arc<rpi_tui::ToolExecutionComponent>>,
     state_cards: HashMap<&'static str, Arc<rpi_tui::ToolExecutionComponent>>,
     tool_args: HashMap<String, String>,
 }
@@ -213,97 +296,130 @@ struct Question {
 }
 
 enum DialogEditor {
+    Ask(Arc<ask::Answer>),
+    Picker(Arc<PickerView>),
     Text(Arc<Editor>),
-    Secret(Arc<rpi_tui::Input>),
+    SingleLine(Arc<rpi_tui::Input>),
+    // Native provider forms hand Ctrl+C to the field and only Esc
+    // cancels. Extension inputs and selection lists accept both.
+    ProviderField(Arc<rpi_tui::Input>),
+    Protocol(Arc<rpi_tui::SelectList>),
+    Waiting,
 }
 
 impl DialogEditor {
     fn component(&self) -> Arc<dyn Component> {
         match self {
+            Self::Picker(view) => view.component(),
             Self::Text(editor) => editor.clone(),
-            Self::Secret(editor) => editor.clone(),
+            Self::SingleLine(editor) | Self::ProviderField(editor) => editor.clone(),
+            Self::Protocol(list) => list.clone(),
+            Self::Waiting => Arc::new(Text::new("Please wait…", 0, 0)),
+            Self::Ask(answer) => answer.clone(),
         }
     }
 
     fn focus(&self, focused: bool) {
         match self {
+            Self::Picker(view) => view.focus(focused),
             Self::Text(editor) => editor.set_focused(focused),
-            Self::Secret(editor) => editor.set_focused(focused),
+            Self::SingleLine(editor) | Self::ProviderField(editor) => editor.set_focused(focused),
+            Self::Protocol(_) | Self::Waiting => {}
+            Self::Ask(answer) => answer.focus(focused),
         }
     }
 
     fn value(&self) -> String {
         match self {
+            Self::Picker(_) | Self::Waiting => String::new(),
             Self::Text(editor) => editor.get_expanded_text(),
-            Self::Secret(editor) => editor.get_value(),
+            Self::SingleLine(editor) | Self::ProviderField(editor) => editor.get_value(),
+            Self::Protocol(list) => list
+                .get_selected_item()
+                .map(|item| item.value)
+                .unwrap_or_default(),
+            Self::Ask(answer) => answer.value(),
         }
     }
 
     fn clear(&self) {
         match self {
+            Self::Picker(_) => {}
             Self::Text(editor) => editor.set_text(""),
-            Self::Secret(editor) => editor.clear(),
+            Self::SingleLine(editor) | Self::ProviderField(editor) => editor.clear(),
+            Self::Protocol(_) | Self::Waiting => {}
+            Self::Ask(answer) => answer.clear(),
         }
     }
 
-    fn key(&self, key: crossterm::event::KeyEvent) {
+    fn key(&self, terminal: &TuiAltScreen, key: crossterm::event::KeyEvent) {
         match self {
+            // Filtering changes the height of the dock. Keep the query and
+            // its result list stable between layout measurement and paint.
+            Self::Picker(view) => terminal.update_components(|| view.key(key)),
             Self::Text(editor) => {
                 editor.handle_key(key);
             }
-            Self::Secret(editor) => editor.handle_key(key),
+            Self::SingleLine(editor) | Self::ProviderField(editor) => editor.handle_key(key),
+            Self::Waiting => {}
+            Self::Protocol(list) => match key.code {
+                KeyCode::Char(number @ '1'..='3') => {
+                    list.set_selected_index((number as usize) - ('1' as usize))
+                }
+                _ => list.handle_key(key),
+            },
+            Self::Ask(answer) => answer.key(key),
         }
     }
 
-    fn paste(&self, text: &str) {
+    fn paste(&self, terminal: &TuiAltScreen, text: &str) {
         let text = safe_text(text);
         match self {
+            Self::Picker(view) => terminal.update_components(|| view.paste(&text)),
             Self::Text(editor) => editor.handle_paste(&text),
-            Self::Secret(editor) => editor.handle_paste(&text),
+            Self::SingleLine(editor) | Self::ProviderField(editor) => editor.handle_paste(&text),
+            Self::Protocol(_) | Self::Waiting => {}
+            Self::Ask(answer) => answer.paste(&text),
         }
     }
 }
 
-struct AssistantRow {
-    component: Arc<AssistantMessageComponent>,
-    error: Option<(String, String)>,
+fn error_row(text: &str) -> Arc<Text> {
+    let color = theme().colors.error;
+    let mut text = safe_text(text);
+    if let Some((end, _)) = text.char_indices().nth(16 * 1024) {
+        text.truncate(end);
+        text.push('…');
+    }
+    let message = format!("  {} {}", color.fg("✗"), color.fg(&text));
+    Arc::new(Text::new(message, 1, 0))
 }
 
-impl AssistantRow {
-    fn toggle_thinking(&self) {
-        self.set_thinking(!self.component.expand_thinking().unwrap_or(true));
-    }
-
-    fn set_thinking(&self, expanded: bool) {
-        self.component.set_expand_thinking(Some(expanded));
-        self.render_error();
-    }
-
-    fn render_error(&self) {
-        if let Some((error, reason)) = &self.error {
-            self.component.update_error(error, reason);
+// Keep the provider diagnostic separate from assistant content. In particular,
+// aborting a streamed turn must not replace its partial reply or thinking.
+pub(crate) fn assistant_diagnostic(message: &Value) -> Option<&str> {
+    let fallback = match message["stopReason"].as_str()? {
+        "aborted" => "Request aborted.",
+        "error" => "Provider request failed.",
+        "length" => {
+            "Response was truncated at the output-token limit (max_tokens) before it finished. \
+             Lower the thinking level or raise the model's maxTokens."
         }
-    }
+        _ => return None,
+    };
+    Some(
+        message["errorMessage"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(fallback),
+    )
 }
 
 impl Screen {
-    pub fn open(fullscreen: bool, footer_mode: crate::footer::Mode) -> Result<Self, String> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err("rpi-tui requires a terminal on stdin and stdout".into());
-        }
-        let rows = Arc::new(Container::new());
-        let status = Arc::new(Text::new("rpi-tui", 1, 0));
-        let footer = Arc::new(crate::footer::Footer::new(footer_mode));
-        let dialog = Arc::new(Text::new("", 1, 0));
-        let preferences = Preferences::load();
-        let terminal_progress = preferences
-            .as_ref()
-            .map_or(true, |value| value.terminal_progress);
-        let editor_padding = preferences
-            .as_ref()
-            .map(|value| value.editor_padding.min(16))
-            .unwrap_or_default();
-        let bindings = Arc::new(keybindings::load());
+    fn make_editor(
+        bindings: &Arc<Keybindings>,
+        editor_padding: usize,
+    ) -> (Arc<Editor>, mpsc::Receiver<String>) {
         let editor = Arc::new(Editor::new(
             EditorOptions {
                 padding_x: editor_padding,
@@ -322,14 +438,117 @@ impl Screen {
                 );
             }
         }));
+        let (submit, submissions) = mpsc::channel();
+        editor.on_submit(Arc::new(move |text| {
+            let _ = submit.send(text.to_owned());
+        }));
+        (editor, submissions)
+    }
+
+    pub(crate) fn theme_choices(&self) -> &[ThemeChoice] {
+        &self.theme_choices
+    }
+
+    pub(crate) fn configure_project(
+        &mut self,
+        directory: Option<std::path::PathBuf>,
+    ) -> Preferences {
+        let mut prefs = Preferences::startup(directory.as_deref());
+        prefs.quiet_startup &= !self.verbose;
+        let padding = prefs.editor_padding.min(16);
+        if padding != self.editor_padding {
+            let (editor, submissions) = Self::make_editor(&self.bindings, padding);
+            self.editor.set_focused(false);
+            editor.set_focused(true);
+            self.editor_slot.replace_children(vec![editor.clone()]);
+            self.terminal.set_focus(Some(editor.clone()));
+            self.editor = editor;
+            self.editor_padding = padding;
+            self.submissions = submissions;
+        }
+        self.completion.set_visible(prefs.autocomplete_items);
+        self.terminal_progress = prefs.terminal_progress;
+        self.set_image_visibility(prefs.show_images);
+        if self.discover_themes {
+            self.theme_choices = themes(true, directory.as_deref());
+            let spec = self.launch_theme.as_deref().unwrap_or(&prefs.theme);
+            if let Err(error) = resolve_theme(spec, self.theme_choices())
+                .and_then(|choice| self.apply_theme(&choice, spec))
+            {
+                // A failed project theme must never retain the previous
+                // project's live palette or file watch.
+                let _ = self.apply_theme(
+                    &crate::appearance::ThemeChoice::Preset("dark", theme::ThemePreset::Dark),
+                    "dark",
+                );
+                self.error(&error);
+            }
+        }
+        prefs
+    }
+
+    pub(crate) fn discover_themes(&self) -> bool {
+        self.discover_themes
+    }
+
+    pub fn open(fullscreen: bool, launch: &crate::launch::LaunchOptions) -> Result<Self, String> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("rpi-tui requires a terminal on stdin and stdout".into());
+        }
+        let rows = Arc::new(Container::new());
+        let pending = Arc::new(Container::new());
+        let status = Arc::new(Container::new());
+        let footer = Arc::new(crate::footer::Footer::new(launch.footer));
+        let dialog = Arc::new(Container::new());
+        let preferences = Preferences::load();
+        let terminal_progress = preferences
+            .as_ref()
+            .map_or(true, |value| value.terminal_progress);
+        let editor_padding = preferences
+            .as_ref()
+            .map(|value| value.editor_padding.min(16))
+            .unwrap_or_default();
+        let bindings = Arc::new(keybindings::load());
+        let (editor, submissions) = Self::make_editor(&bindings, editor_padding);
         let editor_slot = Arc::new(Container::new());
         editor_slot.add_child(editor.clone());
         let attachment_status = Arc::new(Container::new());
-        let scroll = Arc::new(ScrollView::primary(rows.clone()));
+        let header = Arc::new(Container::new());
+        let setup = Arc::new(Container::new());
+        let document = Arc::new(Container::new());
+        document.add_child(header.clone());
+        document.add_child(setup.clone());
+        document.add_child(rows.clone());
+        let durable_notice = Arc::new(Container::new());
+        document.add_child(durable_notice.clone());
+        document.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        let document = Arc::new(document::Document::new(document));
+        let scroll = Arc::new(ScrollView::new(
+            document.clone(),
+            rpi_tui::scroll_view::ScrollViewOptions {
+                follow: rpi_tui::FollowMode::End,
+                primary: true,
+                scrollbar: rpi_tui::scroll_view::ScrollbarMode::Hidden,
+                ..Default::default()
+            },
+        ));
         let panels = panels::Panels::new(scroll);
         let search_bar = Arc::new(SearchBar::new());
         let completion =
             completion::Completion::new(preferences.as_ref().map_or(5, |p| p.autocomplete_items));
+        let dock = Arc::new(VStack::from_children(vec![
+            StackChild::Entry(StackEntry::new(pending.clone())),
+            StackChild::Entry(StackEntry::new(status.clone())),
+            StackChild::Entry(StackEntry::new(dialog.clone())),
+            StackChild::Entry(StackEntry::new(attachment_status.clone())),
+            StackChild::Entry(StackEntry::new(completion.slot.clone())),
+            StackChild::Entry(StackEntry::new(panels.above.clone())),
+            StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
+            StackChild::Entry(StackEntry::new(panels.below.clone())),
+            StackChild::Entry(StackEntry::new(search_bar.clone())),
+            StackChild::Entry(StackEntry::new(footer.clone())),
+            StackChild::Entry(StackEntry::new(panels.footer.clone())),
+        ]));
         let root = Arc::new(VStack::from_children(vec![
             StackChild::Entry(
                 StackEntry::new(panels.transcript.clone())
@@ -338,57 +557,79 @@ impl Screen {
                     .shrink(1)
                     .min_size(1),
             ),
-            StackChild::Entry(StackEntry::new(search_bar.clone())),
-            StackChild::Entry(StackEntry::new(status.clone())),
-            StackChild::Entry(StackEntry::new(dialog.clone())),
-            StackChild::Entry(StackEntry::new(attachment_status.clone())),
-            StackChild::Entry(StackEntry::new(completion.slot.clone())),
-            StackChild::Entry(StackEntry::new(panels.above.clone())),
-            StackChild::Entry(StackEntry::new(editor_slot.clone()).shrink(0).min_size(3)),
-            StackChild::Entry(StackEntry::new(panels.below.clone())),
-            StackChild::Entry(StackEntry::new(footer.clone())),
-            StackChild::Entry(StackEntry::new(panels.footer.clone())),
+            StackChild::Entry(StackEntry::new(dock).shrink(1)),
         ]));
-        let display = Arc::new(DisplayContext::new(rpi_tui::get_capabilities()));
-        let terminal = display_context::with(Some(&display), || {
-            Arc::new(TuiAltScreen::new(
-                Box::new(ProcessTerminal::new()),
-                false,
-                None,
-            ))
-        });
+        let terminal = Arc::new(TuiAltScreen::new(
+            Box::new(ProcessTerminal::new()),
+            true,
+            None,
+        ));
         terminal.set_main_screen_mode(!fullscreen);
-        terminal.set_layout_root(Some(root));
+        let shortcut = bindings
+            .get_keys(keys::BOTTOM)
+            .iter()
+            .map(|combo| combo.display())
+            .collect::<Vec<_>>()
+            .join("/");
+        let jump = if shortcut.is_empty() {
+            " ↓ Jump to latest message ".to_owned()
+        } else {
+            format!(" ↓ Jump to latest message · {shortcut} ")
+        };
+        terminal.set_scroll_to_end_indicator(Some(Arc::new(move || {
+            let colors = theme().colors;
+            format!(
+                "{}{}{jump}\x1b[39m\x1b[49m",
+                colors.selection.to_bg(),
+                colors.text.to_fg()
+            )
+        })));
+        let side = side::Side::new(root, &panels, footer.clone(), bindings.clone());
+        terminal.set_layout_root(Some(side.workspace.clone()));
         terminal.set_focus(Some(editor.clone()));
         editor.set_focused(true);
-        let (submit, submissions) = mpsc::channel();
-        editor.on_submit(Arc::new(move |text| {
-            let _ = submit.send(text.to_owned());
-        }));
+        let input_wake = Arc::new(tokio::sync::Notify::new());
         let mut screen = Self {
             fullscreen,
-            display,
             show_images: AtomicBool::new(true),
+            active_theme: Mutex::default(),
+            discover_themes: !launch.no_themes,
+            launch_theme: launch.theme.clone(),
+            theme_choices: themes(!launch.no_themes, None),
+            editor_padding,
+            verbose: launch.verbose,
             hide_thinking: AtomicBool::new(false),
             tool_outputs_expanded: false,
             auto_copy: AtomicBool::new(true),
             terminal_progress,
             terminal,
+            session_layout: side.workspace.clone(),
+            side: Mutex::new(side),
             editor,
             bindings,
             prompt_recall: Mutex::default(),
+            login_args: Mutex::default(),
             submissions,
             input: None,
+            input_wake: input_wake.clone(),
+            header,
+            setup,
             rows,
+            durable_notice,
+            has_notices: AtomicBool::new(false),
             search: AltScreenSearch::new(),
             completion,
             panels: Mutex::new(panels),
+            document,
             shortcut_names: Mutex::default(),
             claimed_keys: Mutex::default(),
             replay_key: Mutex::default(),
+            key_sequence: AtomicUsize::new(0),
             search_bar,
             footer,
+            pending,
             status,
+            title_working: Mutex::default(),
             dialog,
             editor_slot,
             question: Mutex::new(None),
@@ -400,24 +641,32 @@ impl Screen {
             assistant: None,
             assistants: Vec::new(),
             tools: HashMap::new(),
+            history_tools: Vec::new(),
             state_cards: HashMap::new(),
             tool_args: HashMap::new(),
         };
         screen.terminal.start_render_scheduler();
         screen.terminal.start_readerless();
         screen.input = Some(
-            TerminalInput::start(screen.terminal.clone(), terminal_progress)
-                .map_err(|error| error.to_string())?,
+            TerminalInput::start(
+                screen.terminal.clone(),
+                terminal_progress,
+                screen.input_wake.clone(),
+            )
+            .map_err(|error| error.to_string())?,
         );
         match preferences {
             Ok(preferences) => {
                 screen.set_hide_thinking(preferences.hide_thinking);
                 screen.set_copy_on_select(preferences.copy_on_select);
                 screen.set_image_visibility(preferences.show_images);
-                if let Err(error) =
-                    resolve_theme(&preferences.theme).and_then(|choice| screen.apply_theme(&choice))
-                {
-                    screen.notice(&format!("Could not load the terminal theme: {error}"));
+                if screen.discover_themes() {
+                    let spec = launch.theme.as_deref().unwrap_or(&preferences.theme);
+                    if let Err(error) = resolve_theme(spec, screen.theme_choices())
+                        .and_then(|choice| screen.apply_theme(&choice, spec))
+                    {
+                        screen.notice(&format!("Could not load the terminal theme: {error}"));
+                    }
                 }
             }
             Err(error) => screen.notice(&format!("Could not load terminal appearance: {error}")),
@@ -440,8 +689,7 @@ impl Screen {
         state: &crate::footer::Metrics,
         location: (&str, Option<&str>),
         name: &str,
-        label: &str,
-        thinking: Option<&str>,
+        model: (&str, Option<&str>),
         extension: &str,
         visibility: crate::footer::AutoVisibility,
     ) {
@@ -449,87 +697,171 @@ impl Screen {
         footer.set_cwd(&Self::footer_label(location.0));
         footer.set_git_branch(location.1.map(Self::footer_label).as_deref());
         footer.set_session_name(Some(&Self::footer_label(name)));
-        footer.set_model(&Self::footer_label(label));
-        footer.set_thinking_level(thinking.map(Self::footer_label).as_deref());
+        footer.set_model(&Self::footer_label(model.0));
+        footer.set_thinking_level(model.1.map(Self::footer_label).as_deref());
         footer.set_extension_status(&Self::footer_label(extension));
         footer.set_usage(state.usage);
         footer.set_cache_hit_rate(state.hit_rate);
         footer.set_context_usage(state.percent, state.window);
         footer.set_auto_compact(state.auto_compact);
         *self.footer.automatic.lock().unwrap() = visibility;
-        self.status.set_text("");
+        self.status.clear();
         self.footer.active.store(true, Ordering::Relaxed);
         self.terminal.request_render(false);
     }
 
     pub fn status(&self, text: &str) {
         self.footer.active.store(false, Ordering::Relaxed);
-        self.status.set_text(safe_text(text));
+        self.status
+            .replace_children(vec![Arc::new(Text::new(safe_text(text), 1, 0))]);
         self.terminal.request_render(false);
     }
 
-    pub(crate) fn program_status(&self, state: ProgramState) {
+    pub(crate) fn pending_queue(&self, queue: &Value) {
+        let muted = theme().colors.muted;
+        let mut rows: Vec<Arc<dyn Component>> = vec![];
+        for (name, label) in [("steering", "Steering"), ("followUp", "Follow-up")] {
+            for text in queue[name]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if rows.is_empty() {
+                    rows.push(Arc::new(rpi_tui::Spacer::new(1)))
+                }
+                rows.push(Arc::new(Text::new(
+                    muted.fg(&format!("{label}: {}", safe_excerpt(text, 1024))),
+                    1,
+                    0,
+                )));
+            }
+        }
+        if !rows.is_empty() {
+            let hint = format!(
+                "↳ {} to edit all queued messages",
+                self.binding_label(keys::DEQUEUE)
+            );
+            rows.push(Arc::new(Text::new(muted.fg(&hint), 1, 0)));
+        }
+        self.pending.replace_children(rows);
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn tick_working(&self) {
+        self.panels
+            .lock()
+            .unwrap()
+            .reflow(&self.terminal, self.fullscreen);
+        self.sync_side();
+        if self.editor.working().is_some() || self.side.lock().unwrap().animating() {
+            self.terminal.request_render(false);
+        }
+    }
+
+    pub(crate) fn program_status(&self, state: ProgramState, running: bool, message: Option<&str>) {
+        // The question overlay blocks input but does not restart the run clock.
+        let working = running && self.terminal_progress;
+        if working != self.editor.working().is_some() {
+            self.editor
+                .set_working(working.then(|| rpi_tui::editor::WorkingState {
+                    started_at: std::time::Instant::now(),
+                    message: "Working…".into(),
+                }));
+            self.terminal.request_render(false);
+        }
+        if self.title_working.lock().unwrap().replace(running) != Some(running) {
+            self.terminal
+                .set_title(if running { "@ rpi ⟳" } else { "@ rpi" });
+        }
         if self.terminal_progress {
             self.terminal.set_program_status(&ProgramStatus {
                 state,
                 app: Some("rpi-tui"),
-                message: None,
+                message: message.and_then(|text| text.lines().next()),
             });
         }
     }
 
-    pub fn dialog(&self, request_id: Option<&str>, text: &str, initial: Option<&str>) {
-        self.show_dialog(request_id, text, initial, false);
+    pub(crate) fn resume_picker(&self, view: &Arc<PickerView>) {
+        let PickerView::Search(search) = view.as_ref() else {
+            return;
+        };
+        self.options(view);
+        let root = Arc::new(Container::new());
+        root.add_child(Arc::new(Text::new("Resume session", 2, 1)));
+        root.add_child(Arc::new(Text::new(
+            "  Type to filter · Tab: all projects · Enter to resume · Esc to cancel",
+            0,
+            0,
+        )));
+        root.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        root.add_child(Arc::new(ResumeFilter(view.clone())));
+        root.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        root.add_child(search.list().clone());
+        self.terminal.set_layout_root(Some(root));
     }
 
-    pub(crate) fn secret_dialog(&self, text: &str) {
-        self.show_dialog(Some("provider-auth"), text, None, true);
-    }
-
-    fn show_dialog(
-        &self,
-        request_id: Option<&str>,
-        text: &str,
-        initial: Option<&str>,
-        masked: bool,
-    ) {
-        if self.dialog.get_text() != safe_text(text) {
-            self.dialog.set_text(safe_text(text));
-            self.terminal.request_render(false);
+    pub(crate) fn clear_resume_filter(&self, view: &PickerView) -> bool {
+        if let PickerView::Search(search) = view {
+            if !view.query().is_empty() {
+                search.set_search_text("");
+                self.terminal.request_render(false);
+                return true;
+            }
         }
+        false
+    }
+
+    pub(crate) fn close_resume_picker(&self) {
+        self.close_dialog();
+        self.terminal
+            .set_layout_root(Some(self.session_layout.clone()));
+    }
+
+    pub(crate) fn refresh_picker(&self) {
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn options(&self, view: &Arc<PickerView>) {
         let mut question = self.question.lock().expect("question editor");
-        if question.as_ref().map(|q| q.id.as_str()) == request_id {
+        if matches!(question.as_ref().map(|q| &q.editor),Some(DialogEditor::Picker(current)) if Arc::ptr_eq(current,view))
+        {
             return;
         }
-        if let Some(previous) = question.take() {
-            previous.editor.focus(false);
-        }
-        if let Some(id) = request_id {
+        self.install_dialog(
+            &mut question,
+            Question {
+                id: "native-options".into(),
+                editor: DialogEditor::Picker(view.clone()),
+            },
+            view.component(),
+        );
+    }
+
+    fn install_dialog(
+        &self,
+        current: &mut Option<Question>,
+        next: Question,
+        frame: Arc<dyn Component>,
+    ) {
+        // A taller or shorter editor changes the space available for the
+        // transcript. Swap slots and focus between frames, never between the
+        // outer stack measuring the dock and the inner stack painting it.
+        self.terminal.update_components(|| {
+            if let Some(previous) = current.take() {
+                previous.editor.focus(false);
+            }
+            self.dialog.clear();
+            self.completion.clear();
             self.editor.set_focused(false);
-            let editor = if masked {
-                let input = Arc::new(rpi_tui::Input::new());
-                input.set_masked(true);
-                DialogEditor::Secret(input)
-            } else {
-                let editor = Arc::new(Editor::simple());
-                if let Some(initial) = initial {
-                    editor.set_text(&safe_text(initial));
-                }
-                DialogEditor::Text(editor)
-            };
-            editor.focus(true);
-            let component = editor.component();
-            self.editor_slot.replace_children(vec![component.clone()]);
-            self.terminal.set_focus(Some(component));
-            *question = Some(Question {
-                id: id.to_owned(),
-                editor,
-            });
-        } else {
-            self.editor_slot.replace_children(vec![self.editor.clone()]);
-            self.terminal.set_focus(Some(self.editor.clone()));
-            self.editor.set_focused(true);
-        }
+            next.editor.focus(true);
+            self.editor_slot.replace_children(vec![frame]);
+            self.terminal.set_focus(
+                (!matches!(next.editor, DialogEditor::Waiting)).then(|| next.editor.component()),
+            );
+            *current = Some(next);
+        });
         self.terminal.request_render(false);
     }
 
@@ -547,11 +879,17 @@ impl Screen {
     }
 
     pub(crate) fn prepare_prompt(&self, text: &str) {
+        self.login_args.lock().unwrap().take();
         self.prompt_recall
             .lock()
             .expect("prompt history")
             .stop_browsing();
-        set_editor_text_at_end(&self.editor, text);
+        if crate::provider_auth::login_args(text).is_some() {
+            self.editor.clear();
+            self.paste_login(text);
+        } else {
+            set_editor_text_at_end(&self.editor, text);
+        }
         self.terminal.request_render(false);
     }
 
@@ -569,7 +907,7 @@ impl Screen {
             .map_err(|error| format!("Could not write editor file: {error}"))?;
         let editor = ["RPI_EXTERNAL_EDITOR", "VISUAL", "EDITOR"]
             .into_iter()
-            .filter_map(|key| std::env::var_os(key))
+            .filter_map(std::env::var_os)
             .find(|value| !value.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "nano" }.into());
         drop(self.input.take());
@@ -594,8 +932,12 @@ impl Screen {
     fn resume_terminal_input(&mut self) -> Result<(), String> {
         self.terminal.resume();
         self.input = Some(
-            TerminalInput::start(self.terminal.clone(), self.terminal_progress)
-                .map_err(|error| format!("Could not restart terminal input: {error}"))?,
+            TerminalInput::start(
+                self.terminal.clone(),
+                self.terminal_progress,
+                self.input_wake.clone(),
+            )
+            .map_err(|error| format!("Could not restart terminal input: {error}"))?,
         );
         Ok(())
     }
@@ -625,7 +967,7 @@ impl Screen {
         }
         labels
             .iter()
-            .map(|key| key.display())
+            .map(|key| rpi_tui::format_combo(*key, true))
             .collect::<Vec<_>>()
             .join("/")
     }
@@ -674,9 +1016,12 @@ impl Screen {
         self.has_attachments() || !self.editor.get_expanded_text().is_empty()
     }
 
-    pub(crate) fn load_draft(&self, draft: Draft) {
+    pub(crate) fn load_draft(&self, mut draft: Draft) {
         let images = draft.attachments.len();
-        *self.attachments.lock().expect("image attachments") = draft.attachments;
+        let mut staged = self.attachments.lock().expect("image attachments");
+        draft.attachments.policy = staged.policy;
+        *staged = draft.attachments;
+        drop(staged);
         if images == 0 {
             self.attachment_status.clear();
         } else {
@@ -696,30 +1041,96 @@ impl Screen {
         }
     }
 
-    pub fn notice(&self, text: &str) {
+    fn add_notice_row(&self, row: Arc<dyn Component>) {
+        self.has_notices.store(true, Ordering::Relaxed);
+        self.rows.add_child(Arc::new(NoticeRow(row)));
+    }
+
+    pub(crate) fn current_notices(&self) -> Vec<Arc<dyn Component>> {
         self.rows
-            .add_child(Arc::new(Text::new(safe_text(text), 1, 0)));
+            .get_children()
+            .into_iter()
+            .filter_map(|row| {
+                row.as_any()
+                    .downcast_ref::<NoticeRow>()
+                    .map(|n| n.0.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_notices(&self, rows: Vec<Arc<dyn Component>>) {
+        for row in rows {
+            self.add_notice_row(row);
+        }
+    }
+
+    pub(crate) fn retire_notices(&self) {
+        if self.has_notices.swap(false, Ordering::Relaxed) {
+            let mut rows = self.rows.get_children();
+            rows.retain(|row| !row.as_any().is::<NoticeRow>());
+            self.rows.replace_children(rows);
+            self.terminal.request_render(false);
+        }
+    }
+
+    pub fn error(&self, text: &str) {
+        self.add_notice_row(error_row(text));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
-    pub(crate) fn apply_theme(&self, choice: &ThemeChoice) -> Result<(), String> {
-        display_context::with(Some(&self.display), || -> Result<(), String> {
-            match choice {
-                ThemeChoice::Preset(_, preset) => {
-                    theme::apply_theme_preset(*preset);
-                    Ok(())
-                }
-                ThemeChoice::File(_, path) => {
-                    let theme = ThemeJson::from_file(path)
-                        .and_then(|parsed| parsed.to_theme())
-                        .map_err(|error| error.to_string())?;
-                    theme::set_theme(theme);
-                    Ok(())
-                }
+    pub fn skill_activation(&self, name: &str) {
+        let c = theme().colors;
+        let message = format!(
+            "  {} {}",
+            c.accent.fg("[skill]"),
+            c.text.fg(&format!("Activating {}", safe_text(name))),
+        );
+        self.add_notice_row(Arc::new(Text::new(message, 1, 0)));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
+        self.terminal.request_render(false);
+    }
+
+    pub fn notice(&self, text: &str) {
+        self.add_notice_row(Self::note_text(text));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn cache_miss(&self, tokens: u64, cost: &str) {
+        // This belongs to the completed response. A transient command
+        // notice could be retired by agent_settled before the next frame.
+        let count = match tokens {
+            1_000_000.. => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+            1_000.. => format!("{:.1}K", tokens as f64 / 1_000.0),
+            _ => tokens.to_string(),
+        };
+        self.history_note(&format!("Cache miss: {count} tokens re-billed{cost}"));
+        self.terminal.request_render(false);
+    }
+
+    fn history_note(&self, text: &str) {
+        self.rows.add_child(Self::note_text(text));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+    }
+
+    fn note_text(text: &str) -> Arc<Text> {
+        let c = theme().colors;
+        let text = safe_text(text);
+        let mut lines = text.split('\n');
+        let mut formatted = format!(
+            "  {} {}",
+            c.info.fg("ℹ"),
+            c.muted.fg(lines.next().unwrap_or_default())
+        );
+        for line in lines {
+            formatted.push('\n');
+            if !line.is_empty() {
+                formatted.push_str("    ");
+                formatted.push_str(&c.muted.fg(line));
             }
-        })?;
-        self.terminal.request_render(true);
-        Ok(())
+        }
+        Arc::new(Text::new(formatted, 1, 0))
     }
 
     pub(crate) fn thinking_hidden(&self) -> bool {
@@ -732,6 +1143,9 @@ impl Screen {
 
     pub(crate) fn set_tool_outputs_expanded(&mut self, expanded: bool) {
         self.tool_outputs_expanded = expanded;
+        for card in &self.history_tools {
+            card.set_expanded(expanded);
+        }
         for row in self.tools.values() {
             row.set_expanded(expanded);
         }
@@ -749,8 +1163,7 @@ impl Screen {
     pub(crate) fn set_hide_thinking(&self, hide: bool) {
         self.hide_thinking.store(hide, Ordering::Relaxed);
         for assistant in &self.assistants {
-            assistant.component.set_hide_thinking(hide);
-            assistant.render_error();
+            assistant.set_hide_thinking(hide);
         }
         self.terminal.request_render(true);
     }
@@ -773,7 +1186,11 @@ impl Screen {
             if let Some(image) = child.as_any().downcast_ref::<rpi_tui::Image>() {
                 image.set_inline_visible(visible);
             }
-            if let Some(assistant) = child.as_any().downcast_ref::<AssistantMessageComponent>() {
+            if let Some(assistant) = child.as_any().downcast_ref::<AssistantRow>() {
+                assistant.set_show_images(visible);
+            } else if let Some(assistant) =
+                child.as_any().downcast_ref::<AssistantMessageComponent>()
+            {
                 assistant.set_show_images(visible);
             }
         }
@@ -781,68 +1198,44 @@ impl Screen {
     }
 
     pub(crate) fn markdown(&self, text: &str) {
-        self.rows
-            .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.add_notice_row(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
 
-    pub fn show_sessions(
-        &self,
-        sessions: &[&Value],
-        offset: usize,
-        total: usize,
-        all: bool,
-        query: &str,
-    ) {
-        self.rows.clear();
-        for (index, session) in sessions.iter().enumerate() {
-            self.notice(&format!(
-                "{}. {} ({}) {}",
-                offset + index + 1,
-                session["title"].as_str().unwrap_or("Untitled session"),
-                session["sessionId"].as_str().unwrap_or_default(),
-                if all {
-                    session["cwd"].as_str().unwrap_or_default()
-                } else {
-                    ""
-                }
-            ));
+    pub(crate) fn durable_notice(&self, text: Option<&str>) {
+        self.durable_notice.clear();
+        if let Some(text) = text {
+            self.durable_notice.add_child(Self::note_text(text));
+            self.durable_notice
+                .add_child(Arc::new(rpi_tui::Spacer::new(1)));
         }
-        self.status(&format!(
-            "Resume a session · {} · {}–{} of {total} · Tab changes scope · filter: {query} · number to open, n/p to page, Esc to exit",
-            if all {"all projects"} else {"this project"},
-            if total == 0 {0} else {offset+1},
-            offset + sessions.len()
-        ));
-        self.terminal.request_render(true);
-    }
-
-    pub fn append_older_to_scrollback(&mut self, messages: &[Value]) -> bool {
-        if self.fullscreen {
-            return false;
-        }
-        // The terminal controls regular-mode scrollback. Previously printed
-        // lines cannot be prepended, so print the fetched page at the cursor.
-        let active_assistant = self.assistant.take();
-        let current_cards = std::mem::take(&mut self.state_cards);
-        self.notice("Earlier messages");
-        for message in messages {
-            self.message(message, true);
-        }
-        self.assistant = active_assistant;
-        self.state_cards = current_cards;
         self.terminal.request_render(false);
-        true
     }
 
-    pub fn scroll_to_oldest(&self) {
-        self.terminal.scroll_to_top();
+    pub(crate) fn reset_header(&self) {
+        self.durable_notice.clear();
+        self.header.clear();
+        self.setup.clear();
+    }
+
+    pub(crate) fn position_history(&self, step: HistoryStep) {
+        self.terminal.clear_selection();
+        self.search.activate();
+        self.close_search();
+        if let Some(scroll) = self.terminal.get_primary_scroll_view() {
+            scroll.invalidate();
+        }
+        if step == HistoryStep::Newer {
+            self.terminal.scroll_to_top();
+        } else {
+            self.terminal.scroll_to_bottom();
+        }
         self.terminal.request_render(true);
     }
 
     pub(crate) fn open_search(&self, query: &str) {
         self.search.activate();
-        self.search_bar.set_visible(true);
         self.set_search_query(query);
     }
 
@@ -861,7 +1254,6 @@ impl Screen {
         }
         let query = &query[..end];
         self.search.set_query(query);
-        self.search_bar.set_query(query);
         self.refresh_search(None);
     }
 
@@ -885,8 +1277,16 @@ impl Screen {
                 }
             }
         }
-        self.search_bar
-            .set_match_info(self.search.get_match_index(), self.search.get_match_count());
+        // A render may run while we scan the transcript. Publish the new
+        // query and its counter together, after the scan and any scrolling.
+        let query = self.search.get_query();
+        let index = self.search.get_match_index();
+        let count = self.search.get_match_count();
+        self.terminal.update_components(|| {
+            self.search_bar.set_query(&query);
+            self.search_bar.set_match_info(index, count);
+            self.search_bar.set_visible(true);
+        });
         self.terminal.request_render(false);
     }
 
@@ -918,28 +1318,20 @@ impl Screen {
         }
     }
 
-    pub fn scroll_up(&self) {
-        self.terminal.scroll_by(-12);
-        self.terminal.request_render(false);
-    }
-
-    pub fn scroll_toward_latest(&self, latest: bool) -> bool {
-        if !self.fullscreen {
-            return false;
-        }
-        if latest {
-            self.terminal.scroll_to_bottom();
-        } else {
-            self.terminal.scroll_by(12);
-        }
-        true
-    }
-
     pub fn snapshot(&mut self, messages: &[Value]) {
+        let terminal = self.terminal.clone();
+        terminal.update_components(|| self.replace_messages(messages));
+        // A forced render acquires the same lock as update_components.
+        terminal.request_render(true);
+    }
+
+    fn replace_messages(&mut self, messages: &[Value]) {
         self.rows.clear();
+        self.has_notices.store(false, Ordering::Relaxed);
         self.assistant = None;
         self.assistants.clear();
         self.tools.clear();
+        self.history_tools.clear();
         self.state_cards.clear();
         self.tool_args.clear();
         for message in messages {
@@ -948,7 +1340,6 @@ impl Screen {
         if let Some(panel) = &self.user_shell {
             self.rows.add_child(panel.clone());
         }
-        self.terminal.request_render(true);
     }
 
     pub fn start_user_shell(&mut self, command: &str, excluded: bool) {
@@ -977,24 +1368,39 @@ impl Screen {
         }
     }
 
+    pub(crate) fn user_row(&self, text: &str, content: &Value) {
+        self.rows
+            .add_child(Arc::new(rpi_tui::UserMessageComponent::new(safe_text(
+                text,
+            ))));
+        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+        let mut images = ImageBudget::default();
+        for block in content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "image")
+        {
+            self.rows
+                .add_child(images.component(block, self.images_visible()));
+        }
+    }
+
     pub fn message(&mut self, message: &Value, finished: bool) {
         let show_images = self.images_visible();
         match message["role"].as_str() {
             Some("assistant") => {
                 let index = *self.assistant.get_or_insert_with(|| {
-                    let component = Arc::new(AssistantMessageComponent::default());
-                    component.set_show_images(show_images);
-                    component.set_hide_thinking(self.hide_thinking.load(Ordering::Relaxed));
+                    let component = Arc::new(AssistantRow::new(
+                        self.assistants.len(),
+                        show_images,
+                        self.hide_thinking.load(Ordering::Relaxed),
+                    ));
                     self.rows.add_child(component.clone());
-                    self.assistants.push(AssistantRow {
-                        component,
-                        error: None,
-                    });
+                    self.assistants.push(component);
                     self.assistants.len() - 1
                 });
-                let row = &mut self.assistants[index];
-                row.component.set_message_id(&format!("assistant-{index}"));
-                row.component.set_streaming(!finished);
+                let row = &self.assistants[index];
                 let mut images = ImageBudget::default();
                 let blocks = message["content"]
                     .as_array()
@@ -1025,71 +1431,48 @@ impl Screen {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                row.component.update_blocks(&blocks);
-                row.error = message["errorMessage"].as_str().map(|error| {
-                    (
-                        safe_text(error),
-                        message["stopReason"].as_str().unwrap_or("error").into(),
-                    )
-                });
-                row.render_error();
+                row.update(&blocks, finished);
                 if finished {
                     self.assistant = None;
+                    if let Some(error) = assistant_diagnostic(message) {
+                        self.rows.add_child(error_row(error));
+                        self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
+                    }
                 }
             }
             Some("user") if finished => {
-                self.notice(&format!("You: {}", text_content(&message["content"])));
-                let mut images = ImageBudget::default();
-                for block in message["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|b| b["type"] == "image")
-                {
-                    self.rows.add_child(images.component(block, show_images));
-                }
+                let content = &message["content"];
+                self.user_row(&text_content(content), content);
             }
-            Some("bashExecution") if finished => {
-                let data = &message["data"];
-                let panel = BashExecutionComponent::new_with_context(
-                    safe_text(data["command"].as_str().unwrap_or_default()),
-                    data["excludeFromContext"] == true,
-                );
-                panel.append_output(data["output"].as_str().unwrap_or_default());
-                panel.set_complete(
-                    data["exitCode"]
-                        .as_i64()
-                        .and_then(|code| i32::try_from(code).ok()),
-                    data["cancelled"] == true,
-                    BashTruncation {
-                        truncated: data["truncated"] == true,
-                        full_output_path: data["fullOutputPath"].as_str().map(safe_text),
-                    },
-                );
-                panel.set_expanded(self.tool_outputs_expanded);
-                self.rows.add_child(Arc::new(panel));
-            }
+            // A typed !command is a native custom message. Its streaming
+            // panel is removed at completion and the ordinary fallback below
+            // renders the journal record (and its context exclusion flag).
             Some("toolResult") if finished => {
+                // Successful task tools are restored through their native
+                // custom entries, never as a second ordinary tool row.
+                if task_role(message["toolName"].as_str()).is_some() && message["isError"] != true {
+                    if let Some(id) = message["toolCallId"].as_str() {
+                        self.tool_args.remove(id);
+                    }
+                    return;
+                }
                 if let Some(id) = message["toolCallId"].as_str() {
-                    let row = self.tools.entry(id.into()).or_insert_with(|| {
-                        ToolRow::new(
-                            &self.rows,
-                            message["toolName"].as_str().unwrap_or("Tool"),
-                            self.tool_args.get(id).map(String::as_str).unwrap_or(""),
-                            self.tool_outputs_expanded,
-                        )
-                    });
-                    if !row.finished {
-                        row.result(
-                            &message["content"],
-                            true,
-                            message["details"]["markdown"] == true,
-                            message["isError"] == true,
-                            show_images,
-                        );
+                    if let Some(row) = self.tools.get_mut(id) {
+                        if !row.finished {
+                            row.result(
+                                &message["content"],
+                                true,
+                                &message["details"],
+                                self.terminal.width(),
+                                message["isError"] == true,
+                                show_images,
+                            );
+                        }
+                    } else {
+                        self.history_tool(id, message, None);
                     }
                 } else {
-                    self.notice(&format!(
+                    self.history_note(&format!(
                         "{}: {}",
                         message["toolName"].as_str().unwrap_or("Tool"),
                         text_content(&message["content"])
@@ -1097,52 +1480,16 @@ impl Screen {
                 }
             }
             Some(role @ ("plan-mode" | "todo" | "todo-state")) if finished => {
-                let data = &message["data"];
-                let key = if role == "plan-mode" {
-                    "plan-mode"
-                } else {
-                    "todo"
-                };
-                let card = self.state_cards.entry(key).or_insert_with(|| {
-                    let card = Arc::new(rpi_tui::ToolExecutionComponent::new(key, ""));
-                    self.rows.add_child(card.clone());
-                    card
-                });
-                if role == "plan-mode" {
-                    card.set_plan_state(
-                        safe_text(data["plan"].as_str().unwrap_or_default()),
-                        data["active"] == true,
-                    );
-                } else {
-                    let items = data["todos"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|item| {
-                            let text = safe_text(item["text"].as_str()?);
-                            let status = if item["done"] == true {
-                                "completed"
-                            } else {
-                                item["status"].as_str().unwrap_or("pending")
-                            };
-                            Some((text, safe_text(status)))
-                        })
-                        .collect();
-                    card.set_todo_state(items);
-                }
-                card.set_expanded(
-                    data["expanded"]
-                        .as_bool()
-                        .unwrap_or(self.tool_outputs_expanded),
-                );
-                card.set_result("", false);
+                self.update_state_card(role, &message["data"], "");
             }
             Some("entry") if finished => {
                 let text = message["content"].as_str().unwrap_or_default();
                 if message["markdown"] == true {
-                    self.markdown(text);
+                    self.rows
+                        .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+                    self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
                 } else {
-                    self.notice(text);
+                    self.history_note(text);
                 }
             }
             Some(role) if finished => {
@@ -1157,11 +1504,110 @@ impl Screen {
                 } else {
                     details.to_string()
                 };
-                self.notice(&format!("{role}: {body}"));
+                self.history_note(&format!("{role}: {body}"));
             }
             _ => return,
         }
         self.terminal.request_render(false);
+    }
+
+    fn history_tool(&mut self, id: &str, message: &Value, live: Option<ToolRow>) {
+        let args = self.tool_args.remove(id).unwrap_or_default();
+        let card = ToolRow::history(
+            &self.rows,
+            live,
+            message,
+            &args,
+            self.tool_outputs_expanded,
+            self.images_visible(),
+        );
+        self.history_tools.push(card);
+    }
+
+    pub fn settle_tools(&mut self, messages: &[Value]) {
+        if self.tools.is_empty() {
+            self.tool_args.clear();
+            return;
+        }
+        // A tool id can be reused in another run. Never attach the previous
+        // run's output to an interrupted tool with no committed result.
+        let mut active = std::mem::take(&mut self.tools);
+        for message in messages.iter().rev() {
+            if message["role"] != "toolResult" {
+                continue;
+            }
+            if let Some(id) = message["toolCallId"].as_str() {
+                if let Some(live) = active.remove(id) {
+                    self.history_tool(id, message, Some(live));
+                    if active.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.tool_args.clear();
+        self.terminal.request_render(false);
+    }
+
+    pub(crate) fn command_plan(&mut self, details: &Value) -> bool {
+        details["kind"] == "plan" && self.update_state_card("plan-mode", details, "")
+    }
+
+    fn update_state_card(&mut self, role: &str, data: &Value, text: &str) -> bool {
+        if data.get("error").is_some() {
+            return false;
+        }
+        let mut panel = |key: &'static str| {
+            self.state_cards
+                .entry(key)
+                .or_insert_with(|| {
+                    let card = Arc::new(rpi_tui::ToolExecutionComponent::new(key, ""));
+                    card.set_expanded(self.tool_outputs_expanded);
+                    self.rows.add_child(card.clone());
+                    card
+                })
+                .clone()
+        };
+        if role == "plan-mode" {
+            let Some(active) = data["active"].as_bool() else {
+                return false;
+            };
+            let plan = match &data["plan"] {
+                Value::Null => String::new(),
+                Value::String(s) => safe_text(s),
+                _ => return false,
+            };
+            let card = panel("plan_mode_complete");
+            card.set_plan_state(plan, active);
+            card.set_result("", false);
+            if let Some(expanded) = data["expanded"].as_bool() {
+                card.set_expanded(expanded);
+            }
+        } else {
+            let Some(items) = data["todos"].as_array() else {
+                return false;
+            };
+            let Some(items) = items
+                .iter()
+                .map(|item| {
+                    let text = safe_text(item["text"].as_str()?);
+                    let status = if item["done"] == true {
+                        "completed"
+                    } else {
+                        item["status"].as_str().unwrap_or("pending")
+                    };
+                    Some((text, safe_text(status)))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            let card = panel("todo");
+            card.set_todo_state(items);
+            card.set_result(&safe_text(text), false);
+        }
+        self.terminal.request_render(false);
+        true
     }
 
     pub fn tool_event(&mut self, event: &Value) {
@@ -1169,6 +1615,32 @@ impl Screen {
         let Some(id) = event["toolCallId"].as_str() else {
             return;
         };
+        if let Some(args) = event
+            .get("args")
+            .filter(|args| args.as_object().is_some_and(|o| !o.is_empty()))
+        {
+            let args = safe_excerpt(&args.to_string(), 4096);
+            if let Some(tool) = self.tools.get(id) {
+                tool.set_args(&args)
+            }
+            self.tool_args.insert(id.to_owned(), args);
+        }
+        if let Some(role) = task_role(event["toolName"].as_str()) {
+            if event["type"] != "tool_execution_end" {
+                return;
+            }
+            let output = &event["result"];
+            if event["isError"] != true
+                && self.update_state_card(
+                    role,
+                    &output["details"],
+                    &text_content(&output["content"]),
+                )
+            {
+                self.tool_args.remove(id);
+                return;
+            }
+        }
         let row = self.tools.entry(id.into()).or_insert_with(|| {
             ToolRow::new(
                 &self.rows,
@@ -1187,7 +1659,8 @@ impl Screen {
             row.result(
                 output.get("content").unwrap_or(output),
                 finished,
-                output["details"]["markdown"] == true,
+                &output["details"],
+                self.terminal.width(),
                 event["isError"] == true,
                 show_images,
             );
@@ -1202,8 +1675,12 @@ impl Screen {
             .prompt(text)
     }
 
+    pub(crate) fn configure_images(&self, policy: rpi_extcore::prompt::PromptImages) {
+        self.attachments.lock().expect("image attachments").policy = policy;
+    }
+
     pub fn clear_attachments(&self) {
-        *self.attachments.lock().expect("image attachments") = StagedImages::default();
+        self.attachments.lock().expect("image attachments").clear();
         self.attachment_status.clear();
         self.terminal.request_render(false);
     }
@@ -1219,8 +1696,16 @@ impl Screen {
             .filter(|message| message["role"] == "assistant")
             .map(|message| text_content(&message["content"]))
             .find(|text| !text.trim().is_empty())
-            .ok_or("No assistant reply to copy")?;
-        self.copy_text(&text)
+            .ok_or("Nothing to copy yet — no assistant reply captured.")?;
+        self.copy_text(&text).map_err(|_| {
+            let preview: String = text.chars().take(200).collect();
+            let suffix = if text.len() > preview.len() {
+                "…"
+            } else {
+                ""
+            };
+            format!("Clipboard unavailable. Last reply: {preview}{suffix}")
+        })
     }
 
     pub(crate) fn copy_selected_text(&self) -> bool {
@@ -1241,26 +1726,42 @@ impl Screen {
     }
 
     pub(crate) fn copy_text(&self, text: &str) -> Result<(), String> {
+        let remote =
+            remote_terminal() || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|v| v == "1");
+        let headless = linux_needs_osc52_clipboard();
+        if remote || headless {
+            let configured = std::env::var("RPI_OSC52_MAX_ENCODED_LENGTH").ok();
+            let result = osc52_sequence(text, configured.as_deref())
+                .ok_or_else(|| "Text is too large for the terminal clipboard".to_owned())
+                .and_then(|sequence| {
+                    self.terminal
+                        .terminal()
+                        .write_and_flush(&sequence)
+                        .map_err(|error| {
+                            format!("Could not write to the terminal clipboard: {error}")
+                        })
+                });
+            if remote || result.is_ok() {
+                return result;
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if std::env::var_os("SSH_CONNECTION").is_none()
-            && self
-                .clipboard(|clipboard| clipboard.set_text(text.to_owned()).is_ok())
-                .unwrap_or(false)
+        if self
+            .clipboard(|clipboard| clipboard.set_text(text.to_owned()).is_ok())
+            .unwrap_or(false)
         {
             return Ok(());
         }
-        if text.len() > 75_000 {
-            return Err("Text is too large for the terminal clipboard".into());
-        }
-        use std::io::Write;
-        let mut output = io::stdout().lock();
-        write!(output, "\x1b]52;c;{}\x07", STANDARD.encode(text))
-            .and_then(|()| output.flush())
-            .map_err(|error| format!("Could not write to the terminal clipboard: {error}"))
+        Err("Clipboard unavailable".into())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn clipboard<T>(&self, read: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+        // A remote client supplies its own bracketed paste. Do not read the
+        // server desktop's clipboard, including in selectors and login inputs.
+        if remote_terminal() {
+            return None;
+        }
         let mut clipboard = self.clipboard.lock().ok()?;
         if clipboard.is_none() {
             *clipboard = arboard::Clipboard::new().ok();
@@ -1271,13 +1772,46 @@ impl Screen {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn paste_clipboard(&self, editor: &Editor, allow_images: bool) -> bool {
         if allow_images {
+            #[cfg(any(target_os = "macos", windows))]
+            if let Some(paths) = self
+                .clipboard(|clipboard| clipboard.get().file_list().ok())
+                .flatten()
+                .filter(|paths| !paths.is_empty())
+            {
+                let text = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let staged = self
+                    .attachments
+                    .lock()
+                    .expect("image attachments")
+                    .stage(&text);
+                match staged {
+                    Some(Ok(())) => {
+                        self.refresh_attachment_count();
+                        self.notice("Clipboard images attached to the next prompt.");
+                    }
+                    Some(Err(error)) => self.notice(&error),
+                    None => editor.handle_paste(&safe_text(&text)),
+                }
+                return true;
+            }
             if let Some(bitmap) = self
                 .clipboard(|clipboard| clipboard.get_image().ok())
                 .flatten()
             {
-                let mut attachments = self.attachments.lock().expect("image attachments");
-                match attachments.stage_bitmap(bitmap) {
-                    Ok(()) => self.show_attachment_count(attachments.len()),
+                let staged = self
+                    .attachments
+                    .lock()
+                    .expect("image attachments")
+                    .stage_bitmap(bitmap);
+                match staged {
+                    Ok(()) => {
+                        self.refresh_attachment_count();
+                        self.notice("Clipboard image attached to the next prompt.");
+                    }
                     Err(error) => self.notice(&error),
                 }
                 return true;
@@ -1288,13 +1822,28 @@ impl Screen {
             .flatten()
         {
             if allow_images {
-                self.paste(&text);
+                self.paste(&text, true);
             } else {
                 editor.handle_paste(&safe_text(&text));
             }
             return true;
         }
         false
+    }
+
+    // A fresh drop has its own notice. If a recovered draft already has
+    // a persistent counter, keep it in sync as files are added.
+    fn refresh_attachment_count(&self) {
+        if !self.attachment_status.get_children().is_empty() {
+            self.show_staged_image_count();
+        }
+    }
+
+    pub(crate) fn show_staged_image_count(&self) {
+        let count = self.attachments.lock().expect("image attachments").len();
+        if count > 0 {
+            self.show_attachment_count(count);
+        }
     }
 
     fn show_attachment_count(&self, count: usize) {
@@ -1307,10 +1856,24 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    fn paste(&self, text: &str) {
+    fn paste(&self, text: &str, clipboard: bool) {
+        if self.paste_login(text) {
+            return;
+        }
         let mut attachments = self.attachments.lock().expect("image attachments");
-        match attachments.stage(text) {
-            Some(Ok(())) => self.show_attachment_count(attachments.len()),
+        let before = attachments.len();
+        let staged = attachments.stage(text);
+        let added = attachments.len() - before;
+        drop(attachments);
+        match staged {
+            Some(Ok(())) => {
+                self.refresh_attachment_count();
+                if clipboard {
+                    self.notice(&format!("Attached {added} image(s) to the next prompt."));
+                } else {
+                    self.notice("Dropped images attached to the next prompt.");
+                }
+            }
             Some(Err(error)) => self.notice(&error),
             None => self.editor.handle_paste(&safe_text(text)),
         }
@@ -1331,7 +1894,7 @@ impl Screen {
                 .and_then(|i| i.parse::<usize>().ok())
                 .and_then(|i| self.assistants.get(i))
             {
-                row.toggle_thinking();
+                row.toggle_thinking(self.thinking_hidden());
                 self.terminal.request_render(false);
                 return;
             }
@@ -1357,26 +1920,59 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    pub(crate) fn accept_completion(&self) -> bool {
-        self.completion.key(
-            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            &self.editor,
-        )
+    pub(crate) fn just_completed(&self, draft: &(String, usize)) -> bool {
+        self.completion.just_completed(draft)
+    }
+
+    pub(crate) fn prepare_completion(&self, draft: (String, usize), reply: &Value) {
+        self.completion.prepare(draft, reply);
+    }
+
+    pub(crate) fn accept_completion(&self) {
+        self.completion_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        self.terminal.request_render(false);
+    }
+
+    fn completion_key(&self, key: &KeyEvent) -> bool {
+        let accepted = self.completion.key(key, &self.editor);
+        if accepted && key.code == KeyCode::Tab && self.editor.get_text() == "/login " {
+            *self.login_args.lock().unwrap() = Some(Editor::simple());
+        }
+        accepted
+    }
+
+    /// Wakeup handle the input reader notifies after queueing an event.
+    /// A permit raised between waits is retained, so a keystroke that lands
+    /// before the host loop registers the waiter cannot be lost.
+    pub(crate) fn input_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.input_wake.clone()
     }
 
     pub(crate) fn clear_completion(&self) {
-        self.completion.clear();
+        if self.completion.clear() {
+            self.terminal.request_render(false);
+        }
     }
 
     fn app_key(&self, key: &KeyEvent) -> Option<Input> {
-        if self.bound(key, keys::PAGE_UP) {
-            return Some(Input::Older);
+        if !self.has_prompt_draft() {
+            let view = self.terminal.get_primary_scroll_view();
+            if self.bound(key, keys::PAGE_UP) && view.as_ref().is_none_or(|v| v.scroll_top() == 0) {
+                return Some(Input::History(HistoryStep::Older));
+            }
+            if self.bound(key, keys::PAGE_DOWN)
+                && view.as_ref().is_none_or(|v| {
+                    v.scroll_top().saturating_add(v.viewport_height()) >= v.content_height()
+                })
+            {
+                return Some(Input::History(HistoryStep::Newer));
+            }
+            if self.fullscreen && self.bound(key, keys::BOTTOM) {
+                return Some(Input::History(HistoryStep::Latest));
+            }
         }
         if self.bound(key, keys::DEQUEUE) {
             return Some(Input::Dequeue);
-        }
-        if self.bound(key, keys::EXIT) && !self.has_prompt_draft() {
-            return Some(Input::Shortcut(Shortcut::Exit));
         }
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
             let draft = self.editor.get_text();
@@ -1425,15 +2021,17 @@ impl Screen {
         }
         if self.bound(key, keys::TOP) {
             self.terminal.scroll_to_top();
-        } else if self.bound(key, keys::BOTTOM) {
-            self.terminal.scroll_to_bottom();
-        } else if self.bound(key, keys::PAGE_DOWN) {
+        } else if self.bound(key, keys::PAGE_DOWN) || self.bound(key, keys::PAGE_UP) {
             let height = self
                 .terminal
                 .get_primary_scroll_view()
                 .map_or(1, |view| view.viewport_height());
             let page = height.saturating_sub(4).clamp(1, i32::MAX as usize) as i32;
-            self.terminal.scroll_by(page);
+            self.terminal.scroll_by(if self.bound(key, keys::PAGE_UP) {
+                -page
+            } else {
+                page
+            });
         } else {
             return false;
         }
@@ -1449,24 +2047,31 @@ impl Screen {
         )
     }
     pub(crate) fn document(&self, frame: &Value) {
-        self.panels
-            .lock()
-            .unwrap()
-            .document(frame, &self.terminal, self.fullscreen);
+        self.document.update(frame, self.document_size().1);
+        self.terminal.request_render(false);
+    }
+    pub(crate) fn reset_side_view(&self) {
+        self.side.lock().unwrap().reset();
+        self.sync_side();
     }
     pub(crate) fn set_side_view(&self, view: &Value) {
-        self.panels
+        self.side
             .lock()
             .unwrap()
-            .side(view, &self.terminal, self.fullscreen);
+            .update(view, self.terminal_progress);
+        self.sync_side();
+        self.terminal.request_render(false);
     }
-    pub(crate) fn side_draft(&self) -> Option<String> {
-        self.question
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|q| q.id.starts_with("side:"))
-            .map(|q| q.editor.value())
+    pub(crate) fn sync_side(&self) {
+        let suspended = self.dialog_open();
+        self.side.lock().unwrap().sync(self, suspended);
+    }
+    pub(crate) fn side_focused(&self) -> bool {
+        self.side.lock().unwrap().focused()
+    }
+    pub(crate) fn side_result(&self, question: &str, result: Result<Value, String>) {
+        self.side.lock().unwrap().result(question, result);
+        self.terminal.request_render(false);
     }
     pub(crate) fn set_panels(&self, panels: Value) {
         self.panels
@@ -1508,29 +2113,107 @@ impl Screen {
         }
     }
 
+    pub(crate) fn finish_completion(&self, key: KeyEvent) -> Result<Option<Input>, String> {
+        self.handle_terminal_event(false, Event::Key(key), true)
+    }
+
+    pub(crate) fn key_sequence(&self) -> usize {
+        self.key_sequence.load(Ordering::Relaxed)
+    }
+
     pub fn poll(&self) -> Result<Option<Input>, String> {
-        self.poll_input(false)
+        self.poll_input(None)
     }
-    pub fn poll_picker(&self) -> Result<Option<Input>, String> {
-        self.poll_input(true)
+    pub fn poll_picker(&self, menu: &mut SessionMenu) -> Result<Option<Input>, String> {
+        self.poll_input(Some(menu))
     }
-    fn poll_input(&self, picker: bool) -> Result<Option<Input>, String> {
+    fn poll_input(&self, mut picker: Option<&mut SessionMenu>) -> Result<Option<Input>, String> {
         self.terminal.ensure_size();
-        let replay = self.replay_key.lock().unwrap().take();
+        // Do not let subsequent typing overtake a pending confirmation.
+        // The caller still advances discovery by one bounded page per tick.
+        if let Some(menu) = picker.as_deref_mut() {
+            if menu.pending_key.is_some() && menu.has_more() {
+                return Ok(None);
+            }
+            if let Some(key) = menu.pending_key.take() {
+                return self.handle_terminal_event(true, Event::Key(key), false);
+            }
+        }
         let input = self.input.as_ref().ok_or("terminal input is unavailable")?;
-        let event = if let Some(key) = replay {
-            Event::Key(key)
-        } else {
-            match input.events.as_ref().expect("live input reader").try_recv() {
-                Ok(event) => event.map_err(|error| error.to_string())?,
-                Err(mpsc::TryRecvError::Empty) => return Ok(None),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("terminal input reader closed".into())
+        let events = input.events.as_ref().expect("live input reader");
+        // Drain a bounded burst of queued edits per tick. Stop at the first
+        // action so a submit, dialog transition or shortcut is handled before
+        // the next key. Never wait for more input or starve the RPC stream.
+        let started = std::time::Instant::now();
+        for _ in 0..256 {
+            let replay = self.replay_key.lock().unwrap().take();
+            let event = if let Some(key) = replay {
+                Event::Key(key)
+            } else {
+                match events.try_recv() {
+                    Ok(event) => event.map_err(|error| error.to_string())?,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("terminal input reader closed".into())
+                    }
+                }
+            };
+            // Editor and modal keys may be consumed without an Input action.
+            // Count each physical key once, ignoring releases and replays.
+            if replay.is_none()
+                && matches!(&event, Event::Key(k) if k.kind != KeyEventKind::Release)
+            {
+                self.key_sequence.fetch_add(1, Ordering::Relaxed);
+            }
+            // Only the startup selector owns the wheel. In /session the
+            // wheel scrolls the transcript and must never change the target.
+            let event = match event {
+                Event::Mouse(mouse) if picker.as_ref().is_some_and(|m| m.startup) => {
+                    let code = match mouse.kind {
+                        MouseEventKind::ScrollUp => KeyCode::Up,
+                        MouseEventKind::ScrollDown => KeyCode::Down,
+                        _ => continue,
+                    };
+                    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+                }
+                other => other,
+            };
+            if let (Some(menu), Event::Key(key)) = (picker.as_deref_mut(), &event) {
+                if menu.defer_key(*key) {
+                    return Ok(None);
                 }
             }
-        };
+            if let Some(action) =
+                self.handle_terminal_event(picker.is_some(), event, replay.is_some())?
+            {
+                return Ok(Some(action));
+            }
+            if started.elapsed() >= std::time::Duration::from_millis(5) {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    fn handle_terminal_event(
+        &self,
+        picker: bool,
+        event: Event,
+        replay: bool,
+    ) -> Result<Option<Input>, String> {
+        if !picker {
+            if let Some(action) = self.side.lock().unwrap().input(self, &event) {
+                return Ok(action);
+            }
+        }
         if let Event::Key(key) = &event {
-            if replay.is_none() && !self.shortcut_names.lock().unwrap().is_empty() {
+            if !self.dialog_open() && !self.search.is_active() && key.kind != KeyEventKind::Release
+            {
+                if let Some(result) = self.login_key(*key) {
+                    return Ok(result);
+                }
+            }
+            if !replay && !self.shortcut_names.lock().unwrap().is_empty() {
                 let release = key.kind == KeyEventKind::Release
                     && self.claimed_keys.lock().unwrap().remove(&key.code);
                 if release
@@ -1561,56 +2244,73 @@ impl Screen {
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
-                let side_editor = question.as_ref().is_some_and(|q| q.id.starts_with("side:"));
-                if self.panels.lock().unwrap().has_side
-                    && (side_editor || question.is_none())
-                    && key.modifiers.is_empty()
-                    && key.code == KeyCode::Tab
-                {
-                    return Ok(Some(Input::Shortcut(Shortcut::SideFocus)));
-                }
-                if side_editor && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
-                    let panels = self.panels.lock().unwrap();
-                    let page = panels.side_scroll.viewport_height().max(1) as i32;
-                    panels
-                        .side_scroll
-                        .scroll_by(if key.code == KeyCode::PageUp {
-                            -page
-                        } else {
-                            page
-                        });
-                    self.terminal.request_render(false);
-                    return Ok(None);
-                }
                 if question.is_none() {
-                    if self.completion.key(&key, &self.editor) {
+                    if !picker
+                        && !replay
+                        && !self.search.is_active()
+                        && self.completion.needs_lookup(&key, &self.editor)
+                    {
+                        return Ok(Some(Input::Shortcut(Shortcut::ResolveCompletion(key))));
+                    }
+                    if self.completion_key(&key) {
                         self.terminal.request_render(false);
                         return Ok(None);
                     }
-                    if self.bound(&key, keys::SEARCH) {
-                        self.open_search("");
+                    if self.bound(&key, keys::EXIT) {
+                        if !self.has_prompt_draft() {
+                            return Ok(Some(Input::Shortcut(Shortcut::Exit)));
+                        }
+                        self.editor.handle_key(key);
+                        self.terminal.request_render(false);
                         return Ok(None);
                     }
                     if self.search.is_active() {
                         self.search_key(key);
                         return Ok(None);
                     }
-                }
-                if self.bound(&key, keys::CLEAR) {
-                    return Ok((key.kind != KeyEventKind::Repeat).then_some(Input::Interrupt));
-                }
-                if self.bound(&key, keys::INTERRUPT) {
-                    return Ok(Some(Input::Escape));
-                }
-                if question.is_none() {
+                    if self.bound(&key, keys::SEARCH) {
+                        self.open_search("");
+                        return Ok(None);
+                    }
+                    if self.bound(&key, keys::CLEAR) {
+                        return Ok((key.kind != KeyEventKind::Repeat).then_some(Input::Interrupt));
+                    }
+                    if self.bound(&key, keys::INTERRUPT) {
+                        return Ok(Some(Input::Escape));
+                    }
                     if let Some(input) = self.app_key(&key) {
                         return Ok(Some(input));
+                    }
+                } else if let Some(dialog) = question.as_ref() {
+                    // Modal keys belong to the focused widget. Rebinding
+                    // app.clear or app.interrupt only changes the prompt.
+                    if key.code == KeyCode::Esc {
+                        return Ok(Some(Input::Escape));
+                    }
+                    if key.modifiers == KeyModifiers::CONTROL
+                        && key.code == KeyCode::Char('c')
+                        && !matches!(
+                            dialog.editor,
+                            DialogEditor::ProviderField(_) | DialogEditor::Protocol(_)
+                        )
+                    {
+                        return Ok((key.kind != KeyEventKind::Repeat).then_some(Input::Interrupt));
                     }
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if self.bound(&key, keys::PASTE_IMAGE) {
                     let pasted = match question.as_ref().map(|question| &question.editor) {
-                        Some(DialogEditor::Secret(editor)) => self
+                        Some(editor @ (DialogEditor::Picker(_) | DialogEditor::Ask(_))) => self
+                            .clipboard(|c| c.get_text().ok())
+                            .flatten()
+                            .is_some_and(|text| {
+                                editor.paste(&self.terminal, &text);
+                                true
+                            }),
+                        Some(DialogEditor::Protocol(_) | DialogEditor::Waiting) => true,
+                        Some(
+                            DialogEditor::SingleLine(editor) | DialogEditor::ProviderField(editor),
+                        ) => self
                             .clipboard(|clipboard| clipboard.get_text().ok())
                             .flatten()
                             .is_some_and(|text| {
@@ -1626,14 +2326,35 @@ impl Screen {
                     }
                 }
                 if let Some(question) = question.as_ref() {
-                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    if matches!(&question.editor,DialogEditor::Picker(view) if matches!(view.as_ref(),PickerView::Page(_)))
+                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    {
+                        return Ok(Some(Input::Shortcut(Shortcut::BrowsePage {
+                            older: key.code == KeyCode::PageDown,
+                        })));
+                    }
+                    let activate = key.code == KeyCode::Enter
+                        || (key.code == KeyCode::Char(' ')
+                            && matches!(&question.editor,DialogEditor::Picker(view) if view.settings_index().is_some()));
+                    let picker_enter = key.code == KeyCode::Enter
+                        && matches!(&question.editor, DialogEditor::Picker(_));
+                    if picker_enter || (activate && key.modifiers.is_empty()) {
+                        if matches!(&question.editor,DialogEditor::Ask(answer) if answer.open_freeform())
+                        {
+                            self.terminal.request_render(false);
+                            return Ok(None);
+                        }
                         return Ok(Some(Input::Submit {
                             text: question.editor.value(),
                             follow_up: false,
                         }));
                     }
-                    question.editor.key(key);
+                    question.editor.key(&self.terminal, key);
                 } else if self.bound(&key, keys::MESSAGE_FOLLOW_UP) {
+                    if self.editor.get_expanded_text().trim().is_empty() && !self.has_attachments()
+                    {
+                        return Ok(None);
+                    }
                     let text = self.take_editor_text();
                     self.prompt_recall
                         .lock()
@@ -1650,13 +2371,13 @@ impl Screen {
             Event::Paste(text) => {
                 let question = self.question.lock().expect("question editor");
                 if let Some(question) = question.as_ref() {
-                    question.editor.paste(&text);
+                    question.editor.paste(&self.terminal, &text);
                 } else if self.search.is_active() {
                     let mut query = self.search.get_query();
                     query.push_str(&text);
                     self.set_search_query(&query);
                 } else {
-                    self.paste(&text);
+                    self.paste(&text, false);
                 }
             }
 
@@ -1673,6 +2394,7 @@ impl Screen {
         }
         self.terminal.request_render(false);
         Ok(self.submissions.try_recv().ok().map(|text| {
+            self.clear_completion();
             self.prompt_recall
                 .lock()
                 .expect("prompt history")
@@ -1699,7 +2421,11 @@ struct TerminalInput {
 }
 
 impl TerminalInput {
-    fn start(terminal: Arc<TuiAltScreen>, progress: bool) -> io::Result<Self> {
+    fn start(
+        terminal: Arc<TuiAltScreen>,
+        progress: bool,
+        waking: Arc<tokio::sync::Notify>,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (sender, events) = mpsc::sync_channel(64);
@@ -1708,10 +2434,10 @@ impl TerminalInput {
             .spawn(move || {
                 let mut filter = ReplyFilter::default();
                 if progress {
-                    match std::env::var("RPI_PROGRAM_STATUS").as_deref() {
-                        Ok("1" | "true" | "on") => terminal.note_program_status_reply(),
-                        Ok("0" | "false" | "off") => {}
-                        _ => {
+                    match program_status_override(|key| std::env::var_os(key)) {
+                        Some(true) => terminal.note_program_status_reply(),
+                        Some(false) => {}
+                        None => {
                             filter = ReplyFilter::armed(std::time::Instant::now());
                             terminal.probe_program_status();
                         }
@@ -1719,7 +2445,7 @@ impl TerminalInput {
                 }
                 #[cfg(windows)]
                 if let Err(error) =
-                    windows_paste::read_loop(&terminal, &mut filter, &stopping, &sender)
+                    windows_paste::read_loop(&terminal, &mut filter, &stopping, &sender, &waking)
                 {
                     let _ = sender.send(Err(error));
                 }
@@ -1731,6 +2457,7 @@ impl TerminalInput {
                             if sender.send(Ok(event)).is_err() {
                                 return;
                             }
+                            waking.notify_one();
                         }
                         Err(error) => {
                             let _ = sender.send(Err(error));
@@ -1773,6 +2500,66 @@ impl Drop for TerminalInput {
     }
 }
 
+/// An explicit RPI setting takes precedence over the legacy PI variable,
+/// including when it requests automatic detection.
+fn program_status_override(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<bool> {
+    lookup("RPI_PROGRAM_STATUS")
+        .or_else(|| lookup("PI_PROGRAM_STATUS"))
+        .and_then(|value| match value.to_string_lossy().as_ref() {
+            "1" | "true" | "on" => Some(true),
+            "0" | "false" | "off" => Some(false),
+            _ => None,
+        })
+}
+
+fn remote_terminal_with(has_env: impl FnMut(&str) -> bool) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
+        .into_iter()
+        .any(has_env)
+}
+
+fn remote_terminal() -> bool {
+    remote_terminal_with(|key| std::env::var_os(key).is_some())
+}
+
+/// On Linux the native clipboard backend (`arboard`) is X11-only: it is built
+/// without Wayland data control. Without a non-empty DISPLAY — headless
+/// containers, or pure Wayland without XWayland — the terminal's OSC 52
+/// sequence is the only usable clipboard route. Matching the native TUI, an
+/// empty DISPLAY counts as missing and Termux keeps its own clipboard.
+fn linux_needs_osc52_clipboard() -> bool {
+    linux_needs_osc52_clipboard_with(|key| std::env::var_os(key))
+}
+
+fn linux_needs_osc52_clipboard_with(
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    cfg!(target_os = "linux")
+        && lookup("DISPLAY").is_none_or(|value| value.is_empty())
+        && lookup("TERMUX_VERSION").is_none_or(|value| value.is_empty())
+}
+
+fn osc52_sequence(text: &str, configured: Option<&str>) -> Option<String> {
+    let limit = configured
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(100_000);
+    if limit != 0 && base64::encoded_len(text.len(), true)? > limit {
+        return None;
+    }
+    let mut sequence = String::from("\x1b]52;c;");
+    STANDARD.encode_string(text, &mut sequence);
+    sequence.push('\x07');
+    Some(sequence)
+}
+
+fn task_role(name: Option<&str>) -> Option<&'static str> {
+    match name? {
+        "todo" => Some("todo"),
+        "plan_mode_start" | "plan_mode_complete" => Some("plan-mode"),
+        _ => None,
+    }
+}
+
 fn text_content(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_owned();
@@ -1796,6 +2583,98 @@ fn safe_text(value: &str) -> String {
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    fn assistant_diagnostics_use_native_error_rows_and_stop_reason_fallbacks() {
+        let message = serde_json::json!({
+            "stopReason": "aborted",
+            "errorMessage": "abort error: Request was aborted"
+        });
+        let rendered = error_row(assistant_diagnostic(&message).unwrap()).render(80);
+        assert_eq!(
+            rpi_tui::strip_ansi(&rendered[0]).trim_end(),
+            "   ✗ abort error: Request was aborted"
+        );
+        for (reason, fallback) in [
+            ("aborted", "Request aborted."),
+            ("error", "Provider request failed."),
+            ("length", "Response was truncated at the output-token limit"),
+        ] {
+            let message = serde_json::json!({"stopReason":reason,"errorMessage":"  "});
+            assert!(assistant_diagnostic(&message)
+                .unwrap()
+                .starts_with(fallback));
+        }
+        let complete = serde_json::json!({"stopReason":"stop","errorMessage":"stale"});
+        assert!(assistant_diagnostic(&complete).is_none());
+    }
+
+    #[test]
+    fn program_status_honors_both_names_and_prefers_rpi() {
+        let parse = |rpi: Option<&str>, pi: Option<&str>| {
+            program_status_override(|key| match key {
+                "RPI_PROGRAM_STATUS" => rpi.map(Into::into),
+                "PI_PROGRAM_STATUS" => pi.map(Into::into),
+                _ => unreachable!(),
+            })
+        };
+        for (values, enabled) in [(["1", "true", "on"], true), (["0", "false", "off"], false)] {
+            for value in values {
+                assert_eq!(parse(Some(value), None), Some(enabled));
+                assert_eq!(parse(None, Some(value)), Some(enabled));
+            }
+        }
+        assert_eq!(parse(Some("off"), Some("1")), Some(false));
+        assert_eq!(parse(Some("auto"), Some("1")), None);
+        assert_eq!(parse(None, None), None);
+    }
+
+    #[test]
+    fn remote_clipboard_detection_includes_ssh_tty_but_not_osc52_preference() {
+        for marker in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
+            assert!(remote_terminal_with(|key| key == marker), "{marker}");
+        }
+        assert!(!remote_terminal_with(|key| key == "PI_CLIPBOARD_OSC52"));
+    }
+
+    #[test]
+    fn linux_needs_osc52_clipboard_uses_nonempty_x11_display_and_termux() {
+        let check = |display: Option<&str>, termux: Option<&str>| {
+            linux_needs_osc52_clipboard_with(|key| match key {
+                "DISPLAY" => display.map(Into::into),
+                "TERMUX_VERSION" => termux.map(Into::into),
+                _ => None,
+            })
+        };
+        if cfg!(target_os = "linux") {
+            assert!(check(None, None), "headless Linux needs OSC 52");
+            assert!(check(Some(""), None), "an empty DISPLAY is not X11");
+            assert!(
+                check(Some(":0"), None) == false,
+                "X11 keeps the native clipboard"
+            );
+            assert!(
+                check(None, Some("0.118.0")) == false,
+                "Termux keeps its own clipboard"
+            );
+        } else {
+            assert!(!check(None, None));
+        }
+    }
+
+    #[test]
+    fn osc52_limit_counts_encoded_bytes_including_padding() {
+        assert_eq!(
+            osc52_sequence("甲", Some(" 4 ")).as_deref(),
+            Some("\x1b]52;c;55Sy\x07")
+        );
+        assert!(osc52_sequence("a", Some("3")).is_none());
+        assert!(osc52_sequence("abcd", Some("4")).is_none());
+        let text = "a".repeat(75_001);
+        assert!(osc52_sequence(&text, None).is_none());
+        assert!(osc52_sequence(&text, Some("invalid")).is_none());
+        assert!(osc52_sequence(&text, Some("0")).is_some());
+    }
 
     #[test]
     fn recall_preserves_a_multiline_draft_and_cursor() {

@@ -35,6 +35,9 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::protocol::{ContentBlock, Writer};
 
+#[path = "commands.rs"]
+mod commands;
+
 static PERMISSION_BYPASS: AtomicBool = AtomicBool::new(false);
 
 /// Set the process-wide policy before starting the ACP server. Existing child
@@ -93,6 +96,7 @@ enum FirstPromptTitle {
 pub struct Session {
     rpc: Arc<HostSession>,
     file_io: tokio::sync::OnceCell<Arc<crate::file_io::ClientFileIO>>,
+    commands: tokio::sync::Mutex<commands::Catalog>,
     context_presentation: tokio::sync::Mutex<crate::protocol::context_usage::Presentation>,
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
@@ -148,6 +152,7 @@ impl Session {
             pump: crate::external_run_pump::PumpSlot::subscribe(&rpc),
             rpc,
             file_io: tokio::sync::OnceCell::new(),
+            commands: Default::default(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
             first_prompt_title: Mutex::default(),
@@ -397,6 +402,12 @@ impl Session {
         if cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
             return Ok(("cancelled", None));
         }
+        if let Some(reason) = self
+            .slash_command(writer, acp_session_id, blocks, cancellation.as_ref())
+            .await?
+        {
+            return Ok((reason, None));
+        }
         let mut order = self.pump.prompt_order().await;
         let compact = compact_instructions(blocks);
         let title_source = compact.is_none().then_some(blocks);
@@ -437,6 +448,10 @@ impl Session {
         dialogs.cancel_all(writer, acp_session_id).await;
         if settled {
             self.refresh_context_usage(writer, acp_session_id).await;
+            // Native plugins may request an implicit reload as a turn settles.
+            if self.rpc.supports_command("reload_resources") {
+                self.announce_commands(writer, acp_session_id, false).await;
+            }
         }
         stop_reason.map(|reason| (reason, title))
     }
@@ -835,6 +850,17 @@ fn permission_answer(
     json!({"type":"ui_dialog_response", "requestId":request_id, "cancelled":true})
 }
 
+/// How long a question card stays open. A card the agent gave no deadline waits for the person
+/// (ask_user promises "no deadline" when timeout is omitted), capped at the shared 24-hour limit;
+/// an explicit timeout keeps rpi-extcore's handling.
+fn dialog_deadline(ui: &Value) -> std::time::Duration {
+    if ui.get("timeout").and_then(Value::as_u64).is_some() {
+        crate::questions::timeout(ui)
+    } else {
+        std::time::Duration::from_secs(86_400)
+    }
+}
+
 async fn handle_ui_dialog(
     session: &Session,
     writer: &Arc<Writer>,
@@ -842,10 +868,11 @@ async fn handle_ui_dialog(
     event: &Value,
 ) {
     let request_id = event.get("requestId").and_then(Value::as_str).unwrap_or("");
-    let timeout = crate::questions::timeout(&event["ui"]);
+    // Permission prompts keep rpi-extcore's deadline; only questions wait for the person.
+    let timeout = dialog_deadline(&event["ui"]);
     let response = if let Some((params, options)) = permission_request(event, session_id) {
         let result = tokio::time::timeout(
-            timeout,
+            crate::questions::timeout(&event["ui"]),
             writer.request("session/request_permission", params),
         )
         .await
@@ -996,6 +1023,21 @@ pub fn translate_event(event: &Value) -> Option<Value> {
                 "sessionUpdate": variant,
                 "content": {"type": "text", "text": delta},
             }))
+        }
+        "retry_scheduled" => {
+            let attempt = event["attempt"].as_u64()?;
+            let max_retries = event["maxRetries"].as_u64()?;
+            let delay_secs = event["delayMs"].as_u64()?.div_ceil(1000);
+            let error = event["error"].as_str()?;
+            let mut excerpt: String = error.chars().take(200).collect();
+            if excerpt.len() < error.len() {
+                excerpt.push('…');
+            }
+            // This is a status notice, not part of the native assistant
+            // message. Keep it outside the tracker's message projection.
+            Some(text_update(json!({"kind":"text", "text":format!(
+                "\nProvider error, retrying in {delay_secs} s (attempt {attempt}/{max_retries}): {excerpt}\n"
+            )})))
         }
         "tool_execution_start" => {
             let name = event.get("toolName").and_then(Value::as_str);
@@ -1148,7 +1190,7 @@ pub fn translate_plan_event(event: &Value) -> Option<Value> {
     Some(json!({"sessionUpdate": "plan", "entries": entries}))
 }
 
-fn translate_todo_event(event: &Value) -> Option<Value> {
+pub(crate) fn translate_todo_event(event: &Value) -> Option<Value> {
     if event.get("type").and_then(Value::as_str) != Some("tool_execution_end")
         || event.get("toolName").and_then(Value::as_str) != Some("todo")
     {
@@ -1361,6 +1403,7 @@ mod tests {
         let session = Arc::new(Session {
             rpc: rpc.clone(),
             file_io: tokio::sync::OnceCell::new(),
+            commands: Default::default(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
             pump: Default::default(),
@@ -1843,6 +1886,26 @@ mod tests {
     }
 
     #[test]
+    fn question_without_timeout_waits_for_the_person() {
+        assert_eq!(super::dialog_deadline(&json!({})).as_secs(), 86_400);
+        // ask_user sends an explicit null when the agent gave no timeout.
+        assert_eq!(
+            super::dialog_deadline(&json!({"timeout": null})).as_secs(),
+            86_400
+        );
+        assert_eq!(
+            super::dialog_deadline(&json!({"timeout": 30})).as_secs(),
+            30
+        );
+        assert_eq!(
+            super::dialog_deadline(&json!({"timeout": 999_999})).as_secs(),
+            86_400
+        );
+        // Permission prompts are unchanged: no timeout still means rpi-extcore's 300 s.
+        assert_eq!(crate::questions::timeout(&json!({})).as_secs(), 300);
+    }
+
+    #[test]
     fn compact_fixture_maps_initial_and_final_content_without_duplicate_acp_chunks() {
         let frames = [
             json!({"type":"message_start","message":{"role":"assistant","content":[{"type":"thinking","thinking":"初"},{"type":"text","text":"Hello"}]}}),
@@ -1866,6 +1929,38 @@ mod tests {
         assert_eq!(text, "Hello world! Saved.");
         assert_eq!(thinking, "初想🌊好了");
         assert!(stream.complete(&text).unwrap().is_none());
+    }
+
+    #[test]
+    fn retry_notice_is_visible_without_polluting_message_projection() {
+        let mut stream = StreamText::default();
+        let partial = json!({"type":"message_update","eventType":"text_delta","delta":"Hello"});
+        assert_eq!(
+            stream.event(&partial).unwrap()[0]["content"]["text"],
+            "Hello"
+        );
+        let error = "🌊".repeat(201);
+        let updates = stream
+            .event(&json!({
+                "type":"retry_scheduled","attempt":5,"maxRetries":10,"delayMs":32000,"error":error
+            }))
+            .unwrap();
+        assert_eq!(
+            updates,
+            vec![json!({
+                "sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":format!("\nProvider error, retrying in 32 s (attempt 5/10): {}…\n", "🌊".repeat(200))}
+            })]
+        );
+        assert_eq!(stream.text, "Hello");
+        stream
+            .event(&json!({"type":"message_start","message":{"role":"assistant"}}))
+            .unwrap();
+        assert_eq!(
+            stream.event(&partial).unwrap()[0]["content"]["text"],
+            "Hello"
+        );
+        assert!(stream.complete("Hello").unwrap().is_none());
     }
 
     #[test]

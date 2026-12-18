@@ -200,6 +200,12 @@ async function mockHost(
           branch: "main",
           files: [
             { path: "README.md", status: "MM", staged: true, unstaged: true },
+            {
+              path: "removed.txt",
+              status: "D ",
+              staged: true,
+              unstaged: false,
+            },
           ],
         },
       });
@@ -442,7 +448,18 @@ async function mockHost(
 const related = [
   { path: "src/main.rs", ops: ["read", "edit"], count: 2 },
   { path: "docs/report.md", ops: ["write"], count: 1 },
-  // Outside the browsable project: copy-only, never a preview or download.
+  // Browser uploads are the one safe `.rpi` exception and should behave like
+  // ordinary related files. Session metadata and outside paths stay hidden.
+  {
+    path: ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
+    ops: ["read"],
+    count: 1,
+  },
+  {
+    path: ".rpi/sessions/session-1.jsonl",
+    ops: ["read"],
+    count: 1,
+  },
   { path: "/home/user/Desktop/notes.txt", ops: ["read"], count: 1 },
 ];
 
@@ -467,27 +484,100 @@ test("related files list every touched path and previews project files", async (
   await page.getByRole("button", { name: "Toggle project files" }).click();
   await expect(page.getByRole("tab", { name: "Files" })).toBeVisible();
   await page.getByRole("tab", { name: "Related" }).click();
-  // Rows show the file name and op badges; the repeat count hides when
-  // every tool call was a distinct op.
+  // Related rows match the Files tab: a file icon, the basename, and a full
+  // path tooltip. Session metadata and outside paths are omitted because the
+  // server refuses to preview or download them.
   const panel = page.locator(".workbench-browser");
-  await expect(panel.getByText("main.rs")).toBeVisible();
-  await expect(panel.getByText("report.md")).toBeVisible();
-  // One op badge per distinct tool op: read+edit on main.rs (2), write on report.md,
-  // read on notes.txt.
-  await expect(panel.locator(".related-file-op")).toHaveCount(4);
-  // An outside-project path renders its absolute path and a copy button,
-  // and never offers the preview a server download would refuse.
-  const outside = page
-    .locator(".related-file-row.outside", { hasText: "notes.txt" })
-    .first();
-  await expect(outside).toBeVisible();
-  await expect(
-    outside.getByRole("button", { name: /Copy path/ }),
-  ).toBeVisible();
-  await expect(outside.getByRole("button", { name: "Preview" })).toHaveCount(0);
-  // A project-contained path opens the shared preview, with download.
-  await panel.getByText("main.rs").click();
-  await expect(page.getByText("src/main.rs")).toBeVisible({
-    timeout: 10_000,
+  const inside = panel.getByRole("button", {
+    name: "main.rs",
+    exact: true,
   });
+  await expect(inside).toBeVisible();
+  await expect(inside).toHaveAttribute("title", "src/main.rs");
+  await expect(
+    panel.getByRole("button", { name: "report.md", exact: true }),
+  ).toBeVisible();
+  const upload = panel.getByRole("button", {
+    name: "screenshot.jpg",
+    exact: true,
+  });
+  await expect(upload).toBeVisible();
+  await expect(upload).toHaveAttribute(
+    "title",
+    ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
+  );
+  await expect(panel.locator(".related-file-op")).toHaveCount(0);
+  await expect(
+    panel.getByRole("button", { name: "session-1.jsonl", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    panel.getByRole("button", { name: "notes.txt", exact: true }),
+  ).toHaveCount(0);
+  // A project-contained path opens the same source preview as the Files tab.
+  await inside.click();
+  await expect(page.getByLabel("File contents")).toBeVisible();
+  await expect(page.locator(".source-heading")).toContainText("src/main.rs");
+});
+
+test("the workbench downloads only from the active file toolbar", async ({
+  page,
+}) => {
+  const downloads: Array<{ path: string; root: string | null }> = [];
+  await mockHost(page, {});
+  await page.route("**/api/v1/**", async (route: Route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/projects/project-a/related-files") {
+      return route.fulfill({ json: { files: related, truncated: false } });
+    }
+    if (/\/projects\/[^/]+\/download$/.test(url.pathname)) {
+      const path = url.searchParams.get("path") ?? "";
+      downloads.push({ path, root: url.searchParams.get("root") });
+      return route.fulfill({
+        status: 200,
+        contentType: "application/octet-stream",
+        body: bytes,
+      });
+    }
+    return route.fallback();
+  });
+  await page.goto("/?session=session-1");
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Toggle project files" }).click();
+  const workbench = page.getByRole("complementary", {
+    name: "Project files and changes",
+  });
+  const panel = workbench.locator(".workbench-browser");
+  await expect(panel.getByRole("button", { name: /^Download / })).toHaveCount(
+    0,
+  );
+  // Open the file so the heading-level download action appears.
+  await panel.getByRole("button", { name: "README.md", exact: true }).click();
+  await expect(workbench.getByLabel("File contents")).toBeVisible();
+  const download = workbench
+    .locator(".source-heading")
+    .getByRole("link", { name: "Download README.md", exact: true });
+  await expect(download).toHaveAttribute(
+    "href",
+    "/api/v1/projects/project-a/download?path=README.md",
+  );
+  const started = page.waitForEvent("download");
+  await download.click();
+  const file = await started;
+  expect(file.suggestedFilename()).toBe("README.md");
+  // Changes rows stay clean; related rows expose only the basename.
+  await workbench.getByRole("tab", { name: /Changes/ }).click();
+  await expect(
+    workbench
+      .locator(".change-group")
+      .getByRole("button", { name: /^Download / }),
+  ).toHaveCount(0);
+  await workbench.getByRole("tab", { name: "Related" }).click();
+  await expect(
+    panel.getByRole("button", { name: "main.rs", exact: true }),
+  ).toBeVisible();
+  await expect(
+    panel.getByRole("button", { name: "src/main.rs", exact: true }),
+  ).toHaveCount(0);
 });

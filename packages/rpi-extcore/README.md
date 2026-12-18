@@ -26,6 +26,12 @@ The native host owns the transcripts, and each adapter selects its storage paths
 
 ## Native startup failure and cleanup ownership
 
+For private stdio sessions, extcore sets \`RPI_RPC_CANCEL_ON_EOF=1\` on the
+native child. Supporting hosts cancel an active prompt when stdin closes.
+On Unix they also observe controller exit if another process holds the pipe.
+Older hosts ignore this option. Both the native and legacy shared area
+launchers clear the variable so the daemon can outlive an individual client.
+
 The ready handshake distinguishes EOF before ready, timeout, oversized frames,
 invalid JSON and an incompatible protocol. Startup failures include the owned
 child PID, observed exit status when available, and at most the last 16 KiB of
@@ -223,6 +229,15 @@ transcripts; core provides neutral validation, correlation and lifecycle.
   `begin_prompt(String)` remains the unchanged legacy path. Constructors check
   aggregate blocks; the writer separately checks the final correlated command,
   including JSON escaping, envelope and LF.
+- `PromptImages::from_ready` checks the full v1 profile plus the optional
+  `semantics.promptImageBatch` version. A local TUI that sees `"v1"` can
+  explicitly send `imageBatch: "v1"` for 5–63 images. The standard
+  `PromptContent` constructor, HTTP and ACP keep the four-image cap.
+  Byte budgets remain unchanged and the native decoder enforces the
+  combined limit of 16 million pixels. Independently, hosts advertising
+  `semantics.promptImageFormats` as `gif-webp-v1` can accept original GIF
+  and WebP blocks in a prompt with `imageFormats` set to the same value.
+  The default v1 profile still accepts PNG and JPEG only.
 - The v1 ordered profile caps blocks at 64, images at 4, each image at 1 MiB
   decoded / 1,398,104 base64 bytes, all images at 2 MiB decoded, aggregate text
   at 32 KiB UTF-8 and the complete prompt frame at 3 MiB. Native allows at

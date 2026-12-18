@@ -28,11 +28,12 @@ crates.io 发布并创建各包标签，入口是
 
 提交前请准备：
 
-1. 在仓库根目录添加 `rpi-extension.json`，包含 `name`、`version`、
-   `type: "extension"`、`targets`，以及完整的安装命令，例如
-   `rpi install rpi-your-extension --github OWNER/REPO`。
-2. 提供可安装的扩展：Cargo 源码构建需产出 `cdylib`，也可在 GitHub Releases 中提供
-   分平台预编译动态库（推荐）。Release 标签采用 `<name>-v<version>` 格式。
+1. 在默认分支的仓库根目录添加 `rpi-extension.json`，填写 `name`、
+   `description`（中文简介）、`descriptionEn`（英文简介）、`version` 和 `type: "extension"`。安装命令由目录生成；`nameEn` 可选，仅用于覆盖英文显示名。
+2. 发布 `<name>-v<version>` GitHub Release，上传分平台归档和独立的 `rpi-extension.json`
+   安装清单，再运行 `rpi install rpi-your-extension --github OWNER/REPO` 验证（默认安装最新稳定版）。
+   只发布源码时，在收录清单填写 `build: "source"`，根目录提供对应的 Cargo `cdylib` crate，
+   并用 `rpi install --path .` 验证。
 3. 为 GitHub 仓库添加 `rpi-extension` topic，供目录发现任务识别。社区仓库会进入
    人工审核队列；免审和“官方”标记仅适用于官方仓库。
 4. 配置跨平台格式检查、测试、Clippy 与真实宿主安装冒烟 CI，并在干净环境中验证
@@ -62,6 +63,7 @@ rpi
 | [rpi-mcp-adapter](packages/rpi-mcp-adapter/README.md) | 通过 `mcp_list`、`mcp_call`、`mcp_resource` 发现/调用工具并管理资源；`mcp_request` 提供原始诊断 |
 | [rpi-mcp-server](packages/rpi-mcp-server/README.md) | 用 `--mcp` 将代理发布为 MCP 服务器，或运行独立的 `rpi-mcp-bridge` |
 | [rpi-subagents](packages/rpi-subagents/README.md) | 用 `delegate_task` 委派任务 |
+| [rpi-intercom](packages/rpi-intercom/README.zh-CN.md) | 常驻本机 Worker，支持独立工作树编辑、受控验证、试合并、重启恢复和 Mess 互通 |
 | [rpi-host](packages/rpi-host/README.md) | 可选、尚未发布的 `host` 管理工具：显式连接共享 Host，查询、提交/收据及受控生命周期操作，不回退子进程 |
 | [rpi-codemode](packages/rpi-codemode/README.md) | 用受限 JavaScript 组合原生工具，支持无损业务 JSON 和显式精确原生结果选择（内联限额内）；已发布/预编译扩展，需要配套的 ToolProgram v1 能力 |
 | [rpi-workflow](packages/rpi-workflow/README.md) | 创建、修改、检查和运行带版本的项目流程，复用当前会话中的 rpi 工具 |
@@ -286,7 +288,6 @@ rpi --extensions-dir "$HOME/.rpi/agent/extensions"
 
 ```powershell
 rpi install rpi-todo --github pi-rust/rpi-extension
-rpi install rpi-todo --github pi-rust/rpi-extension --version 0.3.4
 ```
 
 从本仓库安装 GitHub 预编译包时，使用 `--github` 指定来源。

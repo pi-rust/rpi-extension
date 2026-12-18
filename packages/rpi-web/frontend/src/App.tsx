@@ -1,5 +1,6 @@
 import { createPortal } from "react-dom";
 import { BrandLogo } from "./BrandLogo";
+import { writeClipboardText } from "./clipboard";
 import { startVisibleInterval } from "./visibleInterval";
 import {
   memo,
@@ -71,7 +72,10 @@ import { speakableText, splitForSpeech } from "./speech";
 import { MarkdownBody } from "./MarkdownBody";
 import { ShellCommand } from "./ShellCommand";
 import { GrepResult, parseGrepOutput } from "./GrepResult";
-import { extensionToolPresentation } from "./extensionToolPresentation";
+import {
+  extensionToolPresentation,
+  type ExtensionToolGroup,
+} from "./extensionToolPresentation";
 import { StructuredToolResult } from "./StructuredToolResult";
 import { playwrightFailure, ShellTestFailure } from "./ShellTestFailure";
 import { SessionAnswerBadge, SessionIssueBadge } from "./SessionIssueBadge";
@@ -105,6 +109,11 @@ import {
   type FooterMetric,
   type FooterMetricPreference,
 } from "./footerMetrics";
+import {
+  readToolMessageDisplay,
+  writeToolMessageDisplay,
+  type ToolMessageDisplay,
+} from "./toolMessageDisplay";
 import {
   normalizeSessionAutoArchiveDays,
   sessionAutoArchiveOptions,
@@ -173,6 +182,7 @@ import {
   type TranscriptWindow,
 } from "./transcriptWindow";
 import { openSessionEventStream } from "./sessionEventStream";
+import { armMonitor, disarmMonitor, listenToMonitor } from "./monitorBridge";
 import {
   createBufferedAssistantView,
   withBufferedAssistantEvents,
@@ -232,6 +242,7 @@ import {
   upsertTool,
   withoutPrefix,
   trimToEntry,
+  groupConsecutiveTools,
   eventsAfterSnapshot,
   toolTiming,
   isShellTool,
@@ -374,6 +385,29 @@ function latestUserText(rows: Row[]) {
     const row = rows[index];
     if (row.kind === "text" && row.role === "user") return row;
   }
+}
+
+function formatToolDuration(timing: ToolTiming) {
+  const seconds = elapsedMs(timing) / 1000;
+  return seconds < 60
+    ? `${seconds.toFixed(1)}s`
+    : seconds < 3600
+      ? `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`
+      : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m ${Math.floor(seconds % 60)}s`;
+}
+
+const ZERO_TIMING: ToolTiming = { elapsedMs: 0, running: false, receivedAt: 0 };
+
+function isGroupableTool(row: ToolRow) {
+  // Match WorkrPi's adjacent tool-card grouping: edit/read/bash all stay
+  // eligible, while Web-only cards that need direct interaction stay flat.
+  return (
+    !row.images?.length &&
+    !isTodoTool(row.name) &&
+    !isPlanTool(row.name) &&
+    !isAskTool(row.name) &&
+    !isDelegationTool(row.name)
+  );
 }
 
 /**
@@ -972,6 +1006,8 @@ export default function App() {
   const [deletePending, setDeletePending] = useState(false);
   const deleteInFlight = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [toolMessageDisplay, setToolMessageDisplay] =
+    useState<ToolMessageDisplay>(readToolMessageDisplay);
   const [autoArchive, setAutoArchive] = useState<SessionAutoArchivePreference>(
     readSessionAutoArchivePreference,
   );
@@ -1373,8 +1409,6 @@ export default function App() {
     visibleQueueItems.splice(pendingSend.index, 0, pendingSend.item);
   const pendingQueueItems = visibleQueueItems.filter(isEditableQueueItem);
   const [showQueueHistory] = useState(false);
-  const [queueDraft, setQueueDraft] = useState("");
-  const queueInputRef = useRef<HTMLInputElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const composerComposing = useRef(false);
   const composerShiftEnter = useRef(false);
@@ -1432,9 +1466,10 @@ export default function App() {
   );
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
-  // Bytes accepted so far for the file currently on the wire. `null` while no
-  // batch is in flight, so the composer shows no progress bar at rest.
+  // Null also covers uploads whose size is still unknown.
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const uploadPercent =
+    uploadProgress === null ? null : Math.round(uploadProgress * 100);
   const [dropping, setDropping] = useState(false);
   const dropDepth = useRef(0);
   const uploadQueue = useRef<Promise<void>>(Promise.resolve());
@@ -1468,9 +1503,6 @@ export default function App() {
   // and the session details sheet.
   type PanelView = false | "settings" | "details";
   const [panel, setPanel] = useState<PanelView>(false);
-  // Deep link: open the provider manager from the details sheet (hosts without
-  // set_model hide the composer model menu, so this is their only entry).
-  const [providersRequested, setProvidersRequested] = useState(false);
   // Immersive view is a temporary viewport state (#304): entering hides the
   // sidebar and aux panels, so the pre-entry toggles must be snapshotted and
   // restored on exit — otherwise an expanded sidebar stays hidden after one
@@ -1574,10 +1606,15 @@ export default function App() {
     !historical.active && bufferedAssistant?.binding === streamBinding
       ? bufferedAssistant
       : null;
+  // Keep the active flag while the first bounded page is loading: the rows
+  // arrive asynchronously, but navigation must not fall back to the live tail.
+  const hasHistoricalContext = historical.active;
   const hasTranscriptRows = Boolean(
-    rows.length || visibleBufferedAssistant?.rows.length,
+    rows.length ||
+      hasHistoricalContext ||
+      visibleBufferedAssistant?.rows.length,
   );
-  const transcriptRows = historical.active ? historical.rows : rows;
+  const transcriptRows = hasHistoricalContext ? historical.rows : rows;
   const displayedRows = useMemo(
     () => groupConsecutiveGoalWaits(transcriptRows),
     [transcriptRows],
@@ -1586,11 +1623,14 @@ export default function App() {
   // queries are bounded by the visible transcript window and can exclude older
   // rounds after pagination or a history jump.
   const sessionWorkEnabled = footerMetrics.includes("work");
+  // The footer only renders where a composer exists. A read-only attached
+  // desktop session renders no composer, so skip the timing scan entirely to
+  // keep it free of writes (including read-only POST queries).
   const sessionTimings = useSessionRunTimings(
     sessionId,
     `${connectionRevision}:${navigationRevision.current}`,
     sessionWorkEnabled &&
-      !desktopAttached &&
+      (!desktopAttached || desktopLivePrompt) &&
       !loadingSession &&
       Boolean(capabilities),
     settleTick,
@@ -1804,6 +1844,17 @@ export default function App() {
       ),
     [displayedRows, runFooters, sessionId],
   );
+  const toolGroups = useMemo(
+    () =>
+      toolMessageDisplay === "grouped"
+        ? groupConsecutiveTools(
+            displayedRows,
+            (row) => isGroupableTool(row),
+            new Set(runFooters.keys()),
+          )
+        : { groups: new Map<string, ToolRow[]>(), folded: new Set<string>() },
+    [displayedRows, runFooters, toolMessageDisplay],
+  );
   // Commit display ownership, not task state. A prepend keeps an existing
   // card's React instance/reading anchor; removed groups retain no cache.
   useLayoutEffect(() => {
@@ -1845,10 +1896,8 @@ export default function App() {
   useLayoutEffect(() => {
     const node = transcriptRef.current;
     if (!node || !historical.page) return;
-    const anchorId =
-      historical.cursor && "anchorId" in historical.cursor
-        ? historical.cursor.anchorId
-        : null;
+    const cursor = historical.cursor;
+    const anchorId = cursor && "anchorId" in cursor ? cursor.anchorId : null;
     const row = historical.rows.find((row) => row.entryId === anchorId);
     const target =
       row &&
@@ -1857,16 +1906,51 @@ export default function App() {
       ).find((element) => element.dataset.transcriptRow === row.id);
     followingRef.current = false;
     setFollowing(false);
-    node.scrollTop = target
-      ? node.scrollTop +
+    if (target) {
+      node.scrollTop +=
         target.getBoundingClientRect().top -
         node.getBoundingClientRect().top -
-        12
-      : historical.cursor && "beforeId" in historical.cursor
-        ? node.scrollHeight
-        : 0;
+        12;
+    } else if (cursor && "beforeId" in cursor) {
+      const previous = historical.rows.find(
+        (candidate) => candidate.entryId === cursor.beforeId,
+      );
+      const previousTarget =
+        previous &&
+        Array.from(
+          node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
+        ).find((element) => element.dataset.transcriptRow === previous.id);
+      if (previousTarget) {
+        node.scrollTop +=
+          previousTarget.getBoundingClientRect().top -
+          node.getBoundingClientRect().top -
+          12;
+      } else {
+        node.scrollTop = 0;
+      }
+    } else if (cursor && "afterId" in cursor) {
+      const next = historical.rows.find(
+        (candidate) => candidate.entryId === cursor.afterId,
+      );
+      const nextTarget =
+        next &&
+        Array.from(
+          node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
+        ).find((element) => element.dataset.transcriptRow === next.id);
+      if (nextTarget) {
+        node.scrollTop =
+          nextTarget.getBoundingClientRect().top -
+          node.getBoundingClientRect().top -
+          12 +
+          node.scrollTop;
+      } else {
+        node.scrollTop = node.scrollHeight;
+      }
+    } else {
+      node.scrollTop = 0;
+    }
     rememberTranscriptPosition();
-  }, [historical.page, historical.rows, rememberTranscriptPosition]);
+  }, [historical.page, historical.rows, historical.cursor, rememberTranscriptPosition]);
   const [mutationPending, setMutationPending] = useState(false);
   const [forkPending, setForkPending] = useState(false);
   const forkInFlight = useRef(false);
@@ -2420,6 +2504,27 @@ export default function App() {
   }
 
   const lastSeq = useRef(0);
+  /**
+   * Background run monitoring through the Android shell.
+   *
+   * Once the app is backgrounded the system WebView suspends this page, so
+   * neither its event stream nor its completion toast can run. The shell
+   * keeps the stream open itself and posts a system notification when the run
+   * settles. The page only tells it what to watch, re-arming on every run
+   * boundary so the shell resumes from the newest event already applied here.
+   * In an ordinary browser tab the shell is absent and every call is a no-op.
+   */
+  useEffect(() => {
+    if (!runActive || !sessionId) {
+      disarmMonitor();
+      return;
+    }
+    armMonitor({
+      sessionId,
+      after: lastSeq.current,
+      title: sessionTitles.current.get(sessionId) ?? "",
+    });
+  }, [runActive, sessionId, settleTick]);
   const noteSeq = useRef(0);
   const snapshotMessageIds = useRef(new Set<string>());
   const currentAssistant = useRef<string | null>(null);
@@ -2428,7 +2533,6 @@ export default function App() {
   const dialogRevision = useRef(0);
   const queueSubmission = useRef(new Set<string>());
   const queueRunSubmission = useRef(new Set<string>());
-  const queueDraftRevision = useRef(0);
   const metadataQueues = useRef(new Map<string, Promise<void>>());
   const metadataRevisions = useRef(new Map<string, number>());
   const source = useRef<ReturnType<typeof openSessionEventStream> | null>(null);
@@ -2626,10 +2730,23 @@ export default function App() {
     attachments.length === 0 &&
     ((interrupted && supported.has("resume_pending")) ||
       (failedRun && supported.has("prompt")));
-  const pendingComposerAction = stopping ? "stop" : composerActionPending;
   const localSlash =
     attachments.length === 0 &&
     LOCAL_SLASH_COMMANDS.has(draft.trim().split(/\s+/, 1)[0]);
+  // One source of truth for the button's `disabled` prop and its visual state.
+  // The old inline expression let a restored draft be accepted by `submit()`
+  // while the icon stayed grey during session hydration. Rendering the ready
+  // state from this same condition keeps feedback and the click handler aligned.
+  const composerReady =
+    !stopping &&
+    (localSlash ||
+      (liveReady && (!runtimeRestorePending || composerStopping))) &&
+    (Boolean(composerAbort) ||
+      (Boolean(sessionId) &&
+        (composerContinue || composerDraftReady) &&
+        !sending &&
+        !uploading));
+  const pendingComposerAction = stopping ? "stop" : composerActionPending;
   const t = useCallback(
     (key: MessageKey, values?: Record<string, string | number>) =>
       translate(language, key, values),
@@ -3361,6 +3478,31 @@ export default function App() {
     [clearAccess, notifySessionCompletion],
   );
 
+  /** Reconcile with what the shell observed while this page was suspended. */
+  const selectRef = useRef(select);
+  selectRef.current = select;
+  useEffect(
+    () =>
+      listenToMonitor(
+        (observed) => {
+          // Route the shell's settlement through the same channel as a live
+          // one so the toast, its failure styling and the already-notified
+          // dedupe all agree. The page's own stream replays the settlement
+          // itself on reconnect, so no transcript state is guessed at here.
+          const seq = observed.seq ?? undefined;
+          notifySessionCompletion(
+            observed.sessionId,
+            sessionTitles.current.get(observed.sessionId),
+            { outcome: observed.outcome, seq },
+            seq,
+          );
+          void refreshSessions();
+        },
+        (target) => void selectRef.current(target),
+      ),
+    [notifySessionCompletion, refreshSessions],
+  );
+
   const createSession = useCallback(
     async (selectedProject?: string) => {
       if (creatingSessionRef.current) return;
@@ -3458,9 +3600,76 @@ export default function App() {
   useEffect(() => {
     writeSessionAutoArchivePreference(autoArchive);
   }, [autoArchive]);
+  // Both the attached-desktop composer and the regular/mobile composer render
+  // the same footer status strip. Keeping one renderer prevents the desktop
+  // prompt form from silently dropping the session work readout.
+  function renderComposerMetrics() {
+    return (
+      <div
+        className="composer-metrics slim-metrics"
+        aria-label={footerMetrics
+          .map((metric) => t(FOOTER_METRIC_LABELS[metric].label))
+          .join(", ")}
+      >
+        <div className="slim-metrics-readouts">
+          {footerMetrics.map((metric) => {
+            if (metric === "work") {
+              return (
+                <SessionWork
+                  key={`${runClockBinding}:work`}
+                  completedMs={sessionWorkMs}
+                  running={runActive && !loadingSession && !connectionFailed}
+                  startedAt={
+                    nativeRunStart?.binding === runClockBinding
+                      ? nativeRunStart.timestamp
+                      : undefined
+                  }
+                  language={language}
+                />
+              );
+            }
+            const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
+            const value = footerValues[metric];
+            const name = `${t(label)}: ${value}`;
+            const Icon = FOOTER_METRIC_ICONS[metric];
+            return (
+              <span
+                className="composer-metric"
+                key={metric}
+                title={
+                  metric === "context" && displayContext
+                    ? `${name} (${displayContext.percent}%)`
+                    : name
+                }
+                aria-label={name}
+              >
+                {Icon && <Icon size={12} aria-hidden="true" />}
+                {shortLabel && <span>{t(shortLabel)}</span>}
+                <strong>{value}</strong>
+              </span>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          className="slim-metrics-more"
+          onClick={() => {
+            setWorkbenchOpen(false);
+            setPanel("details");
+          }}
+        >
+          {t("details")}
+        </button>
+      </div>
+    );
+  }
+
   useEffect(() => {
     writeFooterMetricPreference(footerMetrics);
   }, [footerMetrics]);
+  useEffect(() => {
+    writeToolMessageDisplay(toolMessageDisplay);
+  }, [toolMessageDisplay]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (
@@ -3840,7 +4049,6 @@ export default function App() {
     setBranchOutput(null);
     setRuntimeSessionId(sessionId);
     setQueueItems([]);
-    setQueueDraft("");
     setQueueEditId(null);
     setPromptEdit(null);
     setModels([]);
@@ -4762,46 +4970,6 @@ export default function App() {
     sessionHydrated,
   ]);
 
-  async function queuePrompt() {
-    if (
-      !canWriteSession() ||
-      !queueDraft.trim() ||
-      !supported.has("queue_message")
-    )
-      return;
-    if (queueSubmission.current.has(sessionId)) return;
-    const message = queueDraft.trim();
-    const draftRevision = queueDraftRevision.current;
-    const editingId = queueEditId;
-    queueSubmission.current.add(sessionId);
-    const navigation = navigationRevision.current;
-    try {
-      if (editingId) {
-        await api.cancelQueued(sessionId, editingId);
-        if (!canWriteSession()) return;
-      }
-      const queued = await api.queueMessage(sessionId, message, "followUp");
-      if (navigation !== navigationRevision.current) return;
-      setQueueItems((previous) => [
-        ...previous.filter((item) => item.entryId !== editingId),
-        {
-          entryId: queued.entryId,
-          queue: queued.queue || "followUp",
-          text: message,
-          status: "queued",
-        },
-      ]);
-      if (queueDraftRevision.current === draftRevision) setQueueDraft("");
-      setQueueEditId(null);
-      await refreshSessionDiagnostics();
-    } catch (cause) {
-      if (navigation !== navigationRevision.current) return;
-      setError(errorText(cause));
-    } finally {
-      queueSubmission.current.delete(sessionId);
-    }
-  }
-
   async function refreshSessionDiagnostics() {
     if (sessionId) await refreshDiagnostics(sessionId);
   }
@@ -5149,8 +5317,8 @@ export default function App() {
       try {
         if (!current()) return;
         for (const file of batch) {
-          // Progress is per file: a batch reports the file now on the wire.
-          if (current()) setUploadProgress(0);
+          // Wait for each file’s first measurable progress event.
+          if (current()) setUploadProgress(null);
           const result = await api.upload(
             projectId,
             file,
@@ -5565,7 +5733,10 @@ export default function App() {
       autoEarlierCursor.current = cursor;
       setLoadingEarlier(true);
       try {
-        const query = { beforeId: firstId, limit: 48 };
+        const query = {
+          beforeId: historical.nextBeforeId || firstId,
+          limit: 48,
+        };
         const page = desktopAttached
           ? await api.messageWindow(
               sessionId,
@@ -5628,6 +5799,7 @@ export default function App() {
       desktopAttached,
       leafId,
       historical.active,
+      historical.nextBeforeId,
       loadingSession,
       mutationPending,
       supported,
@@ -5835,11 +6007,6 @@ export default function App() {
               ) : (
                 <Play size={13} />
               )}
-              {/* A labelled action, like the queue control in ACP clients: an
-                  icon alone does not say what "Send now" will do. */}
-              <span className="queue-send-now-label">
-                {t(sending ? "queueSending" : "sendNow")}
-              </span>
             </button>
           )}
         <button
@@ -5976,10 +6143,6 @@ export default function App() {
     }
   }
 
-  useEffect(() => {
-    if (queueEditId) queueInputRef.current?.focus();
-  }, [queueEditId]);
-
   function isEditableQueueItem(item: QueueItem) {
     return (
       !item.status || item.status === "queued" || item.status === "pending"
@@ -6000,9 +6163,7 @@ export default function App() {
     const navigation = navigationRevision.current;
     const previous = queueItems;
     const previousDraft = draft;
-    queueDraftRevision.current++;
     setQueueEditId(null);
-    setQueueDraft("");
     setQueueItems((items) =>
       items.filter((queued) => queued.entryId !== item.entryId),
     );
@@ -6024,9 +6185,7 @@ export default function App() {
   }
 
   function cancelQueueEdit() {
-    queueDraftRevision.current++;
     setQueueEditId(null);
-    setQueueDraft("");
     updateDraft("");
   }
 
@@ -6166,14 +6325,6 @@ export default function App() {
       if (navigation !== navigationRevision.current) return;
       setError(errorText(cause));
     }
-  }
-
-  async function cloneCurrent() {
-    if (!sessionId) return;
-    await cloneSession({
-      sessionId,
-      title: current?.title ?? null,
-    });
   }
 
   async function rewindTo(entryId: string) {
@@ -7015,6 +7166,37 @@ export default function App() {
                 {language === "zh" ? "深色" : "Dark"}
               </button>
             </div>
+            <div className="settings-row settings-row-tool-display">
+              <div className="settings-row-label">
+                <label>{t("toolMessageDisplay")}</label>
+              </div>
+              <div
+                className="project-mode"
+                role="group"
+                aria-label={t("toolMessageDisplay")}
+              >
+                <button
+                  type="button"
+                  aria-pressed={toolMessageDisplay === "grouped"}
+                  onClick={() => setToolMessageDisplay("grouped")}
+                >
+                  {toolMessageDisplay === "grouped" && (
+                    <Check size={14} aria-hidden="true" />
+                  )}
+                  {t("toolMessagesGrouped")}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={toolMessageDisplay === "flat"}
+                  onClick={() => setToolMessageDisplay("flat")}
+                >
+                  {toolMessageDisplay === "flat" && (
+                    <Check size={14} aria-hidden="true" />
+                  )}
+                  {t("toolMessagesFlat")}
+                </button>
+              </div>
+            </div>
             <label htmlFor="settings-language">{t("language")}</label>
             <MenuSelect
               label={t("language")}
@@ -7599,17 +7781,6 @@ export default function App() {
                 <span className="status-dot" /> {connectionLabel}
               </span>
             )}
-            {actions.has("clone") && (
-              <button
-                disabled={!sessionId}
-                className="icon-button toolbar-clone"
-                title={t("cloneSession")}
-                aria-label={t("cloneSession")}
-                onClick={() => void cloneCurrent()}
-              >
-                <Copy size={16} />
-              </button>
-            )}
             <button
               type="button"
               className={`icon-button ${timelineOpen ? "selected" : ""}`}
@@ -7896,6 +8067,18 @@ export default function App() {
                     followingRef.current = false;
                     setFollowing(false);
                     rememberTranscriptPosition();
+                    if (
+                      !historical.loading &&
+                      historical.hasMoreBefore &&
+                      node.scrollTop <= 24
+                    )
+                      historical.earlier();
+                    else if (
+                      !historical.loading &&
+                      historical.hasMoreAfter &&
+                      node.scrollHeight - node.scrollTop - node.clientHeight <= 24
+                    )
+                      historical.later();
                     return;
                   }
                   const nearBottom =
@@ -7919,31 +8102,6 @@ export default function App() {
                 <div className="message-list">
                   {historical.active && (
                     <div className="history-window-status">
-                      <nav aria-label={t("historyContextPagination")}>
-                        <button
-                          type="button"
-                          onClick={historical.earlier}
-                          disabled={
-                            historical.loading ||
-                            !historical.page?.hasMoreBefore ||
-                            !historical.page.nextBeforeId
-                          }
-                        >
-                          {t("historyContextEarlier")}
-                        </button>
-                        <span>{t("historyContextTitle")}</span>
-                        <button
-                          type="button"
-                          onClick={historical.later}
-                          disabled={
-                            historical.loading ||
-                            !historical.page?.hasMoreAfter ||
-                            !historical.page.nextAfterId
-                          }
-                        >
-                          {t("historyContextLater")}
-                        </button>
-                      </nav>
                       {historical.loading && (
                         <p role="status">{t("loadingEarlierMessages")}</p>
                       )}
@@ -8110,16 +8268,19 @@ export default function App() {
                         const group = historical.active
                           ? undefined
                           : todoGroups.get(row.id);
+                        const toolGroup = toolGroups.groups.get(row.id);
+                        const foldedTool = toolGroups.folded.has(row.id);
                         return (
                           <div
                             className="transcript-row"
                             data-transcript-row={row.id}
                             key={row.id}
                           >
-                            {group !== null && (
+                            {group !== null && !foldedTool && (
                               <RowView
                                 row={group?.latest ?? row}
                                 todoHistory={group?.previous}
+                                groupedTools={toolGroup}
                                 language={language}
                                 onSpeak={desktopAttached ? undefined : speakMessage}
                                 readingRowId={readingRowId}
@@ -8158,7 +8319,7 @@ export default function App() {
                                 }
                               />
                             )}
-                            {!desktopAttached && group !== null &&
+                            {!desktopAttached && group !== null && !foldedTool &&
                               row.kind === "tool" &&
                               parentToolCallId(row) && (
                                 <ToolProgramChildren
@@ -8317,6 +8478,7 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+                  {renderComposerMetrics()}
                 </div>
               </form>
             )}
@@ -8527,7 +8689,11 @@ export default function App() {
                         type="button"
                         className="composer-attach"
                         aria-label={t("attachFiles")}
-                        title={t("attachFiles")}
+                        title={
+                          uploadPercent === null
+                            ? t(uploading ? "uploading" : "attachFiles")
+                            : `${t("uploading")} ${uploadPercent}%`
+                        }
                         disabled={
                           Boolean(visiblePreview) ||
                           !sessionId ||
@@ -8536,29 +8702,24 @@ export default function App() {
                         }
                         onClick={() => fileInputRef.current?.click()}
                       >
-                        {uploading ? (
-                          <Loader2 className="spin" size={14} />
+                        {uploading && uploadPercent === null ? (
+                          <Loader2 className="spin" size={14} aria-hidden="true" />
                         ) : (
-                          <Paperclip size={14} />
+                          <Paperclip size={14} aria-hidden="true" />
                         )}
-                        <span className="sr-only">
-                          {uploading ? t("uploading") : t("attachFiles")}
-                        </span>
                       </button>
-                      {uploadProgress !== null && (
-                        <div
-                          className="composer-upload"
+                      {uploading && (
+                        <span
+                          className={uploadPercent === null ? "sr-only" : "composer-upload-ring"}
                           role="progressbar"
                           aria-label={t("uploading")}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={Math.round(uploadProgress * 100)}
-                        >
-                          <span
-                            className="composer-upload-fill"
-                            style={{ width: `${Math.round(uploadProgress * 100)}%` }}
-                          />
-                        </div>
+                          aria-valuenow={uploadPercent ?? undefined}
+                          style={
+                            uploadPercent === null
+                              ? undefined
+                              : ({ "--upload-progress": `${uploadPercent}%` } as CSSProperties)
+                          }
+                        />
                       )}
                     </div>
                     <div className="composer-runtime-controls">
@@ -8610,20 +8771,7 @@ export default function App() {
                       className={`send-button${pendingComposerAction === "stop" || (!pendingComposerAction && composerStopping) ? " composer-action-stop" : pendingComposerAction === "continue" || (!pendingComposerAction && composerContinue) ? " composer-action-continue" : ""}${pendingComposerAction ? " composer-action-pending" : ""}`}
                       aria-label={composerActionLabel}
                       title={composerActionLabel}
-                      disabled={
-                        stopping ||
-                        (!localSlash &&
-                          (!liveReady ||
-                            (runtimeRestorePending && !composerStopping))) ||
-                        (!composerAbort &&
-                          ((!composerContinue &&
-                            !composerRunningSend &&
-                            !draft.trim() &&
-                            attachments.length === 0) ||
-                            !sessionId ||
-                            sending ||
-                            uploading))
-                      }
+                      disabled={!composerReady}
                       onClick={
                         composerStopping
                           ? () => void abort()
@@ -8654,64 +8802,7 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-                <div
-                  className="composer-metrics slim-metrics"
-                  aria-label={footerMetrics
-                    .map((metric) => t(FOOTER_METRIC_LABELS[metric].label))
-                    .join(", ")}
-                >
-                  <div className="slim-metrics-readouts">
-                    {footerMetrics.map((metric) => {
-                      if (metric === "work") {
-                        return (
-                          <SessionWork
-                            key={`${runClockBinding}:work`}
-                            completedMs={sessionWorkMs}
-                            running={
-                              runActive && !loadingSession && !connectionFailed
-                            }
-                            startedAt={
-                              nativeRunStart?.binding === runClockBinding
-                                ? nativeRunStart.timestamp
-                                : undefined
-                            }
-                            language={language}
-                          />
-                        );
-                      }
-                      const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
-                      const value = footerValues[metric];
-                      const name = `${t(label)}: ${value}`;
-                      const Icon = FOOTER_METRIC_ICONS[metric];
-                      return (
-                        <span
-                          className="composer-metric"
-                          key={metric}
-                          title={
-                            metric === "context" && displayContext
-                              ? `${name} (${displayContext.percent}%)`
-                              : name
-                          }
-                          aria-label={name}
-                        >
-                          {Icon && <Icon size={12} aria-hidden="true" />}
-                          {shortLabel && <span>{t(shortLabel)}</span>}
-                          <strong>{value}</strong>
-                        </span>
-                      );
-                    })}
-                  </div>
-                  <button
-                    type="button"
-                    className="slim-metrics-more"
-                    onClick={() => {
-                      setWorkbenchOpen(false);
-                      setPanel("details");
-                    }}
-                  >
-                    {t("details")}
-                  </button>
-                </div>
+                {renderComposerMetrics()}
               </div>
             </form>}
           </div>
@@ -8739,7 +8830,6 @@ export default function App() {
           )}
           {panel === "settings" && sessionId && (
             <RuntimePanel
-              initialProviders={providersRequested}
               key={`${sessionId}:${navigationRevision.current}`}
               language={language}
               sessionId={sessionId}
@@ -8785,10 +8875,7 @@ export default function App() {
               }
               onChange={setRuntime}
               onError={setError}
-              onClose={() => {
-                setProvidersRequested(false);
-                setPanel(false);
-              }}
+              onClose={() => setPanel(false)}
             />
           )}
 
@@ -8796,37 +8883,8 @@ export default function App() {
             <SessionDetailsPanel
               key={`${sessionId}:${navigationRevision.current}`}
               language={language}
-              onManageProviders={() => {
-                setProvidersRequested(true);
-                setPanel("settings");
-              }}
               onClose={() => setPanel(false)}
             >
-              {supported.has("queue_message") && !queueEditId && (
-                <div className="queue-compose">
-                  <input
-                    ref={queueInputRef}
-                    value={queueDraft}
-                    disabled={!liveReady}
-                    onChange={(event) => {
-                      queueDraftRevision.current++;
-                      setQueueDraft(event.target.value);
-                    }}
-                    placeholder={t("queuePlaceholder")}
-                    aria-label={t("queuePlaceholder")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void queuePrompt();
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void queuePrompt()}
-                    disabled={!liveReady || !queueDraft.trim()}
-                  >
-                    {t("queue")}
-                  </button>
-                </div>
-              )}
               {panel === "details" && project && sessionId ? (
                 <ResourcePanel
                   key={`${sessionId}:${navigationRevision.current}`}
@@ -9435,6 +9493,7 @@ const RowView = memo(function RowView({
   row,
   language,
   todoHistory,
+  groupedTools,
   onSpeak,
   readingRowId,
   onFork,
@@ -9449,6 +9508,7 @@ const RowView = memo(function RowView({
   row: Row;
   language: Language;
   todoHistory?: ToolRow[];
+  groupedTools?: ToolRow[];
   onSpeak?: (rowId: string, text: string) => void;
   readingRowId?: string | null;
   onFork?: (entryId: string) => void;
@@ -9516,7 +9576,8 @@ const RowView = memo(function RowView({
     return <ImagePreview image={row.image} language={language} />;
   }
   if (row.kind === "thinking") {
-    // Let short text use its natural height and scroll long output in place.
+    // Thinking stays collapsed while it streams; an opened row follows new
+    // text and keeps long output scrollable in place.
     if (thinkingStreaming)
       return <StreamingThinkingRow text={row.text} language={language} t={t} />;
     return (
@@ -9531,7 +9592,12 @@ const RowView = memo(function RowView({
 
   if (row.kind === "tool")
     return (
-      <ToolRowView row={row} language={language} todoHistory={todoHistory} />
+      <ToolRowView
+        row={row}
+        language={language}
+        todoHistory={todoHistory}
+        groupedTools={groupedTools}
+      />
     );
 
   return (
@@ -9562,19 +9628,21 @@ function StreamingThinkingRow({
   t: (key: MessageKey) => string;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
+  const detailsRef = useRef<HTMLDetailsElement>(null);
   const followingRef = useRef(true);
-  // New streamed text lands at the bottom. Follow it unless the reader
-  // deliberately scrolled up; returning to the bottom resumes following.
+  // Streamed text updates the closed row in place without forcing it open.
+  // An expanded row follows new text at the bottom unless the reader scrolled
+  // up; returning to the bottom resumes following.
   useLayoutEffect(() => {
     const node = viewportRef.current;
-    if (!node || !followingRef.current) return;
+    if (!detailsRef.current?.open || !node || !followingRef.current) return;
     node.scrollTop = node.scrollHeight;
   }, [text]);
   return (
-    <div className="thinking-row thinking-row-streaming">
-      <div className="thinking-row-heading">
+    <details ref={detailsRef} className="thinking-row thinking-row-streaming">
+      <summary>
         <Sparkles size={13} /> {t("thinking")}
-      </div>
+      </summary>
       <div
         ref={viewportRef}
         className="thinking-row-viewport"
@@ -9586,7 +9654,7 @@ function StreamingThinkingRow({
       >
         <MarkdownBody text={text} language={language} />
       </div>
-    </div>
+    </details>
   );
 }
 
@@ -9594,12 +9662,17 @@ function ToolRowView({
   row,
   language,
   todoHistory,
+  groupedTools,
+  nested = false,
 }: {
   row: ToolRow;
   language: Language;
   todoHistory?: ToolRow[];
+  groupedTools?: ToolRow[];
+  /** Rendered inside a grouped card; keep its detail block flush. */
+  nested?: boolean;
 }) {
-  const expansion = useToolExpansion(row.status);
+  const expansion = useToolExpansion();
   const [historyOpen, setHistoryOpen] = useState(false);
   const t = (key: MessageKey) => translate(language, key);
   const history = todoHistory?.length ? (
@@ -9618,6 +9691,7 @@ function ToolRowView({
       ))}
     </details>
   ) : null;
+  const grouped = groupedTools?.length ? true : null;
   const delegation =
     isDelegationTool(row.name) && !row.images?.length
       ? delegationInfo(row.args, row.result)
@@ -9668,8 +9742,24 @@ function ToolRowView({
         history={history}
       />
     );
+  if (grouped)
+    return (
+      <GroupedToolCard
+        expansion={expansion}
+        row={row}
+        members={groupedTools!}
+        language={language}
+      />
+    );
   if (isShellTool(row.name))
-    return <ShellCard expansion={expansion} row={row} language={language} />;
+    return (
+      <ShellCard
+        expansion={expansion}
+        row={row}
+        language={language}
+        nested={nested}
+      />
+    );
   const edits = editInfo(row.name, row.args);
   if (edits)
     return (
@@ -9739,6 +9829,7 @@ function ToolRowView({
         expansion={expansion}
         toolName={row.name}
         {...summary}
+        className={nested ? "nested-tool-card" : ""}
         targetIsPath={Boolean(fileToolKind(row.name) && readPath)}
         status={row.status}
         language={language}
@@ -9830,22 +9921,25 @@ function MessageRow({
 }) {
   const t = (key: MessageKey) => translate(language, key);
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [copyMarkdownFailed, setCopyMarkdownFailed] = useState(false);
   const copyLabel = t(
     copiedMarkdown
       ? "copied"
-      : row.role === "user"
-        ? "copyPrompt"
-        : "copyMarkdown",
+      : copyMarkdownFailed
+        ? "copyFailed"
+        : row.role === "user"
+          ? "copyPrompt"
+          : "copyMarkdown",
   );
 
   async function copyMarkdown() {
-    try {
-      await navigator.clipboard.writeText(row.text);
-      setCopiedMarkdown(true);
-      window.setTimeout(() => setCopiedMarkdown(false), 1600);
-    } catch {
-      // Clipboard access can be denied; the message remains selectable.
-    }
+    const copied = await writeClipboardText(row.text);
+    setCopiedMarkdown(copied);
+    setCopyMarkdownFailed(!copied);
+    window.setTimeout(() => {
+      setCopiedMarkdown(false);
+      setCopyMarkdownFailed(false);
+    }, 1600);
   }
 
   return (
@@ -9937,6 +10031,90 @@ function MessageRow({
         )}
       </div>
     </article>
+  );
+}
+
+const extensionGroupLabels = {
+  office: "toolGroupOffice",
+  workflow: "toolGroupWorkflow",
+  connection: "toolGroupConnection",
+  messaging: "toolGroupMessaging",
+  diagnostics: "toolGroupDiagnostics",
+} as const satisfies Record<ExtensionToolGroup, MessageKey>;
+
+function groupedExtensionSummary(tools: ToolRow[], language: Language) {
+  const counts = new Map<ExtensionToolGroup, number>();
+  for (const tool of tools) {
+    const group = extensionToolPresentation(tool.name)?.group;
+    if (group) counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  return [...counts]
+    .map(([group, count]) =>
+      translate(language, extensionGroupLabels[group], { count }),
+    )
+    .join(" · ");
+}
+
+function GroupedToolCard({
+  expansion,
+  row,
+  members,
+  language,
+}: {
+  expansion: ToolExpansion;
+  row: ToolRow;
+  members: ToolRow[];
+  language: Language;
+}) {
+  const t = (key: MessageKey, values?: Record<string, string | number>) =>
+    translate(language, key, values);
+  const all = [row, ...members];
+  const command = isShellTool(row.name)
+    ? shellCommand(row.args).command
+    : "";
+  const secondary =
+    groupedExtensionSummary(all, language) ||
+    (command
+      ? t("toolRunCommand")
+      : toolSummary(row.name, row.args, row.status, language).action);
+  // The run's own clock: a live member keeps ticking, finished members add up.
+  const running = all.find((member) => member.timing?.running)?.timing;
+  const timing =
+    running ??
+    (all.some((member) => member.timing)
+      ? {
+          elapsedMs: all.reduce(
+            (total, member) => total + elapsedMs(member.timing ?? ZERO_TIMING),
+            0,
+          ),
+          running: false,
+          receivedAt: 0,
+        }
+      : undefined);
+  // Every member keeps its own disclosure inside the group, so expanding the
+  // group never hides a call's arguments or result behind its neighbours.
+  return (
+    <ToolDisclosure
+      expansion={expansion}
+      toolName={row.name}
+      className="grouped-tool-card"
+      status={row.status}
+      language={language}
+      summaryLabel={t("toolProcessDone", { count: all.length })}
+      target={secondary}
+      targetIsProse
+      timing={timing && <ToolElapsed timing={timing} language={language} />}
+    >
+      <div className="tool-detail grouped-tool-detail">
+        <ol className="grouped-tools">
+          {all.map((member) => (
+            <li key={member.id} className="grouped-tool-item">
+              <ToolRowView row={member} language={language} nested />
+            </li>
+          ))}
+        </ol>
+      </div>
+    </ToolDisclosure>
   );
 }
 
@@ -10224,10 +10402,12 @@ function ShellCard({
   expansion,
   row,
   language,
+  nested = false,
 }: {
   expansion: ToolExpansion;
   row: ToolRow;
   language: Language;
+  nested?: boolean;
 }) {
   const t = (key: MessageKey) => translate(language, key);
   const { command, description, meta } = shellCommand(row.args);
@@ -10239,25 +10419,26 @@ function ShellCard({
     stderr ? "stderr" : "",
   ].filter(Boolean);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1600);
+    if (!copied && !copyFailed) return;
+    const timer = window.setTimeout(() => {
+      setCopied(false);
+      setCopyFailed(false);
+    }, 1600);
     return () => window.clearTimeout(timer);
-  }, [copied]);
+  }, [copied, copyFailed]);
   async function copyCommand() {
     if (!command) return;
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopied(true);
-    } catch {
-      // Clipboard access can be denied; the command stays selectable.
-    }
+    const success = await writeClipboardText(command);
+    setCopied(success);
+    setCopyFailed(!success);
   }
   return (
     <ToolDisclosure
       expansion={expansion}
       toolName={row.name}
-      className="shell-card"
+      className={`shell-card${nested ? " nested-tool-card" : ""}`}
       status={row.status}
       language={language}
       target={command || row.name}
@@ -10283,8 +10464,8 @@ function ShellCard({
               <button
                 type="button"
                 className="shell-copy"
-                aria-label={t(copied ? "copied" : "copyCommand")}
-                title={t(copied ? "copied" : "copyCommand")}
+                aria-label={t(copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand")}
+                title={t(copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand")}
                 onClick={() => void copyCommand()}
               >
                 {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
@@ -10333,14 +10514,7 @@ function ToolElapsed({
     if (!timing.running) return;
     return startVisibleInterval(100, () => tick((value) => value + 1));
   }, [timing]);
-  const milliseconds = elapsedMs(timing);
-  const seconds = milliseconds / 1000;
-  const duration =
-    seconds < 60
-      ? `${seconds.toFixed(1)}s`
-      : seconds < 3600
-        ? `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`
-        : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m ${Math.floor(seconds % 60)}s`;
+  const duration = formatToolDuration(timing);
   return (
     <span
       className="tool-elapsed"
@@ -10365,7 +10539,6 @@ function RuntimePanel({
   onDefaultModelPreference,
   onDefaultThinkingPreference,
   onRestoreNativeDefaults,
-  initialProviders,
   onOAuth,
   onClose,
 }: {
@@ -10384,7 +10557,6 @@ function RuntimePanel({
   ) => void;
   onDefaultThinkingPreference: (level: string | null) => void;
   onRestoreNativeDefaults: () => void;
-  initialProviders?: boolean;
   onOAuth?: ProviderOAuth;
   onClose: () => void;
 }) {
@@ -10394,7 +10566,7 @@ function RuntimePanel({
   const [models, setModels] = useState<ModelDescriptor[]>([]);
   const [levels, setLevels] = useState<string[]>([]);
   const [catalog, setCatalog] = useState<ToolCatalog | null>(null);
-  const [providersOpen, setProvidersOpen] = useState(initialProviders ?? false);
+  const [providersOpen, setProvidersOpen] = useState(false);
   const [pending, setPending] = useState("");
   const mounted = useRef(true);
   const settingsRevision = useRef(0);
@@ -10723,19 +10895,16 @@ function RuntimePanel({
  * composed into its system prompt. It owns only the heading and the close
  * button; the body is passed in as children.
  *
- * Usage, model, queue, history, provider auth and diagnostics are not shown
- * here. Their state and loaders still live in `App` (the composer queue
- * strip and the runtime panel are their home); only this sheet stopped
- * rendering them.
+ * Usage, model, history, queue, provider auth and diagnostics are not shown
+ * here. Their state and loaders still live in `App`; runtime settings and the
+ * running session remain their homes.
  */
 function SessionDetailsPanel({
   language,
-  onManageProviders,
   onClose,
   children,
 }: {
   language: Language;
-  onManageProviders: () => void;
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -10753,14 +10922,6 @@ function SessionDetailsPanel({
           <X size={15} />
         </button>
       </div>
-      <button
-        type="button"
-        className="provider-manager-entry"
-        onClick={onManageProviders}
-      >
-        <ShieldCheck size={14} aria-hidden="true" />{" "}
-        {language === "zh" ? "管理供应商" : "Manage providers"}
-      </button>
       {children}
     </aside>
   );

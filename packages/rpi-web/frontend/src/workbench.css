@@ -25,8 +25,12 @@
     background: var(--blue);
   }
 }
-.workspace-splitter:focus-visible::after,
-.workspace-splitter:active::after {
+@media (hover: hover) {
+  .workspace-splitter:active::after {
+    background: var(--blue);
+  }
+}
+.workspace-splitter:focus-visible::after {
   background: var(--blue);
 }
 .workspace-splitter:focus-visible {
@@ -187,6 +191,31 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.workspace-file-open {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.workspace-file-open:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.workspace-file-open > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .workspace-file-row.selected {
   background: var(--blue-soft);
   color: var(--blue-text);
@@ -266,15 +295,43 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.source-heading > span:last-child {
-  white-space: nowrap;
-  font-family: inherit;
-}
 .source-rendered-view {
   padding: 4px 6px;
   gap: 4px;
   font-size: 11px;
   white-space: nowrap;
+}
+.source-heading-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.source-heading-actions > span {
+  white-space: nowrap;
+  font-family: inherit;
+}
+.source-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+@media (hover: hover) {
+  .source-download:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
 }
 .source-preview {
   flex: 1;
@@ -497,56 +554,4 @@
   .workspace .toolbar .connection {
     margin-right: 4px;
   }
-}
-
-/* Related-files rows: name, op badges, and an action slot that is either the
-   preview or a copy-path button. Outside-project rows stay visually quiet so
-   the panel never advertises a download the server would refuse. */
-.workspace-file-row.related-file-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  background: none;
-  border: 0;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.workspace-file-row.related-file-row .related-file-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  flex: 1;
-}
-.workspace-file-row.related-file-row .related-file-abs {
-  color: var(--muted, #888);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.workspace-file-row.related-file-row .related-file-ops {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
-  flex-shrink: 0;
-}
-.workspace-file-row.related-file-row .related-file-op {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(127, 127, 127, 0.14);
-  color: var(--muted);
-}
-.workspace-file-row.related-file-row .related-file-count {
-  font-size: 11px;
-  color: var(--muted, #888);
-}
-.workspace-file-row.related-file-row.outside .related-file-name {
-  color: var(--muted, #888);
-}
-.workspace-file-row.related-file-row .icon-button {
-  flex-shrink: 0;
 }

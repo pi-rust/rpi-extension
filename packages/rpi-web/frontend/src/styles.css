@@ -939,27 +939,35 @@ code {
   color: var(--blue-text);
   font-size: 12px;
 }
-/* Show upload progress under the attachment control without moving the draft. */
+/* Overlay the attachment icon without resizing the composer controls. */
 .composer-attachment-control {
   position: relative;
   flex: none;
   display: flex;
 }
-.composer-upload {
+.composer-upload-ring {
   position: absolute;
-  inset-inline: 6px;
-  bottom: 2px;
-  height: 2px;
-  border-radius: 999px;
-  background: var(--line);
-  overflow: hidden;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  --upload-ring-fill: var(--green);
+  --upload-ring-track: var(--line);
 }
-.composer-upload-fill {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--green);
-  transition: width 0.12s linear;
+.composer-upload-ring::before {
+  content: "";
+  inline-size: 22px;
+  block-size: 22px;
+  border-radius: 50%;
+  background: conic-gradient(var(--upload-ring-fill) var(--upload-progress), var(--upload-ring-track) 0);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.5px));
+}
+@media (forced-colors: active) {
+  .composer-upload-ring::before {
+    forced-color-adjust: none;
+    --upload-ring-fill: Highlight;
+    --upload-ring-track: GrayText;
+  }
 }
 .composer-attachments {
   display: flex;
@@ -1932,8 +1940,14 @@ details[open] > summary:before {
   min-height: 0;
   align-items: center;
   justify-content: center;
-  overflow: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+.image-viewer-viewport:active {
+  cursor: grabbing;
 }
 .image-viewer-viewport img {
   display: block;
@@ -1943,14 +1957,8 @@ details[open] > summary:before {
   width: auto;
   height: auto;
   object-fit: contain;
-}
-.image-viewer-viewport[data-actual-size="true"] {
-  display: block;
-}
-.image-viewer-viewport[data-actual-size="true"] img {
-  max-width: none;
-  max-height: none;
-  margin: 0 auto;
+  transform-origin: center;
+  user-select: none;
 }
 
 /* Codex-style activity rows: quiet summaries, one toggle, indented details. */
@@ -3661,8 +3669,7 @@ details[open] > summary:before {
   .workspace .toolbar .toolbar-actions {
     gap: 0;
   }
-  .toolbar-actions .toolbar-picker,
-  .toolbar-actions .toolbar-clone {
+  .toolbar-actions .toolbar-picker {
     display: none;
   }
   .toolbar-actions .icon-button {
@@ -4188,6 +4195,19 @@ details[open] > summary:before {
   overflow-wrap: anywhere;
 }
 .thinking-row-streaming {
+  background: transparent;
+  padding: 0;
+}
+.thinking-row-streaming > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.thinking-row-streaming > summary::-webkit-details-marker {
+  display: none;
+}
+.thinking-row-streaming[open] {
   background: var(--soft);
   padding: 6px 12px 10px;
 }
@@ -4315,8 +4335,10 @@ details[open] > summary:before {
     line-height: 1.3;
     overflow-wrap: anywhere;
   }
-  .slash-item:active:not(:disabled) {
-    background: var(--hover);
+  @media (hover: hover) {
+    .slash-item:active:not(:disabled) {
+      background: var(--hover);
+    }
   }
 }
 .transcript-note {
@@ -4450,18 +4472,10 @@ details[open] > summary:before {
   height: 26px;
   padding: 0;
 }
-/* "Send now" reads as text, not a bare triangle: steering a queued message is
-   a named action in ACP clients too. */
 .queue-item-actions .queue-send-now {
-  width: auto;
-  gap: 4px;
-  padding: 0 8px;
+  width: 24px;
+  height: 24px;
   color: var(--blue-text);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.queue-send-now-label {
-  line-height: 1;
 }
 
 .queue-editing-label {
@@ -4473,21 +4487,6 @@ details[open] > summary:before {
   font-size: 11px;
 }
 
-.queue-compose input,
-.queue-compose select,
-.queue-compose button {
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
-  padding: 6px 8px;
-  font-size: 12px;
-}
-.queue-compose button {
-  cursor: pointer;
-  color: var(--blue-text);
-}
 .history-list {
   display: grid;
   gap: 0;
@@ -5050,15 +5049,8 @@ details[open] > summary:before {
 
 /* Read-only native resource catalog (Inspector, global + project scopes). */
 .resource-panel .resource-hint {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
   margin: 4px 0 12px;
   line-height: 1.5;
-}
-.resource-panel .resource-hint svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
 }
 .resource-scope + .resource-scope {
   margin-top: 12px;

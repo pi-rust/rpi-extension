@@ -750,8 +750,7 @@
 .auth-compose {
   grid-template-columns: minmax(0, 1fr) auto;
 }
-.auth-compose input,
-.queue-compose input {
+.auth-compose input {
   min-width: 0;
   width: 100%;
 }
@@ -1034,8 +1033,8 @@
 }
 .workspace .composer-queue-item .queue-send-now,
 .workspace .queue-item .queue-send-now {
-  width: auto;
-  padding: 0 8px;
+  width: 24px;
+  height: 24px;
 }
 .workspace .composer-controls .composer-queue-button {
   display: inline-flex;
@@ -1957,10 +1956,12 @@
     color var(--ui-transition),
     opacity var(--ui-transition);
 }
-.workspace button:active:not(:disabled),
-.workspace .mobile-session-option:active,
-.workspace .project-session-link:active {
-  opacity: 0.78;
+@media (hover: hover) {
+  .workspace button:active:not(:disabled),
+  .workspace .mobile-session-option:active,
+  .workspace .project-session-link:active {
+    opacity: 0.78;
+  }
 }
 .workspace button:focus-visible,
 .workspace a:focus-visible,

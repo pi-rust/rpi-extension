@@ -118,8 +118,18 @@ async function mockHost(
       | { tokens: number; window: number };
     /** Replaces the ready-only event stream, e.g. to drive a full message turn. */
     liveEvents?: string;
+    /**
+     * Pin the tool-message layout. Most fixtures below assert one card per
+     * call, which is the "flat" presentation; grouped rendering is exercised
+     * by tool-message-grouping.spec.ts. A test that covers grouping itself can
+     * pass "grouped" here.
+     */
+    toolMessageDisplay?: "flat" | "grouped";
   } = {},
 ) {
+  await page.addInitScript((display) => {
+    localStorage.setItem("rpi-web-tool-message-display", display);
+  }, options.toolMessageDisplay ?? "flat");
   // Completion notices are covered by session-loading.spec.ts. Keep this
   // broader interaction fixture from letting an overlay steal unrelated
   // clicks while testing timeline and tool-card behavior.
@@ -583,6 +593,29 @@ test("extension tool messages show native targets, structured results and saved 
   await expect(unknown.locator(".tool-result-pre")).toContainText("second");
 });
 
+test("grouped extension messages count categories and retain every call", async ({ page }) => {
+  const names = ["functions.codegraph_callers", "office_excel_read_range", "codegraph_search", "workflow"];
+  await mockHost(page, {
+    toolMessageDisplay: "grouped",
+    snapshotMessages: [
+      { role: "assistant", content: names.map((name, index) => ({
+        type: "toolCall", id: `entry-${index}`, name, arguments: {},
+      })) },
+      ...names.map((toolName, index) => ({
+        role: "toolResult", toolName, toolCallId: `entry-${index}`,
+        content: [{ type: "text", text: "ready" }],
+      })),
+    ],
+  });
+  await page.goto(`/?session=${sessionId}`);
+  const group = page.locator(".grouped-tool-card");
+  await expect(group.locator(":scope > summary .tool-target")).toHaveText(
+    "Diagnostics ×2 · Office ×1 · Workflow ×1",
+  );
+  await group.locator(":scope > summary").click();
+  await expect(group.locator(".grouped-tool-item .tool-action")).toHaveText(names);
+});
+
 test("message search finds loaded conversation text", async ({ page }) => {
   await mockHost(page, {
     snapshotMessages: [
@@ -764,7 +797,11 @@ test("capabilities gate the history and queue inspector", async ({ page }) => {
   await expect(
     items.getByRole("button", { name: "Send now: pending", exact: true }),
   ).toBeVisible();
-  await expect(items.locator("button.queue-send-now")).toHaveText("Send now");
+  await expect(items.locator("button.queue-send-now")).toHaveText("", {
+    useInnerText: false,
+  });
+  await expect(items.locator("button.queue-send-now svg")).toBeVisible();
+  await expect(items.locator(".queue-send-now-label")).toHaveCount(0);
   const cancel = page.waitForRequest(
     (request) =>
       request.url().endsWith(`/sessions/${sessionId}/commands`) &&
@@ -1530,7 +1567,7 @@ test("file previews, staged diffs and project switching use the selected root", 
   await workbench
     .locator(".change-group")
     .filter({ hasText: "Staged" })
-    .getByRole("button")
+    .getByRole("button", { name: "README.md", exact: true })
     .click();
   await expect(workbench.getByLabel("File contents")).toContainText(
     "+staged change",
@@ -1539,7 +1576,7 @@ test("file previews, staged diffs and project switching use the selected root", 
   await workbench
     .locator(".change-group")
     .filter({ hasText: "Working changes" })
-    .getByRole("button")
+    .getByRole("button", { name: "README.md", exact: true })
     .click();
   await expect(workbench.getByLabel("File contents")).toContainText(
     "+working change",
@@ -1932,6 +1969,25 @@ test("phone chat search keeps its row actions reachable", async ({ page }) => {
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
+});
+
+test("phone chat search input uses explicit font and line metrics", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockHost(page);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Toggle sidebar", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Search chats", exact: true }).click();
+  const input = page.locator(".slim-chat-search-field input");
+  await expect(input).toHaveCSS("font-size", "16px");
+  await expect(input).toHaveCSS("line-height", "36px");
+  await expect(input).toHaveCSS("height", "36px");
+  await expect(input).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  await input.fill("pr");
+  await expect(input).toHaveValue("pr");
 });
 
 test("archived rows in the project tree use the same reduced menu", async ({
@@ -4322,11 +4378,35 @@ test("a dropped image uploads once, reports byte progress and opens in the viewe
   await expect(card.locator(".attachment-name")).toHaveText("chart.png");
 });
 
-test("a slow upload shows progress at the attachment control without moving the draft", async ({
+test("a slow upload draws a progress ring around the attachment icon without moving the draft", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockHost(page);
+  await page.addInitScript(() => {
+    const send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+      if (body instanceof FormData && body.has("file")) {
+        const upload = this.upload;
+        const report = upload.onprogress;
+        upload.onprogress = null;
+        window.addEventListener("fixture-upload-progress", (event) => {
+          const loaded = (event as CustomEvent<number | null>).detail;
+          report?.call(
+            upload,
+            new ProgressEvent("progress", {
+              lengthComputable: loaded !== null,
+              loaded: loaded ?? 0,
+              total: loaded === null ? 0 : 100,
+            }),
+          );
+        });
+      }
+      send.call(this, body);
+    };
+  });
+  let arrived!: () => void;
+  const requestStarted = new Promise<void>((resolve) => { arrived = resolve; });
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -4334,15 +4414,17 @@ test("a slow upload shows progress at the attachment control without moving the 
   await page.route("**/api/v1/projects/*/upload", async (route) => {
     const body = route.request().postDataBuffer()!.toString();
     const name = /filename="([^"]+)"/.exec(body)![1];
+    arrived();
     await gate;
     await route.fulfill({
       json: { name, path: `.rpi/uploads/${name}`, size: 5 },
     });
   });
   await page.goto(`/?session=${sessionId}`, { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("button", { name: "Attach files" })).toBeEnabled();
-  // The progress rail is absent at rest and appears only while bytes move.
-  await expect(page.locator(".composer-upload")).toHaveCount(0);
+  const attach = page.getByRole("button", { name: "Attach files" });
+  const ring = page.locator(".composer-attachment-control > .composer-upload-ring");
+  await expect(attach).toBeEnabled();
+  await expect(ring).toHaveCount(0);
   const composer = page.locator(".composer");
   const draft = composer.locator("textarea");
   const offset = () => draft.evaluate((node) => node.offsetTop);
@@ -4352,25 +4434,38 @@ test("a slow upload shows progress at the attachment control without moving the 
     mimeType: "application/octet-stream",
     buffer: Buffer.alloc(64 * 1024, 1),
   });
-  const bar = page.locator(".composer-upload");
-  await expect(bar).toBeVisible();
-  await expect(
-    composer.locator(".composer-attachment-control > .composer-upload"),
-  ).toBeVisible();
-  expect(await offset()).toBe(draftOffset);
-  await expect(bar).toHaveCSS("height", "2px");
-  await expect(bar).toHaveAttribute("role", "progressbar");
-  await expect(bar).toHaveAttribute("aria-valuenow", /^\d+$/);
-  // A half-sent file cannot be submitted.
-  await expect(
-    page.getByRole("button", { name: "Send message", exact: true }),
-  ).toBeDisabled();
-  release();
-  await upload;
-  await expect(bar).toHaveCount(0);
+  try {
+    await requestStarted;
+    const reportProgress = (detail: number | null) =>
+      page.evaluate((detail) => {
+        window.dispatchEvent(new CustomEvent("fixture-upload-progress", { detail }));
+      }, detail);
+    const progress = page.locator('.composer-attachment-control [role="progressbar"]');
+    await expect(attach.locator(".spin")).toBeVisible();
+    await expect(progress).not.toHaveAttribute("aria-valuenow");
+    await reportProgress(40);
+    await expect(ring).toBeVisible();
+    await expect(ring).toHaveAttribute("role", "progressbar");
+    await expect(ring).toHaveAttribute("aria-valuenow", "40");
+    expect(await ring.evaluate((node) => getComputedStyle(node, "::before").backgroundImage)).toContain("40%");
+    await expect(attach.locator(".lucide-paperclip")).toBeVisible();
+    await expect(attach).toBeDisabled();
+    expect(await offset()).toBe(draftOffset);
+    await reportProgress(null);
+    await expect(attach.locator(".spin")).toBeVisible();
+    await expect(progress).not.toHaveAttribute("aria-valuenow");
+    await expect(ring).toHaveCount(0);
+    // A half-sent file cannot be submitted.
+    await expect(
+      page.getByRole("button", { name: "Send message", exact: true }),
+    ).toBeDisabled();
+  } finally {
+    release();
+    await upload;
+  }
+  await expect(ring).toHaveCount(0);
+  await expect(attach).toBeEnabled();
   await expect(page.locator(".composer-attachment")).toContainText("big.bin");
-  // Uploads sit in their own strip above the composer box, so a long draft can
-  // never squeeze them; the strip itself stays transparent.
   await expect(page.locator(".composer-area > .composer-attachments")).toHaveCSS(
     "background-color",
     "rgba(0, 0, 0, 0)",
@@ -5422,22 +5517,6 @@ test("image viewer supports keyboard open, trapped focus, Escape and backdrop cl
   await expect(
     viewer.getByRole("button", { name: "Close dialog" }),
   ).toBeFocused();
-  await page.keyboard.press("Tab");
-  await expect(
-    viewer.getByRole("button", { name: "Original size" }),
-  ).toBeFocused();
-  await page.keyboard.press("Tab");
-  await expect(
-    viewer.getByRole("button", { name: "Close dialog" }),
-  ).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await expect(
-    viewer.getByRole("button", { name: "Original size" }),
-  ).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await expect(
-    viewer.getByRole("button", { name: "Close dialog" }),
-  ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(viewer).toHaveCount(0);
   await expect(thumbnail).toBeFocused();
@@ -5448,7 +5527,7 @@ test("image viewer supports keyboard open, trapped focus, Escape and backdrop cl
   await expect(thumbnail).toBeFocused();
 });
 
-test("image viewer fits a mobile viewport and toggles original size in Chinese", async ({
+test("image viewer fits a mobile viewport and resets local zoom in Chinese", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -5457,6 +5536,11 @@ test("image viewer fits a mobile viewport and toggles original size in Chinese",
   );
   await mockImageViewer(page);
   await page.goto("/");
+  const pageBefore = await page.evaluate(() => ({
+    scale: visualViewport.scale,
+    offsetX: visualViewport.offsetLeft,
+    offsetY: visualViewport.offsetTop,
+  }));
   await page.getByAltText("Markdown photo").click();
   const viewer = page.getByRole("dialog", { name: "图片查看器", exact: true });
   await expect(viewer).toBeVisible();
@@ -5467,24 +5551,148 @@ test("image viewer fits a mobile viewport and toggles original size in Chinese",
   const fitted = await image.boundingBox();
   expect(fitted!.width).toBeLessThan(390);
   expect(fitted!.height).toBeLessThan(844);
-  await viewer.getByRole("button", { name: "原始尺寸" }).click();
-  await expect
-    .poll(() =>
-      image.evaluate((e: HTMLImageElement) => e.getBoundingClientRect().width),
-    )
-    .toBe(3000);
+  await expect(viewer.getByRole("button", { name: "复位" })).toHaveCount(0);
   const viewport = viewer.locator(".image-viewer-viewport");
-  expect(await viewport.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(
-    true,
-  );
-  await viewer.getByRole("button", { name: "适应窗口" }).click();
+  const viewportBox = (await viewport.boundingBox())!;
+  const centerX = viewportBox.x + viewportBox.width / 2;
+  const centerY = viewportBox.y + viewportBox.height / 2;
+  await page.mouse.move(centerX, centerY);
+  await page.mouse.wheel(0, -300);
   await expect
     .poll(() =>
-      image.evaluate((e: HTMLImageElement) => e.getBoundingClientRect().width),
+      image.evaluate(
+        (e: HTMLImageElement) => e.getBoundingClientRect().width,
+      ),
     )
-    .toBeLessThan(390);
+    .toBeGreaterThan(fitted!.width);
+  await expect(viewer.getByRole("button", { name: "复位" })).toBeVisible();
+  await page.mouse.move(centerX, centerY);
+  await page.mouse.down();
+  await page.mouse.move(centerX + 40, centerY + 24, { steps: 4 });
+  await page.mouse.up();
+  const moved = await image.evaluate((e: HTMLImageElement) => e.style.transform);
+  expect(moved).not.toBe("");
+  expect(await viewport.evaluate((e) => getComputedStyle(e).overflowX)).toBe(
+    "hidden",
+  );
+  expect(await page.evaluate(() => visualViewport.scale)).toBe(pageBefore.scale);
+  await viewer.getByRole("button", { name: "复位" }).click();
+  await expect
+    .poll(() => image.evaluate((e: HTMLImageElement) => e.style.transform))
+    .toMatch(/^((?:translate(?:3d)?\(0px(?:, 0px){1,2}\) )?)scale\(1\)$/);
+  await expect(viewer.getByRole("button", { name: "复位" })).toHaveCount(0);
   await viewer.getByRole("button", { name: "关闭对话框" }).click();
   await expect(viewer).toHaveCount(0);
+  const pageAfter = await page.evaluate(() => ({
+    scale: visualViewport.scale,
+    offsetX: visualViewport.offsetLeft,
+    offsetY: visualViewport.offsetTop,
+  }));
+  expect(pageAfter).toEqual(pageBefore);
+});
+
+test("image viewer reaches every overflowing edge without page zoom", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockImageViewer(page);
+  await page.goto("/");
+  const pageBefore = await page.evaluate(() => ({
+    scale: visualViewport.scale,
+    offsetX: visualViewport.offsetLeft,
+    offsetY: visualViewport.offsetTop,
+  }));
+  await page.getByAltText("Markdown photo").click();
+  const viewer = page.getByRole("dialog", { name: "Image viewer", exact: true });
+  await expect(viewer).toBeVisible();
+  const image = viewer.locator("img");
+  await expect
+    .poll(() => image.evaluate((e: HTMLImageElement) => e.naturalWidth))
+    .toBe(3000);
+  const viewport = viewer.locator(".image-viewer-viewport");
+  const box = (await viewport.boundingBox())!;
+  const fitted = (await image.boundingBox())!;
+  const origin = {
+    x: box.x + box.width / 2,
+    y: box.y + box.height / 2,
+  };
+  await page.mouse.move(origin.x, origin.y);
+  for (let step = 0; step < 6; step++) await page.mouse.wheel(0, -300);
+  await expect
+    .poll(() =>
+      image.evaluate((e) => {
+        const match = /scale\(([0-9.]+)\)/.exec(e.style.transform);
+        return match ? Number(match[1]) : 1;
+      }),
+    )
+    .toBeGreaterThan(3);
+
+  // Expose every far edge on axes that overflow: image boundary reaches the
+  // viewport boundary. Pan limits must be computed from the scaled image.
+  const directions = {
+    left: { axis: "x", sign: 1 },
+    right: { axis: "x", sign: -1 },
+    up: { axis: "y", sign: 1 },
+    down: { axis: "y", sign: -1 },
+  } as const;
+  for (const [edge, direction] of Object.entries(directions) as [
+    keyof typeof directions,
+    { axis: "x" | "y"; sign: number },
+  ][]) {
+    const axis = direction.axis;
+    const length = axis === "x" ? box.width : box.height;
+    const scale = await image.evaluate((element: HTMLImageElement) => {
+      const match = /scale\(([0-9.]+)\)/.exec(element.style.transform);
+      return match ? Number(match[1]) : 1;
+    });
+    const overflow =
+      (axis === "x" ? fitted.width : fitted.height) * scale -
+      (axis === "x" ? box.width : box.height);
+    if (overflow <= 4) continue;
+    for (let repeat = 0; repeat < 12; repeat++) {
+      const dragStart =
+        axis === "x"
+          ? origin.x - direction.sign * (length / 2 - 8)
+          : origin.y - direction.sign * (length / 2 - 8);
+      const dragEnd = dragStart + direction.sign * (length - 16);
+      await page.mouse.move(
+        axis === "x" ? dragStart : origin.x,
+        axis === "y" ? dragStart : origin.y,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        axis === "x" ? dragEnd : origin.x,
+        axis === "y" ? dragEnd : origin.y,
+        { steps: 4 },
+      );
+      await page.mouse.up();
+    }
+    const reached = await image.evaluate(
+      (element, edgeName) => {
+        const rect = element.getBoundingClientRect();
+        const viewportRect = element.parentElement!.getBoundingClientRect();
+        const checks: Record<string, boolean> = {
+          left: Math.abs(rect.left - viewportRect.left) <= 2,
+          right: Math.abs(rect.right - viewportRect.right) <= 2,
+          up: Math.abs(rect.top - viewportRect.top) <= 2,
+          down: Math.abs(rect.bottom - viewportRect.bottom) <= 2,
+        };
+        if (checks[edgeName]) return "ok";
+        return `${edgeName}: ${element.style.transform}|${rect.left}|${rect.right}|${rect.top}|${rect.bottom}|${viewportRect.left}|${viewportRect.right}|${viewportRect.top}|${viewportRect.bottom}`;
+      },
+      edge,
+    );
+    expect(reached, `${edge} edge: ${reached}`).toMatch(/^ok$/);
+  }
+
+  expect(await page.evaluate(() => visualViewport.scale)).toBe(pageBefore.scale);
+  await viewer.getByRole("button", { name: "Reset" }).click();
+  await expect
+    .poll(() => image.evaluate((e) => e.style.transform))
+    .toMatch(/^((?:translate(?:3d)?\(0px(?:, 0px){1,2}\) )?)scale\(1\)$/);
+  await viewer.getByRole("button", { name: "Close dialog" }).click();
+  await expect(viewer).toHaveCount(0);
+  expect(await page.evaluate(() => visualViewport.scale)).toBe(pageBefore.scale);
 });
 
 test("streamed markdown handles incomplete fences and stays formatted in dark mode", async ({
@@ -5881,9 +6089,7 @@ for (const stop of ["viewport fills", "cursor stalls", "page limit"]) {
   });
 }
 
-test("streaming thinking grows up to a bounded scrollable height", async ({
-  page,
-}) => {
+test("streaming thinking stays collapsed until opened", async ({ page }) => {
   await mockHost(page);
   await page.route(snapshotRoute, (route) =>
     route.fulfill({
@@ -5959,21 +6165,17 @@ test("streaming thinking grows up to a bounded scrollable height", async ({
   const transcript = page.locator(".transcript");
   const row = page.locator(".thinking-row-streaming");
   await expect(row).toBeVisible();
-  await expect(row.locator(".thinking-row-viewport")).toHaveCSS(
-    "overflow-y",
-    "auto",
-  );
+  await expect(row).not.toHaveAttribute("open", "");
+  await expect(row.locator(".thinking-row-viewport")).toBeHidden();
   const firstHeight = await transcript.evaluate((node) => node.scrollHeight);
-  const viewport = row.locator(".thinking-row-viewport");
-  const viewportHeight = await viewport.evaluate((node) => node.clientHeight);
-  expect(viewportHeight).toBeGreaterThan(0);
-  expect(viewportHeight).toBeLessThan(112);
   releaseUpdate();
-  await expect(row.locator(".thinking-row-viewport")).toContainText(
-    "long_line_long_line",
-  );
   const secondHeight = await transcript.evaluate((node) => node.scrollHeight);
   expect(secondHeight).toBe(firstHeight);
+  await row.locator("summary").click();
+  await expect(row).toHaveAttribute("open", "");
+  const viewport = row.locator(".thinking-row-viewport");
+  await expect(viewport).toHaveCSS("overflow-y", "auto");
+  await expect(viewport).toContainText("long_line_long_line");
   expect(await viewport.evaluate((node) => node.clientHeight)).toBe(112);
   expect(
     await viewport.evaluate((node) => node.scrollHeight > node.clientHeight),
@@ -6005,9 +6207,7 @@ test("streaming thinking grows up to a bounded scrollable height", async ({
     .toBeLessThan(24);
   releaseShort();
   await expect(viewport).toHaveText("Checking the settings UI");
-  await expect
-    .poll(() => viewport.evaluate((node) => node.clientHeight))
-    .toBe(viewportHeight);
+  expect(await viewport.evaluate((node) => node.clientHeight)).toBeLessThan(112);
 });
 
 // The indicator is out of flow, so the only thing keeping it off the transcript
@@ -7496,12 +7696,13 @@ test.describe("mobile fork regression", () => {
       await expect(button).toHaveAccessibleName("Fork from this point");
       await expect(button).toBeVisible();
       await expect(button).toBeEnabled();
-      const clone = page.getByRole("button", {
-        name: "Clone current session",
-        exact: true,
-      });
-      if (width < 768) await expect(clone).toBeHidden();
-      else await expect(clone).toBeVisible();
+      await expect(
+        page.getByRole("button", {
+          name: "Clone current session",
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      await expect(page.locator(".toolbar-clone")).toHaveCount(0);
       const bounds = await button.boundingBox();
       expect(bounds).not.toBeNull();
       // Message actions use compact icon buttons at every viewport.
@@ -7629,95 +7830,6 @@ test.describe("mobile fork regression", () => {
     });
   }
 
-  for (const outcome of ["cancel", "submit"] as const) {
-    test(`message fork unlocks when a keyboard-opened clone replaces its prompt (${outcome})`, async ({
-      page,
-    }) => {
-      await page.setViewportSize({ width: 1280, height: 844 });
-      const mock = await host(page);
-      const cloneRequests: Array<{
-        method: string;
-        source: string;
-        body: unknown;
-      }> = [];
-      await page.route("**/api/v1/sessions/*/clone", (route) => {
-        const request = route.request();
-        cloneRequests.push({
-          method: request.method(),
-          source: new URL(request.url()).pathname.split("/")[4],
-          body: request.postDataJSON(),
-        });
-        // Reuse the host's other mocked session; never contact a real clone API.
-        return route.fulfill({
-          status: 201,
-          json: { sessionId: "session-2" },
-        });
-      });
-      await page.goto("/?session=session-1");
-      await messageFork(page).click();
-      await expect(titleDialog(page)).toBeVisible();
-      await titleDialog(page).getByRole("textbox").fill("Abandoned fork title");
-      await assertLocked(page, true);
-
-      const clone = page.getByRole("button", {
-        name: "Clone current session",
-        exact: true,
-      });
-      // The modal has no focus trap/inert background. Exercise real keyboard
-      // activation of the top-bar clone, not a pointer through its backdrop.
-      await clone.focus();
-      await page.keyboard.press("Enter");
-      const cloneDialog = page.getByRole("dialog", {
-        name: "Name the cloned session",
-        exact: true,
-      });
-      await expect(cloneDialog).toBeVisible();
-      await expect(titleDialog(page)).toHaveCount(0);
-      // Replacement must settle the abandoned fork, even before clone finishes.
-      await assertLocked(page, false);
-      expect(mock.requests).toEqual([]);
-      if (outcome === "submit") {
-        await cloneDialog.getByRole("textbox").fill("Replacement clone title");
-        await cloneDialog
-          .getByRole("button", { name: "Submit", exact: true })
-          .click();
-        await expect(page).toHaveURL(/session=session-2/);
-        await expect(page.locator(".message.user")).toContainText(
-          "Transcript: session-2",
-        );
-        // The right-hand slot is per session, so navigation closes it.
-      } else {
-        await cloneDialog
-          .getByRole("button", { name: "Cancel", exact: true })
-          .click();
-        await expect(page).toHaveURL(/session=session-1/);
-      }
-      await expect(cloneDialog).toHaveCount(0);
-      await assertLocked(page, false);
-      // Retry proves the shared ref lock cleared.
-      await messageFork(page).click();
-      await expect(titleDialog(page)).toBeVisible();
-      await assertLocked(page, true);
-      await titleDialog(page)
-        .getByRole("button", { name: "Cancel", exact: true })
-        .click();
-      await assertLocked(page, false);
-      expect(mock.requests).toEqual([]);
-      expect(cloneRequests).toEqual(
-        outcome === "submit"
-          ? [
-              {
-                method: "POST",
-                source: sessionId,
-                body: { title: "Replacement clone title" },
-              },
-            ]
-          : [],
-      );
-      await expect(page.locator(".error-banner")).toHaveCount(0);
-    });
-  }
-
   for (const destination of ["project", "session"] as const) {
     test(`${destination} navigation during the title prompt sends no stale fork`, async ({
       page,
@@ -7839,12 +7951,8 @@ for (const action of ["fork", "clone"] as const) {
         .nth(1)
         .click();
     } else {
-      await page
-        .getByRole("button", {
-          name: "Clone current session",
-          exact: true,
-        })
-        .click();
+      await clickRowAction(page, "Session actions: Mock session");
+      await page.getByRole("menuitem", { name: "Clone", exact: true }).click();
     }
     await page.getByRole("dialog").getByRole("textbox").fill("Derived chat");
     await page
@@ -8502,6 +8610,18 @@ test("pending queue submission preserves the next draft and prevents duplicate d
   page,
 }) => {
   await mockHost(page);
+  await page.route(snapshotRoute, (route) =>
+    route.fulfill({
+      json: {
+        sessionId,
+        messages: [],
+        events: [],
+        lastSeq: 4,
+        status: "ready",
+        promptStreamingBehavior: "v1",
+      },
+    }),
+  );
   let release!: () => void;
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -8511,24 +8631,29 @@ test("pending queue submission preserves the next draft and prevents duplicate d
     `**/api/v1/sessions/${sessionId}/commands`,
     async (route) => {
       const body = route.request().postDataJSON();
-      if (body.type !== "queue_message") return route.fallback();
+      if (body.type !== "prompt") return route.fallback();
       messages.push(body.message);
       if (messages.length === 1) await held;
-      return route.fulfill({ json: response({ accepted: true }, body.type) });
+      return route.fulfill({
+        json: response(
+          { accepted: true, disposition: "queued" },
+          body.type,
+        ),
+      });
     },
   );
   await page.goto("/");
-  await openRuntimePanel(page);
-  const input = page.getByRole("textbox", { name: "Queue a follow-up…" });
+  const input = page.getByRole("textbox", {
+    name: "Send a prompt, or type / for commands…",
+  });
   await input.fill("First queued item");
   await input.press("Enter");
   await expect.poll(() => messages.length).toBe(1);
-  await input.press("Enter");
   await input.fill("Next unsent draft");
   const finished = page.waitForResponse(
     (res) =>
       res.url().endsWith("/commands") &&
-      res.request().postDataJSON().type === "queue_message",
+      res.request().postDataJSON().type === "prompt",
   );
   release();
   await (await finished).finished();
@@ -12190,7 +12315,7 @@ test("plan and todo disclosures start closed and reveal structured bodies in one
   await expect(todo.locator(":scope > summary")).toContainText("1/2");
 });
 
-test("a new tool error autoopens but manual collapse survives later SSE output and timing updates", async ({
+test("a new tool error stays collapsed and manual expansion survives later SSE output and timing updates", async ({
   page,
 }) => {
   await mockHost(page);
@@ -12256,7 +12381,8 @@ test("a new tool error autoopens but manual collapse survives later SSE output a
     await expect(card).toHaveJSProperty("open", false);
     releaseError();
     await expect(card).toHaveClass(/tool-error/);
-    await expect(card).toHaveJSProperty("open", true);
+    await expect(card).toHaveJSProperty("open", false);
+    await card.locator(":scope > summary").click();
     await expect(
       card.getByText("Missing file: initial failure", { exact: false }),
     ).toBeVisible();
@@ -14271,12 +14397,31 @@ test.describe("Mermaid diagrams", () => {
     const box = await viewer.locator("img").boundingBox();
     expect(box!.width).toBeLessThan(390);
     expect(box!.height).toBeLessThan(844);
+    const viewport = await viewer
+      .locator(".image-viewer-viewport")
+      .boundingBox();
+    await page.mouse.move(
+      viewport!.x + viewport!.width / 2,
+      viewport!.y + viewport!.height / 2,
+    );
+    await page.mouse.wheel(0, -300);
+    await expect
+      .poll(() =>
+        viewer
+          .locator("img")
+          .evaluate((e: HTMLImageElement) => e.getBoundingClientRect().width),
+      )
+      .toBeGreaterThan(box!.width);
     await viewer
-      .getByRole("button", { name: "Original size", exact: true })
+      .getByRole("button", { name: "Reset", exact: true })
       .click();
-    await viewer
-      .getByRole("button", { name: "Fit to window", exact: true })
-      .click();
+    await expect
+      .poll(() =>
+        viewer
+          .locator("img")
+          .evaluate((e: HTMLImageElement) => e.style.transform),
+      )
+      .toMatch(/^((?:translate(?:3d)?\(0px(?:, 0px){1,2}\) )?)scale\(1\)$/);
     await page.keyboard.press("Escape");
     await expect(viewer).toHaveCount(0);
     await expect(enlarge).toBeFocused();
@@ -14479,9 +14624,9 @@ for (const language of ["en", "zh"] as const) {
         "pending",
       );
       const sendNow = panel.locator("button.queue-send-now");
-      await expect(sendNow).toHaveText(
-        language === "zh" ? "立即发送" : "Send now",
-      );
+      await expect(sendNow).toHaveText("", { useInnerText: false });
+      await expect(sendNow.locator("svg")).toBeVisible();
+      await expect(panel.locator(".queue-send-now-label")).toHaveCount(0);
       await expect(sendNow).toHaveAccessibleName(
         `${language === "zh" ? "立即发送" : "Send now"}: pending`,
       );
@@ -17235,7 +17380,7 @@ test.describe("todo progress regression", () => {
         );
         await expect(live.locator(".tool-elapsed")).toHaveText("0.0s");
         const error = page.locator(".todo-card.tool-error");
-        await expect(error).toHaveJSProperty("open", true);
+        await expect(error).toHaveJSProperty("open", false);
         await expect(error.locator("summary .tool-status")).toHaveAttribute(
           "title",
           language === "zh" ? "失败" : "failed",
@@ -17623,11 +17768,12 @@ test.describe("ask tool card", () => {
         const card = cards.nth(index);
         if (entry.isError) {
           await expect(card).toHaveClass(/tool-error/);
-          await expect(card).toHaveJSProperty("open", true);
+          await expect(card).toHaveJSProperty("open", false);
           await expect(card.locator("summary .tool-status")).toHaveAttribute(
             "title",
             zh ? "失败" : "failed",
           );
+          await card.locator(":scope > summary").click();
           await expect(card.locator(".ask-result.ask-error p")).toHaveText(
             entry.output,
           );
@@ -19565,10 +19711,11 @@ test.describe("delegation tool card", () => {
         await expect(card).toHaveClass(/tool-error/);
         await expect(card).not.toHaveClass(/tool-done/);
         await expect(card.getByRole("progressbar")).toHaveCount(0);
-        await expect(card).toHaveJSProperty("open", true);
+        await expect(card).toHaveJSProperty("open", false);
         await expect(
           card.locator(":scope > summary .tool-status"),
         ).toHaveAttribute("title", failed);
+        await card.locator(":scope > summary").click();
         await expect(card.locator(".delegation-error")).toContainText(failure);
         await expect(
           card.locator(".delegation-status, .delegation-limit"),
@@ -19729,7 +19876,8 @@ test.describe("delegation tool card", () => {
           JSON.parse((await raw.locator("pre").textContent())!).output,
         ).toEqual({ content: text(output) });
         await expect(error).toHaveClass(/tool-error/);
-        await expect(error).toHaveJSProperty("open", true);
+        await expect(error).toHaveJSProperty("open", false);
+        await error.locator(":scope > summary").click();
         await expect(error.locator(".delegation-error")).toContainText(
           "subagent cancelled: parent aborted",
         );
@@ -19751,7 +19899,7 @@ test.describe("delegation tool card", () => {
           "0.0s",
         );
         await expect(error).toHaveClass(/tool-error/);
-        await expect(error).toHaveJSProperty("open", true);
+        await expect(error).toHaveJSProperty("open", false);
         expect(mutations).toEqual([]);
       } finally {
         releases.forEach((release) => release());

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from "react";
 import {
   ChevronRight,
   ChevronUp,
-  Copy,
+  Download,
   Eye,
   FileCode2,
   Files,
@@ -21,9 +21,9 @@ import {
   type Project,
   type RelatedFile,
 } from "./api";
-import { FilePreview } from "./FilePreview";
 import { projectFileLink, type ProjectFileLink } from "./messageLinks";
 import type { Language } from "./i18n";
+import { attachmentName } from "./attachments";
 import { isMarkdownPath } from "./projectBase";
 import { isRichPreviewPath } from "./projectFileKind";
 
@@ -165,7 +165,6 @@ export function Workbench({
   const [content, setContent] = useState("");
   const [views, setViews] = useState<View[]>([]);
   const [active, setActive] = useState<View | null>(null);
-  const [preview, setPreview] = useState<ProjectFileLink | null>(null);
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
@@ -290,43 +289,52 @@ export function Workbench({
             <span>{files.length}</span>
           </h3>
           {files.map((file) => (
-            <button
+            <div
               key={file.path}
               className={`workspace-file-row ${active?.mode === "diff" && active.path === file.path && active.staged === staged ? "selected" : ""}`}
-              onClick={() => open({ path: file.path, mode: "diff", staged })}
               title={
                 file.originalPath
                   ? `${file.originalPath} → ${file.path}`
                   : file.path
               }
             >
-              <FileCode2 size={14} />
-              <span>{file.path}</span>
+              <button
+                type="button"
+                className="workspace-file-open"
+                onClick={() => open({ path: file.path, mode: "diff", staged })}
+                title={file.path}
+              >
+                <FileCode2 size={14} />
+                <span>{file.path}</span>
+              </button>
               <code className="git-status-label">{file.status.trim()}</code>
-            </button>
+            </div>
           ))}
         </section>
       )
     );
   }
-  const opLabel = (op: string) =>
-    op === "read"
-      ? zh
-        ? "读"
-        : "R"
-      : op === "write"
-        ? zh
-          ? "写"
-          : "W"
-        : zh
-          ? "改"
-          : "E";
+  function relatedRows(files: RelatedFile[]) {
+    const rows = new Map<
+      string,
+      { link: ProjectFileLink; path: string; name: string }
+    >();
+    for (const file of files) {
+      const link = projectFileLink(file.path, project);
+      if (!link || link.root || rows.has(link.path)) continue;
+      rows.set(link.path, {
+        link,
+        path: file.path,
+        name: attachmentName(link.path),
+      });
+    }
+    return [...rows.values()];
+  }
+  const relatedLinks = relatedRows(related);
   /**
-   * Related files: every path a live session passed to read/write/edit.
-   * Project-contained paths open the shared preview (with download); a path
-   * outside the browsable project stays inert except for its copyable path,
-   * because the server download boundary refuses it. Never fake a download
-   * that can only 404.
+   * Related files are stable shortcuts to the files a session touched. Hidden
+   * or outside paths cannot be previewed by the server, so they are omitted;
+   * every visible row behaves exactly like a Files-tab file row.
    */
   const relatedPanel = (
     <>
@@ -347,70 +355,39 @@ export function Workbench({
             <p className="workbench-error" role="alert">
               {relatedError}
             </p>
-          ) : related.length === 0 ? (
+          ) : relatedLinks.length === 0 ? (
             <p className="workbench-empty">
               {zh
-                ? "此会话还没有读写文件记录"
-                : "This session has no file reads or writes yet"}
+                ? "此会话还没有可预览的文件记录"
+                : "This session has no previewable file records yet"}
             </p>
           ) : (
             <>
-              {related.map((file) => {
-                const link = projectFileLink(file.path, project);
-                const name = file.path.split("/").pop() || file.path;
-                return (
-                  <div
-                    key={file.path}
-                    className={`workspace-file-row related-file-row ${
-                      link ? "openable" : "outside"
-                    }`}
-                    title={link ? undefined : file.path}
-                    onClick={link ? () => onPreview?.(link) : undefined}
+              {relatedLinks.map(({ link, path, name }) => (
+                <div
+                  key={link.path}
+                  className={`workspace-file-row ${active?.mode === "file" && active.path === link.path ? "selected" : ""}`}
+                  title={path}
+                >
+                  <button
+                    type="button"
+                    className="workspace-file-open"
+                    onClick={() =>
+                      isRichPreviewPath(link.path)
+                        ? onPreview?.(link)
+                        : open({
+                            path: link.path,
+                            mode: "file",
+                            staged: false,
+                          })
+                    }
+                    title={path}
                   >
-                    <span className="related-file-name">{name}</span>
-                    {!link && (
-                      <span className="related-file-abs">{file.path}</span>
-                    )}
-                    <span className="related-file-ops">
-                      {file.ops.map((op) => (
-                        <span key={op} className="related-file-op">
-                          {opLabel(op)}
-                        </span>
-                      ))}
-                      {file.count > file.ops.length && (
-                        <span className="related-file-count">
-                          ×{file.count}
-                        </span>
-                      )}
-                    </span>
-                    {link ? (
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label={zh ? "预览" : "Preview"}
-                        onClick={() => onPreview?.(link)}
-                      >
-                        <FileCode2 size={13} />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="icon-button related-file-copy"
-                        aria-label={
-                          zh
-                            ? "复制路径（项目外暂不可下载）"
-                            : "Copy path (outside the project)"
-                        }
-                        onClick={() =>
-                          void navigator.clipboard?.writeText(file.path)
-                        }
-                      >
-                        <Copy size={13} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+                    <FileCode2 size={14} />
+                    <span>{name}</span>
+                  </button>
+                </div>
+              ))}
               {relatedTruncated && (
                 <p className="workbench-empty">
                   {zh
@@ -464,8 +441,8 @@ export function Workbench({
           >
             <FileCode2 size={14} />
             {zh ? "相关文件" : "Related"}
-            {related.length > 0 && (
-              <span className="count">{related.length}</span>
+            {relatedLinks.length > 0 && (
+              <span className="count">{relatedLinks.length}</span>
             )}
           </button>
         </div>
@@ -559,30 +536,35 @@ export function Workbench({
               </p>
             ) : (
               entries.map((entry) => (
-                <button
+                <div
                   key={entry.path}
                   className={`workspace-file-row ${active?.mode === "file" && active.path === entry.path ? "selected" : ""}`}
-                  onClick={() =>
-                    entry.kind === "directory"
-                      ? setDirectory(entry.path)
-                      : isRichPreviewPath(entry.path)
-                        ? setPreview({ path: entry.path })
-                        : open({
-                            path: entry.path,
-                            mode: "file",
-                            staged: false,
-                          })
-                  }
                   title={entry.path}
                 >
-                  {entry.kind === "directory" ? (
-                    <Folder size={14} />
-                  ) : (
-                    <FileCode2 size={14} />
-                  )}
-                  <span>{entry.name}</span>
-                  {entry.kind === "directory" && <ChevronRight size={12} />}
-                </button>
+                  <button
+                    type="button"
+                    className="workspace-file-open"
+                    onClick={() =>
+                      entry.kind === "directory"
+                        ? setDirectory(entry.path)
+                        : isRichPreviewPath(entry.path)
+                          ? onPreview?.({ path: entry.path })
+                          : open({
+                              path: entry.path,
+                              mode: "file",
+                              staged: false,
+                            })
+                    }
+                  >
+                    {entry.kind === "directory" ? (
+                      <Folder size={14} />
+                    ) : (
+                      <FileCode2 size={14} />
+                    )}
+                    <span>{entry.name}</span>
+                    {entry.kind === "directory" && <ChevronRight size={12} />}
+                  </button>
+                </div>
               ))
             )}
           </>
@@ -658,21 +640,25 @@ export function Workbench({
               <button
                 type="button"
                 className="source-rendered-view"
-                onClick={() => setPreview({ path: active.path })}
+                onClick={() => onPreview?.({ path: active.path })}
               >
                 <Eye size={14} aria-hidden="true" />
                 {zh ? "预览排版" : "Rendered view"}
               </button>
             )}
-            <span>
-              {active.mode === "diff"
-                ? zh
-                  ? "差异 · 只读"
-                  : "Diff · Read only"
-                : zh
-                  ? "只读"
-                  : "Read only"}
-            </span>
+            <div className="source-heading-actions">
+              {active.mode === "diff" && <span>{zh ? "差异" : "Diff"}</span>}
+              <span>{zh ? "只读" : "Read only"}</span>
+              <a
+                className="source-download"
+                aria-label={`${zh ? "下载" : "Download"} ${active.path}`}
+                href={`/api/v1/projects/${encodeURIComponent(project.id)}/download?${new URLSearchParams({ path: active.path })}`}
+                download={active.path.split("/").pop() || "download"}
+                rel="noopener"
+              >
+                <Download size={14} aria-hidden="true" />
+              </a>
+            </div>
           </div>
           <div
             className="source-preview"
@@ -733,14 +719,6 @@ export function Workbench({
               : "Select a file to preview it, or review the agent’s code changes."}
           </p>
         </div>
-      )}
-      {preview && (
-        <FilePreview
-          project={project}
-          file={preview}
-          language={language}
-          onClose={() => setPreview(null)}
-        />
       )}
     </aside>
   );

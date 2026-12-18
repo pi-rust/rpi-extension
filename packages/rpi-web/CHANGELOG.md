@@ -2,6 +2,75 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- *(web)* use direct attachment URLs for downloads so file downloads work inside the Android WebView
+- *(android)* handle HTTP download responses with DownloadManager instead of treating them as external browser links
+
+## [0.2.4-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.3-preview...rpi-web-v0.2.4-preview) - 2026-12-15
+
+### Fixed
+
+- *(web)* keep failed tool details collapsed with the failure still marked in the row summary
+- *(web)* collapse streaming thinking by default while preserving in-place updates and scrollable output when opened
+- *(web)* show the footer status time in the attached desktop live-prompt composer, and read native run timings through the desktop proxy
+- *(web)* move clone out of the desktop toolbar into the session menu
+- *(web)* make related files actionable with shared file previews, basename labels and controlled upload access
+- *(web)* keep file rows clean with a single icon-only download action in the active file toolbar
+
+## [0.2.1-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.1-preview) - 2026-12-14
+
+### Fixed
+
+- *(web)* keep historical context contiguous by extending the transcript with a bounded sliding window anchored at the selected message ([#486](https://github.com/pi-rust/rpi-extension/pull/486))
+- *(web)* clear touch tap residue on mobile rows by blurring touched controls after WebView focus and restricting pressed styles to hover devices ([#484](https://github.com/pi-rust/rpi-extension/pull/484))
+- *(web)* give the mobile chat search input explicit font, line and box metrics so Android Chrome no longer paints a 1-2px light strip under the caret and typed text ([#483](https://github.com/pi-rust/rpi-extension/pull/483))
+- *(extcore)* list related files from durable `tool_started` history records and page backwards ([#481](https://github.com/pi-rust/rpi-extension/pull/481))
+
+## [0.2.0](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.132...rpi-web-v0.2.0) - 2026-12-14
+
+### Changed
+
+- Show upload progress around the attachment icon without moving the draft.
+- Count extension calls by category in grouped tool messages.
+
+## [0.1.132](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.127...rpi-web-v0.1.132) - 2026-12-13
+
+### Added
+
+- *(web)* watch a running session while the Android app is backgrounded ([#473](https://github.com/pi-rust/rpi-extension/pull/473))
+- *(web)* group tool messages and add a display setting ([#460](https://github.com/pi-rust/rpi-extension/pull/460))
+
+### Fixed
+
+- *(web)* synchronize send button ready state ([#470](https://github.com/pi-rust/rpi-extension/pull/470))
+- *(web)* keep room between a tool row and the next block ([#471](https://github.com/pi-rust/rpi-extension/pull/471))
+- *(web)* tighten icon-only queue action tests ([#467](https://github.com/pi-rust/rpi-extension/pull/467))
+- *(web)* merge reviewed PR #466
+- *(web)* merge reviewed PR #464
+- *(web)* merge reviewed PR #462
+- *(web)* keep session details read-only ([#461](https://github.com/pi-rust/rpi-extension/pull/461))
+- *(web)* match the TUI output token readout ([#451](https://github.com/pi-rust/rpi-extension/pull/451))
+
+### Other
+
+- *(web)* prepare 0.1.132-preview ([#474](https://github.com/pi-rust/rpi-extension/pull/474))
+- *(web)* prepare 0.1.129-preview ([#469](https://github.com/pi-rust/rpi-extension/pull/469))
+
+## [0.1.132-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.130-preview...rpi-web-v0.1.132-preview) - 2026-12-13
+
+### Added
+
+- *(web)* watch a running session while the Android app is backgrounded: the shell keeps the session event stream open in a foreground service, posts a system notification when the run settles, and the page reconciles with the observed settlement on return
+
+## [0.1.129-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.128-preview...rpi-web-v0.1.129-preview) - 2026-12-13
+
+### Fixed
+
+- *(web)* include edit cards in adjacent grouped tool activity while keeping interactive cards separate
+- *(web)* remove the redundant queue send-now text label and keep the icon action accessible
+- *(web)* keep session details read-only and open provider management from runtime settings
+
 ## [0.1.127](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.1.125...rpi-web-v0.1.127) - 2026-12-11
 
 ### Added
