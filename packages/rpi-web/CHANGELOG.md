@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.5-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.4...rpi-web-v0.2.5-preview) - 2026-12-20
+
+### Added
+
+- *(web)* preview files in extra read-only roots (`readRoots`) and list every recorded related file, including offline sessions, with explicit not-previewable rows ([#549](https://github.com/pi-rust/rpi-extension/pull/549))
+
+### Fixed
+
+- *(web)* apply project new-session defaults to untouched empty sessions whose native host was retired ([#545](https://github.com/pi-rust/rpi-extension/pull/545))
+- *(web)* remove off-scope host/plugin update UI and duplicate footer-metric disclosure chevron ([#546](https://github.com/pi-rust/rpi-extension/pull/546))
+- *(httpcore)* anchor configured `readRoots` relative to the config file
+- *(intercom)* box the large integration plan so the workspace clippy gate stays clean
+
 ## [Unreleased]
 
 ### Added
