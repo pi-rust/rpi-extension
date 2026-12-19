@@ -31,6 +31,10 @@ pub struct AppConfig {
     /// Additional workspace roots explicitly made available to clients.
     pub projects: Vec<PathBuf>,
     pub projects_root: Option<PathBuf>,
+    /// Extra read-only roots every project may preview besides its own root and
+    /// linked worktrees. `None` selects the default sibling root; `Some([])`
+    /// keeps previews inside the project and its registered worktrees.
+    pub read_roots: Option<Vec<PathBuf>>,
     pub rpi_bin: PathBuf,
     pub bind: String,
     pub port: u16,
@@ -62,6 +66,7 @@ impl Default for AppConfig {
             project: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             projects: Vec::new(),
             projects_root: None,
+            read_roots: None,
             rpi_bin: PathBuf::from("rpi"),
             bind: "127.0.0.1".into(),
             port: 3030,
