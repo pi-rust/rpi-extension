@@ -11,6 +11,7 @@ mod file_theme;
 mod help;
 mod images;
 mod keybindings;
+mod layout;
 mod panels;
 mod provider;
 mod side;

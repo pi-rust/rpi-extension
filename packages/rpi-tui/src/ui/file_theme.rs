@@ -1,8 +1,14 @@
 //! The terminal event loop owns the active palette and polls only its file.
 //! Switching to a preset or closing the screen leaves no background watcher.
+use super::layout::ThemeLayout;
 use super::Screen;
 use crate::appearance::ThemeChoice;
-use rpi_tui::{theme, theme_json::ThemeJson, TUI};
+use rpi_tui::{
+    theme,
+    theme::{BorderStyle as NativeBorderStyle, CornerStyle as NativeCornerStyle},
+    theme_json::ThemeJson,
+    TUI,
+};
 use std::{
     path::{Path, PathBuf},
     time::SystemTime,
@@ -33,9 +39,58 @@ fn apply_file(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    let parsed = ThemeJson::from_file(path)
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        // Match the original two-layer wording: native ThemeJson::from_file
+        // emits "cannot read theme file ...", then apply_file wraps it.
+        format!(
+            "cannot load theme {}: cannot read theme file {}: {error}",
+            path.display(),
+            path.display()
+        )
+    })?;
+    // The extension owns the `layout` contract: validate and resolve it here
+    // before handing the palette over to the pinned native renderer.
+    let root: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "cannot load theme {}: invalid theme JSON: {error}",
+            path.display()
+        )
+    })?;
+    let layout = ThemeLayout::parse(root.get("layout"))
+        .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
+    let mut native_root = root.clone();
+    if let Some(obj) = native_root.as_object_mut() {
+        // The pinned native ThemeJson predates the `layout` key; strip it so
+        // colors still go through the native parser while the extension owns
+        // layout application below.
+        obj.remove("layout");
+    }
+    let native_text = serde_json::to_string(&native_root)
+        .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
+    let mut parsed = ThemeJson::parse(&native_text)
         .and_then(|json| json.to_theme())
         .map_err(|error| format!("cannot load theme {}: {error}", path.display()))?;
+    if let Some(x) = layout.tool_panel_padding_x {
+        parsed.spacing.tool_panel_padding_x = x;
+    }
+    if let Some(y) = layout.tool_panel_padding_y {
+        parsed.spacing.tool_panel_padding_y = y;
+    }
+    if let Some(style) = layout.border_style {
+        parsed.border_style = match style {
+            super::layout::BorderStyle::Rounded => NativeBorderStyle::Rounded,
+            super::layout::BorderStyle::Sharp => NativeBorderStyle::Sharp,
+            super::layout::BorderStyle::Double => NativeBorderStyle::Double,
+            super::layout::BorderStyle::Thick => NativeBorderStyle::Thick,
+            super::layout::BorderStyle::None => NativeBorderStyle::None,
+        };
+    }
+    if let Some(style) = layout.corner_style {
+        parsed.corner_style = match style {
+            super::layout::CornerStyle::Rounded => NativeCornerStyle::Rounded,
+            super::layout::CornerStyle::Sharp => NativeCornerStyle::Sharp,
+        };
+    }
     theme::set_theme(parsed);
     Ok(())
 }
@@ -130,5 +185,76 @@ impl Screen {
             ));
             self.terminal.request_render(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_entry_tests {
+    use super::*;
+
+    fn write_theme(dir: &std::path::Path, json: &str) -> std::path::PathBuf {
+        let path = dir.join("theme.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn layout_block_from_theme_file_reaches_native_theme() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-tui-layout-entry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_theme(
+            &dir,
+            r#"{"name":"layout-test","colors":{},"layout":{"toolPanelPaddingX":5,"toolPanelPaddingY":3,"borderStyle":"double","cornerStyle":"rounded"}}"#,
+        );
+        apply_file(&path).unwrap();
+        let applied = theme::theme();
+        assert_eq!(applied.spacing.tool_panel_padding_x, 5);
+        assert_eq!(applied.spacing.tool_panel_padding_y, 3);
+        assert!(matches!(applied.border_style, NativeBorderStyle::Double));
+        assert!(matches!(applied.corner_style, NativeCornerStyle::Rounded));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn theme_without_layout_keeps_native_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-tui-no-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_theme(&dir, r#"{"name":"plain","colors":{}}"#);
+        apply_file(&path).unwrap();
+        let applied = theme::theme();
+        assert_eq!(applied.spacing.tool_panel_padding_x, 2);
+        assert_eq!(applied.spacing.tool_panel_padding_y, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_layout_key_keeps_previous_theme() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-tui-bad-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_theme(&dir, r#"{"name":"bad","colors":{},"layout":{"bogus":1}}"#);
+        let err = apply_file(&path).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
