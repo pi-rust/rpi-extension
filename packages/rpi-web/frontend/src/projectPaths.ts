@@ -58,7 +58,10 @@ function projectRoots(project: {
   const roots: Array<{ root?: string; path: string }> = [
     { path: project.path },
   ];
-  for (const extra of [...(project.readRoots ?? []), ...(project.worktrees ?? [])]) {
+  for (const extra of [
+    ...(project.readRoots ?? []),
+    ...(project.worktrees ?? []),
+  ]) {
     if (extra && extra !== project.path)
       roots.push({ root: extra, path: extra });
   }

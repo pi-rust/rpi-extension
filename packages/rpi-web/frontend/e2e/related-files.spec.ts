@@ -470,7 +470,8 @@ const related = [
     count: 1,
     scope: "upload",
     root: null,
-    relative: ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
+    relative:
+      ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
   },
   {
     path: ".rpi/sessions/session-1.jsonl",

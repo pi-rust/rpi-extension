@@ -593,9 +593,14 @@ for (const width of [1280, 390])
     page,
   }) => {
     await page.setViewportSize({ width, height: 844 });
-    const mock = await host(page, markdown, project.path, "en", [
-      "/workspace/links-wt",
-    ], ["/workspace"]);
+    const mock = await host(
+      page,
+      markdown,
+      project.path,
+      "en",
+      ["/workspace/links-wt"],
+      ["/workspace"],
+    );
     await page.addInitScript(() => {
       Object.defineProperty(navigator.clipboard, "writeText", {
         value: async (text: string) => {

@@ -155,6 +155,11 @@ fn from_args_at(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<La
         {
             *path = resolve(base, path);
         }
+        if let Some(read_roots) = &mut config.read_roots {
+            for path in read_roots {
+                *path = resolve(base, path);
+            }
+        }
         config
     } else {
         AppConfig {
@@ -358,6 +363,28 @@ mod tests {
         assert_eq!(config.registry, directory.join("state/sessions.json"));
         assert_eq!(config.rpi_bin, directory.join("./rpi"));
         assert_eq!(config.projects_root, Some(directory.join("managed")));
+        // `readRoots` follows the same config-file anchoring as other paths,
+        // and an explicit empty list stays distinct from the default.
+        std::fs::write(
+            directory.join("http.json"),
+            r#"{"project":"../workspace","readRoots":["../shared"]}"#,
+        )
+        .unwrap();
+        let Launch::Run(config) = from_args_at(["--config=config/http.json".into()], &cwd).unwrap()
+        else {
+            panic!("expected server config")
+        };
+        assert_eq!(config.read_roots, Some(vec![directory.join("../shared")]));
+        std::fs::write(
+            directory.join("http.json"),
+            r#"{"project":"../workspace","readRoots":[]}"#,
+        )
+        .unwrap();
+        let Launch::Run(config) = from_args_at(["--config=config/http.json".into()], &cwd).unwrap()
+        else {
+            panic!("expected server config")
+        };
+        assert_eq!(config.read_roots, Some(Vec::new()));
         let Launch::Run(config) = from_args_at(
             [
                 "--config=config/http.json".into(),
