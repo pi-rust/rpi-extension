@@ -283,7 +283,8 @@ impl rpi_tui::Component for ThemedRule {
         let rule = char.repeat(width.max(1));
         let rendered = match &self.color {
             Some(color) => color.fg(&rule),
-            None => rule,
+            // Match DynamicBorder: an uncolored rule is deliberately faint.
+            None => format!("\x1b[2m{rule}\x1b[22m"),
         };
         vec![rendered]
     }
