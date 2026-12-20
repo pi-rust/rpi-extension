@@ -233,6 +233,7 @@ static ACTIVE: OnceLock<Mutex<ThemeLayout>> = OnceLock::new();
 
 /// Serializes tests that read or replace the process-wide active layout and
 /// native theme (both are globals shared with the event loop).
+#[cfg(test)]
 pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn active_lock() -> &'static Mutex<ThemeLayout> {
