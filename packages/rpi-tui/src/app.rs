@@ -2079,6 +2079,11 @@ impl ViewState {
                 });
                 if self.unsettled_messages > 0 && error.is_none() {
                     screen.retire_notices();
+                    // Search indices refer to the previous page. Native keeps an
+                    // older page mounted but replaces the active one on settlement.
+                    if self.history_starts.is_empty() {
+                        screen.close_search();
+                    }
                 }
                 let expanded = matches!(self.resource_echo.take(), Some(ResourceEcho::Displayed));
                 let has_summary = self.messages[start..]

@@ -775,14 +775,30 @@ def verify_prompt_recall(host, tui, root, env, server):
             # answer arrives. Correlate completion with this submission only.
             terminal.wait_for(b"\x1b]7501;state=done:app=rpi-tui", offset=offset, visible=False)
         assert server.prompts[-2:] == [prompt, prompt], server.prompts[-2:]
-        start = len(terminal.output)
         terminal.send("/find recall 输入\r".encode())
-        terminal.wait_for("Search: recall 输入".encode(), offset=start)
-        terminal.wait_for(b"/4", offset=start)
-        start = len(terminal.output)
+        terminal.wait_screen("Search: recall 输入")
+        terminal.wait_screen("1/4")
         terminal.send(b"\r\r")
-        # The incremental renderer may retain the existing slash and total.
-        terminal.wait_for(b"2", offset=start)
+        terminal.wait_screen("2/4")
+        terminal.send(b"\x03")
+
+        # Open search before the final reply. Replacing the active page must
+        # close the obsolete search, then /find must see the new reply at once.
+        server.prompt_reply_release.clear()
+        offset = len(terminal.output)
+        try:
+            terminal.send(b"tree fixture searchsample\r")
+            terminal.wait_screen("Working")
+            terminal.send(b"\x1b[102;6usearchsample")
+            terminal.wait_screen("Search: searchsample")
+            terminal.wait_screen("1/1")
+        finally:
+            server.prompt_reply_release.set()
+        terminal.wait_for(b"\x1b]7501;state=done:app=rpi-tui", offset=offset, visible=False)
+        terminal.send(b"/find searchsample\r")
+        terminal.wait_screen("Search: searchsample")
+        terminal.wait_screen("1/2")
+        start = len(terminal.output)
         terminal.send(b"\x03")
         terminal.send(b"\x1b[200~discard this draft\x1b[201~")
         terminal.wait_for(b"discard this draft", offset=start)

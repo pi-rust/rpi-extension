@@ -1267,11 +1267,17 @@ impl Screen {
     }
 
     pub(crate) fn open_search(&self, query: &str) {
+        // A completed turn can publish OSC 7501 before its coalesced frame.
+        // Prime the scroll document once on entry, without a full redraw.
+        self.terminal.render_now(false);
         self.search.activate();
         self.set_search_query(query);
     }
 
-    fn close_search(&self) {
+    pub(crate) fn close_search(&self) {
+        if !self.search.is_active() {
+            return;
+        }
         self.search.deactivate();
         self.search_bar.set_visible(false);
         self.terminal.request_render(false);

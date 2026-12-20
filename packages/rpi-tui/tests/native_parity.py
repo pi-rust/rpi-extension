@@ -174,8 +174,8 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = ready and not any("Switched to session" in line or
                                       "Skills available" in line for line in lines)
         if name in ("first file", "last file", "quick slash down", "previous suggestion", "next suggestion",
-                    "quick path Enter", "selected mid-path", "bare path Tab"):
-            # The popup can contain the same marker before Tab is accepted.
+                    "quick path Enter", "selected mid-path", "bare path Tab", "template after tab"):
+            # The popup or a previous turn can contain the marker before Tab is accepted.
             ready = lines[-4].strip() == marker and "parity-model" in lines[-1]
         if name in ("skill completion", "template completion"):
             # Suggestions can already match a prefix of the submitted keystrokes.
