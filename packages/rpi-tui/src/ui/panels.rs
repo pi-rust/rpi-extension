@@ -81,6 +81,8 @@ impl Component for Panel {
         let inner = width.saturating_sub(if border { 4 } else { 0 });
         let border = border && height >= 2;
         let color = rpi_tui::theme().colors.dim;
+        // Panel cards follow the theme layout's border characters.
+        let chars = super::layout::active().border_chars();
         let lines = spec["title"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -94,7 +96,12 @@ impl Component for Panel {
             );
         let mut rows = Vec::new();
         if border {
-            rows.push(color.fg(&format!("┌{}┐", "─".repeat(width - 2))));
+            rows.push(color.fg(&format!(
+                "{}{}{}",
+                chars.top_left,
+                chars.horizontal.repeat(width - 2),
+                chars.top_right
+            )));
         }
         for text in lines.take(height - if border { 2 } else { 0 }) {
             let clean: String = rpi_tui::strip_ansi(text)
@@ -105,16 +112,21 @@ impl Component for Panel {
             rows.push(if border {
                 let padding = " ".repeat(inner.saturating_sub(rpi_tui::visible_width(&row)));
                 format!(
-                    "{}{row}{}",
-                    color.fg("│ "),
-                    color.fg(&format!("{padding} │"))
+                    "{}{row}{padding} {}",
+                    color.fg(&format!("{} ", chars.vertical)),
+                    color.fg(&chars.vertical)
                 )
             } else {
                 row
             });
         }
         if border {
-            rows.push(color.fg(&format!("└{}┘", "─".repeat(width - 2))));
+            rows.push(color.fg(&format!(
+                "{}{}{}",
+                chars.bottom_left,
+                chars.horizontal.repeat(width - 2),
+                chars.bottom_right
+            )));
         }
         if self.align {
             let anchor = spec["anchor"].as_str().unwrap_or("top-right");

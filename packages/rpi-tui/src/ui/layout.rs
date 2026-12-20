@@ -9,9 +9,14 @@
 //! `BorderChars` is the extension-side contract for consumers that render
 //! their own borders; the pinned native renderer currently reads the style
 //! enums directly, so the resolved chars are used by tests and external users.
-#![allow(dead_code)]
 
 use serde_json::Value;
+use std::sync::{Mutex, OnceLock};
+
+/// Upper bounds for tool panel padding: a taller panel must never be able
+/// to allocate thousands of blank rows inside one render.
+const MAX_TOOL_PANEL_PADDING_X: usize = 16;
+const MAX_TOOL_PANEL_PADDING_Y: usize = 8;
 
 /// Effective border character set after applying a corner override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,10 +130,18 @@ impl ThemeLayout {
 
         let mut out = Self::default();
         if let Some(v) = obj.get("toolPanelPaddingX") {
-            out.tool_panel_padding_x = Some(parse_usize("layout.toolPanelPaddingX", v)?);
+            out.tool_panel_padding_x = Some(parse_bounded(
+                "layout.toolPanelPaddingX",
+                v,
+                MAX_TOOL_PANEL_PADDING_X,
+            )?);
         }
         if let Some(v) = obj.get("toolPanelPaddingY") {
-            out.tool_panel_padding_y = Some(parse_usize("layout.toolPanelPaddingY", v)?);
+            out.tool_panel_padding_y = Some(parse_bounded(
+                "layout.toolPanelPaddingY",
+                v,
+                MAX_TOOL_PANEL_PADDING_Y,
+            )?);
         }
         if let Some(v) = obj.get("borderStyle") {
             let s = v
@@ -167,11 +180,19 @@ impl ThemeLayout {
     /// Resolve the effective border characters: line style for edges, then
     /// the four corners from `corner_style` (orthogonal axes).
     pub fn border_chars(&self) -> BorderChars {
-        let mut chars = self.border_style.unwrap_or_default().chars();
+        let style = self.border_style.unwrap_or_default();
+        let mut chars = style.chars();
+        // An explicit rounded override wins; otherwise the corners follow
+        // the line style (a double frame has double corners).
         let (top_left, top_right, bottom_left, bottom_right) =
             match self.corner_style.unwrap_or_default() {
                 CornerStyle::Rounded => ("╭", "╮", "╰", "╯"),
-                CornerStyle::Sharp => ("┌", "┐", "└", "┘"),
+                CornerStyle::Sharp => match style {
+                    BorderStyle::Double => ("╔", "╗", "╚", "╝"),
+                    BorderStyle::Thick => ("┏", "┓", "┗", "┛"),
+                    BorderStyle::None => (" ", " ", " ", " "),
+                    BorderStyle::Rounded | BorderStyle::Sharp => ("┌", "┐", "└", "┘"),
+                },
             };
         chars.top_left = top_left;
         chars.top_right = top_right;
@@ -186,6 +207,91 @@ fn parse_usize(field: &str, value: &Value) -> Result<usize, String> {
         .as_u64()
         .ok_or_else(|| format!("{field}: must be a non-negative integer, got {value}"))?;
     usize::try_from(n).map_err(|_| format!("{field}: value too large: {n}"))
+}
+
+/// Parse a non-negative integer bounded by `max`: values beyond the safe
+/// range are refused so a theme file can never make one render allocate
+/// thousands of rows.
+fn parse_bounded(field: &str, value: &Value, max: usize) -> Result<usize, String> {
+    let n = parse_usize(field, value)?;
+    (n <= max)
+        .then_some(n)
+        .ok_or_else(|| format!("{field}: value must be at most {max}, got {n}"))
+}
+
+/// Horizontal rule character for the active line style.
+fn rule_char(style: BorderStyle) -> &'static str {
+    match style {
+        BorderStyle::Double => "═",
+        BorderStyle::Thick => "━",
+        BorderStyle::None => " ",
+        BorderStyle::Rounded | BorderStyle::Sharp => "─",
+    }
+}
+
+static ACTIVE: OnceLock<Mutex<ThemeLayout>> = OnceLock::new();
+
+/// Serializes tests that read or replace the process-wide active layout and
+/// native theme (both are globals shared with the event loop).
+pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn active_lock() -> &'static Mutex<ThemeLayout> {
+    ACTIVE.get_or_init(|| Mutex::new(ThemeLayout::default()))
+}
+
+/// The layout resolved by the last successfully applied theme file.
+pub(super) fn active() -> ThemeLayout {
+    active_lock()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+pub(super) fn set_active(layout: ThemeLayout) {
+    *active_lock()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = layout;
+}
+
+/// A dialog or panel rule that follows the active theme's border style:
+/// double themes draw `═`, thick draws `━`.
+pub(super) struct ThemedRule {
+    color: Option<rpi_tui::theme::Color>,
+}
+
+impl ThemedRule {
+    pub(super) fn new() -> Self {
+        Self { color: None }
+    }
+
+    pub(super) fn with_color(color: rpi_tui::theme::Color) -> Self {
+        Self { color: Some(color) }
+    }
+}
+
+impl Default for ThemedRule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl rpi_tui::Component for ThemedRule {
+    fn render(&self, width: usize) -> Vec<String> {
+        let layout = active();
+        let char = rule_char(layout.border_style.unwrap_or_default());
+        let rule = char.repeat(width.max(1));
+        let rendered = match &self.color {
+            Some(color) => color.fg(&rule),
+            None => rule,
+        };
+        vec![rendered]
+    }
+
+    fn invalidate(&self) {}
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]
@@ -244,14 +350,14 @@ mod tests {
     }
 
     #[test]
-    fn none_border_keeps_non_corner_spaces() {
+    fn none_border_keeps_everything_spaces() {
         let layout = ThemeLayout {
             border_style: Some(BorderStyle::None),
             corner_style: Some(CornerStyle::Sharp),
             ..Default::default()
         };
         let chars = layout.border_chars();
-        assert_eq!(chars.top_left, "┌");
+        assert_eq!(chars.top_left, " ");
         assert_eq!(chars.horizontal, " ");
         assert_eq!(chars.vertical, " ");
     }
@@ -269,5 +375,38 @@ mod tests {
             let err = ThemeLayout::parse(Some(&value)).unwrap_err();
             assert!(err.contains(fragment), "{json}: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_tool_panel_padding_is_refused_at_parse() {
+        for (json, field) in [
+            (r#"{"toolPanelPaddingX":100000000}"#, "toolPanelPaddingX"),
+            (r#"{"toolPanelPaddingY":100000000}"#, "toolPanelPaddingY"),
+        ] {
+            let root: Value = serde_json::from_str(json).unwrap();
+            let err = ThemeLayout::parse(Some(&root)).unwrap_err();
+            assert!(err.contains(field), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn in_range_padding_is_accepted() {
+        let root: Value =
+            serde_json::from_str(r#"{"toolPanelPaddingX":16,"toolPanelPaddingY":8}"#).unwrap();
+        let layout = ThemeLayout::parse(Some(&root)).unwrap();
+        assert_eq!(layout.tool_panel_padding_x, Some(16));
+        assert_eq!(layout.tool_panel_padding_y, Some(8));
+    }
+
+    #[test]
+    fn oversized_value_reported_as_rejected() {
+        let root: Value = serde_json::from_str(r#"{"toolPanelPaddingY":99999999999}"#).unwrap();
+        let err = ThemeLayout::parse(Some(&root)).unwrap_err();
+        assert!(err.contains("toolPanelPaddingY"), "{err}");
     }
 }

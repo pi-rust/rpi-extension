@@ -1,6 +1,6 @@
 //! The terminal event loop owns the active palette and polls only its file.
 //! Switching to a preset or closing the screen leaves no background watcher.
-use super::layout::ThemeLayout;
+use super::layout::{self, ThemeLayout};
 use super::Screen;
 use crate::appearance::ThemeChoice;
 use rpi_tui::{
@@ -23,13 +23,14 @@ struct Watch {
 pub(super) struct Active {
     spec: Option<String>,
     watch: Option<Watch>,
+    layout: ThemeLayout,
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
     path.metadata().ok()?.modified().ok()
 }
 
-fn apply_file(path: &Path) -> Result<(), String> {
+fn apply_file(path: &Path) -> Result<ThemeLayout, String> {
     if path
         .metadata()
         .is_ok_and(|m| !m.is_file() || m.len() > 1024 * 1024)
@@ -92,7 +93,8 @@ fn apply_file(path: &Path) -> Result<(), String> {
         };
     }
     theme::set_theme(parsed);
-    Ok(())
+    layout::set_active(layout.clone());
+    Ok(layout)
 }
 
 impl Screen {
@@ -106,23 +108,30 @@ impl Screen {
     }
 
     pub(crate) fn apply_theme(&self, choice: &ThemeChoice, spec: &str) -> Result<(), String> {
-        let watch = match choice {
+        let (watch, layout) = match choice {
             ThemeChoice::Preset(_, preset) => {
                 theme::apply_theme_preset(*preset);
-                None
+                // Presets carry no `layout` block: sharp borders and the
+                // documented padding defaults stay in effect.
+                layout::set_active(ThemeLayout::default());
+                (None, ThemeLayout::default())
             }
             ThemeChoice::File(_, path) => {
                 let modified = modified(path);
-                apply_file(path)?;
-                Some(Watch {
-                    path: path.clone(),
-                    modified,
-                })
+                let layout = apply_file(path)?;
+                (
+                    Some(Watch {
+                        path: path.clone(),
+                        modified,
+                    }),
+                    layout,
+                )
             }
         };
         *self.active_theme.lock().unwrap() = Active {
             spec: Some(spec.into()),
             watch,
+            layout,
         };
         self.terminal.request_render(true);
         Ok(())
@@ -152,7 +161,7 @@ impl Screen {
             watch.path.clone()
         };
         match apply_file(&path) {
-            Ok(()) => {
+            Ok(_) => {
                 let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("theme");
                 self.save_theme(label);
             }
@@ -179,6 +188,8 @@ impl Screen {
         } else {
             let spec = active.spec.take().unwrap_or_default();
             active.watch = None;
+            active.layout = ThemeLayout::default();
+            layout::set_active(ThemeLayout::default());
             theme::apply_theme_preset(theme::ThemePreset::Dark);
             self.notice(&format!(
                 "Theme \"{spec}\" is no longer available; reverted to the default dark theme."
@@ -200,6 +211,7 @@ mod layout_entry_tests {
 
     #[test]
     fn layout_block_from_theme_file_reaches_native_theme() {
+        let _guard = layout::TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "rpi-tui-layout-entry-{}-{}",
             std::process::id(),
@@ -224,6 +236,7 @@ mod layout_entry_tests {
 
     #[test]
     fn theme_without_layout_keeps_native_defaults() {
+        let _guard = layout::TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "rpi-tui-no-layout-{}-{}",
             std::process::id(),
@@ -242,7 +255,72 @@ mod layout_entry_tests {
     }
 
     #[test]
+    fn layout_entry_reaches_rendered_tables_and_rules() {
+        let _guard = layout::TEST_LOCK.lock().unwrap();
+        use crate::ui::layout;
+        use crate::ui::markdown;
+        use rpi_tui::Component;
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-tui-layout-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_theme(
+            &dir,
+            r#"{"name":"render-test","colors":{},"layout":{"borderStyle":"double","cornerStyle":"rounded"}}"#,
+        );
+        // Entry: the theme file resolves into the active layout.
+        apply_file(&path).unwrap();
+        // Render: a table and a dialog rule both follow the resolved characters.
+        let out = markdown::ThemedMarkdown::new("| a |\n|---|\n| 1 |".to_string()).render(20);
+        let text = out.join("\n");
+        assert!(text.contains("╭"), "{:?}", out);
+        assert!(text.contains("═"), "{:?}", out);
+        assert!(text.contains("╮"), "{:?}", out);
+        let rule = layout::ThemedRule::new().render(20);
+        assert_eq!(rule.len(), 1);
+        assert!(rule[0].contains('═'), "{:?}", rule);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_padding_keeps_the_previous_theme() {
+        let _guard = layout::TEST_LOCK.lock().unwrap();
+        use crate::ui::layout;
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-tui-layout-oversize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = write_theme(
+            &dir,
+            r#"{"name":"good","colors":{},"layout":{"toolPanelPaddingX":4}}"#,
+        );
+        apply_file(&good).unwrap();
+        let before = layout::active();
+        assert_eq!(before.tool_panel_padding_x, Some(4));
+        let bad = write_theme(
+            &dir,
+            r#"{"name":"bad","colors":{},"layout":{"toolPanelPaddingY":100000000}}"#,
+        );
+        let err = apply_file(&bad).unwrap_err();
+        assert!(err.contains("toolPanelPaddingY"), "{err}");
+        // The previous valid theme stays applied.
+        assert_eq!(layout::active(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn invalid_layout_key_keeps_previous_theme() {
+        let _guard = layout::TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "rpi-tui-bad-layout-{}-{}",
             std::process::id(),

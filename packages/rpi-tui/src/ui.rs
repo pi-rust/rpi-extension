@@ -12,6 +12,7 @@ mod help;
 mod images;
 mod keybindings;
 mod layout;
+mod markdown;
 mod panels;
 mod provider;
 mod side;
@@ -37,9 +38,8 @@ use rpi_tui::{
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container,
-    Editor, EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown,
-    ProcessTerminal, ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack,
-    TUI,
+    Editor, EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, ProcessTerminal,
+    ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
@@ -1199,7 +1199,7 @@ impl Screen {
     }
 
     pub(crate) fn markdown(&self, text: &str) {
-        self.add_notice_row(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.add_notice_row(Arc::new(markdown::ThemedMarkdown::new(safe_text(text))));
         self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
@@ -1487,7 +1487,7 @@ impl Screen {
                 let text = message["content"].as_str().unwrap_or_default();
                 if message["markdown"] == true {
                     self.rows
-                        .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+                        .add_child(Arc::new(markdown::ThemedMarkdown::new(safe_text(text))));
                     self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
                 } else {
                     self.history_note(text);

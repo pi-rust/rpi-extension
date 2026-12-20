@@ -384,9 +384,7 @@ mod tests {
                 popup.needs_lookup(&next, &editor),
                 text != "ordinary prompt"
             );
-            assert!(
-                !popup.needs_lookup(&KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &editor)
-            );
+            assert!(!popup.needs_lookup(&KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &editor));
         }
         let draft = editor_draft(&editor);
         popup.prepare(
