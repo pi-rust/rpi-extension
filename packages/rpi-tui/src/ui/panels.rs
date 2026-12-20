@@ -349,7 +349,121 @@ impl Panels {
                 },
             );
         }
+        // The layout measures the dock before painting it. Replacing a panel
+        // between those passes can push the editor and footer off the screen.
+        tui.update_components(|| self.rebuild(tui, fullscreen, size));
         tui.request_render(false);
+    }
+
+    fn rebuild(&mut self, tui: &TuiAltScreen, fullscreen: bool, size: (usize, usize, usize)) {
+        self.size = size;
+        for handle in self.handles.drain(..) {
+            handle.hide();
+        }
+        for slot in [&self.above, &self.below, &self.footer] {
+            slot.clear();
+        }
+        let rail = |left| Rail {
+            panels: vec![],
+            left,
+            height: size.2.max(1),
+        };
+        let (mut left, mut right) = (rail(true), rail(false));
+        let (mut left_width, mut right_width) = (0, 0);
+        for p in self.specs.as_array().into_iter().flatten() {
+            if p["version"] != 1 || p["minScreenWidth"].as_u64().unwrap_or(0) > size.0 as u64 {
+                continue;
+            }
+            let width = panel_width(p);
+            let height = p["maxHeight"].as_u64().unwrap_or(16).clamp(1, 80) as usize;
+            let align = match p["layout"].as_str() {
+                Some("sidebar") => !fullscreen,
+                Some("editor-above" | "editor-below" | "footer") => true,
+                _ => false,
+            };
+            let card = Arc::new(Panel {
+                spec: p.clone(),
+                align,
+            });
+            let anchor = match p["anchor"].as_str() {
+                Some("top-left") => OverlayAnchor::TopLeft,
+                Some("top-center") => OverlayAnchor::TopCenter,
+                Some("left-center") => OverlayAnchor::LeftCenter,
+                Some("center") => OverlayAnchor::Center,
+                Some("right-center") => OverlayAnchor::RightCenter,
+                Some("bottom-left") => OverlayAnchor::BottomLeft,
+                Some("bottom-center") => OverlayAnchor::BottomCenter,
+                Some("bottom-right") => OverlayAnchor::BottomRight,
+                _ => OverlayAnchor::TopRight,
+            };
+            match p["layout"].as_str() {
+                Some("editor-above") => self.above.add_child(card),
+                Some("editor-below") => self.below.add_child(card),
+                Some("footer") => self.footer.add_child(card),
+                Some("sidebar") if !fullscreen => self.above.add_child(card),
+                Some("sidebar") => {
+                    if matches!(
+                        anchor,
+                        OverlayAnchor::TopLeft
+                            | OverlayAnchor::LeftCenter
+                            | OverlayAnchor::BottomLeft
+                    ) {
+                        left_width = left_width.max(width + 2);
+                        left.panels.push(card);
+                    } else {
+                        right_width = right_width.max(width + 2);
+                        right.panels.push(card);
+                    }
+                }
+                _ => self.handles.push(tui.show_overlay(
+                    card,
+                    Some(OverlayOptions {
+                        anchor,
+                        offset_x: p["offsetX"].as_i64().unwrap_or(0).clamp(-1000, 1000) as i32,
+                        offset_y: p["offsetY"].as_i64().unwrap_or(0).clamp(-1000, 1000) as i32,
+                        non_capturing: true,
+                        width: Some(SizeValue::Absolute(width)),
+                        max_height: Some(SizeValue::Absolute(height)),
+                        margin: Some(OverlayMargin {
+                            bottom: size.1.saturating_sub(self.scroll.viewport_height()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                )),
+            }
+        }
+        let dock = left_width + right_width + 48 <= size.0;
+        self.transcript.clear();
+        if dock && left_width > 0 {
+            self.transcript.add_child_with_options(
+                Arc::new(left),
+                StackEntryOptions {
+                    basis: Some(left_width),
+                    shrink: 0,
+                    ..Default::default()
+                },
+            );
+        }
+        self.transcript.add_child_with_options(
+            self.scroll.clone(),
+            StackEntryOptions {
+                basis: Some(0),
+                grow: 1,
+                min_size: 1,
+                ..Default::default()
+            },
+        );
+        if dock && right_width > 0 {
+            self.transcript.add_child_with_options(
+                Arc::new(right),
+                StackEntryOptions {
+                    basis: Some(right_width),
+                    shrink: 0,
+                    ..Default::default()
+                },
+            );
+        }
     }
 }
 
