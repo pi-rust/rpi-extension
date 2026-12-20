@@ -231,6 +231,10 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name == "alignment partial quote":
             # The editor publishes the path before the directory scan finishes.
             ready = ready and any("→ 0.png 0.png" in row for row in lines)
+        if name == "widget panels":
+            # The registration reply and the panel snapshot arrive independently.
+            ready = (ready and any("Registered panel" in line for line in lines)
+                     and "(fixture) parity-model" in lines[-1])
         if name == "widget clear":
             # The command acknowledgement can arrive before the host's
             # panel update. Compare only once both panels have disappeared.
