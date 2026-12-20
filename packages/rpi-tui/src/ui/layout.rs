@@ -284,7 +284,10 @@ impl rpi_tui::Component for ThemedRule {
         let rendered = match &self.color {
             Some(color) => color.fg(&rule),
             // Match DynamicBorder: an uncolored rule is deliberately faint.
-            None => format!("\x1b[2m{rule}\x1b[22m"),
+            None => format!(
+                "\x1b[2m{}\x1b[22m",
+                rpi_tui::theme().colors.border_muted.fg(&rule)
+            ),
         };
         vec![rendered]
     }
