@@ -1440,7 +1440,61 @@ def compare_settings(host, frontend, port):
                 terminal.quit()
 
 
-def compare_widgets(host, frontend, port, fixture):
+def check_auto_send(command, project, env, server, label):
+    """The fixture arms a one-second deadline on an appended editor draft."""
+    draft = "tree fixture editor bridge"
+    server.echo_input = True
+    try:
+        for case, key in [("cursor", b"\x1b[D"), ("edit", b"x"), ("busy", None), ("idle", None)]:
+            server.prompts.clear()
+            with Terminal([*command, "--no-session"], project, env) as terminal:
+                terminal.wait_screen("(fixture) parity-model")
+                if case == "busy":
+                    server.finish_response.clear()
+                    terminal.send(b"hold active\r")
+                    terminal.wait_screen("Received input [hold active]")
+                terminal.send(b"/rpc_ui_fixture\r")
+                terminal.wait_screen(draft)
+                if case != "busy":
+                    terminal.wait_screen("any key to edit", timeout=3)
+                if key:
+                    terminal.send(key)
+                if case == "idle":
+                    terminal.wait_screen(f"Received input [{draft}]")
+                else:
+                    # Let the deadline pass even if the text never changed.
+                    deadline = time.monotonic() + 1.25
+                    while time.monotonic() < deadline:
+                        terminal.receive(.05)
+                if case == "busy":
+                    offset = len(terminal.output)
+                    server.finish_response.set()
+                    terminal.wait_for(b"\x1b]7501;state=done:", offset=offset, visible=False)
+                    terminal.wait_screen("↑10 ↓5")
+                    # Observe the first idle input polls before any cleanup keystrokes.
+                    deadline = time.monotonic() + .25
+                    while time.monotonic() < deadline:
+                        terminal.receive(.05)
+                if case != "idle":
+                    # A deferred send on settlement would empty the editor.
+                    expected = draft + ("x" if case == "edit" else "")
+                    lines, cursor = screen(terminal.output, *terminal.size)
+                    assert lines[-4].strip() == expected, (label, case, lines[-5:])
+                    assert "Auto-send in" not in lines[-1], lines[-1]
+                    if case == "cursor":
+                        assert cursor[1] == len(draft), cursor
+                    terminal.send(b"\x05\x15")
+                terminal.quit()
+                expected_prompts = {"idle": [draft], "busy": ["hold active"]}.get(case, [])
+                assert server.prompts == expected_prompts, (label, case, server.prompts)
+                print("PASS", label, "auto-send", case)
+    finally:
+        server.finish_response.set()
+        server.echo_input = False
+
+
+def compare_widgets(host, frontend, server, fixture):
+    port = server.server_port
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         version = subprocess.check_output([host, "--version"], text=True).split()[-1]
@@ -1453,6 +1507,7 @@ def compare_widgets(host, frontend, port, fixture):
         native = [host, "--native-tui", "--tui-mode", "fullscreen"]
         reference = {}
         for label, command in [("native", native), ("extension", frontend)]:
+            check_auto_send(command, root / "project", env, server, label)
             with Terminal([*command, "--session-dir", root / label], root / "project", env) as terminal:
                 terminal.resize(38, 116)
                 terminal.wait_screen("(fixture) parity-model")
@@ -2823,7 +2878,7 @@ def run_suite(host, frontend, suite, ask_user):
             elif suite == "durable":
                 compare_durable(host, frontend, server.server_port)
             elif suite == "widgets":
-                compare_widgets(host, frontend, server.server_port, ask_user)
+                compare_widgets(host, frontend, server, ask_user)
             elif suite == "tasks":
                 compare_tasks(host, frontend, server.server_port, ask_user)
             elif suite == "selection":

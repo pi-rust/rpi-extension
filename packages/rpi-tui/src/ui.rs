@@ -758,6 +758,21 @@ impl Screen {
         }
     }
 
+    pub(crate) fn draft_status(&self, aborting: bool, remaining: Option<Duration>) {
+        let label = if aborting {
+            "Aborting…".to_owned()
+        } else if let Some(delay) = remaining {
+            let seconds = delay.as_millis() as f64 / 1000.0;
+            format!("Auto-send in {seconds:.1}s · any key to edit")
+        } else {
+            String::new()
+        };
+        if self.footer.component.get_status() != label {
+            self.footer.component.set_status(&label);
+            self.terminal.request_render(false);
+        }
+    }
+
     pub(crate) fn program_status(
         &self,
         state: ProgramState,
@@ -771,9 +786,6 @@ impl Screen {
         } else {
             self.status.clear();
         }
-        self.footer
-            .component
-            .set_status(if aborting { "Aborting…" } else { "" });
         // The question overlay blocks input but does not restart the run clock.
         let working = running && self.terminal_progress && retry.is_none() && !aborting;
         if working != self.editor.working().is_some() {

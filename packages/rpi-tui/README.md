@@ -333,7 +333,12 @@ highlighted so you can retry with Ctrl+X.
 
 Supporting local RPC sessions expose extension footer text, notifications and
 editor edits through an explicit UI subscription. The main editor publishes its
-draft to that local session. Owned sessions support registered shortcuts,
+draft to that local session. When an extension schedules a draft for automatic
+submission, the footer shows the remaining time. Press any key to cancel the
+countdown and use the key normally. A draft received during a reply stays in
+the editor for manual submission.
+
+Owned sessions support registered shortcuts,
 file and extension completions, editor and sidebar panels, and separate side
 questions. In fullscreen at 100 columns or more, click either editor or
 use Tab to switch focus. Narrow screens and regular mode show just the side
@@ -507,7 +512,9 @@ while a live reply arrives.
 Build the `rpc_ui_fixture` example and use
 `--widgets target/debug/examples/librpc_ui_fixture.dylib` separately for
 docked panels, highlighted sidebars, both voice layouts and a loopback side
-conversation. This includes mouse focus, draft restoration, scrolling, and
+conversation. It checks automatic submission of untouched drafts, cancellation
+on cursor movement or editing, and drafts received during an active turn.
+This includes mouse focus, draft restoration, scrolling, and
 switching between split and single-pane rendering. It also checks command
 selectors, single-line input, multiline editing, cancellation and Markdown.
 Use `--tasks target/debug/librpi_plan_mode.dylib target/debug/librpi_todo.dylib`
