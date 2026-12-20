@@ -140,9 +140,10 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             ready = (ready and "↑10 ↓5" in lines[-1]
                      and not any("Usage: /import" in row or "Unknown export format" in row
                                  for row in lines))
-        if name in ("--mini close", "--no-session close", "--mini close settings", "--no-session close settings"):
-            # The startup list stays visible behind both pickers. Wait for the
-            # empty editor to return before comparing the restored dock.
+        if name in ("--mini close", "--no-session close", "--mini close settings",
+                    "--no-session close settings", "close settings"):
+            # Notices and the startup list can already be visible behind the
+            # picker. Wait for the empty editor before comparing the dock.
             ready = (ready and lines[-5] == "─" * size[1] and lines[-4] == ""
                      and not any("Resume session" in row or "Cycle scope" in row for row in lines))
         if name in ("shell recorded", "shell cancelled"):
