@@ -249,6 +249,8 @@ const markdown = [
   "https://example.com/docs [Mail](mailto:dev@example.com)",
   "[Unsafe](javascript:alert%281%29) [OS](file:///workspace/links/main.ts) [Escape](../secret.ts)",
   "[Worktree](/workspace/links-wt/src/a.ts:3)",
+  "[Sibling](/workspace/sibling/docs/plan.md)",
+  "[Refused](/home/user/Desktop/notes.txt)",
   "```ts\nsrc/main.ts:2\n```",
   "```\nsrc/plain.ts\n```",
   "[![Linked photo](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=)](https://example.com/photo)",
@@ -260,6 +262,7 @@ async function host(
   root = project.path,
   language = "en",
   worktrees: string[] = [],
+  readRoots: string[] = [],
 ) {
   const reads: Array<{
     project: string;
@@ -339,7 +342,7 @@ async function host(
     if (path === "/api/v1/projects")
       return json({
         projects: [
-          { ...project, path: root, worktrees },
+          { ...project, path: root, worktrees, readRoots },
           {
             id: "other-project",
             name: "Other project",
@@ -590,9 +593,14 @@ for (const width of [1280, 390])
     page,
   }) => {
     await page.setViewportSize({ width, height: 844 });
-    const mock = await host(page, markdown, project.path, "en", [
-      "/workspace/links-wt",
-    ]);
+    const mock = await host(
+      page,
+      markdown,
+      project.path,
+      "en",
+      ["/workspace/links-wt"],
+      ["/workspace"],
+    );
     await page.addInitScript(() => {
       Object.defineProperty(navigator.clipboard, "writeText", {
         value: async (text: string) => {
@@ -642,6 +650,27 @@ for (const width of [1280, 390])
       await expect(page.getByRole("link", { name, exact: true })).toHaveCount(
         0,
       );
+    // A real path outside every browsable root is not silently plain text: it
+    // stays a button that copies its path and says why no preview opens.
+    const refused = page
+      .locator("button.message-file-outside")
+      .filter({ hasText: "Refused" });
+    await expect(refused).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "Refused" })).toHaveCount(0);
+    await refused.click();
+    await expect(
+      page
+        .locator(".message-file-outside-note")
+        .filter({ hasText: "/home/user/Desktop/notes.txt" }),
+    ).toHaveCount(1);
+    // A sibling checkout under the configured read root opens for preview.
+    await page
+      .locator("button.message-file-link")
+      .filter({ hasText: "Sibling" })
+      .click();
+    await expect(preview(page)).toBeVisible();
+    await expect(preview(page)).toContainText("plan.md");
+    await page.keyboard.press("Escape");
     // `.rpi` is rejected by the file endpoint, so it must stay plain text.
     await expect(
       page.locator(".message-file-link").filter({ hasText: ".rpi/" }),
@@ -682,6 +711,7 @@ for (const width of [1280, 390])
       path: test.info().outputPath(`file-preview-${width}.png`),
     });
     expect(mock.reads).toEqual([
+      { project: project.id, path: "sibling/docs/plan.md", root: "/workspace" },
       { project: project.id, path: "src/main.ts", root: null },
     ]);
     await expect(preview(page).locator(".file-preview-path")).toContainText(
@@ -1308,6 +1338,26 @@ for (const width of [1280, 390])
       expect(box.height).toBeLessThanOrEqual(34);
     }
     expect(await tools.count()).toBeGreaterThanOrEqual(6);
+    // The download action is an anchor so the browser streams the attachment
+    // directly; it must still sit in the same icon strip as the buttons around
+    // it instead of falling back to the global link color and inline box.
+    const download = dialog.locator(
+      ".file-preview-tools a.file-preview-icon[aria-label='下载']",
+    );
+    const fullscreen = dialog.locator(
+      ".file-preview-tools button[aria-label='全屏查看']",
+    );
+    await expect(download).toHaveCount(1);
+    const downloadBox = (await download.boundingBox())!;
+    const fullscreenBox = (await fullscreen.boundingBox())!;
+    expect(downloadBox.width).toBe(fullscreenBox.width);
+    expect(downloadBox.height).toBe(fullscreenBox.height);
+    expect(downloadBox.y).toBeCloseTo(fullscreenBox.y, 0);
+    expect(
+      await download.evaluate((element) => getComputedStyle(element).color),
+    ).toBe(
+      await fullscreen.evaluate((element) => getComputedStyle(element).color),
+    );
     // A fenced block's own copy action is equally compact (icon only).
     const codeCopy = dialog.locator(".file-preview-markdown .markdown-copy");
     await expect(codeCopy).toHaveCount(1);

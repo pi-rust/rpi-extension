@@ -13,6 +13,9 @@ pub struct AppConfig {
     /// Additional roots explicitly made available to the browser.
     pub projects: Vec<PathBuf>,
     pub projects_root: Option<PathBuf>,
+    /// Extra read-only roots a preview may read besides each project root and
+    /// its linked worktrees. `None` selects the default sibling root.
+    pub read_roots: Option<Vec<PathBuf>>,
     /// Web assets are independent of the agent's working directory.
     pub assets: Option<PathBuf>,
     pub rpi_bin: PathBuf,
@@ -41,6 +44,7 @@ impl Default for AppConfig {
             project: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             projects: Vec::new(),
             projects_root: None,
+            read_roots: None,
             assets: None,
             rpi_bin: PathBuf::from("rpi"),
             bind: "127.0.0.1".into(),
@@ -97,14 +101,14 @@ pub(crate) async fn run_until(
         }
     };
     let socket = config.local_host_socket.clone();
-    let update_routes = crate::updates::routes(Arc::new(config.clone()));
-    let frontend = frontend(Some(config.clone())).merge(update_routes);
+    let frontend = frontend(Some(config.clone()));
     let http = rpi_httpcore::AppConfig {
         service_name: "rpi-web",
         service_version: Some(env!("CARGO_PKG_VERSION")),
         project: config.project.clone(),
         projects: config.projects.clone(),
         projects_root: config.projects_root.clone(),
+        read_roots: config.read_roots.clone(),
         rpi_bin: config.rpi_bin.clone(),
         bind: config.bind.clone(),
         port: config.port,

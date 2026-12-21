@@ -1,11 +1,3 @@
-export interface UpdateEntry {
-  name: string;
-  current: string;
-  latest?: string | null;
-  updatable: boolean;
-  reason?: string | null;
-}
-
 /**
  * Sessions one bulk metadata request may carry. Mirrors
  * `MAX_BULK_METADATA_SESSIONS` in rpi-extcore/src/service.rs: the service
@@ -23,31 +15,6 @@ export interface BulkSessionMetadataResult {
     tags: string[];
   }[];
   skipped: { sessionId: string; code: string; error: string }[];
-}
-
-export interface UpdateInfo {
-  currentVersion?: string;
-  lastCheckedAt?: number;
-  checkedAt?: number;
-  /**
-   * Present only when the backend answered with a full inventory. The
-   * `unavailable_response` fallback drops `host`, and an older CLI that does
-   * not implement `rpi updates` answers with the model's prose, so neither
-   * field may be treated as always present.
-   */
-  host?: UpdateEntry;
-  extensions?: UpdateEntry[];
-  proxy?: string | null;
-  proxyConfigured?: boolean;
-  error?: string;
-}
-
-export interface UpdateTaskStatus {
-  state: "running" | "succeeded" | "failed";
-  target: string;
-  message: string;
-  log: string;
-  restartRequired: boolean;
 }
 
 export interface Capabilities {
@@ -139,6 +106,12 @@ export interface Project {
   archived?: boolean;
   /** Linked worktrees of this repository, as reported by `git worktree list`. */
   worktrees?: string[];
+  /**
+   * Extra read-only roots a preview may read besides the project root and its
+   * linked worktrees. The backend reports them canonically; by default this is
+   * the project's parent directory, so a sibling checkout is previewable.
+   */
+  readRoots?: string[];
 }
 
 /** A read-only row from the native `rpi resource list` observation. */
@@ -173,12 +146,25 @@ export interface FileEntry {
   kind: "directory" | "file";
   size: number;
 }
-/** A file a live session touched through an explicit file tool. */
+/** A file a session touched through an explicit file tool. */
 export interface RelatedFile {
-  /** Raw path as the tool reported it; the UI resolves it against the project. */
+  /** Raw path as the tool reported it, for display and copying. */
   path: string;
   ops: string[];
   count: number;
+  /** Where the path sits, classified by the server against its browsable roots. */
+  scope?: "project" | "worktree" | "readRoot" | "upload" | "hidden" | "outside";
+  /** Root that owns a `worktree`/`readRoot` path; absent for the project root. */
+  root?: string | null;
+  /** `/`-separated path relative to the owning root, when previewable. */
+  relative?: string;
+}
+/** Why a related-files list is shorter than the session's own record. */
+export type RelatedFilesTruncation = "files" | "records";
+export interface RelatedFilesPage {
+  files: RelatedFile[];
+  truncated: boolean;
+  truncatedReason?: RelatedFilesTruncation | null;
 }
 export interface UploadedFile {
   name: string;
@@ -696,6 +682,12 @@ const REPLAY_SAFE_COMMANDS = new Set([
   "get_resource_state",
   "get_durable_state",
   "get_durable_runs",
+  // Setters: re-applying them to a freshly opened host is idempotent. A
+  // retired host answers 404 before applying anything, so a retry after
+  // reopen is the only chance a newly created/reused session gets its
+  // defaults. They do not append transcript entries.
+  "set_model",
+  "set_thinking_level",
 ]);
 
 /** A 404 from `/commands` means the registry entry has no live native host. */
@@ -997,7 +989,7 @@ export const api = {
   relatedFiles: async (
     projectId: string,
     sessionId: string,
-  ): Promise<{ files: RelatedFile[]; truncated: boolean }> => {
+  ): Promise<RelatedFilesPage> => {
     const query = new URLSearchParams({ sessionId });
     const response = await fetch(
       `/api/v1/projects/${encodeURIComponent(projectId)}/related-files?${query}`,
@@ -1013,10 +1005,7 @@ export const api = {
         value ? undefined : "route-missing",
       );
     }
-    return (await response.json()) as {
-      files: RelatedFile[];
-      truncated: boolean;
-    };
+    return (await response.json()) as RelatedFilesPage;
   },
   /** Raw bytes for a document the browser can display or the user can open. */
   document: async (
@@ -1533,25 +1522,6 @@ export const api = {
       signal,
     ),
   tools: (id: string) => commandData<ToolCatalog>(id, "get_available_tools"),
-  updatesCheck: (force = false) =>
-    request<UpdateInfo>(`/updates/check${force ? "?force=1" : ""}`),
-  saveUpdatesProxy: (proxy: string) =>
-    request<{ proxy: string | null; proxyConfigured: boolean }>(
-      "/updates/proxy",
-      {
-        method: "POST",
-        body: JSON.stringify({ proxy }),
-      },
-    ),
-  installUpdate: (target: "host" | "extension") =>
-    request<{ taskId: string }>("/updates/install", {
-      method: "POST",
-      body: JSON.stringify({ target }),
-    }),
-  updateTaskStatus: (taskId: string) =>
-    request<UpdateTaskStatus>(
-      `/updates/status?${new URLSearchParams({ taskId })}`,
-    ),
 };
 
 export function extractText(value: unknown): string {

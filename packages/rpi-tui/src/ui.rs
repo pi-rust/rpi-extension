@@ -282,7 +282,7 @@ pub struct Screen {
     search_bar: Arc<SearchBar>,
     pending: Arc<Container>,
     status: Arc<Container>,
-    title_working: Mutex<Option<bool>>,
+    title: Mutex<Option<&'static str>>,
     footer: Arc<crate::footer::Footer>,
     dialog: Arc<Container>,
     editor_slot: Arc<Container>,
@@ -779,7 +779,7 @@ impl Screen {
             footer,
             pending,
             status,
-            title_working: Mutex::default(),
+            title: Mutex::default(),
             dialog,
             editor_slot,
             question: Mutex::new(None),
@@ -855,7 +855,6 @@ impl Screen {
         footer.set_context_usage(state.percent, state.window);
         footer.set_auto_compact(state.auto_compact);
         *self.footer.automatic.lock().unwrap() = visibility;
-        self.status.clear();
         self.footer.active.store(true, Ordering::Relaxed);
         self.terminal.request_render(false);
     }
@@ -898,20 +897,47 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    pub(crate) fn tick_working(&self) {
+    pub(crate) fn tick_working(&self, retrying: bool) {
         self.panels
             .lock()
             .unwrap()
             .reflow(&self.terminal, self.fullscreen);
         self.sync_side();
-        if self.editor.working().is_some() || self.side.lock().unwrap().animating() {
+        if retrying || self.editor.working().is_some() || self.side.lock().unwrap().animating() {
             self.terminal.request_render(false);
         }
     }
 
-    pub(crate) fn program_status(&self, state: ProgramState, running: bool, message: Option<&str>) {
+    pub(crate) fn draft_status(&self, aborting: bool, remaining: Option<Duration>) {
+        let label = if aborting {
+            "Aborting…".to_owned()
+        } else if let Some(delay) = remaining {
+            let seconds = delay.as_millis() as f64 / 1000.0;
+            format!("Auto-send in {seconds:.1}s · any key to edit")
+        } else {
+            String::new()
+        };
+        if self.footer.component.get_status() != label {
+            self.footer.component.set_status(&label);
+            self.terminal.request_render(false);
+        }
+    }
+
+    pub(crate) fn program_status(
+        &self,
+        state: ProgramState,
+        running: bool,
+        message: Option<&str>,
+        retry: Option<&Arc<rpi_tui::StatusIndicator>>,
+        aborting: bool,
+    ) {
+        if let Some(indicator) = retry {
+            self.status.replace_children(vec![indicator.clone()]);
+        } else {
+            self.status.clear();
+        }
         // The question overlay blocks input but does not restart the run clock.
-        let working = running && self.terminal_progress;
+        let working = running && self.terminal_progress && retry.is_none() && !aborting;
         if working != self.editor.working().is_some() {
             self.editor
                 .set_working(working.then(|| rpi_tui::editor::WorkingState {
@@ -920,9 +946,15 @@ impl Screen {
                 }));
             self.terminal.request_render(false);
         }
-        if self.title_working.lock().unwrap().replace(running) != Some(running) {
-            self.terminal
-                .set_title(if running { "@ rpi ⟳" } else { "@ rpi" });
+        let title = if retry.is_some() {
+            "@ rpi ↻"
+        } else if running {
+            "@ rpi ⟳"
+        } else {
+            "@ rpi"
+        };
+        if self.title.lock().unwrap().replace(title) != Some(title) {
+            self.terminal.set_title(title);
         }
         if self.terminal_progress {
             self.terminal.set_program_status(&ProgramStatus {
@@ -1387,11 +1419,17 @@ impl Screen {
     }
 
     pub(crate) fn open_search(&self, query: &str) {
+        // A completed turn can publish OSC 7501 before its coalesced frame.
+        // Prime the scroll document once on entry, without a full redraw.
+        self.terminal.render_now(false);
         self.search.activate();
         self.set_search_query(query);
     }
 
-    fn close_search(&self) {
+    pub(crate) fn close_search(&self) {
+        if !self.search.is_active() {
+            return;
+        }
         self.search.deactivate();
         self.search_bar.set_visible(false);
         self.terminal.request_render(false);
@@ -1571,13 +1609,27 @@ impl Screen {
                         ))),
                         "image" => images.decode(block).map(AssistantBlock::Image),
                         "toolCall" => {
-                            if let Some(id) = block["id"].as_str() {
-                                let args = safe_excerpt(&block["arguments"].to_string(), 4096);
-                                self.tool_args.insert(id.to_owned(), args.clone());
-                                if let Some(tool) = self.tools.get(id) {
+                            let id = block["id"].as_str().filter(|id| !id.is_empty())?;
+                            let args = safe_excerpt(&block["arguments"].to_string(), 4096);
+                            // Live assistant snapshots precede tool_execution_start. Keep
+                            // the same slot through execution, but never mount a running
+                            // card from a finished message during history replay.
+                            if let Some(tool) = self.tools.get(id) {
+                                if !tool.finished && args != "{}" && args != "null" {
                                     tool.set_args(&args);
                                 }
+                            } else if !finished {
+                                if let Some(name) = ToolRow::preview_name(block) {
+                                    let tool = ToolRow::new(
+                                        &self.rows,
+                                        name,
+                                        &args,
+                                        self.tool_outputs_expanded,
+                                    );
+                                    self.tools.insert(id.to_owned(), tool);
+                                }
                             }
+                            self.tool_args.insert(id.to_owned(), args);
                             None
                         }
                         _ => None,
@@ -1704,6 +1756,10 @@ impl Screen {
                     }
                 }
             }
+        }
+        // An interrupted stream can end before a preview ever executes.
+        for row in active.into_values().filter(|row| !row.finished) {
+            row.remove_from(&self.rows);
         }
         self.tool_args.clear();
         self.terminal.request_render(false);
@@ -1869,19 +1925,27 @@ impl Screen {
     }
 
     pub(crate) fn copy_selected_text(&self) -> bool {
-        self.copy_selection() || self.editor.copy_selection()
+        if self.copy_mouse_selection(false) {
+            return true;
+        }
+        if self.editor.has_selection() && self.editor.copy_selection() {
+            self.notice("Copied!");
+            return true;
+        }
+        false
     }
 
-    fn copy_selection(&self) -> bool {
+    fn copy_mouse_selection(&self, automatic: bool) -> bool {
         let Some(text) = self.terminal.selection_text() else {
             return false;
         };
-        if let Err(error) = self.copy_text(&text) {
-            self.notice(&error);
-        } else {
-            self.terminal.clear_selection();
+        // Keep the highlight for repeat copies. A failed selection write also
+        // consumes Ctrl+X so it cannot copy a different source instead.
+        if self.copy_text(&text).is_err() {
+            self.notice("Clipboard unavailable. Selection kept; press Ctrl+X to retry.");
+        } else if !automatic {
+            self.notice("Copied selection to the clipboard.");
         }
-        self.terminal.request_render(false);
         true
     }
 
@@ -2069,7 +2133,7 @@ impl Screen {
                     && self.auto_copy.load(Ordering::Relaxed)
                     && self.terminal.selection_dragged()
                 {
-                    self.copy_selection();
+                    self.copy_mouse_selection(true);
                 }
             }
         }
@@ -2405,6 +2469,21 @@ impl Screen {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
                 if question.is_none() {
+                    // Tab accepts a ghost only while the main editor owns the
+                    // surface: no dialog, picker, search or completion menu, no
+                    // staged attachments, and an empty draft. Search and
+                    // completion keep priority over the suggestion.
+                    if !picker
+                        && key.code == KeyCode::Tab
+                        && key.modifiers.is_empty()
+                        && !self.search.is_active()
+                        && !self.completion.is_visible()
+                        && !self.has_attachments()
+                        && self.accept_ghost_suggestion()
+                    {
+                        self.terminal.request_render(false);
+                        return Ok(None);
+                    }
                     if !picker
                         && key.code == KeyCode::Tab
                         && key.modifiers.is_empty()
@@ -2817,12 +2896,9 @@ mod editor_tests {
         if cfg!(target_os = "linux") {
             assert!(check(None, None), "headless Linux needs OSC 52");
             assert!(check(Some(""), None), "an empty DISPLAY is not X11");
+            assert!(!check(Some(":0"), None), "X11 keeps the native clipboard");
             assert!(
-                check(Some(":0"), None) == false,
-                "X11 keeps the native clipboard"
-            );
-            assert!(
-                check(None, Some("0.118.0")) == false,
+                !check(None, Some("0.118.0")),
                 "Termux keeps its own clipboard"
             );
         } else {
