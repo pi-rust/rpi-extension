@@ -133,7 +133,14 @@ pub(crate) fn list_page(action: &Action, offset: u64, limit: u64) -> Result<Valu
         .as_array_mut()
         .ok_or("invalid catalog tools")?
     {
-        *tool = json!({"name":tool["name"],"description":tool["description"],"parameters":tool["parameters"]});
+        let mut public = json!({"name":tool["name"],"description":tool["description"],"parameters":tool["parameters"]});
+        if let Some(schema) = tool.get("outputSchema") {
+            if !schema.is_object() && !schema.is_boolean() {
+                return Err("invalid tool catalog output schema".into());
+            }
+            public["outputSchema"] = schema.clone();
+        }
+        *tool = public;
     }
     // Return only the public contract, never arbitrary host envelope fields.
     Ok(
