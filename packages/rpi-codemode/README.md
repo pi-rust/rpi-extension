@@ -62,6 +62,26 @@ Each child keeps the normal validation, approval and cancellation path.
 Revocation blocks new calls even inside a program with a cached list.
 See [MCP setup and tests](../rpi-mcp-adapter/README.md#codemode-only-tools).
 
+### Preview grouped tool descriptions
+
+The companion SDK exposes `register_prepare_loadout`. To build against the
+matching checkout without changing the workspace lock, run the following from
+the extension repository. Use a fresh output directory.
+
+```sh
+python3 packages/rpi-codemode/build-loadout.py "$native" "$out"
+```
+
+Grant the preview library's absolute path and the `codemode` tool in the user
+agent directory's `plugin-loadout.json`. The normal pinned build keeps its
+static description. The preview adds names of callable CodeMode tools grouped
+by namespace, plus connecting namespaces. It leaves all direct tool declarations
+unchanged. The live MCP loopback test accepts `--loadout` with the preview.
+
+```sh
+python3 -B packages/rpi-mcp-adapter/tests/codemode_smoke.py "$native/target/debug/rpi" "$plugin" "$out/target/debug/librpi_codemode.dylib" --automatic --loadout
+```
+
 ## Public API
 
 ```json
