@@ -805,7 +805,10 @@ def verify_prompt_recall(host, tui, root, env, server):
         offset = len(terminal.output)
         try:
             terminal.send(b"tree fixture searchsample\r")
-            terminal.wait_screen("Working")
+            terminal.wait_for(b"Working", offset=offset)
+            # Working can precede insertion of the submitted user row. The
+            # provider remains gated while the scroll document catches up.
+            terminal.wait_screen("tree fixture searchsample")
             terminal.send(b"\x1b[102;6usearchsample")
             terminal.wait_screen("Search: searchsample")
             terminal.wait_screen("1/1")
