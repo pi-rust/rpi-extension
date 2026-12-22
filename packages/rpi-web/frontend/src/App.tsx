@@ -69,6 +69,7 @@ import { ShellCommand } from "./ShellCommand";
 import { GrepResult, parseGrepOutput } from "./GrepResult";
 import {
   extensionToolPresentation,
+  nativeToolPresentation,
   type ExtensionToolGroup,
 } from "./extensionToolPresentation";
 import { StructuredToolResult } from "./StructuredToolResult";
@@ -2859,6 +2860,11 @@ export default function App() {
       upsertTool(previous, String(event.toolCallId ?? seq), {
         nativeToolCallId: id,
         name: String(event.toolName ?? "tool"),
+        presentation: nativeToolPresentation(
+          event.toolPresentation,
+          String(event.toolName ?? "tool"),
+          started ? "call" : "result",
+        ),
         args: ended ? undefined : event.args,
         result: started ? undefined : result,
         images: started ? undefined : imageBlocksOf(result),
@@ -9612,7 +9618,9 @@ function ToolRowView({
       language={language}
     />
   ));
-  const summary = toolSummary(row.name, row.args, row.status, language);
+  const summary = row.presentation
+    ? { summaryLabel: row.presentation, target: "" }
+    : toolSummary(row.name, row.args, row.status, language);
   const outputHeading = (resultKind === "search" ? "toolMatches" : resultKind === "directory" ? "toolDirectoryContents" : resultKind === "page" ? "toolPageExcerpt" : undefined) ??
     (formattedJson ? "toolStructuredOutput" : "output");
   return (
