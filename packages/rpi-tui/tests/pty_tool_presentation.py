@@ -36,7 +36,7 @@ def exercise(root, server, args, installed):
     server.requests = []
     version = subprocess.check_output([args.host, '--version'], text=True).split()[-1]
     env = configure(root, server.server_port, version)
-    env.update(RPI_PLUGIN_STUB_BLOCKS='1', RPI_PLUGIN_STUB_TOOL_CONTRACT='1', RPI_PLUGIN_STUB_LAZY_TOOLS='0')
+    env.update(RPI_PLUGIN_STUB_DORMANT='1', RPI_PLUGIN_STUB_BLOCKS='1', RPI_PLUGIN_STUB_TOOL_CONTRACT='1', RPI_PLUGIN_STUB_LAZY_TOOLS='0')
     if installed:
         installed_release.install(root, args.extension, args.installer_tests, env)
         cmd = [args.host]
@@ -47,6 +47,13 @@ def exercise(root, server, args, installed):
     shutil.copy2(args.stub, extensions / args.stub.name)
     with Terminal(cmd, root / 'project', env) as terminal:
         terminal.wait_for(b'(fixture) parity-model', timeout=45)
+        terminal.send(b'/tools filter\r')
+        terminal.wait_screen('[x] read', timeout=10)
+        terminal.send(b'echo')
+        terminal.wait_screen('[ ] echo', timeout=10)
+        terminal.send(b'\r')
+        terminal.wait_screen('[x] echo', timeout=10)
+        terminal.send(b'\x03')
         terminal.send(b'run the echo fixture\r')
         terminal.wait_settled(offset=0, timeout=25)
         terminal.wait_screen('Presentation complete', timeout=10)
@@ -57,6 +64,7 @@ def exercise(root, server, args, installed):
         terminal.wait_screen('a.rs', timeout=5)
         terminal.quit()
     assert len(server.requests) == 2
+    assert 'echo' in [t['function']['name'] for t in server.requests[0]['tools']]
     assert not any('x-rpi-renderer' in json.dumps(r) or 'Echo reply' in json.dumps(r) for r in server.requests)
     assert 'echo: presentation' in str(server.requests[-1]['messages'][-1])
     print('PASS', 'installed rpi' if installed else 'rpi-tui', 'tool presentation')
