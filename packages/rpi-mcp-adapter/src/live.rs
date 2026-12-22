@@ -69,6 +69,8 @@ pub(crate) struct Live {
     paused: Mutex<std::collections::BTreeSet<Target>>,
     stop: Control,
     observer: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(rpi_live_tools)]
+    pending_namespaces: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Live {
@@ -80,6 +82,8 @@ impl Live {
             paused: Mutex::default(),
             stop: Control::default(),
             observer: Mutex::default(),
+            #[cfg(rpi_live_tools)]
+            pending_namespaces: Mutex::default(),
         }
     }
     pub(crate) fn cancel(&self) {
@@ -112,6 +116,8 @@ pub(super) fn observe(reg: &Arc<Registration>, params: &Value, control: &Control
             paused.remove(&target);
         }
     }
+    #[cfg(rpi_live_tools)]
+    declare_pending_namespace(reg, server);
     sync(reg, target.context(), target, control);
     ensure_observer(reg);
 }
@@ -149,6 +155,37 @@ fn ensure_observer(reg: &Arc<Registration>) {
             }
         })
         .ok();
+}
+
+#[cfg(rpi_live_tools)]
+fn declare_pending_namespace(reg: &Registration, server: &str) {
+    let namespace = format!("mcp__{server}");
+    if !namespace
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return;
+    }
+    let mut pending = reg.live.pending_namespaces.lock().unwrap();
+    if pending.insert(namespace.clone()) {
+        let _ = rpi_plugin_sdk::register_pending_namespace(
+            &reg.api,
+            &json!({"name":namespace,"description":format!("MCP tools from {server}")}),
+        );
+    }
+}
+
+#[cfg(rpi_live_tools)]
+fn settle_pending_namespace(reg: &Registration, server: &str, status: &str, error: Option<&str>) {
+    let namespace = format!("mcp__{server}");
+    let _ = rpi_plugin_sdk::settle_pending_namespace(&reg.api, &namespace, status, error);
+    if status != "connecting" {
+        reg.live
+            .pending_namespaces
+            .lock()
+            .unwrap()
+            .remove(&namespace);
+    }
 }
 
 fn public_name(server: &str, tool: &Tool) -> Option<String> {
@@ -265,6 +302,13 @@ fn reconcile(
                     servers.remove(&target);
                 }
             }
+            #[cfg(rpi_live_tools)]
+            settle_pending_namespace(
+                reg,
+                &target.server,
+                "failed",
+                Some("MCP catalog unavailable"),
+            );
             return;
         }
     };
@@ -319,6 +363,13 @@ fn reconcile(
                         }
                     }
                 }
+                #[cfg(rpi_live_tools)]
+                settle_pending_namespace(
+                    reg,
+                    &target.server,
+                    "failed",
+                    Some("host rejected MCP tool publication"),
+                );
                 if code != rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE {
                     eprintln!(
                         "MCP tool publication rejected for {} ({code})",
@@ -335,13 +386,15 @@ fn reconcile(
         entries.insert(name, Published { token, tool });
     }
     servers.insert(
-        target,
+        target.clone(),
         Server {
             context,
             lease,
             tools: entries,
         },
     );
+    #[cfg(rpi_live_tools)]
+    settle_pending_namespace(reg, &target.server, "ready", None);
 }
 
 pub(super) fn execute(
