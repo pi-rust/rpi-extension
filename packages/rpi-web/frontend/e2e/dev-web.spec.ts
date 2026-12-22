@@ -9309,12 +9309,14 @@ test("an older initial session list cannot select a chat missing from the refres
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  let calls = 0;
-  let holdNext = false;
+  // Count only list requests issued after the mutation. Initial navigation
+  // can refresh the inventory twice before the clone dialog is even open.
+  let cloneRefreshes = 0;
+  let cloned = false;
   await page.route("**/api/v1/sessions", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
-    calls += 1;
-    if (holdNext) {
+    if (cloned) {
+      cloneRefreshes += 1;
       await held;
       return route.fallback();
     }
@@ -9327,6 +9329,7 @@ test("an older initial session list cannot select a chat missing from the refres
   // The clone lands in the mock list as the newer chat that the stale list
   // did not have; the forced refresh must adopt it once it resolves.
   await page.route("**/api/v1/sessions/session-1/clone", async (route) => {
+    cloned = true;
     return route.fulfill({
       status: 201,
       json: {
@@ -9340,10 +9343,9 @@ test("an older initial session list cannot select a chat missing from the refres
   // itself does after a user-triggered mutation: cloning calls the forced
   // `refreshSessions()` that bypasses the in-flight dedupe. That forced
   // re-fetch is what the removed manual button used to perform.
-  holdNext = true;
   const staleFetch = page.waitForRequest(
     (request) =>
-      new URL(request.url()).pathname === "/api/v1/sessions" &&
+      cloned && new URL(request.url()).pathname === "/api/v1/sessions" &&
       request.method() === "GET",
   );
   await clickRowAction(page, "Session actions: Mock session");
@@ -9355,7 +9357,8 @@ test("an older initial session list cannot select a chat missing from the refres
     .getByRole("button", { name: /Submit|提交/, exact: true })
     .click();
   await staleFetch;
-  await expect.poll(() => calls).toBe(2);
+  await expect.poll(() => cloneRefreshes).toBe(1);
+  await expect(page.locator(".toolbar h1")).toHaveText("Mock session");
   // While the forced re-fetch is held, the app must still be able to resolve
   // the selection from the refreshed list once it lands: the newer chat wins.
   release();
