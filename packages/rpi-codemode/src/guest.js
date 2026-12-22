@@ -181,6 +181,13 @@
     {value: freeze(value), writable: false, configurable: false});
   // Pending prefixes are hints only. The native start guard checks the refreshed
   // effective catalog before any child is created, including computed keys.
+  const discover = referenceOps.discover;
+  for (const method of ["api", "searchTools", "describeTool", "describeNamespace"]) {
+    expose(method, async (...args) => {
+      const value = parse(discover(method, stringify(args)));
+      return value === null ? undefined : value;
+    });
+  }
   freeze(tools);
   expose("tools", prefixes.length === 0 ? tools : new Proxy(tools, {
     get(target, key) {

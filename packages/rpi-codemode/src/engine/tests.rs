@@ -2981,3 +2981,52 @@ fn pending_wait_is_only_triggered_by_a_matching_call_and_never_retries_start() {
         assert_eq!(events.lock().unwrap().starts, 0);
     }
 }
+
+#[test]
+fn discovery_globals_use_only_visible_metadata_and_resolve_aliases() {
+    let (events, base) = host("");
+    let action: Arc<Action> = Arc::new(move |input| {
+        let namespace =
+            json!({"name":"mcp__docs","aliases":["manual"],"instructions":"Long guidance"});
+        if input["op"] == "describe_namespace" {
+            assert_eq!(input["name"], "mcp__docs");
+            return Ok(json!({"namespace":namespace}));
+        }
+        let mut page = base(input)?;
+        page["tools"] = json!([
+            {"name":"mcp__docs__read","description":"Read a page","parameters":{"properties":{"pageId":{"type":"string"}}},"promptGuidelines":["Use a page ID"],"namespace":namespace},
+            {"name":"mcp__docs__write","description":"Write a page","parameters":{},"namespace":namespace},
+            {"name":"private_read","description":"Read a page","parameters":{}}
+        ]);
+        Ok(page)
+    });
+    let result = direct(
+        r#"
+        const scoped=await searchTools('read pageId',{namespace:'manual',limit:1});
+        const desc=await describeNamespace('DOCS');
+        const detail=await describeTool('mcp__docs__read');
+        const usage=await api(['docs.read','manual'],{query:'write',namespace:'manual'});
+        const absent=await describeTool('missing');
+        return [scoped[0].name,desc.tools,desc.instructions,detail,usage,absent===undefined,tools.list()[0].namespace.instructions===undefined];
+    "#,
+        action.clone(),
+    );
+    let v = &result["result"];
+    assert_eq!(v[0], "mcp__docs__read", "{result}");
+    assert_eq!(v[1], json!(["mcp__docs__read", "mcp__docs__write"]));
+    assert_eq!(v[2], "Long guidance");
+    assert!(v[3].as_str().unwrap().contains("Use a page ID"));
+    assert!(v[4].as_str().unwrap().contains("mcp__docs__write"));
+    assert!(!v[4].as_str().unwrap().contains("private_read"));
+    assert_eq!(v[5], true);
+    assert_eq!(v[6], true);
+    for code in [
+        "return await searchTools('q',{limit:0})",
+        "return await searchTools('q',{limit:33})",
+        "return await describeTool(42)",
+        "return await api(...Array(33).fill('docs'))",
+    ] {
+        assert_eq!(direct(code, action.clone())["status"], "error", "{code}");
+    }
+    assert_eq!(events.lock().unwrap().starts, 0);
+}
