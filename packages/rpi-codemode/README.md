@@ -107,7 +107,9 @@ configuration uses the documented parameters.
   receipts are read-only, as described below.
 - `tools.list()` returns a fresh JSON copy of the bounded frozen catalog. The
   optional `outputSchema` describes the child's `structuredContent`. The host
-  validates completed results for tools that declare it.
+  validates successful results for tools that declare it. Optional `annotations`
+  report author-supplied behavior hints, including explicit `false` values.
+  Every call still requires the host's usual permission checks.
 - `tools.emit(resultOrContentArray, indices?)` selects ordered inline or genuine
   large-receipt text/image content while returning another summary. Large receipt
   emission needs no JS payload read or native-payload FFI transport. Small ordinary

@@ -434,7 +434,7 @@ fn paginated_execute_discovers_only_bounded_contract_entries() {
         let offset = v["offset"].as_u64().unwrap();
         let entries = if offset == 0 {
             vec![
-                json!({"name":"a","description":"first","parameters":{},"outputSchema":{"type":"integer"},"internal":"hidden"}),
+                json!({"name":"a","description":"first","parameters":{},"outputSchema":{"type":"integer"},"annotations":{"readOnlyHint":false},"internal":"hidden"}),
             ]
         } else {
             vec![json!({"name":"b","description":"second","parameters":{}})]
@@ -454,6 +454,8 @@ fn paginated_execute_discovers_only_bounded_contract_entries() {
     assert!(r["result"][0].get("internal").is_none());
     assert_eq!(r["result"][0]["outputSchema"], json!({"type":"integer"}));
     assert!(r["result"][1].get("outputSchema").is_none());
+    assert_eq!(r["result"][0]["annotations"]["readOnlyHint"], false);
+    assert!(r["result"][1].get("annotations").is_none());
     assert_eq!(events.lock().unwrap().len(), 2);
 }
 

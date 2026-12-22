@@ -140,6 +140,19 @@ pub(crate) fn list_page(action: &Action, offset: u64, limit: u64) -> Result<Valu
             }
             public["outputSchema"] = schema.clone();
         }
+        if let Some(hints) = tool.get("annotations") {
+            let fields = hints.as_object().ok_or("invalid tool annotations")?;
+            if fields.iter().any(|(key, value)| {
+                !value.is_boolean()
+                    || !matches!(
+                        key.as_str(),
+                        "readOnlyHint" | "destructiveHint" | "openWorldHint" | "idempotentHint"
+                    )
+            }) {
+                return Err("invalid tool annotations".into());
+            }
+            public["annotations"] = hints.clone();
+        }
         *tool = public;
     }
     // Return only the public contract, never arbitrary host envelope fields.
