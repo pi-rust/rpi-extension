@@ -2915,3 +2915,69 @@ fn small_emit_indices_keep_all_empty_subset_duplicates_and_raw_mutation_semantic
         }
     }
 }
+
+#[test]
+fn namespace_lists_filter_secrets_and_description_is_requested_by_alias() {
+    let (_, base) = host("");
+    let action: Arc<Action> = Arc::new(move |input| {
+        let ns = json!({"name":"docs","aliases":["manual"],"description":"Summary","instructions":"Long instructions","internal":"hidden"});
+        if input["op"] == "describe_namespace" {
+            assert_eq!(input["name"], "manual");
+            return Ok(json!({"namespace":ns}));
+        }
+        let mut page = base(input)?;
+        page["tools"][0]["namespace"] = ns;
+        page["tools"][0]["reachesTools"] = json!(["other"]);
+        page["pendingNamespaces"] = json!([{"namespace":{"name":"waiting","instructions":"hidden"},"status":"connecting","generation":42,"owner":"hidden"}]);
+        Ok(page)
+    });
+    let page = list_page(&*action, 0, 32).unwrap();
+    assert!(!page.to_string().contains("hidden"));
+    assert!(!page.to_string().contains("instructions"));
+    assert_eq!(page["pendingNamespaces"][0]["generation"], 42);
+    let result = direct(
+        "return [tools.describeNamespace('manual'), tools.list()[0].reachesTools]",
+        action,
+    );
+    assert_eq!(
+        result["result"][0]["instructions"], "Long instructions",
+        "{result}"
+    );
+    assert_eq!(result["result"][1], json!(["other"]));
+    assert!(!result.to_string().contains("hidden"));
+}
+
+#[test]
+fn pending_wait_is_only_triggered_by_a_matching_call_and_never_retries_start() {
+    for status in ["failed", "retired", "timeout", "ready"] {
+        let (events, base) = host("");
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = waits.clone();
+        let action: Arc<Action> = Arc::new(move |input| {
+            if input["op"] == "wait_namespace" {
+                seen.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(input["name"], "docs");
+                assert_eq!(input["generation"], 7);
+                assert!((1..=5000).contains(&input["timeoutMs"].as_u64().unwrap()));
+                return Ok(json!({"status":status}));
+            }
+            let mut page = base(input)?;
+            page["pendingNamespaces"] =
+                json!([{"namespace":{"name":"docs"},"status":"connecting","generation":7}]);
+            Ok(page)
+        });
+        let result = direct(
+            "/* docs__read */ return typeof tools.docs__read",
+            action.clone(),
+        );
+        assert_eq!(result["result"], "function");
+        assert_eq!(waits.load(Ordering::SeqCst), 0);
+        let result = direct(
+            "return await tools.call(['docs','read'].join('__'), {})",
+            action,
+        );
+        assert_eq!(result["status"], "error", "{result}");
+        assert_eq!(waits.load(Ordering::SeqCst), 1);
+        assert_eq!(events.lock().unwrap().starts, 0);
+    }
+}
