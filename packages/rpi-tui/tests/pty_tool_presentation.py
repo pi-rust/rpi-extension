@@ -36,7 +36,7 @@ def exercise(root, server, args, installed):
     server.requests = []
     version = subprocess.check_output([args.host, '--version'], text=True).split()[-1]
     env = configure(root, server.server_port, version)
-    env.update(RPI_PLUGIN_STUB_TOOL_CONTRACT='1', RPI_PLUGIN_STUB_LAZY_TOOLS='0')
+    env.update(RPI_PLUGIN_STUB_BLOCKS='1', RPI_PLUGIN_STUB_TOOL_CONTRACT='1', RPI_PLUGIN_STUB_LAZY_TOOLS='0')
     if installed:
         installed_release.install(root, args.extension, args.installer_tests, env)
         cmd = [args.host]
@@ -52,6 +52,9 @@ def exercise(root, server, args, installed):
         terminal.wait_screen('Presentation complete', timeout=10)
         terminal.wait_screen('Echo reply', timeout=8)
         terminal.wait_screen('echo', timeout=5)
+        terminal.wait_screen('Fixture summary', timeout=5)
+        terminal.wait_screen('75%', timeout=5)
+        terminal.wait_screen('a.rs', timeout=5)
         terminal.quit()
     assert len(server.requests) == 2
     assert not any('x-rpi-renderer' in json.dumps(r) or 'Echo reply' in json.dumps(r) for r in server.requests)
