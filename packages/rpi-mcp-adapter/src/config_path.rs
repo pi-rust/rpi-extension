@@ -18,7 +18,7 @@ pub(crate) fn with_config_path<'a>(
     {
         return Err("url is mutually exclusive with server and configPath".into());
     }
-    // Validate again at the adapter boundary, including for configured targets.
+    // The tool schema leaves version validation to the adapter, even for configured targets.
     if params.get("protocolVersion").is_some_and(|version| {
         !matches!(
             version.as_str(),

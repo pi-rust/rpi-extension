@@ -359,6 +359,11 @@ fn managed_tool_rules_are_checked_after_normalizing_placeholders() {
             &format!("{action} requires a uri string"),
         );
     }
+    rejected(
+        "mcp_resource",
+        json!({"action":"subscribe", "url":url, "uri":"mem://alpha", "protocolVersion":"invalid"}),
+        "unsupported MCP protocolVersion",
+    );
     for version in ["2025-06-18", ""] {
         rejected(
             "mcp_resource",

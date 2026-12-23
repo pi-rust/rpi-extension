@@ -205,7 +205,7 @@ def main():
                                 for name, args in managed]
             denied = run("protocol-invalid", invalid_protocol)[-1]
             assert len(denied) == len(managed) and all(
-                "protocolVersion" in message and "schema error" in message for message in denied
+                "unsupported MCP protocolVersion" in message for message in denied
             ), denied
             assert not trace.exists(), "an invalid protocol reached the MCP server"
             raw_params = ["", None, []]

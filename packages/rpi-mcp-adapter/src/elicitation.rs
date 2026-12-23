@@ -28,17 +28,18 @@ pub(super) fn run(
         if !params["uri"].is_string() {
             return Err(format!("{action} requires a uri string"));
         }
-        if action == "subscribe"
-            && has_url
-            && params["protocolVersion"] != rpi_mcp_core::MODERN_PROTOCOL_VERSION
-        {
-            return Err(format!(
-                "subscribe with a direct url requires protocolVersion {}",
-                rpi_mcp_core::MODERN_PROTOCOL_VERSION
-            ));
-        }
     }
     let params = super::config_path::with_config_path(params, &context.cwd)?;
+    if resource
+        && has_url
+        && params["action"] == "subscribe"
+        && params["protocolVersion"] != rpi_mcp_core::MODERN_PROTOCOL_VERSION
+    {
+        return Err(format!(
+            "subscribe with a direct url requires protocolVersion {}",
+            rpi_mcp_core::MODERN_PROTOCOL_VERSION
+        ));
+    }
     let name = if let Some(url) = params["url"].as_str() {
         // Do not display URL query credentials.
         super::http::validate_mcp_url(url)?

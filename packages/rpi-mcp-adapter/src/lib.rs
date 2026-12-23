@@ -441,6 +441,22 @@ mod tests {
             let schema: Value = serde_json::from_str(parameters).unwrap();
             assert_eq!(schema["type"], "object");
             assert_ne!(schema["additionalProperties"], false);
+            let mut nodes = vec![&schema];
+            while let Some(node) = nodes.pop() {
+                match node {
+                    Value::Object(fields) => {
+                        if let Some(Value::Array(values)) = fields.get("enum") {
+                            assert!(
+                                !values.iter().any(|value| value == ""),
+                                "{name}: empty enum value"
+                            );
+                        }
+                        nodes.extend(fields.values());
+                    }
+                    Value::Array(items) => nodes.extend(items),
+                    _ => {}
+                }
+            }
             let fields = &schema["properties"];
             for (field, definition) in fields.as_object().unwrap() {
                 assert!(
@@ -464,6 +480,9 @@ mod tests {
                 assert_eq!(fields["id"]["type"], json!(["string", "integer"]));
             } else {
                 assert!(fields["timeoutSeconds"].get("default").is_none());
+                assert_eq!(fields["protocolVersion"]["type"], "string");
+                assert!(fields["protocolVersion"].get("enum").is_none());
+                assert!(fields["protocolVersion"].get("pattern").is_none());
             }
             if name == "mcp_call" || name == "mcp_request" {
                 let field = if name == "mcp_call" { "tool" } else { "method" };
