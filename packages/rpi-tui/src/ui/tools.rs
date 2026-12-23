@@ -19,6 +19,7 @@ pub(super) struct ToolRow {
     card: Card,
     output: Arc<Container>,
     pub(super) finished: bool,
+    blocks: String,
     presentation: Option<String>,
 }
 
@@ -63,6 +64,7 @@ impl ToolRow {
             output: output.clone(),
             finished: false,
             presentation: None,
+            blocks: String::new(),
         };
         tool.set_args(args);
         tool.set_expanded(expanded);
@@ -86,6 +88,11 @@ impl ToolRow {
             .as_ref()
             .filter(|row| row.name == name)
             .and_then(|row| row.presentation.clone());
+        let blocks = live
+            .as_ref()
+            .filter(|row| row.name == name)
+            .map(|row| row.blocks.clone())
+            .unwrap_or_default();
         let slot = live.map(|row| row.slot).unwrap_or_else(|| {
             let slot = Arc::new(Container::new());
             rows.add_child(slot.clone());
@@ -103,6 +110,9 @@ impl ToolRow {
         card.set_expanded(expanded);
         let mut images = ImageBudget::default();
         let mut output: Vec<Arc<dyn rpi_tui::Component>> = vec![card.clone()];
+        if !blocks.is_empty() {
+            output.push(Arc::new(rpi_tui::Text::new(blocks, 1, 0)));
+        }
         let content = &message["content"];
         let mut text = Vec::new();
         if let Some(plain) = content.as_str() {
@@ -173,6 +183,9 @@ impl ToolRow {
         };
         card.set_display_title(&title);
         self.presentation = Some(title);
+        if slot == "result" {
+            self.blocks = super::tool_blocks::display(&spec["blocks"]);
+        }
     }
 
     pub(super) fn set_expanded(&self, expanded: bool) {
@@ -286,6 +299,11 @@ impl ToolRow {
                     }
                 }
             }
+        }
+        if !self.blocks.is_empty() {
+            rows.push(
+                Arc::new(rpi_tui::Text::new(&self.blocks, 1, 0)) as Arc<dyn rpi_tui::Component>
+            );
         }
         self.finished = finished;
         self.output.replace_children(rows);

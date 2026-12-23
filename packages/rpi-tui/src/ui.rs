@@ -14,6 +14,7 @@ mod keybindings;
 mod panels;
 mod provider;
 mod side;
+mod tool_blocks;
 mod tools;
 mod welcome;
 #[cfg(any(windows, test))]

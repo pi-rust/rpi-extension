@@ -21339,7 +21339,14 @@ test("native tool presentation retains the tool name, failure and original outpu
         toolPresentation: { version: 1, shell: "self", slot: "call", label: "Echo input", fields: [] } },
       { type: "tool_execution_end", toolName: "echo", toolCallId: "fixture", isError: true,
         result: { content: [{ type: "text", text: "Authoritative failure" }] },
-        toolPresentation: { version: 1, shell: "self", slot: "result", label: "Echo reply", fields: [] } },
+        toolPresentation: { version: 1, shell: "self", slot: "result", label: "Echo reply", fields: [], blocks: [
+          { type: "text", value: "<img src=x>" },
+          { type: "badge", value: "Partial data" },
+          { type: "progress", value: 75 },
+          { type: "list", items: ["reviewed", "pending"] },
+          { type: "table", columns: ["File", "Lines"], rows: [["a.rs", "17"]] },
+          { type: "button", command: "ignored" },
+        ] } },
     ];
     return route.fulfill({
       contentType: "text/event-stream",
@@ -21354,4 +21361,11 @@ test("native tool presentation retains the tool name, failure and original outpu
   await expect(card).toHaveClass(/tool-error/);
   if ((await card.getAttribute("open")) === null) await card.locator("summary").first().click();
   await expect(card.getByText(/Authoritative failure/).first()).toBeVisible();
+  const blocks = card.locator(".native-tool-blocks");
+  await expect(blocks.getByText("<img src=x>")).toBeVisible();
+  await expect(blocks.locator("img,button")).toHaveCount(0);
+  await expect(blocks.getByRole("progressbar")).toHaveAttribute("value", "75");
+  await expect(blocks.getByRole("cell", { name: "a.rs" })).toBeVisible();
+  await expect(blocks.getByRole("listitem")).toHaveCount(2);
+  await expect(blocks.getByText("Partial data")).toBeVisible();
 });
