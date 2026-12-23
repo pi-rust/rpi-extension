@@ -40,7 +40,11 @@ The registered schemas live in `src/tool_schemas/*.json` and are included
 verbatim by the registrar in `src/lib.rs`. All fields have guidance; optional
 fields remain optional and top-level objects remain open for host-injected
 `__rpi` context. Defaults describe omission behavior, not runtime insertion of
-missing values by a schema validator.
+missing values by a schema validator. The adapter treats blank optional target
+selectors as omitted before checking target and action requirements. A blank
+`protocolVersion` (`null`, a whitespace-only string, `[]`, or `0`) also counts
+as omission. Remote `arguments` and raw JSON-RPC `params` and `id` are not
+normalized.
 
 | Tool | Required target / parameters | Omission defaults |
 | --- | --- | --- |
@@ -452,12 +456,13 @@ Run the smoke command above with `--automatic`, optionally adding `--deferred`,
 
 ### Regression checks
 
-The guidance/schema regression tests consume the same metadata helper and JSON
-files as tool registration, checking field descriptions/defaults, target
-exclusivity, action requirements, and compatibility with host metadata:
+The schema regression tests use the same JSON files as tool registration and
+check field guidance, defaults, and action enums. The registration tests check
+target exclusivity and action requirements through the plugin callbacks:
 
 ```sh
 cargo test --locked -p rpi-mcp-adapter registered_schemas
+cargo test --locked -p rpi-mcp-adapter --test registration_isolation
 ```
 
 The registration integration test exercises compact discovery, argument checks,

@@ -30,6 +30,8 @@
 
 示例中的工具名需替换为服务实际公开的名称。`mcp_resource` 管理 `list`、`read`、`subscribe` 和 `unsubscribe`。受支持的宿主可用 `mcp_forget` 让先前的工具 schema 从当前模型上下文中过期。`mcp_request` 用于兼容或诊断，直接发送 HTTP JSON-RPC。
 
+扩展在校验目标和操作要求前，会将空白的可选目标字段视为未提供。`protocolVersion` 为 `null`、空字符串或纯空白字符串、`[]` 或 `0` 时，也视为未提供。发往服务端的 `arguments` 和原始 JSON-RPC 的 `params`、`id` 不会做这种处理。
+
 [连接库](../rpi-mcp-core/README.zh-CN.md) · [配置搜索顺序](README.md#configuration-and-discovery)
 
 ## 按服务启用动态工具

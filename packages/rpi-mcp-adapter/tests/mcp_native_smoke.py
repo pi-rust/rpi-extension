@@ -33,6 +33,7 @@ def main():
     parser.add_argument("rpi", type=Path)
     parser.add_argument("plugin", type=Path)
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--placeholders-only", action="store_true")
     options = parser.parse_args()
     binary, plugin, fixture = (p.resolve(strict=True) for p in (
         options.rpi, options.plugin, options.fixture
@@ -72,6 +73,15 @@ def main():
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/mcp":
+                response = json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                                       "result": request["params"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", len(response))
+                self.end_headers()
+                self.wfile.write(response)
+                return
             index = len(requests)
             requests.append(request)
             if index < len(plan):
@@ -124,7 +134,8 @@ def main():
                 started = time.monotonic()
                 process = subprocess.run([
                     str(binary), "--local-only", "--extension", str(plugin), trust,
-                    *session_args, "--no-context-files", "--tools", "mcp_list,mcp_call,mcp_forget",
+                    *session_args, "--no-context-files", "--tools",
+                    "mcp_list,mcp_call,mcp_resource,mcp_forget,mcp_request",
                     "--provider", "fixture", "--model", "test", "--thinking", "off",
                     "--mode", "json", "-p", "Run the fixture MCP tools.",
                 ], cwd=root, env=env, capture_output=True, text=True, timeout=30)
@@ -147,6 +158,46 @@ def main():
             direct = ("mcp_call", {"server": "dbx", "tool": "dbx_list_connections"})
             assert run("agent-default", [direct])[-1] == ["[fixture-db]"]
             assert run("project-approved", [direct], "--approve")[-1] == ["[workspace-db]"]
+
+            # Use the real rpi host: it validates the registered schemas before calling the adapter.
+            managed = [("mcp_list", {"server": "dbx"}), direct,
+                       ("mcp_resource", {"server": "dbx"})]
+            expected = run("protocol-omitted", managed)[-1]
+            assert json.loads(expected[0])["server"] == "dbx", expected
+            assert expected[1] == "[fixture-db]", expected
+            assert json.loads(expected[2])["resources"][0]["uri"] == "mem://alpha", expected
+            failures = {}
+            for label, placeholder in [("blank", ""), ("array", []), ("null", None), ("zero", 0)]:
+                steps = [(name, {**args, "protocolVersion": placeholder}) for name, args in managed]
+                actual = run(f"protocol-{label}", steps)[-1]
+                for (name, _), want, got in zip(managed, expected, actual, strict=True):
+                    if got != want:
+                        failures[f"{name}/{label}"] = got
+            selectors = [(name, {**args, "configPath": None, "url": []})
+                         for name, args in managed]
+            selectors[0][1].update(tools=[], offset=0, retainSchemaTurns=0)
+            for (name, _), want, got in zip(
+                    managed, expected, run("blank-selectors", selectors)[-1], strict=True):
+                if got != want:
+                    failures[f"{name}/selectors"] = got
+            assert not failures, failures
+            invalid_protocol = [(name, {**args, "protocolVersion": "wrong"})
+                                for name, args in managed]
+            denied = run("protocol-invalid", invalid_protocol)[-1]
+            assert len(denied) == len(managed) and all(
+                "protocolVersion" in message and "schema error" in message for message in denied
+            ), denied
+            assert not trace.exists(), "an invalid protocol reached the MCP server"
+            raw_params = ["", None, []]
+            raw = ("mcp_request", {"url": f"http://127.0.0.1:{provider.server_port}/mcp",
+                                   "method": "echo", "params": raw_params, "id": ""})
+            result = run("raw-payload", [raw])[-1][0]
+            assert result.startswith("{"), result
+            assert json.loads(result) == {"jsonrpc": "2.0", "id": "", "result": raw_params}, result
+            if options.placeholders_only:
+                print("PASS: blank selectors and protocol placeholders behave like omission; "
+                      "unsupported protocol versions are rejected")
+                return
 
             probed = run("probe", [("mcp_list", {})])
             servers = {s["server"]: s for s in json.loads(probed[-1][-1])["servers"]}
