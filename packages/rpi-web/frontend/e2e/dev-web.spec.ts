@@ -2128,7 +2128,7 @@ test("multi-select session actions pin and archive in bulk", async ({
   ).toBeVisible();
 });
 
-test("a hovered selected checkbox keeps its checked styling like the earlier rows", async ({
+test("a selected checkbox keeps its filled styling in every interaction state", async ({
   page,
 }) => {
   await mockHost(page, { additionalSessions: 2 });
@@ -2145,17 +2145,62 @@ test("a hovered selected checkbox keeps its checked styling like the earlier row
     name: "Select session: Recent session 2",
   });
   await last.click();
-  const background = (locator: typeof first) =>
-    locator.evaluate((element) => getComputedStyle(element).backgroundColor);
-  const settled = await background(first);
+  const surface = (locator: typeof first) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      const icon = element.querySelector("svg");
+      return {
+        background: style.backgroundColor,
+        border: style.borderColor,
+        color: style.color,
+        icon: icon ? getComputedStyle(icon).color : null,
+      };
+    });
+  const settled = await surface(first);
   await expect(last).toHaveAttribute("aria-checked", "true");
-  // The last clicked row is still under the pointer; its checked fill must not
-  // flip to the generic light button hover color while its check mark stays
-  // light.
+  // The last clicked row is still under the pointer; its filled box and light
+  // check mark must match the earlier selected rows in every pointer state.
   await last.hover();
-  await expect
-    .poll(() => background(last))
-    .toBe(settled);
+  await expect.poll(() => surface(last)).toEqual(settled);
+  await last.focus();
+  await expect.poll(() => surface(last)).toEqual(settled);
+  await last.evaluate((element) => {
+    element.dispatchEvent(
+      new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }),
+    );
+  });
+  await expect.poll(() => surface(last)).toEqual(settled);
+});
+
+test("a bulk archive shows its spinner on the archive button, not on delete", async ({
+  page,
+}) => {
+  await mockHost(page, { additionalSessions: 2 });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/v1/sessions/metadata/batch", async (route) => {
+    await pending;
+    return route.fallback();
+  });
+  await page.goto("/");
+  await clickRowAction(page, "Session actions: Mock session");
+  await page
+    .getByRole("menuitem", { name: "Multi-select", exact: true })
+    .first()
+    .click();
+  const archive = page.getByRole("button", { name: "Archive", exact: true });
+  const remove = page.getByRole("button", {
+    name: "Delete permanently",
+    exact: true,
+  });
+  await archive.click();
+  await expect(archive.locator(".spin")).toHaveCount(1);
+  await expect(remove.locator(".spin")).toHaveCount(0);
+  await expect(remove.locator(".lucide-x")).toHaveCount(1);
+  release();
+  await expect(page.locator(".session-selection-bar")).toHaveCount(0);
 });
 
 test("multi-select session actions delete sessions in bulk", async ({
