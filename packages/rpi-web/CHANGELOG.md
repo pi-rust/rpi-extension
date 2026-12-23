@@ -7,6 +7,14 @@
 - *(web)* show the bulk action spinner on the button being run instead of leaving it on the delete button during multi-select
 - *(web)* keep a selected checkbox's checked surface while hovered so the last clicked row matches the earlier selected rows
 
+## [0.2.8-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.7...rpi-web-v0.2.8-preview) - 2026-12-23
+
+### Fixed
+
+- *(web)* prefer the embedded frontend bundle over stale disk directories ([#586](https://github.com/pi-rust/rpi-extension/pull/586))
+- *(web)* keep a selected checkbox filled in every interaction state ([#592](https://github.com/pi-rust/rpi-extension/pull/592))
+- *(web)* clear touch tap highlights immediately while preserving pointer hover ([#595](https://github.com/pi-rust/rpi-extension/pull/595))
+
 ## [Unreleased]
 
 ## [0.2.7](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.7) - 2026-12-22
