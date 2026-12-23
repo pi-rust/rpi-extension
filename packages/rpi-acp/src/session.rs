@@ -608,7 +608,7 @@ impl Session {
                     // The lost frames may contain acceptance or settlement.
                     // Stop this backend rather than report a truncated success
                     // or allow another prompt while its outcome is unknown.
-                    self.kill().await;
+                    self.kill_for("ACP prompt event stream lagged").await;
                     break 'prompt Err(format!(
                         "rpi event stream lost {skipped} events; backend stopped. Restart the ACP connection to restore saved history."
                     ));
@@ -682,6 +682,12 @@ impl Session {
             })
             .await
             .cloned()
+    }
+
+    /// Force-stop a backend while retaining the initiating failure.
+    pub(crate) async fn kill_for(&self, reason: &'static str) {
+        self.rpc.record_stop_reason(reason);
+        self.kill().await;
     }
 
     /// Kill the child (session/close, process shutdown).
@@ -1848,11 +1854,10 @@ mod tests {
             .expect("event loss must not leave the prompt waiting")
             .unwrap();
         assert!(outcome.unwrap_err().contains("event stream lost"));
-        assert!(session
-            .state()
-            .await
-            .unwrap_err()
-            .contains("backend stopped"));
+        assert_eq!(
+            session.state().await.unwrap_err(),
+            "rpi backend stopped (ACP prompt event stream lagged); restart the connection to restore saved history"
+        );
     }
 
     #[tokio::test]
