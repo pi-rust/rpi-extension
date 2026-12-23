@@ -82,6 +82,32 @@ unchanged. The live MCP loopback test accepts `--loadout` with the preview.
 python3 -B packages/rpi-mcp-adapter/tests/codemode_smoke.py "$native/target/debug/rpi" "$plugin" "$out/target/debug/librpi_codemode.dylib" --automatic --loadout
 ```
 
+## Read-only discovery inside a script
+
+The following helpers inspect the effective catalog. An explicit namespace
+lookup waits for a pending publication using the same deadline as tool calls.
+Searching across all namespaces reads currently available tools immediately.
+
+```js
+const matches = await searchTools("read page", { namespace: "docs", limit: 3 });
+const group = await describeNamespace("docs");
+const declaration = matches.length ? await describeTool(matches[0].name) : undefined;
+return { matches, group, declaration, help: await api("docs", { query: "read" }) };
+```
+
+- `api(...namesOrQueries)` returns text, accepts arrays and limits output to
+  64 KiB. With no arguments it lists callable names and connecting groups.
+- `searchTools(query, options)` returns names and descriptions ranked with
+  BM25. An exact name takes priority. `limit` defaults to 8 and accepts 1–32.
+- `describeTool(name)` returns a declaration with input parameters, optional
+  structured output schema and author guidelines. Unknown names yield `undefined`.
+- `describeNamespace(name)` resolves names and aliases and includes member tool
+  names and optional instructions. Unknown groups yield `undefined`.
+
+Discovery allows 128 lookups per script. Each accepts at most 32 arguments and
+8 KiB of encoded input. Use the exact names returned by the catalog for calls.
+Search cannot activate deferred tools or change the model's selection.
+
 ## Public API
 
 ```json

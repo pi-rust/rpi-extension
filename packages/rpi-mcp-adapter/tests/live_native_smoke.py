@@ -268,7 +268,15 @@ def run(root, server, runtime, plugin, legacy, restricted, deferred, exact, auto
                     assert retry['generation'] > pending['generation'], retry
                     release = threading.Timer(.6, (root / 'hold-discovery').unlink)
                     release.start()
-                    before, result = prompt('codemode', {'code': code})
+                    # Search by alias while connecting, then invoke without a second wait.
+                    lookup = """const found = await searchTools('echo', {namespace:'demo',limit:1});
+                        const ns = await describeNamespace('demo');
+                        const text = await api('demo.echo');
+                        if (found[0].name !== 'mcp__demo__echo' || !ns.tools.includes(found[0].name)
+                            || !text.includes('mcp__demo__echo') || !(await describeTool(found[0].name)))
+                            throw Error('lookup did not observe the publication');
+"""
+                    before, result = prompt('codemode', {'code': lookup + code})
                     release.join()
                     assert echo not in model_tools(before)
                     assert json.loads(result)['result'] == ['called echo', 'mcp__demo', True], result

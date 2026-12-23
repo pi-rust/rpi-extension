@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod content;
+mod discovery;
 mod references;
 
 pub(crate) type Action = dyn Fn(Value) -> Result<Value, String> + Send + Sync;
@@ -178,6 +179,15 @@ pub(crate) fn list_page(action: &Action, offset: u64, limit: u64) -> Result<Valu
         if let Some(namespace) = tool.get("namespace") {
             public["namespace"] = public_namespace(namespace)?;
         }
+        if let Some(guidelines) = tool.get("promptGuidelines") {
+            if !guidelines
+                .as_array()
+                .is_some_and(|items| items.len() <= 64 && items.iter().all(Value::is_string))
+            {
+                return Err("invalid tool prompt guidelines".into());
+            }
+            public["promptGuidelines"] = guidelines.clone();
+        }
         if let Some(reaches) = tool.get("reachesTools") {
             if reaches != "all"
                 && !reaches.as_array().is_some_and(|items| {
@@ -239,6 +249,7 @@ struct Bridge {
     catalog_json: String,
     connecting: Vec<Value>,
     wait_deadline: Option<Instant>,
+    lookups: usize,
     pending: Vec<Call>,
     calls: Vec<Value>,
     logs: Vec<Value>,
@@ -499,6 +510,7 @@ pub(crate) fn execute(
         catalog_json: String::new(),
         connecting: Vec::new(),
         wait_deadline: None,
+        lookups: 0,
         pending: Vec::new(),
         calls: Vec::new(),
         logs: Vec::new(),
@@ -922,6 +934,17 @@ fn run(
                         .map(|name| format!("{name}__"))
                 })
                 .collect();
+            let discovery_state = bridge.clone();
+            let discover = Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, op: String, args: String| {
+                    discovery_state
+                        .borrow_mut()
+                        .discover(&op, &args)
+                        .map_err(|e| Exception::throw_message(&ctx, &e))
+                },
+            )?;
+            reference_ops.set("discover", discover)?;
             reference_ops.set("catalog", catalog)?;
             reference_ops.set("describe", describe)?;
             let factory: Function = ctx.eval(include_str!("guest.js"))?;

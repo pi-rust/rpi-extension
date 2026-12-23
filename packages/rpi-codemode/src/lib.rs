@@ -279,9 +279,10 @@ fn schema() -> rpi_plugin_sdk::StableToolSchema {
     rpi_plugin_sdk::StableToolSchema {
         name: StbString::from_string("codemode".into()),
         description: StbString::from_string(concat!(
-            "Batch independent tool calls or filter large results in async JS. ",
-            "Use await tools.name(args) or await tools.call(name,args) with exact names from tools.list() or action=list. ",
-            "Use Promise.all for batches of up to 8. A ninth active call fails the program. ",
+            "Batch calls or filter results in async JS. ",
+            "Use await tools.name(args) or tools.call(name,args) with exact names from tools.list(). ",
+            "Discover via await api(name) or searchTools(query,{namespace}). ",
+            "Promise.all supports up to 8 active calls. ",
             "128 calls per tree. Return compact JSON (1 MiB max). Top-level content selects native output. ",
             "print and console share 256 entries and 64 KiB of UTF-8 text. ",
             "Exceeding either limit fails the program. Fresh JS, 32 MiB heap. ",
