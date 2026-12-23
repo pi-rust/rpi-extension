@@ -1727,8 +1727,6 @@ impl HostSession {
                         if let Ok(error) = failure {
                             publish(&events_reader, &history_reader, &state_reader, &seq_reader,
                                 json!({"type":"host_error","error":error})).await;
-                        } else {
-                            runtime.record_stop_reason("RPC command writer stopped without an error frame");
                         }
                         if socket_eof.is_none() {
                             break;
@@ -1927,7 +1925,8 @@ impl HostSession {
         }
     }
 
-    fn record_stop_reason(&self, reason: &'static str) {
+    /// Record an observed backend failure before starting adapter cleanup.
+    pub fn record_stop_reason(&self, reason: &'static str) {
         self.runtime.record_stop_reason(reason);
     }
 
@@ -2100,17 +2099,11 @@ impl HostSession {
     }
 
     pub async fn terminate(&self) {
-        self.terminate_for("backend explicitly terminated").await;
-    }
-
-    /// Force-stop the backend and retain a fixed diagnostic when closure begins.
-    pub async fn terminate_for(&self, reason: &'static str) {
         if self.socket_eof.is_some() {
-            let _ = self.await_exit_confirmation_for(reason).await;
+            let _ = self.await_resource_exit().await;
             return;
         }
         let _guard = self.shutdown_gate.lock().await;
-        self.record_stop_reason(reason);
         self.terminate_worker().await;
         if let Some(child) = &self.child_owner {
             let _ = child.stop_checked().await;
@@ -2403,12 +2396,7 @@ impl HostSession {
 
     /// Best-effort `stop` before the registry drops this session.
     pub async fn stop(&self) {
-        self.stop_for("backend stop requested").await;
-    }
-
-    async fn stop_for(&self, reason: &'static str) {
         if self.is_shared_area() || self.socket_eof.is_some() {
-            self.record_stop_reason(reason);
             self.runtime.closed_signal.send_replace(true);
             return;
         }
@@ -2418,40 +2406,35 @@ impl HostSession {
         if let Some(bridge) = self.runtime.bridge() {
             bridge.close();
         }
-        let command = Outbound {
-            value: json!({"type": "stop", "id": uuid::Uuid::new_v4().to_string()}),
-            pending_id: None,
-            control: None,
-        };
-        if let Ok(permit) = self.commands.reserve().await {
-            // Once queued, the stop request wins over a later reader failure.
-            self.record_stop_reason(reason);
-            permit.send(command);
-        }
+        let _ = self
+            .commands
+            .send(Outbound {
+                value: json!({"type": "stop", "id": uuid::Uuid::new_v4().to_string()}),
+                pending_id: None,
+                control: None,
+            })
+            .await;
     }
 
     pub async fn shutdown(&self) {
-        let reason = "backend shutdown requested";
         if self.socket_eof.is_some() {
-            let _ = self.await_exit_confirmation_for(reason).await;
+            let _ = self.await_resource_exit().await;
             return;
         }
         let _guard = self.shutdown_gate.lock().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.stop_for(reason)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.stop()).await;
         let mut worker = self.worker.lock().await;
         if let Some(task) = worker.as_mut() {
             if tokio::time::timeout(Duration::from_secs(3), &mut *task)
                 .await
                 .is_err()
             {
-                self.record_stop_reason(reason);
                 task.abort();
                 let _ = task.await;
             }
         }
         worker.take();
         drop(worker);
-        self.record_stop_reason(reason);
         self.terminate_worker().await;
         if let Some(child) = &self.child_owner {
             let _ = child.stop_checked().await;
@@ -2532,7 +2515,6 @@ impl HostSession {
         {
             let state = self.idle_projection().await?;
             // Existing senders waiting for admission now see a closed host.
-            self.record_stop_reason("idle backend retirement requested");
             self.runtime.closed_signal.send_replace(true);
             drop(state);
         }
@@ -2894,7 +2876,6 @@ impl HostSession {
 
 impl Drop for HostSession {
     fn drop(&mut self) {
-        self.runtime.record_stop_reason("backend session dropped");
         self.runtime.closed_signal.send_replace(true);
         if let Some(owner) = self.file_io_owner.lock().expect("file I/O owner").take() {
             owner.close();
@@ -3733,56 +3714,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_cancelled_while_waiting_for_gate_keeps_read_failure() {
-        cancelled_shutdown_keeps_read_failure(false).await;
+    async fn requested_shutdown_without_observed_failure_keeps_generic_message() {
+        let (session, _) = HostSession::test_connection(tokio::io::sink(), 16);
+        session.shutdown().await;
+        assert_eq!(
+            session.ensure_running().await.unwrap_err(),
+            "rpi backend stopped; restart the connection to restore saved history"
+        );
     }
 
     #[tokio::test]
-    async fn shutdown_cancelled_with_full_command_channel_keeps_read_failure() {
-        cancelled_shutdown_keeps_read_failure(true).await;
-    }
-
-    async fn cancelled_shutdown_keeps_read_failure(full_channel: bool) {
+    async fn queued_shutdown_does_not_hide_a_write_failure() {
         let root = tempfile::tempdir().unwrap();
-        let (stdout, mut native_stdout) = tokio::io::duplex(16);
-        let (stdin, _native_stdin) = tokio::io::duplex(1);
+        let (stdout, _native_stdout) = tokio::io::duplex(16);
+        let (stdin, mut native_stdin) = tokio::io::duplex(1);
         let session = reader_test_session(root.path(), BufReader::new(stdout), stdin).await;
-        let gate = if full_channel {
-            // The current-thread writer cannot drain the queue until we yield.
-            for _ in 0..session.commands.capacity() {
-                session
-                    .commands
-                    .try_send(Outbound {
-                        value: json!({"type":"get_state"}),
-                        pending_id: None,
-                        control: None,
-                    })
-                    .unwrap();
-            }
-            assert_eq!(session.commands.capacity(), 0);
-            None
-        } else {
-            Some(session.shutdown_gate.try_lock().unwrap())
-        };
-        {
-            let mut shutdown = std::pin::pin!(session.shutdown());
-            std::future::poll_fn(|cx| {
-                assert!(std::future::Future::poll(shutdown.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-        }
-        drop(gate);
-        session.ensure_running().await.unwrap();
-        native_stdout.write_all(b"\xff\n").await.unwrap();
-        let mut closed = session.runtime.closed_signal.subscribe();
-        tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|closed| *closed))
+        session.notify(json!({"type":"get_state"})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), native_stdin.read_u8())
             .await
             .unwrap()
             .unwrap();
+        let capacity = session.commands.capacity();
+        let mut shutdown = std::pin::pin!(session.shutdown());
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(shutdown.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The first write is still pending and the stop is queued behind it.
+        assert_eq!(session.commands.capacity(), capacity - 1);
+        drop(native_stdin);
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .unwrap();
         let error = session.ensure_running().await.unwrap_err();
         assert!(
-            error.starts_with("rpi backend stopped (native stdout read failed:"),
+            error.starts_with("rpi backend stopped (failed to write rpi command:"),
             "{error}"
         );
     }

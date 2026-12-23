@@ -710,8 +710,8 @@ impl McpServer {
                     // Acceptance or settlement may be missing. Retire the host
                     // through core while this operation still owns the run lease.
                     self.session
-                        .terminate_for("MCP native event stream lagged")
-                        .await;
+                        .record_stop_reason("MCP native event stream lagged");
+                    self.session.terminate().await;
                     return Err(format!(
                         "native event stream failed: {error}; backend stopped"
                     ));

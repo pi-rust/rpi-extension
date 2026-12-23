@@ -608,7 +608,8 @@ impl Session {
                     // The lost frames may contain acceptance or settlement.
                     // Stop this backend rather than report a truncated success
                     // or allow another prompt while its outcome is unknown.
-                    self.kill_for("ACP prompt event stream lagged").await;
+                    self.record_stop_reason("ACP prompt event stream lagged");
+                    self.kill().await;
                     break 'prompt Err(format!(
                         "rpi event stream lost {skipped} events; backend stopped. Restart the ACP connection to restore saved history."
                     ));
@@ -684,19 +685,14 @@ impl Session {
             .cloned()
     }
 
-    /// Force-stop a backend while retaining the initiating failure.
-    pub(crate) async fn kill_for(&self, reason: &'static str) {
-        self.kill_with(self.rpc.terminate_for(reason)).await;
+    pub(crate) fn record_stop_reason(&self, reason: &'static str) {
+        self.rpc.record_stop_reason(reason);
     }
 
     /// Kill the child (session/close, process shutdown).
     pub async fn kill(&self) {
-        self.kill_with(self.rpc.terminate()).await;
-    }
-
-    async fn kill_with(&self, terminate: impl std::future::Future<Output = ()>) {
         self.pump.stop().await;
-        terminate.await;
+        self.rpc.terminate().await;
         if let Some(Some(runtime)) = self.configuration.get() {
             runtime.shutdown().await;
         }
@@ -1857,6 +1853,77 @@ mod tests {
             .expect("event loss must not leave the prompt waiting")
             .unwrap();
         assert!(outcome.unwrap_err().contains("event stream lost"));
+        assert_eq!(
+            session.state().await.unwrap_err(),
+            "rpi backend stopped (ACP prompt event stream lagged); restart the connection to restore saved history"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_lag_precedes_write_failure_during_pump_join() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::{timeout, Duration};
+
+        let (stdin, commands) = tokio::io::duplex(8192);
+        let (host, events) = HostSession::test_connection_with_ready(
+            stdin,
+            4,
+            json!({"semantics":{"executionLifecycle":"correlated-v1"}}),
+        );
+        let session = Session::attach_for_test(host.clone()).await.unwrap();
+        let (output, mut peer) = tokio::io::duplex(1);
+        let writer = Arc::new(Writer::with_output(output));
+        let (pump_events, replay) = broadcast::channel(4);
+        session
+            .start_external_run_pump("s", writer.clone(), Some(replay))
+            .await;
+        for kind in ["execution_started", "agent_start"] {
+            pump_events
+                .send(json!({"type":kind,"executionId":"external","requestId":null,"lane":"main"}))
+                .unwrap();
+        }
+        // Leave the pump blocked writing its first notification.
+        timeout(Duration::from_secs(2), peer.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut prompt = std::pin::pin!(session.prompt(&writer, "s", &[]));
+        let mut commands = BufReader::new(commands).lines();
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(prompt.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let command = read_json(&mut commands).await;
+        events.send(json!({"type":"response","id":command["id"],"success":true,"data":{"accepted":true}})).unwrap();
+        for _ in 0..8 {
+            events
+                .send(json!({"type":"message_update","eventType":"text_delta","delta":"x"}))
+                .unwrap();
+        }
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(prompt.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The prompt has seen the lag and now waits for pump shutdown.
+        let mut closure = host.subscribe_raw();
+        drop(commands);
+        host.notify(json!({"type":"get_state"})).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), closure.recv())
+                .await
+                .unwrap()
+                .unwrap()["type"],
+            "host_closed"
+        );
+        drop(peer);
+        assert!(timeout(Duration::from_secs(2), prompt)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("event stream lost"));
         assert_eq!(
             session.state().await.unwrap_err(),
             "rpi backend stopped (ACP prompt event stream lagged); restart the connection to restore saved history"
