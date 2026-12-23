@@ -98,7 +98,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def run(root, server, runtime, plugin, legacy, restricted, deferred, exact, automatic, project_trust, pending_codemode=None):
+def run(root, server, runtime, plugin, legacy, restricted, deferred, exact, automatic, project_trust, pending_codemode=None, loadout=False):
     server.requests, server.plan = [], []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     agent = root / 'agent'
@@ -131,6 +131,8 @@ def run(root, server, runtime, plugin, legacy, restricted, deferred, exact, auto
                 cmd.append('--approve')
         if pending_codemode:
             cmd += ['--extension', pending_codemode]
+            if loadout:
+                (agent / 'plugin-loadout.json').write_text(json.dumps([{'plugin': str(pending_codemode), 'tool': 'codemode'}]))
             target['exposure'] = 'codemode'
             (root / 'hold-discovery').touch()
         target['autoDiscover'] = True
@@ -218,7 +220,9 @@ def run(root, server, runtime, plugin, legacy, restricted, deferred, exact, auto
                 echo, old = 'mcp__demo__echo', 'mcp__demo__old'
                 if pending_codemode:
                     wait_for(starts)
-                    _, listing = prompt('codemode', {'action': 'list'})
+                    request, listing = prompt('codemode', {'action': 'list'})
+                    if loadout:
+                        assert 'mcp__demo is connecting' in model_tools(request)['codemode']['description']
                     page = json.loads(listing)
                     pending, = page['pendingNamespaces']
                     assert pending['namespace']['name'] == 'mcp__demo', pending
@@ -268,7 +272,10 @@ def run(root, server, runtime, plugin, legacy, restricted, deferred, exact, auto
                     release.join()
                     assert echo not in model_tools(before)
                     assert json.loads(result)['result'] == ['called echo', 'mcp__demo', True], result
-                    _, listing = prompt('codemode', {'action': 'list'})
+                    request, listing = prompt('codemode', {'action': 'list'})
+                    if loadout:
+                        description = model_tools(request)['codemode']['description']
+                        assert 'is connecting' not in description and echo in description, description
                     page = json.loads(listing)
                     assert not page.get('pendingNamespaces'), page
                     tool = next(t for t in page['tools'] if t['name'] == echo)
@@ -502,6 +509,7 @@ if __name__ == '__main__':
         parser.add_argument('--exact', action='store_true')
         parser.add_argument('--automatic', action='store_true')
         parser.add_argument('--pending-codemode', type=Path)
+        parser.add_argument('--loadout', action='store_true')
         parser.add_argument('--project-trust', choices=('approved', 'ambient'))
         args = parser.parse_args()
         if args.project_trust and (not args.automatic or args.exact):
@@ -509,4 +517,4 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Model) as http:
             run(Path(tmp).resolve(), http, args.runtime.resolve(strict=True), args.plugin.resolve(strict=True),
                 args.legacy, args.restricted, args.deferred, args.exact, args.automatic or bool(args.pending_codemode), args.project_trust,
-                args.pending_codemode.resolve(strict=True) if args.pending_codemode else None)
+                args.pending_codemode.resolve(strict=True) if args.pending_codemode else None, args.loadout)

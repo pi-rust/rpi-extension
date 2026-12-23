@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+#[cfg(any(test, rpi_loadout))]
+mod loadout;
 use engine::{Action, Request};
 use rpi_plugin_sdk::handles::ToolHandles;
 #[cfg(test)]
@@ -317,6 +319,11 @@ rpi_plugin_sdk::export_shared_plugin!(|api| {
         action: api.runtime_action,
         free: api.free_string,
     });
+    #[cfg(rpi_loadout)]
+    {
+        let _ =
+            rpi_plugin_sdk::register_prepare_loadout(api, loadout::callback, std::ptr::null_mut());
+    }
     let schema = schema();
     register(
         &schema,
