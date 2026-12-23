@@ -323,6 +323,12 @@ fn managed_tool_rules_are_checked_after_normalizing_placeholders() {
         let error = host.start(name, params).result().unwrap_err();
         assert!(error.contains(expected), "{name}: {error}");
     };
+    rejected(
+        "mcp_list",
+        json!({"detail":"full","url":"","configPath":"","server":"","action":"list",
+            "timeoutSeconds":15,"tools":["list"],"offset":0,"probe":false,"retainSchemaTurns":0}),
+        "tools, detail and offset require tool discovery with server or url",
+    );
     let url = "http://127.0.0.1:1/mcp";
     for name in ["mcp_call", "mcp_list", "mcp_resource"] {
         for (field, value) in [("server", "fixture"), ("configPath", "unused.json")] {

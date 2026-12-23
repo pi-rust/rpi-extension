@@ -200,6 +200,21 @@ def main():
             for label, count in [("zero-integers", 0), ("null-integers", None)]:
                 compare_placeholders(label, [("mcp_list", {**selected, "offset": count,
                                                            "retainSchemaTurns": count})], selected_result)
+            reported = {"detail": "full", "url": "", "configPath": "", "server": "",
+                        "action": "list", "timeoutSeconds": 15, "tools": ["list"],
+                        "offset": 0, "probe": False, "retainSchemaTurns": 0}
+            rejected = run("targetless-selection", [("mcp_list", reported)])[-1][0]
+            if "tools, detail and offset require tool discovery with server or url" not in rejected:
+                failures["mcp_list/targetless-selection"] = rejected
+            targeted = {**reported, **selected}
+            full = run("targeted-selection", [("mcp_list", targeted)])[-1][0]
+            if not full.startswith("{"):
+                failures["mcp_list/targeted-selection"] = full
+            else:
+                result = json.loads(full)
+                assert result["server"] == "dbx", result
+                assert [tool["name"] for tool in result["tools"]] == selected["tools"], result
+                assert isinstance(result["tools"][0]["inputSchema"], dict), result
             assert not failures, failures
             invalid_protocol = [(name, {**args, "protocolVersion": "wrong"})
                                 for name, args in managed]
