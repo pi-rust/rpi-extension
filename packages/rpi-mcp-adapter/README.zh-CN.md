@@ -4,6 +4,9 @@
 
 在原生 rpi 使用 MCP 服务公开的工具和资源。支持子进程 stdio 和 Streamable HTTP。扩展负责工具注册、会话上下文和结果呈现，连接与资源订阅由 `rpi-mcp-core` 管理。
 
+宿主支持结构化工具结果时，CodeMode 可以直接读取子工具的 `structuredContent`。
+适配器仍保留原有文本和 `details.mcpResult`。需要脱敏时，请分别检查这三处数据。
+
 ## 配置和调用
 
 在授权使用项目资源的工作区内创建 `.rpi/mcp.json`。也可用 `RPI_MCP_CONFIG` 指定文件，或在请求里传更优先的 `configPath`。
@@ -29,6 +32,8 @@
 ```
 
 示例中的工具名需替换为服务实际公开的名称。`mcp_resource` 管理 `list`、`read`、`subscribe` 和 `unsubscribe`。受支持的宿主可用 `mcp_forget` 让先前的工具 schema 从当前模型上下文中过期。`mcp_request` 用于兼容或诊断，直接发送 HTTP JSON-RPC。
+
+扩展在校验目标和操作要求前，会将以下情况视为未提供：`server`、`url`、`configPath`、`protocolVersion` 或 `mcp_forget` 的 `tool` 为 `""`；`offset` 或 `retainSchemaTurns` 为 `0`；`tools` 为空数组或只含空字符串。原生宿主会删除 schema 不接受 `null` 的可选字段中的 `null` 值。扩展不会更改 `uri`、发往服务端的 `arguments` 或原始 JSON-RPC 的 `params` 和 `id`。
 
 [连接库](../rpi-mcp-core/README.zh-CN.md) · [配置搜索顺序](README.md#configuration-and-discovery)
 

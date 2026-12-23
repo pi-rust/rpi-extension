@@ -40,7 +40,13 @@ The registered schemas live in `src/tool_schemas/*.json` and are included
 verbatim by the registrar in `src/lib.rs`. All fields have guidance; optional
 fields remain optional and top-level objects remain open for host-injected
 `__rpi` context. Defaults describe omission behavior, not runtime insertion of
-missing values by a schema validator.
+missing values by a schema validator. Before checking target and action
+requirements, the adapter treats the following as omitted: `""` for `server`,
+`url`, `configPath`, `protocolVersion`, and `mcp_forget`'s `tool`; `0` for
+`offset` and `retainSchemaTurns`; and `tools` arrays with no entries or only
+empty strings. The native host drops `null` for optional fields whose schema
+does not accept it. The adapter does not normalize `uri`, remote `arguments`,
+or raw JSON-RPC `params` and `id`.
 
 | Tool | Required target / parameters | Omission defaults |
 | --- | --- | --- |
@@ -211,6 +217,11 @@ brings it to the front; a DOM snapshot can show updated state while a background
 tab still has stale rendered content. Then call `browser_take_screenshot` with a
 filename such as `.rpi/browser-output/lightbox.png`. In extension mode, a filename
 may resolve against the workspace directory, even with `--output-dir` configured.
+
+On hosts with structured tool results, CodeMode can read the MCP server's
+`structuredContent` directly from the child result. The adapter keeps its
+existing text projection and `details.mcpResult` for compatibility. A redactor
+should check the text, structured output and raw result independently.
 
 ## Resources and live updates
 
@@ -452,12 +463,13 @@ Run the smoke command above with `--automatic`, optionally adding `--deferred`,
 
 ### Regression checks
 
-The guidance/schema regression tests consume the same metadata helper and JSON
-files as tool registration, checking field descriptions/defaults, target
-exclusivity, action requirements, and compatibility with host metadata:
+The schema regression tests use the same JSON files as tool registration and
+check field guidance, defaults, and action enums. The registration tests check
+target exclusivity and action requirements through the plugin callbacks:
 
 ```sh
 cargo test --locked -p rpi-mcp-adapter registered_schemas
+cargo test --locked -p rpi-mcp-adapter --test registration_isolation
 ```
 
 The registration integration test exercises compact discovery, argument checks,
