@@ -166,20 +166,40 @@ def main():
             assert json.loads(expected[0])["server"] == "dbx", expected
             assert expected[1] == "[fixture-db]", expected
             assert json.loads(expected[2])["resources"][0]["uri"] == "mem://alpha", expected
+            offset = {"server": "dbx", "offset": 1}
+            numeric, coerced, read = run("preserved-arguments", [
+                ("mcp_list", offset), ("mcp_list", {**offset, "offset": "1"}),
+                ("mcp_resource", {"server": "dbx", "action": "read", "uri": ""}),
+            ])[-1]
+            assert coerced == numeric, (numeric, coerced)
+            assert json.loads(coerced)["tools"] == json.loads(expected[0])["tools"][1:], coerced
+            resource = json.loads(read)
+            assert resource["uri"] == "" and resource["text"].strip() == "value-of-", read
+
             failures = {}
-            for label, placeholder in [("blank", ""), ("array", []), ("null", None), ("zero", 0)]:
-                steps = [(name, {**args, "protocolVersion": placeholder}) for name, args in managed]
-                actual = run(f"protocol-{label}", steps)[-1]
-                for (name, _), want, got in zip(managed, expected, actual, strict=True):
+
+            def compare_placeholders(label, steps, results):
+                actual = run(label, steps)[-1]
+                for (name, _), want, got in zip(steps, results, actual, strict=True):
                     if got != want:
                         failures[f"{name}/{label}"] = got
-            selectors = [(name, {**args, "configPath": None, "url": []})
-                         for name, args in managed]
-            selectors[0][1].update(tools=[], offset=0, retainSchemaTurns=0)
-            for (name, _), want, got in zip(
-                    managed, expected, run("blank-selectors", selectors)[-1], strict=True):
-                if got != want:
-                    failures[f"{name}/selectors"] = got
+
+            for label, blanks in [
+                ("empty-protocol", {"protocolVersion": ""}),
+                ("empty-targets", {"url": "", "configPath": ""}),
+                ("optional-nulls", {"protocolVersion": None, "url": None, "configPath": None}),
+            ]:
+                compare_placeholders(label, [(name, {**args, **blanks}) for name, args in managed],
+                                     expected)
+            list_args = managed[0][1]
+            for label, tools in [("empty-array", []), ("empty-item", [""]), ("null-array", None)]:
+                compare_placeholders(label, [("mcp_list", {**list_args, "tools": tools})],
+                                     expected[:1])
+            selected = {**list_args, "tools": ["dbx_describe_table"]}
+            selected_result = run("selected-tool", [("mcp_list", selected)])[-1]
+            for label, count in [("zero-integers", 0), ("null-integers", None)]:
+                compare_placeholders(label, [("mcp_list", {**selected, "offset": count,
+                                                           "retainSchemaTurns": count})], selected_result)
             assert not failures, failures
             invalid_protocol = [(name, {**args, "protocolVersion": "wrong"})
                                 for name, args in managed]

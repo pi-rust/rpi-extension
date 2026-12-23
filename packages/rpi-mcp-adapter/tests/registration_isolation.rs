@@ -343,23 +343,23 @@ fn managed_tool_rules_are_checked_after_normalizing_placeholders() {
     for name in ["mcp_call", "mcp_resource"] {
         rejected(
             name,
-            json!({"server":" ", "url":[], "tool":"lookup"}),
+            json!({"server":"", "url":"", "tool":"lookup"}),
             "specify a server or url",
         );
     }
     rejected(
         "mcp_list",
-        json!({"action":"close", "configPath":"unused.json", "server":null}),
+        json!({"action":"close", "configPath":"unused.json", "server":""}),
         "close requires a server or url",
     );
     for action in ["read", "subscribe", "unsubscribe"] {
         rejected(
             "mcp_resource",
-            json!({"action":action, "server":"fixture", "uri":" "}),
+            json!({"action":action, "server":"fixture"}),
             &format!("{action} requires a uri string"),
         );
     }
-    for version in [json!("2025-06-18"), json!(0)] {
+    for version in ["2025-06-18", ""] {
         rejected(
             "mcp_resource",
             json!({"action":"subscribe", "url":url, "uri":"mem://alpha", "protocolVersion":version}),
@@ -373,7 +373,7 @@ fn managed_tool_rules_are_checked_after_normalizing_placeholders() {
     );
     rejected(
         "mcp_forget",
-        json!({"server":null, "url":[], "tool":" "}),
+        json!({"server":"", "url":"", "tool":""}),
         "specify server, url, or tool",
     );
     rejected(
@@ -383,7 +383,7 @@ fn managed_tool_rules_are_checked_after_normalizing_placeholders() {
     );
     let forgot = host.run(
         "mcp_forget",
-        json!({"server":" ", "url":[], "tool":"lookup"}),
+        json!({"server":"", "url":"", "tool":"lookup"}),
     );
     assert_eq!(forgot["details"]["rpi.providerContext"]["item"], "lookup");
 }

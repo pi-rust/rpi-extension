@@ -64,33 +64,18 @@ impl Workers {
     }
 }
 
-/// Treat blank optional selectors as omitted before checking for conflicts.
-/// Only `offset`, `retainSchemaTurns` and `protocolVersion` also treat zero as omission.
+/// Treat empty selectors of the declared type as omitted before checking for conflicts.
 pub(crate) fn drop_blank_optionals(mut params: Value) -> Value {
     if let Some(map) = params.as_object_mut() {
-        if let Some(items) = map.get_mut("tools").and_then(Value::as_array_mut) {
-            items.retain(|item| !item.as_str().is_some_and(|s| s.trim().is_empty()));
-        }
-        map.retain(|key, value| {
-            // Remote arguments and other non-selector fields are not normalized.
-            !matches!(
-                key.as_str(),
-                "url"
-                    | "configPath"
-                    | "server"
-                    | "tool"
-                    | "uri"
-                    | "tools"
-                    | "offset"
-                    | "retainSchemaTurns"
-                    | "protocolVersion"
-            ) || !(value.is_null()
-                || value.as_str().is_some_and(|s| s.trim().is_empty())
-                || value.as_array().is_some_and(Vec::is_empty)
-                || (matches!(
-                    key.as_str(),
-                    "offset" | "retainSchemaTurns" | "protocolVersion"
-                ) && value.as_u64() == Some(0)))
+        map.retain(|key, value| match key.as_str() {
+            "url" | "configPath" | "server" | "tool" | "protocolVersion" => {
+                value.as_str() != Some("")
+            }
+            "offset" | "retainSchemaTurns" => value.as_u64() != Some(0),
+            "tools" => !value
+                .as_array()
+                .is_some_and(|tools| tools.iter().all(|tool| tool.as_str() == Some(""))),
+            _ => true,
         });
     }
     params
@@ -213,31 +198,17 @@ mod tests {
     #[test]
     fn placeholder_arguments_are_treated_as_omitted() {
         use serde_json::json;
-        // A config-only listing can arrive with blank target selectors.
-        let sent = json!({"detail":"full","url":"","configPath":"","server":"","action":"list",
-            "timeoutSeconds":15,"tools":["list"],"offset":0,"probe":false,"retainSchemaTurns":0});
-        assert_eq!(
-            super::drop_blank_optionals(sent),
-            json!({"detail":"full","action":"list","timeoutSeconds":15,"tools":["list"],"probe":false})
-        );
-        // Explicit selectors are never removed, so the dispatcher can reject a bad combination.
-        let explicit = json!({"tools":["search"]});
+        for tools in [json!([]), json!([""])] {
+            let listing = json!({"server":"fixture","url":"","configPath":"","tools":tools,
+                "offset":0,"retainSchemaTurns":0,"protocolVersion":"","probe":false});
+            assert_eq!(
+                super::drop_blank_optionals(listing),
+                json!({"server":"fixture","probe":false})
+            );
+        }
+        let explicit = json!({"server":"fixture","url":"http://localhost/mcp","uri":"",
+            "offset":1,"tools":["lookup"],"arguments":{"empty":["",null,[]]}});
         assert_eq!(super::drop_blank_optionals(explicit.clone()), explicit);
-        // Keep nonblank selectors and empty values nested in remote arguments.
-        let call = json!({"server":"fixture","url":"","tool":"lookup","arguments":{"empty":["",null,[]]},"tools":["a"],"offset":2});
-        // mcp_request payloads are passed through untouched.
-        let raw = json!({"url":"http://x/mcp","method":"m","params":["", "a", " "],"id":""});
-        assert_eq!(super::drop_blank_optionals(raw.clone()), raw);
-        let listing = json!({"detail":"full","url":[],"configPath":null,"server":"fixture","action":"list",
-            "timeoutSeconds":15,"tools":[" "],"offset":0,"probe":false,"retainSchemaTurns":0});
-        assert_eq!(
-            super::drop_blank_optionals(listing),
-            json!({"detail":"full","server":"fixture","action":"list","timeoutSeconds":15,"probe":false})
-        );
-        assert_eq!(
-            super::drop_blank_optionals(call),
-            json!({"server":"fixture","tool":"lookup","arguments":{"empty":["",null,[]]},"tools":["a"],"offset":2})
-        );
     }
 
     use super::*;

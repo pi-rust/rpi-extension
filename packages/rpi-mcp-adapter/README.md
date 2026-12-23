@@ -40,11 +40,13 @@ The registered schemas live in `src/tool_schemas/*.json` and are included
 verbatim by the registrar in `src/lib.rs`. All fields have guidance; optional
 fields remain optional and top-level objects remain open for host-injected
 `__rpi` context. Defaults describe omission behavior, not runtime insertion of
-missing values by a schema validator. The adapter treats blank optional target
-selectors as omitted before checking target and action requirements. A blank
-`protocolVersion` (`null`, a whitespace-only string, `[]`, or `0`) also counts
-as omission. Remote `arguments` and raw JSON-RPC `params` and `id` are not
-normalized.
+missing values by a schema validator. Before checking target and action
+requirements, the adapter treats the following as omitted: `""` for `server`,
+`url`, `configPath`, `protocolVersion`, and `mcp_forget`'s `tool`; `0` for
+`offset` and `retainSchemaTurns`; and `tools` arrays with no entries or only
+empty strings. The native host drops `null` for optional fields whose schema
+does not accept it. The adapter does not normalize `uri`, remote `arguments`,
+or raw JSON-RPC `params` and `id`.
 
 | Tool | Required target / parameters | Omission defaults |
 | --- | --- | --- |
