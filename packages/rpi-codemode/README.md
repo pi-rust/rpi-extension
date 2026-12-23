@@ -72,9 +72,14 @@ Returns `{protocolVersion:1,capabilities:{resultEnvelope:1,hostAccounting:1,
 parentProgress:1,losslessValues:1,resultReferences:1,contentAttachments:1},tools:[{name,description,
 parameters}],nextOffset:number|null}` in the result summary's structured details.
 Pass `nextOffset` as the next `offset` until it is `null`. The list covers the
-effective invocation catalog and excludes self and ancestor tools. Catalogs
-follow native batch boundaries and freeze for one execution. Added tool names
-carry accounting metadata.
+effective invocation catalog and excludes self and ancestor tools. The initial bindings remain fixed. A host supporting pending discovery may also
+return `pendingNamespaces` with the namespace summary, status and generation.
+Calling a matching `<namespace>__<tool>` waits for that publication, including
+when the name is computed in JavaScript. All waits in one script share five
+seconds from the first wait and respect the shorter execution deadline. A
+successful wait refreshes the effective catalog before starting the child.
+Explicit selections, exact resource profiles and nested programs keep their
+initial catalog. Added tool names in results carry accounting metadata.
 
 ```json
 {"code":"const r = await tools.read({path:'Cargo.toml'}); print(r.content.length); return r.details;","timeoutMs":30000}
@@ -95,7 +100,7 @@ configuration uses the documented parameters.
 
 - `await tools.<name>(args)` / `await tools.call(name,args)` require JSON object
   arguments. Use tools.call for punctuation or helper collisions
-  **call/list/emit/result/release**. Ordinary native isError rejects with an Error
+  **call/list/emit/result/release/describeNamespace**. Ordinary native isError rejects with an Error
   carrying the finalized result or receipt at `error.result`. Lifecycle failures
   abort even if caught.
 - Read `r.structuredContent` for optional machine-readable output. Missing output
@@ -105,7 +110,9 @@ configuration uses the documented parameters.
 - Results retain native content (including images), details, terminate,
   addedToolNames and usage where supplied. Small results are mutable. Large
   receipts are read-only, as described below.
-- `tools.list()` returns a fresh JSON copy of the bounded frozen catalog. The
+- `tools.describeNamespace(name)` requests the full namespace, including optional
+  instructions, by name or unambiguous alias. This requires a matching host.
+- `tools.list()` returns a fresh JSON copy of the current bounded catalog. The
   optional `outputSchema` describes the child's `structuredContent`. The host
   validates successful results for tools that declare it. Optional `annotations`
   report author-supplied behavior hints, including explicit `false` values.
