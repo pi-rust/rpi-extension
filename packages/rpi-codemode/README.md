@@ -105,7 +105,9 @@ configuration uses the documented parameters.
 - Results retain native content (including images), details, terminate,
   addedToolNames and usage where supplied. Small results are mutable. Large
   receipts are read-only, as described below.
-- `tools.list()` returns a fresh JSON copy of the bounded frozen catalog.
+- `tools.list()` returns a fresh JSON copy of the bounded frozen catalog. The
+  optional `outputSchema` describes the child's `structuredContent`. The host
+  validates completed results for tools that declare it.
 - `tools.emit(resultOrContentArray, indices?)` selects ordered inline or genuine
   large-receipt text/image content while returning another summary. Large receipt
   emission needs no JS payload read or native-payload FFI transport. Small ordinary
