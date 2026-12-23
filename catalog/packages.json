@@ -572,5 +572,21 @@
     "install": "rpi install rpi-http --github pi-rust/rpi-extension",
     "repository": "https://github.com/pi-rust/rpi-extension",
     "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-http-v0.2.17/rpi-extension.json"
+  },
+  {
+    "name": "rpi-rtk",
+    "nameZh": "rpi-rtk",
+    "nameEn": "rpi-rtk",
+    "descriptionZh": "通过调用 PATH 中的 rtk 二进制，为 rpi 提供压缩命令输出的 rtk 与 rtk_rewrite 工具和 /rtk 命令，帮助节省上下文 token。",
+    "descriptionEn": "Call the rtk binary from PATH through rtk and rtk_rewrite tools plus a /rtk command that compress command output to save context tokens.",
+    "description": "Call the rtk binary from PATH through rtk and rtk_rewrite tools plus a /rtk command that compress command output to save context tokens.",
+    "version": "0.1.0",
+    "type": "extension",
+    "tool": "rtk + rtk_rewrite",
+    "inspiredBy": "RTK (Rust Token Killer)",
+    "sourceDownloadsPerMonth": null,
+    "install": "rpi install rpi-rtk --github Vildanio/rpi-rtk",
+    "repository": "https://github.com/Vildanio/rpi-rtk",
+    "prebuilt_manifest": "https://github.com/Vildanio/rpi-rtk/releases/download/rpi-rtk-v0.1.0/rpi-extension.json"
   }
 ]
