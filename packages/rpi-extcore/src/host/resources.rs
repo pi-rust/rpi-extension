@@ -276,8 +276,16 @@ impl HostSession {
     /// worker and its launch lock. Socket read failure can end the worker
     /// without proving native retirement.
     pub(crate) async fn await_exit_confirmation(&self) -> ResourceResult<ExitConfirmation> {
+        self.await_exit_confirmation_for("backend stop requested")
+            .await
+    }
+
+    pub(super) async fn await_exit_confirmation_for(
+        &self,
+        reason: &'static str,
+    ) -> ResourceResult<ExitConfirmation> {
         let _shutdown = self.shutdown_gate.lock().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.stop()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.stop_for(reason)).await;
         let mut worker = self.worker.lock().await;
         if let Some(task) = worker.as_mut() {
             match tokio::time::timeout(Duration::from_secs(10), task).await {
@@ -302,6 +310,7 @@ impl HostSession {
         }
         // An owned process needs independent OS-reap evidence.
         if let Some(child) = &self.child_owner {
+            self.record_stop_reason(reason);
             child
                 .stop_checked()
                 .await

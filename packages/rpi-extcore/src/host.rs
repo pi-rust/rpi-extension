@@ -1916,8 +1916,7 @@ impl HostSession {
         }
     }
 
-    /// Retain a fixed diagnostic before an adapter force-stops this backend.
-    pub fn record_stop_reason(&self, reason: &'static str) {
+    fn record_stop_reason(&self, reason: &'static str) {
         self.runtime.record_stop_reason(reason);
     }
 
@@ -2090,12 +2089,17 @@ impl HostSession {
     }
 
     pub async fn terminate(&self) {
-        self.record_stop_reason("backend explicitly terminated");
+        self.terminate_for("backend explicitly terminated").await;
+    }
+
+    /// Force-stop the backend and retain a fixed diagnostic when closure begins.
+    pub async fn terminate_for(&self, reason: &'static str) {
         if self.socket_eof.is_some() {
-            let _ = self.await_resource_exit().await;
+            let _ = self.await_exit_confirmation_for(reason).await;
             return;
         }
         let _guard = self.shutdown_gate.lock().await;
+        self.record_stop_reason(reason);
         self.terminate_worker().await;
         if let Some(child) = &self.child_owner {
             let _ = child.stop_checked().await;
@@ -2382,8 +2386,12 @@ impl HostSession {
 
     /// Best-effort `stop` before the registry drops this session.
     pub async fn stop(&self) {
-        self.record_stop_reason("backend stop requested");
+        self.stop_for("backend stop requested").await;
+    }
+
+    async fn stop_for(&self, reason: &'static str) {
         if self.is_shared_area() || self.socket_eof.is_some() {
+            self.record_stop_reason(reason);
             self.runtime.closed_signal.send_replace(true);
             return;
         }
@@ -2393,36 +2401,40 @@ impl HostSession {
         if let Some(bridge) = self.runtime.bridge() {
             bridge.close();
         }
-        let _ = self
-            .commands
-            .send(Outbound {
-                value: json!({"type": "stop", "id": uuid::Uuid::new_v4().to_string()}),
-                pending_id: None,
-                control: None,
-            })
-            .await;
+        let command = Outbound {
+            value: json!({"type": "stop", "id": uuid::Uuid::new_v4().to_string()}),
+            pending_id: None,
+            control: None,
+        };
+        if let Ok(permit) = self.commands.reserve().await {
+            // Once queued, the stop request wins over a later reader failure.
+            self.record_stop_reason(reason);
+            permit.send(command);
+        }
     }
 
     pub async fn shutdown(&self) {
-        self.record_stop_reason("backend shutdown requested");
+        let reason = "backend shutdown requested";
         if self.socket_eof.is_some() {
-            let _ = self.await_resource_exit().await;
+            let _ = self.await_exit_confirmation_for(reason).await;
             return;
         }
         let _guard = self.shutdown_gate.lock().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.stop()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.stop_for(reason)).await;
         let mut worker = self.worker.lock().await;
         if let Some(task) = worker.as_mut() {
             if tokio::time::timeout(Duration::from_secs(3), &mut *task)
                 .await
                 .is_err()
             {
+                self.record_stop_reason(reason);
                 task.abort();
                 let _ = task.await;
             }
         }
         worker.take();
         drop(worker);
+        self.record_stop_reason(reason);
         self.terminate_worker().await;
         if let Some(child) = &self.child_owner {
             let _ = child.stop_checked().await;
@@ -3679,6 +3691,85 @@ mod tests {
         assert_eq!(state.read().await.status, "ready");
     }
 
+    async fn reader_test_session(
+        root: &std::path::Path,
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Arc<HostSession> {
+        let options = SessionOptions {
+            executable: PathBuf::new(),
+            project: root.to_owned(),
+            session_id: "test".into(),
+            session_dir: None,
+            saved_session: None,
+            fork_source: None,
+            timings_dir: root.to_owned(),
+            model: None,
+            provider: None,
+            permission_gate: false,
+            bypass: false,
+            resources: None,
+        };
+        HostSession::start_rpc(options, json!({"type":"ready"}), reader, writer, None, None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancelled_while_waiting_for_gate_keeps_read_failure() {
+        cancelled_shutdown_keeps_read_failure(false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancelled_with_full_command_channel_keeps_read_failure() {
+        cancelled_shutdown_keeps_read_failure(true).await;
+    }
+
+    async fn cancelled_shutdown_keeps_read_failure(full_channel: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let (stdout, mut native_stdout) = tokio::io::duplex(16);
+        let (stdin, _native_stdin) = tokio::io::duplex(1);
+        let session = reader_test_session(root.path(), BufReader::new(stdout), stdin).await;
+        let gate = if full_channel {
+            // The current-thread writer cannot drain the queue until we yield.
+            for _ in 0..session.commands.capacity() {
+                session
+                    .commands
+                    .try_send(Outbound {
+                        value: json!({"type":"get_state"}),
+                        pending_id: None,
+                        control: None,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(session.commands.capacity(), 0);
+            None
+        } else {
+            Some(session.shutdown_gate.try_lock().unwrap())
+        };
+        {
+            let mut shutdown = std::pin::pin!(session.shutdown());
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(shutdown.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        drop(gate);
+        session.ensure_running().await.unwrap();
+        native_stdout.write_all(b"\xff\n").await.unwrap();
+        let mut closed = session.runtime.closed_signal.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|closed| *closed))
+            .await
+            .unwrap()
+            .unwrap();
+        let error = session.ensure_running().await.unwrap_err();
+        assert!(
+            error.starts_with("rpi backend stopped (native stdout read failed:"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn reader_records_eof_and_read_failure_before_closing() {
         let root = tempfile::tempdir().unwrap();
@@ -3686,30 +3777,7 @@ mod tests {
             (&b""[..], "native stdout reached EOF"),
             (&b"\xff\n"[..], "native stdout read failed:"),
         ] {
-            let options = SessionOptions {
-                executable: PathBuf::new(),
-                project: root.path().to_owned(),
-                session_id: "test".into(),
-                session_dir: None,
-                saved_session: None,
-                fork_source: None,
-                timings_dir: root.path().to_owned(),
-                model: None,
-                provider: None,
-                permission_gate: false,
-                bypass: false,
-                resources: None,
-            };
-            let session = HostSession::start_rpc(
-                options,
-                json!({"type":"ready"}),
-                input,
-                tokio::io::sink(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let session = reader_test_session(root.path(), input, tokio::io::sink()).await;
             let mut closed = session.runtime.closed_signal.subscribe();
             tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|closed| *closed))
                 .await

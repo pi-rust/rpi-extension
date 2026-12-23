@@ -686,14 +686,17 @@ impl Session {
 
     /// Force-stop a backend while retaining the initiating failure.
     pub(crate) async fn kill_for(&self, reason: &'static str) {
-        self.rpc.record_stop_reason(reason);
-        self.kill().await;
+        self.kill_with(self.rpc.terminate_for(reason)).await;
     }
 
     /// Kill the child (session/close, process shutdown).
     pub async fn kill(&self) {
+        self.kill_with(self.rpc.terminate()).await;
+    }
+
+    async fn kill_with(&self, terminate: impl std::future::Future<Output = ()>) {
         self.pump.stop().await;
-        self.rpc.terminate().await;
+        terminate.await;
         if let Some(Some(runtime)) = self.configuration.get() {
             runtime.shutdown().await;
         }
