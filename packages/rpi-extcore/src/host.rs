@@ -288,7 +288,13 @@ async fn write_commands(
     mut stdin: impl AsyncWrite + Unpin,
     mut outbound: mpsc::Receiver<Outbound>,
     pending: Pending,
+    stop_reason: &OnceLock<String>,
 ) -> Result<(), (&'static str, io::Error)> {
+    let record_error = |action, error| {
+        // Closing the queue wakes responders that could report a secondary failure.
+        let _ = stop_reason.set(io_stop_reason(action, &error));
+        (action, error)
+    };
     while let Some(outbound) = outbound.recv().await {
         if outbound
             .pending_id
@@ -309,11 +315,11 @@ async fn write_commands(
         stdin
             .write_all(&line)
             .await
-            .map_err(|error| ("failed to write rpi command", error))?;
+            .map_err(|error| record_error("failed to write rpi command", error))?;
         stdin
             .flush()
             .await
-            .map_err(|error| ("failed to flush rpi command", error))?;
+            .map_err(|error| record_error("failed to flush rpi command", error))?;
     }
     Ok(())
 }
@@ -750,6 +756,10 @@ impl HostRuntime {
 
     fn fail_closed(self: &Arc<Self>, reason: impl Into<String>) {
         self.record_stop_reason(reason);
+        self.close_after_failure();
+    }
+
+    fn close_after_failure(self: &Arc<Self>) {
         self.closed_signal.send_replace(true);
         if let Some(service) = self.file_io() {
             service.close();
@@ -1685,8 +1695,9 @@ impl HostSession {
         let writer_stop_reason = runtime.stop_reason.clone();
         let (writer_failed, mut writer_failure) = oneshot::channel();
         let writer = tokio::spawn(async move {
-            if let Err((action, error)) = write_commands(stdin, outbound, pending_writer).await {
-                let _ = writer_stop_reason.set(io_stop_reason(action, &error));
+            if let Err((action, error)) =
+                write_commands(stdin, outbound, pending_writer, &writer_stop_reason).await
+            {
                 let _ = writer_failed.send(format!("{action}: {error}"));
             }
         });
@@ -2205,10 +2216,16 @@ impl HostSession {
         });
         let runtime = session.runtime.clone();
         let writer = tokio::spawn(async move {
-            if let Err((action, error)) =
-                write_commands(stdin, outbound, runtime.pending.clone()).await
+            if write_commands(
+                stdin,
+                outbound,
+                runtime.pending.clone(),
+                &runtime.stop_reason,
+            )
+            .await
+            .is_err()
             {
-                runtime.fail_closed(io_stop_reason(action, &error));
+                runtime.close_after_failure();
             }
         });
         *session.writer_abort.lock().expect("writer abort") = Some(writer.abort_handle());
@@ -3794,6 +3811,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn writer_error_precedes_waking_queued_file_response() {
+        writer_error_precedes_waking_queued_response(false).await;
+    }
+
+    #[tokio::test]
+    async fn writer_error_precedes_waking_queued_external_tool_response() {
+        writer_error_precedes_waking_queued_response(true).await;
+    }
+
+    async fn writer_error_precedes_waking_queued_response(external: bool) {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct RunOnWake(StdMutex<Option<Box<dyn FnOnce() + Send>>>);
+        impl Wake for RunOnWake {
+            fn wake(self: Arc<Self>) {
+                let run = self.0.lock().unwrap().take();
+                if let Some(run) = run {
+                    run();
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        for native in [false, true] {
+            let (stdin, mut native_stdin) = tokio::io::duplex(1);
+            let (stdout, _native_stdout) = tokio::io::duplex(16);
+            let session = if native {
+                reader_test_session(root.path(), BufReader::new(stdout), stdin).await
+            } else {
+                HostSession::test_connection(stdin, 16).0
+            };
+            let command = || Outbound {
+                value: json!({"type":"get_state"}),
+                pending_id: None,
+                control: None,
+            };
+            session.commands.try_send(command()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), native_stdin.read_u8())
+                .await
+                .unwrap()
+                .unwrap();
+            // The first frame cannot finish writing into the one-byte pipe.
+            for _ in 0..session.commands.capacity() {
+                session.commands.try_send(command()).unwrap();
+            }
+            assert_eq!(session.commands.capacity(), 0);
+
+            let commands = session.commands.clone();
+            let pending = session.runtime.pending.clone();
+            let runtime = Arc::downgrade(&session.runtime);
+            let mut response = Box::pin(async move {
+                if external {
+                    BridgeCommands {
+                        commands,
+                        pending,
+                        runtime,
+                    }
+                    .respond(json!({"type":"external_tool_response"}), Default::default())
+                    .await;
+                } else {
+                    FileIOCommands {
+                        commands,
+                        pending,
+                        runtime,
+                    }
+                    .respond(json!({"type":"file_io_response"}), Default::default())
+                    .await;
+                }
+            });
+            let on_wake = Arc::new(RunOnWake::default());
+            let waker = Waker::from(on_wake.clone());
+            assert!(response
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+            assert_eq!(session.runtime.pending.lock().unwrap().len(), 1);
+            let (done, notified) = oneshot::channel();
+            // Run the waiting responder at the wake that closes the queue,
+            // before the failing writer can execute its next statement.
+            *on_wake.0.lock().unwrap() = Some(Box::new(move || {
+                let finished = response
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready();
+                let _ = done.send(finished);
+            }));
+            drop(native_stdin);
+            assert!(tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .unwrap()
+                .unwrap());
+            let mut closed = session.runtime.closed_signal.subscribe();
+            tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|closed| *closed))
+                .await
+                .unwrap()
+                .unwrap();
+            let error = session.ensure_running().await.unwrap_err();
+            assert!(
+                error.starts_with("rpi backend stopped (failed to write rpi command:"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unacknowledged_responses_keep_the_first_stop_reason_through_cleanup() {
         for kind in ["external tool", "file I/O"] {
             let (stdin, peer) = tokio::io::duplex(1024);
@@ -4032,7 +4156,8 @@ mod tests {
             .unwrap();
         drop(commands);
         let mut bytes = Vec::new();
-        write_commands(&mut bytes, outbound, pending.clone())
+        let stop_reason = OnceLock::new();
+        write_commands(&mut bytes, outbound, pending.clone(), &stop_reason)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "{\"type\":\"stop\"}\n");
@@ -4047,7 +4172,9 @@ mod tests {
             .unwrap();
         let (writer, reader) = tokio::io::duplex(64);
         drop(reader);
-        let (action, error) = write_commands(writer, outbound, pending).await.unwrap_err();
+        let (action, error) = write_commands(writer, outbound, pending, &stop_reason)
+            .await
+            .unwrap_err();
         assert_eq!(action, "failed to write rpi command");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
