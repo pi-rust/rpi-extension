@@ -674,6 +674,7 @@ type RowContent =
   | { kind: "thinking"; id: string; text: string }
   | {
       kind: "tool";
+      presentation?: string;
       id: string;
       /** Observed native ID only; row IDs may contain synthetic fallbacks. */
       nativeToolCallId?: string;
@@ -1078,6 +1079,7 @@ export function upsertTool(
   id: string,
   patch: {
     nativeToolCallId?: string;
+    presentation?: string;
     name?: string;
     args?: unknown;
     result?: unknown;
@@ -1097,6 +1099,7 @@ export function upsertTool(
         kind: "tool",
         id: rowId,
         nativeToolCallId: patch.nativeToolCallId,
+        presentation: patch.presentation,
         name: patch.name ?? "tool",
         args: patch.args,
         result: patch.result,
@@ -1113,6 +1116,7 @@ export function upsertTool(
       ...row,
       nativeToolCallId: patch.nativeToolCallId ?? row.nativeToolCallId,
       name: patch.name ?? row.name,
+      presentation: patch.presentation ?? (patch.name && patch.name !== row.name ? undefined : row.presentation),
       args: patch.args ?? row.args,
       result: patch.result ?? row.result,
       images: patch.images ?? row.images,

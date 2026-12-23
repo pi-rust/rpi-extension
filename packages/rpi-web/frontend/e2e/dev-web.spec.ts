@@ -21324,3 +21324,31 @@ test("settings describe the default service with smart names off", async ({
     settings.getByText(/The model names a chat after its first prompt/),
   ).toHaveCount(0);
 });
+
+test("native tool presentation retains the tool name, failure and original output", async ({ page }) => {
+  await mockHost(page);
+  await page.route(snapshotRoute, (route) => route.fulfill({
+    json: { sessionId, lastSeq: 4, events: [], messages: [] },
+  }));
+  await page.route(`**/api/v1/sessions/${sessionId}/events?*`, (route) => {
+    const events = [
+      { type: "tool_execution_start", toolName: "echo", toolCallId: "fixture", args: { text: "hello" },
+        toolPresentation: { version: 1, shell: "self", slot: "call", label: "Echo input", fields: [] } },
+      { type: "tool_execution_end", toolName: "echo", toolCallId: "fixture", isError: true,
+        result: { content: [{ type: "text", text: "Authoritative failure" }] },
+        toolPresentation: { version: 1, shell: "self", slot: "result", label: "Echo reply", fields: [] } },
+    ];
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: "retry: 60000\n" + events.map((event, index) =>
+        `id: ${5 + index}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+      ).join(""),
+    });
+  });
+  await page.goto("/");
+  const card = page.locator(".tool-card").filter({ hasText: "Echo reply [echo]" });
+  await expect(card).toBeVisible();
+  await expect(card).toHaveClass(/tool-error/);
+  if ((await card.getAttribute("open")) === null) await card.locator("summary").first().click();
+  await expect(card.getByText(/Authoritative failure/).first()).toBeVisible();
+});
