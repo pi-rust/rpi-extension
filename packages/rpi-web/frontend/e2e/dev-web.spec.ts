@@ -9354,12 +9354,14 @@ test("an older initial session list cannot select a chat missing from the refres
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  let calls = 0;
-  let holdNext = false;
+  // Count only list requests issued after the mutation. Initial navigation
+  // can refresh the inventory twice before the clone dialog is even open.
+  let cloneRefreshes = 0;
+  let cloned = false;
   await page.route("**/api/v1/sessions", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
-    calls += 1;
-    if (holdNext) {
+    if (cloned) {
+      cloneRefreshes += 1;
       await held;
       return route.fallback();
     }
@@ -9372,6 +9374,7 @@ test("an older initial session list cannot select a chat missing from the refres
   // The clone lands in the mock list as the newer chat that the stale list
   // did not have; the forced refresh must adopt it once it resolves.
   await page.route("**/api/v1/sessions/session-1/clone", async (route) => {
+    cloned = true;
     return route.fulfill({
       status: 201,
       json: {
@@ -9385,10 +9388,9 @@ test("an older initial session list cannot select a chat missing from the refres
   // itself does after a user-triggered mutation: cloning calls the forced
   // `refreshSessions()` that bypasses the in-flight dedupe. That forced
   // re-fetch is what the removed manual button used to perform.
-  holdNext = true;
   const staleFetch = page.waitForRequest(
     (request) =>
-      new URL(request.url()).pathname === "/api/v1/sessions" &&
+      cloned && new URL(request.url()).pathname === "/api/v1/sessions" &&
       request.method() === "GET",
   );
   await clickRowAction(page, "Session actions: Mock session");
@@ -9400,7 +9402,8 @@ test("an older initial session list cannot select a chat missing from the refres
     .getByRole("button", { name: /Submit|提交/, exact: true })
     .click();
   await staleFetch;
-  await expect.poll(() => calls).toBe(2);
+  await expect.poll(() => cloneRefreshes).toBe(1);
+  await expect(page.locator(".toolbar h1")).toHaveText("Mock session");
   // While the forced re-fetch is held, the app must still be able to resolve
   // the selection from the refreshed list once it lands: the newer chat wins.
   release();
@@ -11761,7 +11764,7 @@ test("upward paging: held scrolling deduplicates requests and prepending preserv
   }
 });
 
-test("upward paging: a failed automatic cursor stays quiet until leaving and reentering the top", async ({
+test("upward paging: transient automatic failure retries at the top without a tap", async ({
   page,
 }) => {
   await mockUpwardPaging(page);
@@ -11771,6 +11774,50 @@ test("upward paging: a failed automatic cursor stays quiet until leaving and ree
     if (body.type !== "get_messages" || !body.beforeId) return route.fallback();
     cursors.push(body.beforeId);
     if (cursors.length === 1)
+      return route.fulfill({
+        status: 503,
+        json: { error: "Temporary earlier history failure" },
+      });
+    return route.fulfill({
+      json: response(
+        {
+          messages: [
+            {
+              role: "user",
+              entryId: "scroll-retried",
+              content: "Retried earlier history\nMore text\nMore text\nMore text",
+            },
+          ],
+          firstId: "scroll-retried",
+          hasMore: false,
+        },
+        "get_messages",
+      ),
+    });
+  });
+  await page.goto("/");
+  await expect(page.locator(".message.user")).toHaveCount(20);
+  await scrollPagingTo(page, 120);
+  await expect.poll(() => cursors.length).toBe(1);
+  // Stay at the top: backoff retries without leaving the top or tapping.
+  await scrollPagingTo(page, 80);
+  await expect(
+    page.locator(".message.user").first(),
+  ).toContainText("Retried earlier history", { timeout: 10_000 });
+  expect(cursors).toEqual(["scroll-current-0", "scroll-current-0"]);
+});
+
+test("upward paging: leaving the top cancels pending retries and re-entering resumes", async ({
+  page,
+}) => {
+  await mockUpwardPaging(page);
+  const cursors: string[] = [];
+  let healthy = false;
+  await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
+    const body = route.request().postDataJSON();
+    if (body.type !== "get_messages" || !body.beforeId) return route.fallback();
+    cursors.push(body.beforeId);
+    if (!healthy)
       return route.fulfill({
         status: 503,
         json: { error: "Temporary earlier history failure" },
@@ -11796,16 +11843,17 @@ test("upward paging: a failed automatic cursor stays quiet until leaving and ree
   await expect(page.locator(".message.user")).toHaveCount(20);
   await scrollPagingTo(page, 120);
   await expect.poll(() => cursors.length).toBe(1);
-  const fallback = page.getByRole("button", { name: "Load earlier messages" });
-  await expect(fallback).toBeEnabled();
-  for (const top of [100, 60, 0, 120, 40]) await scrollPagingTo(page, top);
-  await page.waitForTimeout(350);
+  // Scroll away before the first backoff fires (400ms): timer is cancelled.
+  await scrollPagingTo(page, 450);
+  await page.waitForTimeout(900);
   expect(cursors).toEqual(["scroll-current-0"]);
-  await scrollPagingTo(page, 400);
+
+  // Returning to the top starts loading again and succeeds.
+  healthy = true;
   await scrollPagingTo(page, 120);
   await expect(
-    page.getByText("Retried earlier history", { exact: true }),
-  ).toBeVisible();
+    page.locator(".message.user").first(),
+  ).toContainText("Retried earlier history");
   expect(cursors).toEqual(["scroll-current-0", "scroll-current-0"]);
 });
 
@@ -21368,4 +21416,46 @@ test("settings describe the default service with smart names off", async ({
   await expect(
     settings.getByText(/The model names a chat after its first prompt/),
   ).toHaveCount(0);
+});
+
+test("native tool presentation retains the tool name, failure and original output", async ({ page }) => {
+  await mockHost(page);
+  await page.route(snapshotRoute, (route) => route.fulfill({
+    json: { sessionId, lastSeq: 4, events: [], messages: [] },
+  }));
+  await page.route(`**/api/v1/sessions/${sessionId}/events?*`, (route) => {
+    const events = [
+      { type: "tool_execution_start", toolName: "echo", toolCallId: "fixture", args: { text: "hello" },
+        toolPresentation: { version: 1, shell: "self", slot: "call", label: "Echo input", fields: [] } },
+      { type: "tool_execution_end", toolName: "echo", toolCallId: "fixture", isError: true,
+        result: { content: [{ type: "text", text: "Authoritative failure" }] },
+        toolPresentation: { version: 1, shell: "self", slot: "result", label: "Echo reply", fields: [], blocks: [
+          { type: "text", value: "<img src=x>" },
+          { type: "badge", value: "Partial data" },
+          { type: "progress", value: 75 },
+          { type: "list", items: ["reviewed", "pending"] },
+          { type: "table", columns: ["File", "Lines"], rows: [["a.rs", "17"]] },
+          { type: "button", command: "ignored" },
+        ] } },
+    ];
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: "retry: 60000\n" + events.map((event, index) =>
+        `id: ${5 + index}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+      ).join(""),
+    });
+  });
+  await page.goto("/");
+  const card = page.locator(".tool-card").filter({ hasText: "Echo reply [echo]" });
+  await expect(card).toBeVisible();
+  await expect(card).toHaveClass(/tool-error/);
+  if ((await card.getAttribute("open")) === null) await card.locator("summary").first().click();
+  await expect(card.getByText(/Authoritative failure/).first()).toBeVisible();
+  const blocks = card.locator(".native-tool-blocks");
+  await expect(blocks.getByText("<img src=x>")).toBeVisible();
+  await expect(blocks.locator("img,button")).toHaveCount(0);
+  await expect(blocks.getByRole("progressbar")).toHaveAttribute("value", "75");
+  await expect(blocks.getByRole("cell", { name: "a.rs" })).toBeVisible();
+  await expect(blocks.getByRole("listitem")).toHaveCount(2);
+  await expect(blocks.getByText("Partial data")).toBeVisible();
 });

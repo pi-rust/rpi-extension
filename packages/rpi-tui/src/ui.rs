@@ -16,6 +16,7 @@ mod markdown;
 mod panels;
 mod provider;
 mod side;
+mod tool_blocks;
 mod tools;
 mod welcome;
 #[cfg(any(windows, test))]
@@ -1866,6 +1867,7 @@ impl Screen {
                 self.tool_outputs_expanded,
             )
         });
+        row.present(event);
         let finished = event["type"] == "tool_execution_end";
         if !row.finished && event["type"] != "tool_execution_start" {
             let output = if finished {
