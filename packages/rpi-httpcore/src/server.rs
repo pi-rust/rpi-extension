@@ -31,7 +31,7 @@ use response::HttpReply;
 const HTTP_SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     backend: Arc<Service>,
     security: Arc<Security>,
     admission: Admission,

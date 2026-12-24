@@ -2,15 +2,25 @@
 //!
 //! By default this registry is empty and no route is added: installing a
 //! Web-capable plugin is what exposes `/api/v1/extensions/<name>` and
-//! `/extensions/<name>/...`. Extending the HTTP router at runtime is
-//! deliberately not supported — plugins register their manifest, static asset
-//! directory, and (when host-side) a JSON request handler at startup.
+//! `/extensions/<name>/...`.
+//!
+//! Extension UI assets are discovered from disk under
+//! `~/.rpi/agent/extensions/web-assets/<name>/`. No plugin code is loaded into
+//! the Web server process, so an installed extension can never destabilize the
+//! HTTP owner or the RPC session children.
+//!
+//! The `rpi-voice-input` API (`/api/v1/extensions/rpi-voice-input/api/...`) is
+//! implemented in [`voice_input`] and only mounted when that extension's
+//! manifest is present.
 
+mod voice_input;
+
+use super::AppState;
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
     response::IntoResponse,
-    routing::{any, get},
+    routing::get,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +33,7 @@ use std::{
 
 /// Manifest shipped by a Web extension (`manifest.json` in its assets dir).
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebExtensionManifest {
     pub name: String,
     #[serde(default)]
@@ -39,79 +50,43 @@ pub struct WebExtensionManifest {
     pub capabilities: Vec<String>,
 }
 
-/// Raw C ABI manifest (camelCase) normalized before storage.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AbiManifest {
-    name: String,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    ui: String,
-    #[serde(default)]
-    assets_prefix: Option<String>,
-    #[serde(default)]
-    api_prefix: Option<String>,
-    #[serde(default)]
-    capabilities: Vec<String>,
-}
-
 impl WebExtensionManifest {
-    pub fn from_abi_json(raw: &str) -> Result<Self, String> {
-        let raw: AbiManifest = serde_json::from_str(raw)
-            .map_err(|error| format!("invalid web extension manifest: {error}"))?;
-        let name = raw.name.trim().to_owned();
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err("invalid web extension name".to_owned());
-        }
-        Ok(Self {
-            name,
-            version: raw.version,
-            title: raw.title,
-            ui: raw.ui,
-            assets_prefix: raw.assets_prefix,
-            api_prefix: raw.api_prefix,
-            capabilities: raw.capabilities,
-        })
-    }
-
+    /// Resolve the installed assets directory for this extension.
+    ///
+    /// The disk discovery path uses `web-assets/<name>/`; packages installed
+    /// through rpi's sidecar ledger land their files directly under
+    /// `extensions/` (for example `extensions/web-assets/rpi_voice_input/`).
     pub fn assets_dir(&self) -> PathBuf {
-        let mut name = self.name.replace('-', "_");
-        if !name.starts_with("librpi_") {
-            name.insert_str(0, "librpi_");
-        }
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".rpi/agent/extensions/web-assets")
-            .join(name)
+        let normalized = self.name.replace('-', "_");
+        web_assets_root().join(&normalized)
     }
 }
 
-pub type WebExtensionHandler = extern "C" fn(
-    method: rpi_plugin_sdk::StbStringRef,
-    path: rpi_plugin_sdk::StbStringRef,
-    body: rpi_plugin_sdk::StbStringRef,
-    user_data: usize,
-    free_string: rpi_plugin_sdk::FreeStringFn,
-) -> rpi_plugin_sdk::StbString;
+/// Root of the disk-installed Web extension assets.
+pub fn web_assets_root() -> PathBuf {
+    let base = match std::env::var_os("RPI_AGENT_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let home = if cfg!(windows) {
+                std::env::var_os("USERPROFILE")
+            } else {
+                std::env::var_os("HOME")
+            };
+            home.map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".rpi")
+                .join("agent")
+        }
+    };
+    base.join("extensions").join("web-assets")
+}
 
-#[derive(Clone)]
+/// Normalized extension entry stored in a [`WebExtensionRegistry`].
+#[derive(Clone, Debug)]
 pub struct RegisteredWebExtension {
     pub manifest: WebExtensionManifest,
     pub assets_dir: PathBuf,
     pub api_prefix: String,
-    pub api_base_url: Option<String>,
-    pub handler: Option<WebExtensionHandler>,
-    pub user_data: usize,
-    pub free_string: Option<rpi_plugin_sdk::FreeStringFn>,
 }
 
 #[derive(Clone, Default)]
@@ -127,70 +102,59 @@ impl WebExtensionRegistry {
         assets_dir: PathBuf,
         api_prefix: String,
     ) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid web extension name".to_owned());
+        }
         let mut map = self.extensions.write().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(name) {
             return Err(format!("web extension `{name}` is already registered"));
         }
+        let manifest = WebExtensionManifest {
+            name: name.to_owned(),
+            version: String::new(),
+            title: String::new(),
+            ui: format!("/extensions/{name}/index.html"),
+            assets_prefix: Some(format!("/extensions/{name}")),
+            api_prefix: Some(api_prefix.clone()),
+            capabilities: Vec::new(),
+        };
         map.insert(
             name.to_owned(),
             RegisteredWebExtension {
-                manifest: WebExtensionManifest {
-                    name: name.to_owned(),
-                    version: String::new(),
-                    title: String::new(),
-                    ui: format!("/extensions/{name}/index.html"),
-                    assets_prefix: Some(format!("/extensions/{name}")),
-                    api_prefix: Some(api_prefix.clone()),
-                    capabilities: Vec::new(),
-                },
+                manifest,
                 assets_dir,
                 api_prefix,
-                api_base_url: None,
-                handler: None,
-                user_data: 0,
-                free_string: None,
             },
         );
         Ok(())
     }
 
-    pub fn register(
-        &self,
-        manifest: WebExtensionManifest,
-        handler: WebExtensionHandler,
-        free_string: rpi_plugin_sdk::FreeStringFn,
-        user_data: usize,
-    ) -> Result<(), String> {
-        let mut map = self.extensions.write().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(&manifest.name) {
-            return Err(format!("web extension `{}` is already registered", manifest.name));
-        }
+    /// Register a manifest discovered from disk.
+    pub fn register_manifest(&self, manifest: WebExtensionManifest, assets_dir: PathBuf) {
         let api_prefix = manifest
             .api_prefix
             .clone()
             .unwrap_or_else(|| format!("/api/v1/extensions/{}", manifest.name));
-        let api_base_url = manifest.api_prefix.clone();
-        let assets_dir = manifest.assets_dir();
+        let mut map = self.extensions.write().unwrap_or_else(|e| e.into_inner());
         map.insert(
             manifest.name.clone(),
             RegisteredWebExtension {
                 manifest,
                 assets_dir,
                 api_prefix,
-                api_base_url,
-                handler: Some(handler),
-                user_data,
-                free_string: Some(free_string),
             },
         );
-        Ok(())
     }
 
-    pub fn unregister(&self, name: &str, user_data: usize) {
+    pub fn unregister(&self, name: &str) {
         let mut map = self.extensions.write().unwrap_or_else(|e| e.into_inner());
-        if map.get(name).is_some_and(|e| e.user_data == user_data) {
-            map.remove(name);
-        }
+        map.remove(name);
     }
 
     pub fn list(&self) -> Vec<Value> {
@@ -205,12 +169,20 @@ impl WebExtensionRegistry {
                     "version": entry.manifest.version,
                     "title": entry.manifest.title,
                     "ui": entry.manifest.ui,
+                    "assetsPrefix": entry.manifest.assets_prefix,
                     "apiPrefix": entry.api_prefix,
-                    "apiBaseUrl": entry.api_base_url,
                     "capabilities": entry.manifest.capabilities,
                 })
             })
             .collect()
+    }
+
+    /// Whether the named extension is installed.
+    pub fn contains(&self, name: &str) -> bool {
+        self.extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(name)
     }
 
     fn get(&self, name: &str) -> Option<RegisteredWebExtension> {
@@ -222,18 +194,20 @@ impl WebExtensionRegistry {
     }
 }
 
-pub fn routes<S>(registry: WebExtensionRegistry) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    Router::new()
+pub(crate) fn routes(registry: WebExtensionRegistry) -> Router<AppState> {
+    let voice_input = registry.contains(voice_input::EXTENSION_NAME);
+    let mut router = Router::new()
         .route("/api/v1/extensions", get(list_extensions))
         .route("/api/v1/extensions/{name}/health", get(health))
-        .route("/api/v1/extensions/{name}/api/{*tail}", any(dispatch))
         .route("/extensions/{name}/{*file}", get(static_asset))
         .route("/extensions/{name}/index.html", get(static_index))
         .route("/extensions/{name}", get(static_index))
-        .with_state(registry)
+        .with_state(registry);
+
+    if voice_input {
+        router = router.merge(voice_input::routes());
+    }
+    router
 }
 
 async fn list_extensions(State(registry): State<WebExtensionRegistry>) -> Json<Value> {
@@ -254,51 +228,6 @@ async fn health(
         .into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response(),
     }
-}
-
-async fn dispatch(
-    State(registry): State<WebExtensionRegistry>,
-    Path((name, tail)): Path<(String, String)>,
-    method: axum::http::Method,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    let Some(entry) = registry.get(&name) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"ok": false, "error": "extension not found"})),
-        )
-            .into_response();
-    };
-    let (Some(handler), Some(free_string)) = (entry.handler, entry.free_string) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"ok": false, "error": "extension has no API handler"})),
-        )
-            .into_response();
-    };
-    let path = format!("{}/{tail}", entry.api_prefix.trim_end_matches('/'));
-    let raw_body = String::from_utf8_lossy(&body).into_owned();
-    let reply = handler(
-        rpi_plugin_sdk::StbStringRef::from_str(method.as_str()),
-        rpi_plugin_sdk::StbStringRef::from_str(&path),
-        rpi_plugin_sdk::StbStringRef::from_str(&raw_body),
-        entry.user_data,
-        free_string,
-    );
-    let text = rpi_plugin_sdk::stb_take!(reply, Some(free_string));
-    let (status, parsed) = match serde_json::from_str::<Value>(&text) {
-        Ok(value) => {
-            let status = value
-                .get("status")
-                .and_then(Value::as_u64)
-                .and_then(|code| u16::try_from(code).ok())
-                .filter(|code| (200..=599).contains(code))
-                .unwrap_or(200);
-            (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), value)
-        }
-        Err(_) => (StatusCode::OK, json!({"ok": true, "text": text})),
-    };
-    (status, Json(parsed)).into_response()
 }
 
 async fn static_index(
@@ -366,17 +295,23 @@ mod tests {
 
     #[test]
     fn manifest_normalizes_camel_case_and_rejects_bad_names() {
-        let m = WebExtensionManifest::from_abi_json(
+        let manifest: WebExtensionManifest = serde_json::from_str(
             r#"{"name":"rpi-voice-input","version":"0.1.0","assetsPrefix":"/extensions/rpi-voice-input","apiPrefix":"/api/v1/extensions/rpi-voice-input"}"#,
         )
         .unwrap();
-        assert_eq!(m.name, "rpi-voice-input");
+        assert_eq!(manifest.name, "rpi-voice-input");
         assert_eq!(
-            m.api_prefix.as_deref(),
+            manifest.api_prefix.as_deref(),
             Some("/api/v1/extensions/rpi-voice-input")
         );
-        assert!(WebExtensionManifest::from_abi_json(r#"{"name":"../evil"}"#).is_err());
-        assert!(WebExtensionManifest::from_abi_json(r#"{"name":""}"#).is_err());
+
+        let registry = WebExtensionRegistry::default();
+        assert!(registry
+            .register_static("../evil", PathBuf::from("/tmp"), "/x".into())
+            .is_err());
+        assert!(registry
+            .register_static("", PathBuf::from("/tmp"), "/x".into())
+            .is_err());
     }
 
     #[test]

@@ -2949,7 +2949,7 @@ dependencies = [
  "clap",
  "rpi-a2a-core",
  "rpi-extcore",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2975,7 +2975,7 @@ dependencies = [
 name = "rpi-abi-test-support"
 version = "0.0.0"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
 ]
 
 [[package]]
@@ -2983,7 +2983,7 @@ name = "rpi-acp"
 version = "0.2.30"
 dependencies = [
  "rpi-extcore",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rpi-stdio",
  "serde",
  "serde_json",
@@ -3040,7 +3040,7 @@ name = "rpi-ask-user"
 version = "0.1.14"
 dependencies = [
  "jsonschema",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3048,7 +3048,7 @@ dependencies = [
 name = "rpi-background-tasks"
 version = "0.1.7"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3056,7 +3056,7 @@ dependencies = [
 name = "rpi-btw"
 version = "0.1.5"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3064,7 +3064,7 @@ dependencies = [
 name = "rpi-codegraph"
 version = "0.1.13"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3072,7 +3072,7 @@ dependencies = [
 name = "rpi-codemode"
 version = "0.1.22"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rquickjs",
  "serde_json",
 ]
@@ -3093,7 +3093,7 @@ name = "rpi-edit-diagnostics"
 version = "0.1.7"
 dependencies = [
  "getrandom 0.2.17",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
  "similar",
  "unicode-normalization",
@@ -3131,7 +3131,7 @@ dependencies = [
  "libloading",
  "rpi-agent",
  "rpi-ai",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -3147,7 +3147,7 @@ name = "rpi-goal"
 version = "0.2.8"
 dependencies = [
  "rpi-abi-test-support",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
 ]
@@ -3158,7 +3158,7 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "rpi-extcore",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -3170,7 +3170,7 @@ name = "rpi-http"
 version = "0.2.17"
 dependencies = [
  "rpi-httpcore",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
  "tokio",
 ]
@@ -3180,6 +3180,7 @@ name = "rpi-httpcore"
 version = "0.1.37"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "hyper",
  "hyper-util",
@@ -3187,7 +3188,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rpi-extcore",
  "rpi-node-core",
- "rpi-plugin-sdk 2.0.0",
  "rpi-tts",
  "serde",
  "serde_json",
@@ -3206,7 +3206,7 @@ dependencies = [
  "feishu-sdk",
  "futures-util",
  "regex",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rustls",
  "serde_json",
  "tokio",
@@ -3219,7 +3219,7 @@ version = "0.2.0"
 dependencies = [
  "rpi-extcore",
  "rpi-mess-client",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rustix",
  "serde",
  "serde_json",
@@ -3234,7 +3234,7 @@ name = "rpi-langfuse"
 version = "0.4.11"
 dependencies = [
  "reqwest 0.12.28",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
 ]
@@ -3243,7 +3243,7 @@ dependencies = [
 name = "rpi-lens"
 version = "0.1.20"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
  "wait-timeout",
 ]
@@ -3254,7 +3254,7 @@ version = "0.2.18"
 dependencies = [
  "rpi-abi-test-support",
  "rpi-mcp-core",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3268,7 +3268,7 @@ dependencies = [
  "jsonschema",
  "nix",
  "reqwest 0.12.28",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -3285,7 +3285,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rpi-extcore",
  "rpi-mcp-core",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rpi-stdio",
  "serde",
  "serde_json",
@@ -3309,7 +3309,7 @@ dependencies = [
  "rpi-mess-client",
  "rpi-node-core",
  "rpi-node-discovery",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3348,7 +3348,7 @@ dependencies = [
  "libloading",
  "rpi-node-core",
  "rpi-node-discovery",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rpi-stdio",
  "same-file",
  "serde",
@@ -3385,7 +3385,7 @@ version = "0.1.4"
 dependencies = [
  "futures-util",
  "rpi-abi-test-support",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -3397,7 +3397,7 @@ name = "rpi-optchat"
 version = "0.1.5"
 dependencies = [
  "fs2",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -3408,7 +3408,7 @@ name = "rpi-orchestrator"
 version = "0.1.21"
 dependencies = [
  "rpi-abi-test-support",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rustix",
  "serde_json",
 ]
@@ -3430,7 +3430,7 @@ dependencies = [
 name = "rpi-permission-gate"
 version = "0.1.8"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3438,7 +3438,7 @@ dependencies = [
 name = "rpi-permissions"
 version = "0.1.13"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3446,7 +3446,7 @@ dependencies = [
 name = "rpi-plan-mode"
 version = "0.2.6"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3467,13 +3467,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rpi-plugin-sdk"
-version = "2.0.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
 name = "rpi-provider"
 version = "0.1.18"
 dependencies = [
@@ -3488,7 +3481,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rpi-ai",
  "rpi-extensions",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "sha2",
@@ -3503,7 +3496,7 @@ dependencies = [
 name = "rpi-run-stats"
 version = "0.1.11"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3514,7 +3507,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "rcgen",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -3538,7 +3531,7 @@ dependencies = [
 name = "rpi-subagents"
 version = "0.1.21"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3558,7 +3551,7 @@ dependencies = [
 name = "rpi-todo"
 version = "0.3.8"
 dependencies = [
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3586,7 +3579,7 @@ dependencies = [
  "png",
  "rpi-durable",
  "rpi-extcore",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rpi-tui 1.2.1",
  "semver",
  "serde",
@@ -3622,7 +3615,7 @@ dependencies = [
  "axum",
  "futures-util",
  "reqwest 0.12.28",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -3638,7 +3631,7 @@ dependencies = [
  "hound",
  "reqwest 0.12.28",
  "rodio",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "rpi-tts",
  "serde",
  "serde_json",
@@ -3653,10 +3646,7 @@ dependencies = [
 name = "rpi-voice-input"
 version = "0.1.0-preview"
 dependencies = [
- "base64 0.22.1",
- "reqwest 0.12.28",
- "rpi-plugin-sdk 2.0.0",
- "serde",
+ "rpi-plugin-sdk",
  "serde_json",
 ]
 
@@ -3666,7 +3656,7 @@ version = "0.2.10-preview"
 dependencies = [
  "axum",
  "rpi-httpcore",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -3679,7 +3669,7 @@ name = "rpi-webfetch"
 version = "0.1.13"
 dependencies = [
  "reqwest 0.12.28",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
  "url",
 ]
@@ -3689,7 +3679,7 @@ name = "rpi-websearch"
 version = "0.1.13"
 dependencies = [
  "reqwest 0.12.28",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde_json",
  "url",
 ]
@@ -3699,7 +3689,7 @@ name = "rpi-workflow"
 version = "0.1.2"
 dependencies = [
  "fs2",
- "rpi-plugin-sdk 0.31.0",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "sha2",

@@ -2,7 +2,7 @@
   "name": "rpi-voice-input",
   "version": "0.1.0-preview",
   "title": "Voice Input",
-  "ui": "/extensions/rpi-voice-input/index.html",
+  "ui": "/extensions/rpi-voice-input/voice-input.js",
   "assetsPrefix": "/extensions/rpi-voice-input",
   "apiPrefix": "/api/v1/extensions/rpi-voice-input",
   "capabilities": ["stt", "polish", "config"]

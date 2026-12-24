@@ -56,9 +56,11 @@ function tr(zh: string, en: string): string {
 }
 
 async function apiRequest<T>(path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { "x-rpi-web": "1" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(`${API}${path}`, {
     method: body === undefined ? "GET" : "POST",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: "same-origin",
   });

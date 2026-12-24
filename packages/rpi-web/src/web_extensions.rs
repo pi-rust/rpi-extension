@@ -44,17 +44,31 @@ fn agent_dir() -> Option<PathBuf> {
 
 pub(crate) fn discover_web_extensions(_config: &AppConfig) -> WebExtensionRegistry {
     let registry = WebExtensionRegistry::default();
-    let Some(root) = agent_dir().map(|dir| dir.join("extensions").join("web-assets")) else {
+    let Some(agent_dir) = agent_dir() else {
         return registry;
     };
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return registry;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
+    let extensions_root = agent_dir.join("extensions");
+    // `web-assets/<name>/manifest.json` is the documented layout. Also accept
+    // a manifest installed directly under `extensions/` via the sidecar ledger.
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let web_assets = extensions_root.join("web-assets");
+    if let Ok(entries) = std::fs::read_dir(&web_assets) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() {
+                candidates.push((dir.clone(), dir));
+            }
         }
+    }
+    if let Ok(entries) = std::fs::read_dir(&extensions_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() && !candidates.iter().any(|(candidate, _)| candidate == &dir) {
+                candidates.push((dir.clone(), dir));
+            }
+        }
+    }
+    for (dir, assets_dir) in candidates {
         let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else {
             continue;
         };
@@ -70,16 +84,34 @@ pub(crate) fn discover_web_extensions(_config: &AppConfig) -> WebExtensionRegist
         {
             continue;
         }
-        // The Web plugin owns its static UI; API calls are dispatched to the
-        // host-side plugin cdylib by `rpi-voice-input`'s own HTTP handler.
+        // The Web plugin owns its static UI. The `rpi-voice-input` API is
+        // built into rpi-httpcore and mounted only while this manifest exists.
         let api_prefix = manifest
             .api_prefix
             .unwrap_or_else(|| format!("/api/v1/extensions/{}", manifest.name));
-        let _ = (manifest.version, manifest.title, manifest.ui, manifest.assets_prefix, manifest.capabilities);
-        let _ = registry.register_static(
-            &manifest.name,
-            dir.join("ui"),
-            api_prefix,
+        let name = manifest.name.clone();
+        let ui = if manifest.ui.is_empty() {
+            format!("/extensions/{name}/voice-input.js")
+        } else {
+            manifest.ui.clone()
+        };
+        let assets_prefix = manifest
+            .assets_prefix
+            .or_else(|| Some(format!("/extensions/{name}")));
+        registry.register_manifest(
+            rpi_httpcore::WebExtensionManifest {
+                name: manifest.name,
+                version: manifest.version,
+                title: manifest.title,
+                ui,
+                assets_prefix,
+                api_prefix: Some(api_prefix),
+                capabilities: manifest.capabilities,
+            },
+            {
+                let ui_dir = assets_dir.join("ui");
+                if ui_dir.is_dir() { ui_dir } else { assets_dir }
+            },
         );
     }
     registry
