@@ -17,6 +17,8 @@ export interface BulkSessionMetadataResult {
   skipped: { sessionId: string; code: string; error: string }[];
 }
 
+import type { WebExtensionDescriptor } from "./webExtensions";
+
 export interface Capabilities {
   desktopAttached?: boolean;
   desktopLivePrompt?: boolean;
@@ -41,6 +43,8 @@ export interface Capabilities {
    * requests that target the session, so browser-local typing does not count.
    */
   sessionIdleTimeoutSeconds?: number | null;
+  /** Optional UI extensions installed on the host (empty by default). */
+  webExtensions?: WebExtensionDescriptor[];
   /**
    * Whether the service asks a model for session names. It is a service
    * setting (`autoName` / `--no-auto-name`), not a browser preference, so the

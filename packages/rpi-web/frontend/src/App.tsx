@@ -64,6 +64,7 @@ import { FilePreview } from "./FilePreview";
 import { readPreviewLink } from "./previewLink";
 import type { ProjectFileLink } from "./messageLinks";
 import { speakableText, splitForSpeech } from "./speech";
+import { loadWebExtensions } from "./webExtensions";
 import { MarkdownBody } from "./MarkdownBody";
 import { ShellCommand } from "./ShellCommand";
 import { GrepResult, parseGrepOutput } from "./GrepResult";
@@ -3821,6 +3822,13 @@ export default function App() {
         const caps = await api.capabilities();
         if (cancelled) return;
         setCapabilities(caps);
+        void loadWebExtensions(
+          caps.webExtensions,
+          () => document.querySelector<HTMLTextAreaElement>(".composer textarea"),
+          () => draftBySession.current.get(sessionId ?? "") ?? "",
+          (value) => updateDraft(value, sessionId),
+          (message) => note(message),
+        );
         if (
           caps.desktopAttached ||
           caps.supportedActions?.includes("projects")
