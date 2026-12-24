@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[cfg(rpi_live_commands)]
+mod commands;
 mod lifecycle;
+#[cfg(rpi_plugin_services)]
+mod service;
 
 pub use lifecycle::rpi_plugin_register;
 
@@ -22,6 +26,10 @@ const TODO_ENTRY: &str = "todo-state";
 
 struct Registration {
     runtime: PluginApi,
+    #[cfg(rpi_live_commands)]
+    commands: Option<i64>,
+    #[cfg(rpi_plugin_events)]
+    changes: Option<i64>,
     store: Mutex<Store>,
     // Serialize restore and persistence without holding the store during host
     // calls. Only an explicit session reload can clear blocked recovery.
@@ -32,6 +40,10 @@ struct Registration {
 impl Registration {
     fn new(runtime: PluginApi) -> Self {
         Self {
+            #[cfg(rpi_live_commands)]
+            commands: commands::install(&runtime),
+            #[cfg(rpi_plugin_events)]
+            changes: rpi_plugin_sdk::plugin_events::publisher(&runtime, "todo.changed").ok(),
             runtime,
             store: Mutex::new(Store::default()),
             commit_gate: Mutex::new(()),
@@ -50,6 +62,8 @@ impl Registration {
 
 #[derive(Default)]
 struct Store {
+    #[cfg(rpi_live_commands)]
+    commands: commands::Identities,
     committed: TodoState,
     recovery: Recovery,
 }
@@ -144,7 +158,7 @@ impl Registration {
 
     // Caller holds the commit gate. A failed restore must not expose state from the
     // previous branch or allow an implicit retry on the next tool invocation.
-    fn restore_from_branch(&self) -> Result<(), String> {
+    fn restore_from_branch(&self) -> Result<Value, String> {
         let restored = (|| {
             let value = self
                 .call_runtime(
@@ -163,27 +177,37 @@ impl Registration {
                 return Err("branch response exceeded snapshot limit".to_string());
             }
             let Some(entry) = entries.first() else {
-                return Ok(TodoState::default());
+                return Ok((TodoState::default(), value));
             };
             if entry.get("type").and_then(Value::as_str) != Some("custom")
                 || entry.get("customType").and_then(Value::as_str) != Some(TODO_ENTRY)
             {
                 return Err("branch response contains an unexpected entry".to_string());
             }
-            parse_todos(entry.get("data").unwrap_or(&Value::Null))
-                .ok_or_else(|| "invalid todo-state snapshot".to_string())
+            let state = parse_todos(entry.get("data").unwrap_or(&Value::Null))
+                .ok_or_else(|| "invalid todo-state snapshot".to_string())?;
+            Ok((state, value))
         })();
         let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
         match restored {
-            Ok(restored) => {
+            Ok((restored, value)) => {
+                #[cfg(rpi_live_commands)]
+                {
+                    store
+                        .commands
+                        .restore(&restored, &value["entries"][0]["id"]);
+                    self.sync_commands(&restored, &store.commands);
+                }
                 store.committed = restored;
                 store.recovery = Recovery::Ready;
-                Ok(())
+                Ok(value)
             }
             Err(error) => {
                 let error = format!(
                     "todo restore failed: {error}; explicitly reload the session before retrying"
                 );
+                #[cfg(rpi_live_commands)]
+                self.sync_commands(&TodoState::default(), &store.commands);
                 store.recovery = Recovery::Blocked(error.clone());
                 Err(error)
             }
@@ -193,19 +217,25 @@ impl Registration {
     // Caller holds the commit gate. Navigation need not dispatch SessionTree, so every
     // unblocked use reads the latest self-contained snapshot on the current branch.
     fn current_state(&self) -> Result<TodoState, String> {
+        self.snapshot().map(|(state, _)| state)
+    }
+
+    fn snapshot(&self) -> Result<(TodoState, Value), String> {
         {
             let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
             if let Recovery::Blocked(error) = &store.recovery {
                 return Err(error.clone());
             }
         }
-        self.restore_from_branch()?;
-        Ok(self
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .committed
-            .clone())
+        let branch = self.restore_from_branch()?;
+        Ok((
+            self.store
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .committed
+                .clone(),
+            branch,
+        ))
     }
 
     fn todo(&self, params: &Value) -> Result<String, String> {
@@ -216,16 +246,33 @@ impl Registration {
         if next == committed {
             return Ok(response);
         }
-        let acknowledgement = self.call_runtime(
-            RuntimeActionId::AppendEntry,
-            json!({"customType": TODO_ENTRY, "data": state_json(&next)}),
-        );
+        self.commit(next, None)?;
+        Ok(response)
+    }
+
+    // Both the tool and service share the same commit gate and acknowledgment rules.
+    fn commit(&self, next: TodoState, expected: Option<Value>) -> Result<(), String> {
+        let mut args = json!({"customType": TODO_ENTRY, "data": state_json(&next)});
+        let scoped = expected.is_some();
+        if let Some(expected) = expected {
+            args["expected"] = expected;
+        }
+        let acknowledgement = self.call_runtime(RuntimeActionId::AppendEntry, args);
         match acknowledgement {
             Ok(value)
-                if value
-                    .get("entryId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.trim().is_empty()) => {}
+                if (!scoped || value["scoped"] == true)
+                    && value
+                        .get("entryId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                #[cfg(rpi_live_commands)]
+                {
+                    let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                    store.commands.commit(&next, &value["entryId"]);
+                    self.sync_commands(&next, &store.commands);
+                }
+            }
             // A nonzero host return is a rejected append, not a commit. Keep the
             // previously committed state readable and do not consume an ID.
             Err(RuntimeFailure::Rejected(error)) => {
@@ -246,11 +293,25 @@ impl Registration {
                 return Err(error);
             }
         }
+        #[cfg(rpi_plugin_events)]
+        let counts = self.changes.map(|token| {
+            let completed = next.todos.iter().filter(|item| item.done).count();
+            (
+                token,
+                json!({"total":next.todos.len(),"completed":completed}),
+            )
+        });
         self.store
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .committed = next;
-        Ok(response)
+        // Notification failure cannot undo the commit or trigger a retry.
+        #[cfg(rpi_plugin_events)]
+        if let Some((token, counts)) = counts {
+            let _ =
+                rpi_plugin_sdk::plugin_events::publish(&self.runtime, token, &counts.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -563,6 +624,10 @@ fn register(api: &PluginApi, cleanup: Option<lifecycle::Register>) -> i32 {
         if rc != 0 {
             return rc;
         }
+    }
+    #[cfg(rpi_plugin_services)]
+    if cleanup.is_some() {
+        service::install(api);
     }
     let schema = Box::new(tool_schema());
     let rc = register_tool(&*schema, execute, poll, cancel, destroy, free_string);

@@ -8,6 +8,7 @@ mod durable;
 mod footer;
 mod initial;
 mod launch;
+mod live_commands;
 mod options_picker;
 mod plugin;
 mod provider_auth;
@@ -18,6 +19,7 @@ mod resource_browser;
 mod session;
 mod session_export;
 mod session_menu;
+mod suggestion;
 mod tree;
 mod ui;
 

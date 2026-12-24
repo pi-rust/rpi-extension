@@ -150,10 +150,15 @@ fn tool_result(mut value: Value) -> String {
         Some(content) => content,
         None => json!([{"type":"text","text":value.to_string()}]),
     };
-    // Exact native selection exposes only content/details and trusted isError.
+    // Exact selection carries the child payload and trusted error state.
     // Keep diagnostics in the internal summary, not in native selected details.
     let native = if let Some(exact) = exact.filter(|_| value["status"] == "completed") {
-        json!({"content":exact["content"],"details":exact["details"],"terminate":terminate})
+        let mut result =
+            json!({"content":exact["content"],"details":exact["details"],"terminate":terminate});
+        if let Some(output) = exact.get("structuredContent") {
+            result["structuredContent"] = output.clone();
+        }
+        result
     } else {
         json!({"content":content,"details":value,"terminate":terminate})
     };
@@ -291,7 +296,7 @@ fn schema() -> rpi_plugin_sdk::StableToolSchema {
             "Use tools.call for a tool named release.",
         ).into()),
         parameters: StbString::from_string(json!({
-            "type":"object", "x-rpi-execution-mode":"sequential", "x-rpi-result-envelope":1, "properties": {
+            "type":"object", "x-rpi-execution-mode":"sequential", "x-rpi-result-envelope":1, "x-rpi-codemode":1, "properties": {
                 "action":{"type":"string","enum":["list","execute"],"default":"execute","description":"execute (default) runs code; list pages the effective invocation catalog without running code. Follow nextOffset until null."},
                 "code":{"type":"string","minLength":1,"description":"JavaScript async function body, not TypeScript; required for execute. 1..65536 UTF-8 bytes. Return a JSON-compatible value (up to 1 MiB)."},
                 "timeoutMs":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"Execute-only total deadline in milliseconds, including catalog discovery; default 30000, range 1..120000. Invalid values are rejected. Timeout does not undo tool effects."},

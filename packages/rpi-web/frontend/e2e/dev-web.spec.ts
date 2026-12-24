@@ -2128,6 +2128,81 @@ test("multi-select session actions pin and archive in bulk", async ({
   ).toBeVisible();
 });
 
+test("a selected checkbox keeps its filled styling in every interaction state", async ({
+  page,
+}) => {
+  await mockHost(page, { additionalSessions: 2 });
+  await page.goto("/");
+  await clickRowAction(page, "Session actions: Mock session");
+  await page
+    .getByRole("menuitem", { name: "Multi-select", exact: true })
+    .first()
+    .click();
+  const first = page.getByRole("checkbox", {
+    name: "Select session: Mock session",
+  });
+  const last = page.getByRole("checkbox", {
+    name: "Select session: Recent session 2",
+  });
+  await last.click();
+  const surface = (locator: typeof first) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      const icon = element.querySelector("svg");
+      return {
+        background: style.backgroundColor,
+        border: style.borderColor,
+        color: style.color,
+        icon: icon ? getComputedStyle(icon).color : null,
+      };
+    });
+  const settled = await surface(first);
+  await expect(last).toHaveAttribute("aria-checked", "true");
+  // The last clicked row is still under the pointer; its filled box and light
+  // check mark must match the earlier selected rows in every pointer state.
+  await last.hover();
+  await expect.poll(() => surface(last)).toEqual(settled);
+  await last.focus();
+  await expect.poll(() => surface(last)).toEqual(settled);
+  await last.evaluate((element) => {
+    element.dispatchEvent(
+      new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }),
+    );
+  });
+  await expect.poll(() => surface(last)).toEqual(settled);
+});
+
+test("a bulk archive shows its spinner on the archive button, not on delete", async ({
+  page,
+}) => {
+  await mockHost(page, { additionalSessions: 2 });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/v1/sessions/metadata/batch", async (route) => {
+    await pending;
+    return route.fallback();
+  });
+  await page.goto("/");
+  await clickRowAction(page, "Session actions: Mock session");
+  await page
+    .getByRole("menuitem", { name: "Multi-select", exact: true })
+    .first()
+    .click();
+  const archive = page.getByRole("button", { name: "Archive", exact: true });
+  const remove = page.getByRole("button", {
+    name: "Delete permanently",
+    exact: true,
+  });
+  await archive.click();
+  await expect(archive.locator(".spin")).toHaveCount(1);
+  await expect(remove.locator(".spin")).toHaveCount(0);
+  await expect(remove.locator(".lucide-x")).toHaveCount(1);
+  release();
+  await expect(page.locator(".session-selection-bar")).toHaveCount(0);
+});
+
 test("multi-select session actions delete sessions in bulk", async ({
   page,
 }) => {
@@ -21090,6 +21165,16 @@ test("settings hide a footer readout without touching the values or the details 
   // The readout toggles fold behind their section row until opened.
   const summary = settings.locator(".footer-metric-summary");
   await expect(summary).toBeVisible();
+  // Only one disclosure chevron (on the right): the global summary:before
+  // marker would add a second, left-hand chevron and mis-align the row.
+  await expect
+    .poll(() =>
+      summary.evaluate((node) => ({
+        before: getComputedStyle(node, "::before").content,
+        after: getComputedStyle(node, "::after").content,
+      })),
+    )
+    .toEqual({ before: "none", after: '"›"' });
   await expect(
     settings.getByRole("checkbox", { name: "Cache hit", exact: true }),
   ).toHaveCount(0);

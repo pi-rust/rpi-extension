@@ -1,4 +1,5 @@
 //! Resolve the native adapter's implicit configuration against the tool call's cwd.
+use rpi_mcp_core::{MODERN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -12,13 +13,26 @@ pub(crate) fn with_config_path<'a>(
     if !params.is_object() {
         return Err("MCP parameters must be an object".into());
     }
+    if params.get("url").is_some()
+        && (params.get("server").is_some() || params.get("configPath").is_some())
+    {
+        return Err("url is mutually exclusive with server and configPath".into());
+    }
+    // The tool schema leaves version validation to the adapter, even for configured targets.
+    if params.get("protocolVersion").is_some_and(|version| {
+        !matches!(
+            version.as_str(),
+            Some(MODERN_PROTOCOL_VERSION | PROTOCOL_VERSION)
+        )
+    }) {
+        return Err(format!(
+            "unsupported MCP protocolVersion: expected {MODERN_PROTOCOL_VERSION} or {PROTOCOL_VERSION}"
+        ));
+    }
     if params.get("configPath").is_some() || params.get("url").is_some() {
         return Ok(Cow::Borrowed(params));
     }
-    let agent_dir = std::env::var_os("RPI_CODING_AGENT_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".rpi/agent")));
+    let agent_dir = agent_directory(params);
     let cwd = std::path::absolute(cwd).map_err(|e| format!("resolve MCP workspace: {e}"))?;
     let path = discover(
         &cwd,
@@ -34,6 +48,19 @@ pub(crate) fn with_config_path<'a>(
     let path = std::path::absolute(path).map_err(|e| format!("resolve MCP config: {e}"))?;
     params["configPath"] = json!(path.to_str().ok_or("MCP config path must be UTF-8")?);
     Ok(Cow::Owned(params))
+}
+
+pub(crate) fn agent_directory(params: &Value) -> Option<PathBuf> {
+    params[rpi_plugin_sdk::HOST_CONTEXT_KEY]["agentDir"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("RPI_CODING_AGENT_DIR")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::home_dir().map(|home| home.join(".rpi/agent")))
 }
 
 fn discover(

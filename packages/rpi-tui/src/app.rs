@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rpi_extcore::host::HostSession;
@@ -21,6 +22,7 @@ use crate::session::Session;
 use crate::session::HISTORY_PAGE_SIZE;
 use crate::session_export::Export;
 use crate::session_menu::SessionMenu;
+use crate::suggestion;
 use crate::tree::Tree;
 use crate::ui::{Draft, HistoryStep, Input, Screen, Shortcut};
 use crate::{Open, Options};
@@ -68,6 +70,7 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
         let mut projection = rpi_extcore::message::LiveMessageProjection::default();
         let mut commands = JoinSet::new();
         let mut state = ViewState::default();
+        state.suggest_bin = options.native.clone();
         let result = tokio::select! {
             result = run_session(&session, &mut screen, &mut commands, &mut state, None, initial, async || {
                 match events.recv().await? {
@@ -89,6 +92,7 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
             .await;
         return result.and(cleanup);
     }
+    let suggest_bin = options.native.clone();
     let config = BackendConfig {
         project: options.project_dir()?,
         rpi_bin: options.native,
@@ -133,8 +137,9 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
         }
     }
     .map_err(|error| error.to_string())?;
+    let remote = matches!(&options.open, Open::Remote(_));
     let result = tokio::select! {
-        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), mode, initial) => result,
+        result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), mode, initial, suggest_bin, remote) => result,
         _ = &mut stop => Ok(None),
     };
     drop(screen);
@@ -212,6 +217,8 @@ async fn run_local(
     launcher: Option<&str>,
     mode: SessionMode,
     mut initial: VecDeque<Value>,
+    suggest_bin: std::path::PathBuf,
+    remote: bool,
 ) -> Result<Option<(String, SessionMode)>, String> {
     let Some(mut id) = open_session(&service, screen, open, launcher).await? else {
         return Ok(None);
@@ -219,8 +226,14 @@ async fn run_local(
     let mut notice = None;
     let mut state = ViewState {
         mode,
+        suggest_bin,
+        suggest_session: Arc::new(Mutex::new(id.clone())),
+        remote,
         ..Default::default()
     };
+    // Leaving the session (normal end or error) invalidates every in-flight
+    // suggestion task.
+    let _suggestion_scope = SuggestionScope(state.suggest_generation.clone());
     loop {
         let host = service
             .live_session(&id)
@@ -297,12 +310,21 @@ async fn run_local(
                 false
             }
         };
+        if switched {
+            screen.set_ghost_suggestion(None);
+            // An in-flight suggestion belongs to the previous session.
+            if let Ok(mut session) = state.suggest_session.lock() {
+                *session = id.clone();
+            }
+        }
         state.reset_after_switch(switched.then_some(&action));
     }
 }
 
+type CommandTasks = JoinSet<(String, Option<String>, Result<Value, String>)>;
+
 enum SlashTarget {
-    Command,
+    Command(Option<String>),
     Template,
     Prompt,
 }
@@ -422,7 +444,7 @@ enum Update {
 async fn run_session(
     session: &Session,
     screen: &mut Screen,
-    commands: &mut JoinSet<(String, Result<Value, String>)>,
+    commands: &mut CommandTasks,
     state: &mut ViewState,
     notice: Option<Result<String, String>>,
     mut initial: VecDeque<Value>,
@@ -539,6 +561,9 @@ async fn run_session(
                 if state.git_branch!=branch {state.git_branch=branch;state.render_status(screen);}
             }
             _ = async { tokio::select! { _ = tick.tick() => {}, _ = input_wake.notified() => {} } } => {
+                // An arrow or a shortcut can leave the draft unchanged and produce no
+                // Input. Let the editor handle it, then cancel before checking the deadline.
+                let keys_before = screen.key_sequence();
                 let input = if let Some(menu) = state.sessions.as_mut().filter(|_| state.dialogs.is_empty()) {
                     screen.poll_picker(menu)?
                 } else {
@@ -554,9 +579,14 @@ async fn run_session(
                                 }
                             }
                         }
-                        input => input.or_else(|| state.editor_auto_submit(screen)),
+                        input => input,
                     }
                 };
+                if state.auto_submit.is_some() && (screen.key_sequence() != keys_before || input.is_some()) {
+                    state.auto_submit = None;
+                    state.update_draft_status(screen);
+                }
+                let input = input.or_else(|| state.editor_auto_submit(screen));
                 if input.is_none() {
                     state.load_session_rows(screen).await;
                     if let Some(tree) = &mut state.tree {
@@ -585,9 +615,6 @@ async fn run_session(
                     {
                         initial.clear();
                     }
-                    if matches!(input, Input::Submit { .. } | Input::Interrupt | Input::Escape) {
-                        state.auto_submit = None;
-                    }
                     match state.handle_input(session, screen, input, commands).await {
                         Ok(true) => break Ok(state.next_session.take()),
                         Ok(false) => {},
@@ -602,15 +629,15 @@ async fn run_session(
                 }
             }
             _ = editor_tick.tick() => {
-                screen.tick_working();
+                screen.tick_working(state.retry.is_some());
             }
             output = commands.join_next(), if !commands.is_empty() => {
                 match output {
-                    Some(Ok((name, Err(error)))) if name == "durable_view" => screen.error(&error),
-                    Some(Ok((name, result))) if name == "oauth" => {
+                    Some(Ok((name, _, Err(error)))) if name == "durable_view" => screen.error(&error),
+                    Some(Ok((name, _, result))) if name == "oauth" => {
                         state.oauth_result(session, screen, commands, result);
                     }
-                    Some(Ok((name, Ok(result)))) if name == "/reload" => {
+                    Some(Ok((name, _, Ok(result)))) if name == "/reload" => {
                         if result["hadErrors"] != true && screen.discover_themes() {
                             screen.reconcile_theme(session.local_resources().await);
                         }
@@ -632,8 +659,8 @@ async fn run_session(
                             state.render_status(screen);
                         }
                     }
-                    Some(Ok((name, Ok(result)))) => state.command_result(screen, name, result),
-                    Some(Ok((_, Err(error)))) => screen.notice(&error),
+                    Some(Ok((name, id, Ok(result)))) => state.command_result(screen, name, id, result),
+                    Some(Ok((_, _, Err(error)))) => screen.notice(&error),
                     Some(Err(error)) => screen.notice(&error.to_string()),
                     None => {},
                 }
@@ -1131,6 +1158,9 @@ struct ViewState {
     after_turn: Option<SessionAction>,
     navigated_leaf: Option<String>,
     running: bool,
+    retry: Option<Arc<rpi_tui::StatusIndicator>>,
+    retried: bool,
+    aborting: bool,
     settled_status: ProgramState,
     settled_error: Option<String>,
     mode: SessionMode,
@@ -1176,18 +1206,46 @@ struct ViewState {
     history_starts: Vec<String>,
     live_assistant: Option<Value>,
     command_dialog: Option<CommandDialog>,
+    catalog: crate::live_commands::Catalog,
     tree: Option<Tree>,
     sessions: Option<SessionMenu>,
     reclaimed: VecDeque<Draft>,
     queue_visible: bool,
     paged_reclaim: bool,
     last_recovered_batch: Option<String>,
+    /// Monotonic id so an in-flight suggestion is dropped after a new prompt
+    /// or session switch.
+    suggest_generation: Arc<AtomicU64>,
+    /// Owning session of in-flight suggestions; a result is published only
+    /// while this still names the session on screen.
+    suggest_session: Arc<Mutex<String>>,
+    /// Remote sessions never generate suggestions from the mirrored
+    /// conversation.
+    remote: bool,
+    /// Native `rpi` executable used for the suggestion child (from `--rpi`).
+    suggest_bin: std::path::PathBuf,
+}
+
+/// Bumping one generation per session scope: dropping it (session end,
+/// early return or unwind) discards every suggestion task it spawned.
+struct SuggestionScope(Arc<AtomicU64>);
+
+impl Drop for SuggestionScope {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl ViewState {
     fn reset_after_switch(&mut self, switched_to: Option<&SessionAction>) {
+        let generation = self.suggest_generation.clone();
+        generation.fetch_add(1, Ordering::SeqCst);
         let mut next = Self {
             mode: self.mode,
+            suggest_generation: generation,
+            suggest_session: self.suggest_session.clone(),
+            remote: self.remote,
+            suggest_bin: self.suggest_bin.clone(),
             ..Default::default()
         };
         // Released drafts belong to the editor. /new keeps the whole draft
@@ -1201,14 +1259,49 @@ impl ViewState {
         *self = next;
     }
 
+    fn invalidate_suggestions(&self) {
+        self.suggest_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn schedule_suggestion(&self, screen: &Screen) {
+        if self.remote {
+            // A remote session never hands its conversation to a local
+            // model process.
+            return;
+        }
+        let expected = self
+            .suggest_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        let session_tag = self
+            .suggest_session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let messages: Vec<Value> = self.messages.iter().rev().take(20).rev().cloned().collect();
+        suggestion::request_suggestion(
+            screen.ghost_handle(),
+            self.suggest_generation.clone(),
+            expected,
+            session_tag,
+            self.suggest_session.clone(),
+            self.remote,
+            messages,
+            &self.model,
+            &self.cwd,
+            &self.suggest_bin,
+        );
+    }
+
     async fn configure_extension_ui(&mut self, session: &Session, screen: &Screen) {
         self.last_editor = None;
+        self.catalog.dirty = true;
         screen.configure_shortcuts(&Value::Null);
         screen.clear_completion();
         if session.supports("configure_extension_ui") {
             let editor = self.mode.can_switch() && matches!(session, Session::Local { .. });
             if let Ok(reply) = session
-                .command(json!({"type":"configure_extension_ui","status":true,"draft":editor,"workspace":editor}))
+                .command(json!({"type":"configure_extension_ui","status":true,"draft":editor,"workspace":editor,"commandChanges":editor}))
                 .await
             {
                 self.share_editor = editor && reply["draft"] == true;
@@ -1244,6 +1337,7 @@ impl ViewState {
             screen.clear_completion();
             return;
         }
+        self.catalog.observe_draft(&draft.0);
         let changed = self.last_editor.as_ref() != Some(&draft);
         if changed {
             self.completion_retries = 4;
@@ -1283,16 +1377,27 @@ impl ViewState {
         }
     }
 
+    fn update_draft_status(&self, screen: &Screen) {
+        let remaining = self
+            .auto_submit
+            .as_ref()
+            .map(|(deadline, _)| deadline.saturating_duration_since(tokio::time::Instant::now()));
+        screen.draft_status(self.aborting, remaining);
+    }
+
     fn editor_auto_submit(&mut self, screen: &Screen) -> Option<Input> {
         let (deadline, draft) = self.auto_submit.as_ref()?;
-        if screen.editor_draft().0 != *draft {
+        if self.running || screen.dialog_open() || screen.editor_draft().0 != *draft {
             self.auto_submit = None;
+            self.update_draft_status(screen);
             return None;
         }
-        if tokio::time::Instant::now() < *deadline || self.running || screen.dialog_open() {
+        if tokio::time::Instant::now() < *deadline {
+            self.update_draft_status(screen);
             return None;
         }
         self.auto_submit = None;
+        self.update_draft_status(screen);
         Some(Input::Submit {
             text: screen.take_editor_text(),
             follow_up: false,
@@ -1501,6 +1606,10 @@ impl ViewState {
             .and_then(Value::as_array_mut)
             .map(std::mem::take)
             .unwrap_or_default();
+        // A wholesale history replacement invalidates any suggestion built
+        // from the previous window.
+        self.invalidate_suggestions();
+        screen.set_ghost_suggestion(None);
         // The native journal append can precede user_shell_finished. A
         // snapshot in that interval must not mount the live card a second
         // time alongside its recorded result. Keep the slot until its event.
@@ -1583,6 +1692,11 @@ impl ViewState {
             snapshot["status"].as_str(),
             Some("running" | "awaiting_input")
         );
+        self.retry = None;
+        if !self.running {
+            self.aborting = false;
+            self.retried = false;
+        }
         self.dialogs = snapshot["pendingDialogs"]
             .as_array()
             .into_iter()
@@ -1672,7 +1786,14 @@ impl ViewState {
         };
         // A user shell owns its elapsed-time card. Only an agent turn
         // drives the working editor border and busy window title.
-        screen.program_status(program_state, self.running, message);
+        self.update_draft_status(screen);
+        screen.program_status(
+            program_state,
+            self.running,
+            message,
+            self.retry.as_ref(),
+            self.aborting,
+        );
         if let Some(dialog) = self.dialogs.front() {
             screen.ask(
                 dialog["requestId"].as_str().unwrap_or_default(),
@@ -1698,7 +1819,13 @@ impl ViewState {
         screen.sync_side();
     }
 
-    fn command_result(&mut self, screen: &mut Screen, name: String, result: Value) {
+    fn command_result(
+        &mut self,
+        screen: &mut Screen,
+        name: String,
+        live_id: Option<String>,
+        result: Value,
+    ) {
         let kind = result["kind"].as_str();
         if matches!(kind, None | Some("message")) && screen.command_plan(&result["details"]) {
             return;
@@ -1714,6 +1841,7 @@ impl ViewState {
                 None
             };
             self.command_dialog = Some(CommandDialog {
+                live_id,
                 selector,
                 name,
                 value: result,
@@ -1738,6 +1866,10 @@ impl ViewState {
         screen: &mut Screen,
         event: &Value,
     ) -> Result<(), String> {
+        if event["type"] == "agent_start" {
+            self.invalidate_suggestions();
+            screen.set_ghost_suggestion(None);
+        }
         if self.queue_visible
             && ((event["type"] == "session_entry_committed" && event["messageRole"] == "user")
                 || (event["type"] == "message_end" && event["message"]["role"] == "user"))
@@ -1829,12 +1961,23 @@ impl ViewState {
                 };
             self.on_event(screen, display_event.as_ref().unwrap_or(event));
             if event["type"] == "agent_settled" {
-                // Refresh the native cut only after a run. Never advance the
-                // replay cursor from a history page or a partial tool event.
-                if event["error"].is_null()
-                    && self.history_starts.is_empty()
-                    && (self.before.is_some() || self.messages.len() >= HISTORY_PAGE_SIZE)
-                {
+                // A failed attempt may be visible without being journaled. Reconcile
+                // retries against the native page even when the last attempt failed.
+                // Keep independent errors (e.g. storage failures) on screen.
+                let retried = std::mem::take(&mut self.retried);
+                let final_diagnostic = self
+                    .messages
+                    .last()
+                    .and_then(crate::ui::assistant_diagnostic);
+                let refresh = if event["error"].is_null() {
+                    retried || self.before.is_some() || self.messages.len() >= HISTORY_PAGE_SIZE
+                } else {
+                    retried
+                        && final_diagnostic.is_some()
+                        && final_diagnostic == event["error"].as_str()
+                };
+                // Reading the terminal page must not advance the replay cursor.
+                if refresh && self.history_starts.is_empty() {
                     if let Err(error) = self.latest_history(session, screen).await {
                         screen.error(&error);
                     }
@@ -1850,6 +1993,9 @@ impl ViewState {
                 }
                 if self.update_model(session).await.is_ok() {
                     self.render_status(screen);
+                }
+                if settled_for_suggestion(event) {
+                    self.schedule_suggestion(screen);
                 }
             }
         }
@@ -1904,7 +2050,9 @@ impl ViewState {
         if let Some(id) = id {
             message["entryId"] = json!(id);
         }
-        if self.history_starts.is_empty() {
+        // Native history shows the summary at settlement. A pre-run
+        // compaction can otherwise scroll the prompt away mid-reply.
+        if self.history_starts.is_empty() && message["role"] != "compactionSummary" {
             match self
                 .resource_echo
                 .as_mut()
@@ -1925,6 +2073,12 @@ impl ViewState {
 
     fn on_event(&mut self, screen: &mut Screen, event: &Value) {
         match event["type"].as_str() {
+            Some("extension_commands_changed") if self.share_editor => {
+                self.catalog.dirty = true;
+                if screen.editor_draft().0.starts_with('/') {
+                    self.completion_retries = 1;
+                }
+            }
             Some("extension_panels") if self.share_editor => {
                 self.footer_visibility =
                     crate::footer::AutoVisibility::read(&event["footerVisibility"]);
@@ -1961,7 +2115,8 @@ impl ViewState {
                 {
                     self.auto_submit = event["autoSendMs"]
                         .as_u64()
-                        .filter(|millis| *millis > 0)
+                        // A draft injected during a turn stays editable after settlement.
+                        .filter(|millis| *millis > 0 && !self.running && !screen.dialog_open())
                         .and_then(|millis| {
                             tokio::time::Instant::now().checked_add(Duration::from_millis(millis))
                         })
@@ -2034,10 +2189,20 @@ impl ViewState {
                 });
                 if self.unsettled_messages > 0 && error.is_none() {
                     screen.retire_notices();
+                    // Search indices refer to the previous page. Native keeps an
+                    // older page mounted but replaces the active one on settlement.
+                    if self.history_starts.is_empty() {
+                        screen.close_search();
+                    }
                 }
                 let expanded = matches!(self.resource_echo.take(), Some(ResourceEcho::Displayed));
-                if self.history_starts.is_empty() {
-                    if expanded {
+                let on_latest = self.history_starts.is_empty();
+                let show_summary = on_latest
+                    && self.messages[start..]
+                        .iter()
+                        .any(|message| message["role"] == "compactionSummary");
+                if on_latest {
+                    if expanded || show_summary {
                         self.repaint(screen);
                     } else {
                         screen.settle_tools(&self.messages[start..]);
@@ -2048,8 +2213,8 @@ impl ViewState {
                 screen.pending_queue(&Value::Null);
                 if let Some(error) = error {
                     screen.notice(error);
-                } else if event["outcome"] == "compacted" {
-                    screen.notice("Conversation compacted");
+                } else if event["outcome"] == "compacted" && !show_summary {
+                    screen.notice("Conversation compacted.");
                 }
                 self.update_lifecycle(event);
             }
@@ -2060,7 +2225,13 @@ impl ViewState {
 
     fn update_lifecycle(&mut self, event: &Value) {
         match event["type"].as_str() {
+            Some("retry_scheduled") if self.running && !self.aborting => {
+                self.retried = true;
+                self.retry = retry_indicator(event).map(Arc::new);
+            }
             Some("agent_start") => {
+                self.auto_submit = None;
+                self.retry = None;
                 self.running = true;
                 self.navigated_leaf = None;
             }
@@ -2089,6 +2260,8 @@ impl ViewState {
                 .retain(|dialog| dialog["requestId"] != event["requestId"]),
             Some("agent_settled") => {
                 self.running = false;
+                self.retry = None;
+                self.aborting = false;
                 self.settled_status = settled_status(event);
                 self.settled_error = (self.settled_status == ProgramState::Error).then(|| {
                     event["error"]
@@ -2197,8 +2370,12 @@ impl ViewState {
         session: &Session,
         screen: &mut Screen,
         input: Input,
-        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        commands: &mut CommandTasks,
     ) -> Result<bool, String> {
+        if matches!(&input, Input::Submit { .. }) {
+            self.invalidate_suggestions();
+            screen.set_ghost_suggestion(None);
+        }
         if let Input::Shortcut(shortcut) = input {
             match shortcut {
                 Shortcut::CompleteCommand if self.sessions.is_some() => {
@@ -2229,7 +2406,6 @@ impl ViewState {
                             "Wait for active operations before opening the external editor".into(),
                         );
                     }
-                    self.auto_submit = None;
                     screen.edit_prompt_externally().await?;
                 }
 
@@ -2295,8 +2471,9 @@ impl ViewState {
         if let Some(dialog) = &self.command_dialog {
             let args = dialog.answer(input)?;
             let name = dialog.name.clone();
+            let live_id = dialog.live_id.clone();
             self.command_dialog = None;
-            spawn_command(commands, session, &name, &args.to_string());
+            spawn_command(commands, session, &name, &args.to_string(), live_id);
             self.render_status(screen);
             return Ok(false);
         }
@@ -2475,7 +2652,7 @@ impl ViewState {
             }
             Input::Escape => {
                 if self.document_active {
-                    spawn_command(commands, session, "/pet", "quiet");
+                    spawn_command(commands, session, "/pet", "quiet", None);
                     if !self.running {
                         return Ok(false);
                     }
@@ -2561,7 +2738,7 @@ impl ViewState {
                     let result = crate::durable::command(&session, &args)
                         .await
                         .map(Value::String);
-                    ("durable_view".to_owned(), result)
+                    ("durable_view".to_owned(), None, result)
                 });
             }
             "/compact" | "/resume-pending" => {
@@ -2708,7 +2885,7 @@ impl ViewState {
                 self.render_status(screen);
             }
             "/help" | "/commands" => {
-                let (commands, _) = Self::commands(session, word == "/help").await;
+                let (commands, _) = self.commands(session, word == "/help", None).await;
                 screen.help(&commands);
             }
             "/version" | "/v" => {
@@ -3134,7 +3311,7 @@ impl ViewState {
                         self.submit_prompt_or_restore(session, screen, &text, false)
                             .await?
                     }
-                    SlashTarget::Command => spawn_command(commands, session, word, args),
+                    SlashTarget::Command(id) => spawn_command(commands, session, word, args, id),
                 }
             }
             _ => {
@@ -3210,18 +3387,24 @@ impl ViewState {
             .await
     }
 
-    async fn slash_target(&self, session: &Session, name: &str) -> Result<SlashTarget, String> {
-        if name.is_empty() || !session.supports("get_context_inventory") {
-            return Ok(SlashTarget::Command);
+    async fn slash_target(&mut self, session: &Session, name: &str) -> Result<SlashTarget, String> {
+        if name.is_empty()
+            || (!session.supports("get_context_inventory") && !session.is_local_terminal())
+        {
+            return Ok(SlashTarget::Command(None));
         }
         // Only treat an unregistered slash line as chat when the owned native
         // host has explicitly identified both commands and loaded templates.
         // An absent catalog or RPC error must never turn a command into chat.
         let mut known_catalog = false;
+        let selected = self.catalog.take_selection(name);
         if session.supports("get_commands") {
             let data = session
-                .command(json!({"type":"get_commands","includeBuiltins":true}))
+                .command(json!({"type":"get_commands","includeBuiltins":true,"checkCommand":name}))
                 .await?;
+            if let Some(id) = self.catalog.resolve(&data, name, selected)? {
+                return Ok(SlashTarget::Command(Some(id)));
+            }
             known_catalog = data["commands"].is_array() && data["builtins"].is_array();
             for group in ["commands", "builtins"] {
                 if data[group]
@@ -3231,19 +3414,22 @@ impl ViewState {
                     .filter_map(|command| command["name"].as_str())
                     .any(|command| command.trim_start_matches('/') == name)
                 {
-                    return Ok(SlashTarget::Command);
+                    return Ok(SlashTarget::Command(None));
                 }
             }
         }
+        if !session.supports("get_context_inventory") {
+            return Ok(SlashTarget::Command(None));
+        }
         match ResourceBrowser::contains(session, Group::Templates, name).await {
-            Err(error) if error.contains("unknown command type") => Ok(SlashTarget::Command),
+            Err(error) if error.contains("unknown command type") => Ok(SlashTarget::Command(None)),
             Err(error) => Err(error),
             // Native completion offers /NAME, but the harness expands only
             // /template:NAME. Preserve the exact line for the owned host,
             // including an unregistered /skill:NAME or /template:NAME.
             Ok(_) if known_catalog && session.is_local_terminal() => Ok(SlashTarget::Prompt),
             Ok(true) => Ok(SlashTarget::Template),
-            Ok(false) => Ok(SlashTarget::Command),
+            Ok(false) => Ok(SlashTarget::Command(None)),
         }
     }
 
@@ -3438,8 +3624,10 @@ impl ViewState {
     }
 
     async fn commands(
+        &mut self,
         session: &Session,
         help: bool,
+        check: Option<&str>,
     ) -> (Vec<(String, Option<String>)>, HashSet<&'static str>) {
         const COMMANDS: &[&str] = &[
             "/changelog",
@@ -3482,10 +3670,19 @@ impl ViewState {
         // local catalog as a fallback for older hosts and frontend-only commands.
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
-        if let Ok(reply) = session
-            .command(json!({"type":"get_commands","includeBuiltins":true}))
-            .await
-        {
+        let mut request = json!({"type":"get_commands","includeBuiltins":true});
+        if let Some(name) = check {
+            request["checkCommand"] = json!(name);
+        }
+        if let Ok(reply) = session.command(request).await {
+            self.catalog.update(&reply);
+            if let Some(name) = check {
+                if self.catalog.withdrawn(name)
+                    || reply["wasLiveCommand"] == true && !self.catalog.contains(name)
+                {
+                    return (Vec::new(), HashSet::new());
+                }
+            }
             for group in ["builtins", "commands"] {
                 for row in reply[group].as_array().into_iter().flatten() {
                     if let Some(name) = row["name"].as_str() {
@@ -3541,9 +3738,16 @@ impl ViewState {
         (candidates, local)
     }
 
-    async fn command_matches(session: &Session, prefix: &str) -> Vec<(String, Option<String>)> {
-        let (mut candidates, local) = Self::commands(session, false).await;
+    async fn command_matches(
+        &mut self,
+        session: &Session,
+        prefix: &str,
+    ) -> Vec<(String, Option<String>)> {
         let query = prefix.strip_prefix('/').unwrap_or(prefix);
+        let (mut candidates, local) = self.commands(session, false, Some(query)).await;
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         if session.supports("get_context_inventory") {
             // Keep the unqualified inventory query compatible with older hosts.
             let groups: &[(&str, &str, &str)] = if let Some(name) = query.strip_prefix("skill:") {
@@ -3580,26 +3784,55 @@ impl ViewState {
         matches
     }
 
-    async fn command_completion(session: &Session, draft: &str, cursor: usize) -> Option<Value> {
+    async fn command_completion(
+        &mut self,
+        session: &Session,
+        draft: &str,
+        cursor: usize,
+    ) -> Option<Value> {
         let prefix = draft.get(..cursor)?;
         if !prefix.starts_with('/') || prefix.contains(char::is_whitespace) {
             return None;
         }
         let end = draft.find(char::is_whitespace).unwrap_or(draft.len());
-        let items = Self::command_matches(session, prefix)
-            .await
+        let matches = self.command_matches(session, prefix).await;
+        self.catalog.observe_draft(draft);
+        if self.catalog.withdrawn(draft[1..end].trim()) {
+            return Some(Value::Null);
+        }
+        let items = matches
             .into_iter()
             .take(40)
-            .map(|(name, description)| json!({"text":name,"description":description,"space":false}))
+            .map(|(name, description)| {
+                json!({"text":name,"description":description,"space":false,
+                "liveCommandId":self.catalog.binding_id(&name)})
+            })
             .collect::<Vec<_>>();
         Some(json!({"start":0,"end":end,"items":items,"commandName":true}))
     }
 
     async fn completion_frame(
-        &self,
+        &mut self,
         session: &Session,
         draft: &(String, usize),
     ) -> Result<Value, String> {
+        self.catalog.observe_draft(&draft.0);
+        if let Some((name, _)) = draft
+            .0
+            .strip_prefix('/')
+            .and_then(|s| s.split_once(char::is_whitespace))
+        {
+            // A paste can skip the slash-name popup. Load the catalog only
+            // when necessary, and never include argument text in this query.
+            if name.contains('-') && self.catalog.dirty && session.supports("get_commands") {
+                let data = session.command(json!({"type":"get_commands"})).await?;
+                self.catalog.update(&data);
+                self.catalog.observe_draft(&draft.0);
+            }
+            if let Some(frame) = self.catalog.arguments(&draft.0, draft.1) {
+                return Ok(frame);
+            }
+        }
         let mut frame = Value::Null;
         if self.share_editor && session.supports("complete_editor") {
             frame = session
@@ -3622,14 +3855,18 @@ impl ViewState {
             }
         }
         if frame["items"].is_null() {
-            if let Some(commands) = Self::command_completion(session, &draft.0, draft.1).await {
+            if let Some(commands) = self.command_completion(session, &draft.0, draft.1).await {
                 return Ok(commands);
             }
         }
         Ok(frame)
     }
 
-    async fn lookup_completion(&self, session: &Session, screen: &Screen) -> Result<(), String> {
+    async fn lookup_completion(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+    ) -> Result<(), String> {
         let draft = screen.editor_draft();
         if draft.0.len() > 65_536 || provider_auth::login_args(&draft.0).is_some() {
             screen.clear_completion();
@@ -3711,7 +3948,7 @@ impl ViewState {
     fn check_provider_configuration(
         &self,
         session: &Session,
-        commands: &JoinSet<(String, Result<Value, String>)>,
+        commands: &CommandTasks,
         kind: &str,
     ) -> Result<(), String> {
         if !self.can_edit_providers(session) || !session.supports(kind) {
@@ -3750,7 +3987,7 @@ impl ViewState {
         &mut self,
         session: &Session,
         screen: &Screen,
-        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        commands: &mut CommandTasks,
         provider: &str,
     ) -> Result<(), String> {
         self.check_provider_configuration(session, commands, "delete_provider_config")?;
@@ -3779,7 +4016,7 @@ impl ViewState {
         &mut self,
         session: &Session,
         screen: &Screen,
-        commands: &JoinSet<(String, Result<Value, String>)>,
+        commands: &CommandTasks,
     ) -> Result<(), String> {
         self.check_provider_configuration(session, commands, "set_provider_config")?;
         self.options = None;
@@ -3792,7 +4029,7 @@ impl ViewState {
         &mut self,
         session: &Session,
         screen: &Screen,
-        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        commands: &mut CommandTasks,
         pick: Pick,
     ) -> Result<(), String> {
         self.options = None;
@@ -3843,7 +4080,7 @@ impl ViewState {
     fn start_oauth(
         &mut self,
         session: &Session,
-        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        commands: &mut CommandTasks,
         provider: String,
         action: OAuthAction,
         value: &str,
@@ -3869,7 +4106,7 @@ impl ViewState {
         &mut self,
         session: &Session,
         screen: &Screen,
-        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        commands: &mut CommandTasks,
         result: Result<Value, String>,
     ) {
         let Some(Login::Waiting {
@@ -3929,7 +4166,7 @@ impl ViewState {
         session: &Session,
         screen: &Screen,
         input: Input,
-        commands: &mut JoinSet<(String, Result<Value, String>)>,
+        commands: &mut CommandTasks,
     ) -> Result<(), String> {
         let setting_index = self.options.as_ref().and_then(|p| p.view.settings_index());
         let pick = match input {
@@ -4191,6 +4428,25 @@ impl ViewState {
                 .await?;
             return Ok(());
         }
+        if self.aborting {
+            return Ok(());
+        }
+        self.aborting = self.running;
+        self.retry = None;
+        self.render_status(screen);
+        let result = self.abort_and_recover(session, screen).await;
+        if result.is_err() {
+            self.aborting = false;
+            self.render_status(screen);
+        }
+        result
+    }
+
+    async fn abort_and_recover(
+        &mut self,
+        session: &Session,
+        screen: &Screen,
+    ) -> Result<(), String> {
         if self.paged_reclaim {
             self.recover_paged(session, screen).await?;
             session.abort(true).await?;
@@ -4367,11 +4623,7 @@ fn ranked_commands(
     ranked.into_iter().map(|(_, item)| item).collect()
 }
 
-fn reload_resources(
-    commands: &mut JoinSet<(String, Result<Value, String>)>,
-    session: &Session,
-    screen: &Screen,
-) {
+fn reload_resources(commands: &mut CommandTasks, session: &Session, screen: &Screen) {
     if session.supports("reload_resources") {
         screen.notice("Reloading extensions + resources…");
         spawn_request(
@@ -4457,6 +4709,14 @@ fn effective_tools(data: &Value) -> Result<&Vec<Value>, String> {
         .ok_or_else(|| "This host does not report active tools".to_owned())
 }
 
+fn retry_indicator(event: &Value) -> Option<rpi_tui::StatusIndicator> {
+    let attempt = u32::try_from(event["attempt"].as_u64()?).ok()?;
+    let limit = u32::try_from(event["maxRetries"].as_u64()?).ok()?;
+    let delay = Duration::from_millis(event["delayMs"].as_u64()?);
+    std::time::Instant::now().checked_add(delay)?;
+    Some(rpi_tui::StatusIndicator::retry(attempt, limit, delay))
+}
+
 fn settled_status(event: &Value) -> ProgramState {
     match event["outcome"].as_str() {
         Some("aborted" | "suspended") => ProgramState::Idle,
@@ -4468,6 +4728,13 @@ fn settled_status(event: &Value) -> ProgramState {
     }
 }
 
+/// Suggestions are requested only after a run settled successfully: a
+/// cancelled, compacted, failed or suspended turn gives no useful next
+/// prompt, and compaction rewrote the context the suggestion would quote.
+fn settled_for_suggestion(event: &Value) -> bool {
+    event["outcome"] == "completed" && event["error"].is_null() && event["aborted"] != true
+}
+
 fn page_cursor(data: &Value) -> Option<String> {
     (data["hasMore"] == true)
         .then(|| data["firstId"].as_str().map(str::to_owned))
@@ -4475,31 +4742,25 @@ fn page_cursor(data: &Value) -> Option<String> {
 }
 
 fn spawn_command(
-    commands: &mut JoinSet<(String, Result<Value, String>)>,
+    commands: &mut CommandTasks,
     session: &Session,
     name: &str,
     args: &str,
+    id: Option<String>,
 ) {
-    spawn_request(
-        commands,
-        session,
-        name,
-        json!({"type":"execute_command","command":name,"args":args}),
-    );
+    let request = crate::live_commands::execute(name, args, id.as_deref());
+    spawn_request(commands, session, name, request);
 }
 
-fn spawn_request(
-    commands: &mut JoinSet<(String, Result<Value, String>)>,
-    session: &Session,
-    name: &str,
-    request: Value,
-) {
+fn spawn_request(commands: &mut CommandTasks, session: &Session, name: &str, request: Value) {
     let session = session.clone();
     let name = name.to_owned();
-    commands.spawn(async move { (name, session.command(request).await) });
+    let id = request["liveCommandId"].as_str().map(str::to_owned);
+    commands.spawn(async move { (name, id, session.command(request).await) });
 }
 
 struct CommandDialog {
+    live_id: Option<String>,
     name: String,
     value: Value,
     selector: Option<Arc<crate::options_picker::PickerView>>,
@@ -4631,7 +4892,42 @@ fn dialog_response(dialog: &Value, input: Input, freeform: bool) -> Result<Value
 
 #[cfg(test)]
 mod command_tests {
-    use super::{json, ranked_commands, settled_status, ProgramState};
+    use super::{json, ranked_commands, settled_for_suggestion, settled_status, ProgramState};
+
+    #[test]
+    fn a_turn_starting_during_the_countdown_disarms_auto_send() {
+        let mut view = super::ViewState {
+            auto_submit: Some((tokio::time::Instant::now(), "voice draft".into())),
+            ..Default::default()
+        };
+        // The entire turn may settle before the next input poll.
+        view.update_lifecycle(&json!({"type":"agent_start"}));
+        view.update_lifecycle(&json!({"type":"agent_settled", "outcome":"completed"}));
+        assert!(view.auto_submit.is_none());
+    }
+
+    #[test]
+    fn retry_display_tracks_attempts_without_finishing_the_run() {
+        let mut view = super::ViewState::default();
+        let start = json!({"type":"agent_start"});
+        let retry = json!({"type":"retry_scheduled", "attempt":1,"maxRetries":2,"delayMs":3000});
+        view.update_lifecycle(&start);
+        view.update_lifecycle(&json!({"type":"agent_end"}));
+        view.update_lifecycle(&retry);
+        assert!(view.running && view.retry.is_some());
+        view.update_lifecycle(&start);
+        assert!(view.retried && view.retry.is_none());
+        view.update_lifecycle(
+            &json!({"type":"retry_scheduled", "attempt":-1, "maxRetries":2, "delayMs":100}),
+        );
+        assert!(view.retry.is_none());
+        view.aborting = true;
+        view.update_lifecycle(&retry);
+        assert!(view.retry.is_none());
+        view.update_lifecycle(&json!({"type":"agent_settled", "outcome":"aborted"}));
+        view.update_lifecycle(&retry);
+        assert!(!view.running && !view.aborting && view.retry.is_none());
+    }
 
     #[test]
     fn terminal_outcomes_distinguish_completion_from_cancellation_and_failure() {
@@ -4651,6 +4947,26 @@ mod command_tests {
             settled_status(&json!({"outcome":"failed"})),
             ProgramState::Error
         );
+    }
+
+    #[test]
+    fn suggestions_fire_only_after_a_successful_settle() {
+        // A cancelled or compacted turn must not request a next prompt.
+        assert!(settled_for_suggestion(&json!({"outcome":"completed"})));
+        assert!(settled_for_suggestion(
+            &json!({"outcome":"completed","error":null})
+        ));
+        assert!(!settled_for_suggestion(&json!({"outcome":"compacted"})));
+        assert!(!settled_for_suggestion(&json!({"outcome":"aborted"})));
+        assert!(!settled_for_suggestion(&json!({"outcome":"failed"})));
+        assert!(!settled_for_suggestion(&json!({"outcome":"suspended"})));
+        assert!(!settled_for_suggestion(
+            &json!({"outcome":"completed","error":"boom"})
+        ));
+        assert!(!settled_for_suggestion(
+            &json!({"outcome":"completed","aborted":true})
+        ));
+        assert!(!settled_for_suggestion(&json!({})));
     }
 
     #[test]

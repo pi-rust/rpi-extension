@@ -51,6 +51,17 @@ rpi --extension ./target/release/rpi_codemode.dll
 Use the artifact path from your Cargo build. When selecting tools with `--tools`,
 include `codemode` and the tools you want it to call, as in `--tools read,codemode`.
 
+## Live CodeMode exposure
+
+The companion host recognizes this static, sequential entry through
+`x-rpi-codemode: 1`. It can include active tools registered with
+`exposure: "codemode"` in a top-level program. These tools are omitted from
+ordinary model schemas and `tool_search`. Their names cannot be guessed to
+call them directly. A nested program cannot inherit the extra catalog.
+Each child keeps the normal validation, approval and cancellation path.
+Revocation blocks new calls even inside a program with a cached list.
+See [MCP setup and tests](../rpi-mcp-adapter/README.md#codemode-only-tools).
+
 ## Public API
 
 ```json
@@ -87,6 +98,10 @@ configuration uses the documented parameters.
   **call/list/emit/result/release**. Ordinary native isError rejects with an Error
   carrying the finalized result or receipt at `error.result`. Lifecycle failures
   abort even if caught.
+- Read `r.structuredContent` for optional machine-readable output. Missing output
+  yields `undefined`. JSON `null` stays `null`. On a lazy receipt this getter
+  loads the result on demand and is omitted from enumeration. `tools.result(r)`
+  forwards the field. `tools.emit` selects content blocks only.
 - Results retain native content (including images), details, terminate,
   addedToolNames and usage where supplied. Small results are mutable. Large
   receipts are read-only, as described below.

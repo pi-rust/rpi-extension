@@ -12,6 +12,10 @@ rpi install rpi-codemode
 
 协议协商由宿主和扩展负责，不属于面向模型的工具说明。宿主需提供 ToolProgram action 30、协议 v1，以及 `resultEnvelope`、`hostAccounting`、`parentProgress`、`losslessValues`、`resultReferences` 和 `contentAttachments`。六项能力的值都须是整数 `1`。宿主在调用时注入绑定信息。使用 `--tools` 时，同时启用 `codemode` 和要调用的工具，例如 `--tools read,codemode`。
 
+## 动态工具
+
+配套宿主通过 `x-rpi-codemode: 1` 识别静态注册的顺序执行入口。顶层程序可用 `tools.list()` 查询已启用的 `exposure: "codemode"` 工具。这类工具不会作为模型的独立工具声明，`tool_search` 和其他嵌套程序也不能加载它们。每次子调用照常经过校验、审批和取消流程。即使程序缓存了目录，撤销授权也会阻止新调用。详见 [MCP 配置与测试](../rpi-mcp-adapter/README.zh-CN.md#只通过-codemode-调用动态工具)。
+
 ## 查询目录与执行代码
 
 先用 `list` 查询本次调用可见的工具和参数。返回的 `nextOffset` 可用于下一页，直到它为 `null`。`offset` 默认 `0`，取值 `0–1024`。`limit` 默认 `32`，取值 `1–128`。
@@ -35,6 +39,7 @@ rpi install rpi-codemode
 
 - 普通 JSON 返回程序摘要。返回带有自有 `content` 属性的对象时，程序可以把文本或图片块加入输出。
 - `tools.emit(result, indices)` 可按顺序组合内容。省略 `indices` 或传 `null` 选全部块，`[]` 选零块。显式索引从零开始，允许重排和重复，最多 128 个非负整数。
+- 用 `r.structuredContent` 读取可选的结构化输出。缺失时得到 `undefined`，JSON 的 `null` 会保留。大结果需要显式访问这个字段才会加载，枚举字段时会跳过它。`tools.result(r)` 会转交结构化输出，`tools.emit` 只选取内容块。
 - `tools.result(result)` 选定单个原生结果，保留其内容、详情和原生错误状态。子工具报错后，可从捕获的 `error.result` 选取该结果。每次只能选一次，并且该程序不能同时调用 `tools.emit`。终止型子工具结果会直接交给宿主。
 - 超过 1 MiB 的原生结果以只读凭据表示。访问字段会尝试在来宾堆中载入整个结果。`tools.emit` 或 `tools.result` 可直接转交凭据。用完且未选入输出时可用 `tools.release` 释放。释放后无法再读取或转交。
 

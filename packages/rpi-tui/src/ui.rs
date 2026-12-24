@@ -151,6 +151,98 @@ impl Component for ResumeFilter {
     }
 }
 
+struct GhostEditor {
+    editor: Arc<Editor>,
+    ghost: Arc<Mutex<Option<String>>>,
+    padding_x: usize,
+}
+
+impl Component for GhostEditor {
+    fn render(&self, width: usize) -> Vec<String> {
+        let mut lines = self.editor.render(width);
+        let ghost = self.ghost.lock().ok().and_then(|guard| guard.clone());
+        let Some(raw) = ghost else {
+            return lines;
+        };
+        if raw.is_empty() || !self.editor.get_expanded_text().is_empty() {
+            return lines;
+        }
+        let Some(line) = lines.get_mut(1) else {
+            return lines;
+        };
+        let max_width = width.saturating_sub(self.padding_x + 2);
+        let mut text = format!("{raw}  (Tab)");
+        while rpi_tui::visible_width(&text) > max_width && !text.is_empty() {
+            text.pop();
+        }
+        if text.is_empty() {
+            return lines;
+        }
+        let marker = rpi_tui::CURSOR_MARKER;
+        let insert_at = line
+            .find(marker)
+            .map(|pos| pos + marker.len())
+            .unwrap_or_else(|| {
+                let prefix_spaces = line.chars().take_while(|ch| *ch == ' ').count();
+                let offset_chars = self.padding_x.min(prefix_spaces);
+                line.char_indices()
+                    .nth(offset_chars)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(line.len())
+            });
+        let (before, after) = line.split_at(insert_at);
+        let ghost_width = rpi_tui::visible_width(&text);
+        let trailing = after.chars().rev().take_while(|ch| *ch == ' ').count();
+        let trim = ghost_width.min(trailing);
+        let styled = format!("\x1b[2m{text}\x1b[22m");
+        *line = format!("{before}{styled}{}", &after[..after.len() - trim]);
+        lines
+    }
+
+    fn invalidate(&self) {
+        self.editor.invalidate();
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GhostHandle {
+    ghost: Arc<Mutex<Option<String>>>,
+    terminal: Arc<TuiAltScreen>,
+    editor: Arc<Editor>,
+}
+
+impl GhostHandle {
+    pub(crate) fn set(&self, text: Option<String>) {
+        // Never install a ghost over an existing draft: if the user is already
+        // typing, the late suggestion is simply dropped.
+        if text.is_some() && !self.editor.get_expanded_text().is_empty() {
+            return;
+        }
+        let next = text
+            .map(|value| safe_text(&value))
+            .filter(|value| !value.trim().is_empty());
+        let changed = {
+            let mut ghost = self
+                .ghost
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *ghost == next {
+                false
+            } else {
+                *ghost = next;
+                true
+            }
+        };
+        if changed {
+            self.terminal.request_render(false);
+        }
+    }
+}
+
 pub struct Screen {
     fullscreen: bool,
     active_theme: Mutex<file_theme::Active>,
@@ -168,6 +260,7 @@ pub struct Screen {
     session_layout: Arc<rpi_tui::HStack>,
     side: Mutex<side::Side>,
     editor: Arc<Editor>,
+    ghost: Arc<Mutex<Option<String>>>,
     bindings: Arc<Keybindings>,
     prompt_recall: Mutex<PromptRecall>,
     login_args: Mutex<Option<Editor>>,
@@ -190,7 +283,7 @@ pub struct Screen {
     search_bar: Arc<SearchBar>,
     pending: Arc<Container>,
     status: Arc<Container>,
-    title_working: Mutex<Option<bool>>,
+    title: Mutex<Option<&'static str>>,
     footer: Arc<crate::footer::Footer>,
     dialog: Arc<Container>,
     editor_slot: Arc<Container>,
@@ -420,6 +513,7 @@ impl Screen {
     fn make_editor(
         bindings: &Arc<Keybindings>,
         editor_padding: usize,
+        ghost: Arc<Mutex<Option<String>>>,
     ) -> (Arc<Editor>, mpsc::Receiver<String>) {
         let editor = Arc::new(Editor::new(
             EditorOptions {
@@ -430,6 +524,7 @@ impl Screen {
             bindings.clone(),
         ));
         let weak_editor = Arc::downgrade(&editor);
+        let weak_ghost = Arc::downgrade(&ghost);
         editor.on_change(Arc::new(move |text| {
             if let Some(editor) = weak_editor.upgrade() {
                 editor.set_border_color(
@@ -438,12 +533,56 @@ impl Screen {
                         .then(|| rpi_tui::theme().colors.bash_mode),
                 );
             }
+            if !text.is_empty() {
+                if let Some(ghost) = weak_ghost.upgrade() {
+                    if let Ok(mut ghost) = ghost.lock() {
+                        *ghost = None;
+                    }
+                }
+            }
         }));
         let (submit, submissions) = mpsc::channel();
         editor.on_submit(Arc::new(move |text| {
             let _ = submit.send(text.to_owned());
         }));
         (editor, submissions)
+    }
+
+    fn editor_view(
+        editor: Arc<Editor>,
+        ghost: Arc<Mutex<Option<String>>>,
+        padding_x: usize,
+    ) -> Arc<dyn Component> {
+        Arc::new(GhostEditor {
+            editor,
+            ghost,
+            padding_x,
+        })
+    }
+
+    pub(crate) fn set_ghost_suggestion(&self, text: Option<String>) {
+        self.ghost_handle().set(text);
+    }
+
+    pub(crate) fn ghost_handle(&self) -> GhostHandle {
+        GhostHandle {
+            ghost: self.ghost.clone(),
+            terminal: self.terminal.clone(),
+            editor: self.editor.clone(),
+        }
+    }
+
+    fn accept_ghost_suggestion(&self) -> bool {
+        if !self.editor.get_expanded_text().is_empty() {
+            return false;
+        }
+        let Some(text) = self.ghost.lock().ok().and_then(|guard| guard.clone()) else {
+            return false;
+        };
+        set_editor_text_at_end(&self.editor, &text);
+        self.set_ghost_suggestion(None);
+        self.clear_completion();
+        true
     }
 
     pub(crate) fn theme_choices(&self) -> &[ThemeChoice] {
@@ -458,10 +597,15 @@ impl Screen {
         prefs.quiet_startup &= !self.verbose;
         let padding = prefs.editor_padding.min(16);
         if padding != self.editor_padding {
-            let (editor, submissions) = Self::make_editor(&self.bindings, padding);
+            let (editor, submissions) =
+                Self::make_editor(&self.bindings, padding, self.ghost.clone());
             self.editor.set_focused(false);
             editor.set_focused(true);
-            self.editor_slot.replace_children(vec![editor.clone()]);
+            self.editor_slot.replace_children(vec![Self::editor_view(
+                editor.clone(),
+                self.ghost.clone(),
+                padding,
+            )]);
             self.terminal.set_focus(Some(editor.clone()));
             self.editor = editor;
             self.editor_padding = padding;
@@ -510,9 +654,14 @@ impl Screen {
             .map(|value| value.editor_padding.min(16))
             .unwrap_or_default();
         let bindings = Arc::new(keybindings::load());
-        let (editor, submissions) = Self::make_editor(&bindings, editor_padding);
+        let ghost: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (editor, submissions) = Self::make_editor(&bindings, editor_padding, ghost.clone());
         let editor_slot = Arc::new(Container::new());
-        editor_slot.add_child(editor.clone());
+        editor_slot.add_child(Self::editor_view(
+            editor.clone(),
+            ghost.clone(),
+            editor_padding,
+        ));
         let attachment_status = Arc::new(Container::new());
         let header = Arc::new(Container::new());
         let setup = Arc::new(Container::new());
@@ -607,6 +756,7 @@ impl Screen {
             session_layout: side.workspace.clone(),
             side: Mutex::new(side),
             editor,
+            ghost,
             bindings,
             prompt_recall: Mutex::default(),
             login_args: Mutex::default(),
@@ -630,7 +780,7 @@ impl Screen {
             footer,
             pending,
             status,
-            title_working: Mutex::default(),
+            title: Mutex::default(),
             dialog,
             editor_slot,
             question: Mutex::new(None),
@@ -706,7 +856,6 @@ impl Screen {
         footer.set_context_usage(state.percent, state.window);
         footer.set_auto_compact(state.auto_compact);
         *self.footer.automatic.lock().unwrap() = visibility;
-        self.status.clear();
         self.footer.active.store(true, Ordering::Relaxed);
         self.terminal.request_render(false);
     }
@@ -749,20 +898,47 @@ impl Screen {
         self.terminal.request_render(false);
     }
 
-    pub(crate) fn tick_working(&self) {
+    pub(crate) fn tick_working(&self, retrying: bool) {
         self.panels
             .lock()
             .unwrap()
             .reflow(&self.terminal, self.fullscreen);
         self.sync_side();
-        if self.editor.working().is_some() || self.side.lock().unwrap().animating() {
+        if retrying || self.editor.working().is_some() || self.side.lock().unwrap().animating() {
             self.terminal.request_render(false);
         }
     }
 
-    pub(crate) fn program_status(&self, state: ProgramState, running: bool, message: Option<&str>) {
+    pub(crate) fn draft_status(&self, aborting: bool, remaining: Option<Duration>) {
+        let label = if aborting {
+            "Aborting…".to_owned()
+        } else if let Some(delay) = remaining {
+            let seconds = delay.as_millis() as f64 / 1000.0;
+            format!("Auto-send in {seconds:.1}s · any key to edit")
+        } else {
+            String::new()
+        };
+        if self.footer.component.get_status() != label {
+            self.footer.component.set_status(&label);
+            self.terminal.request_render(false);
+        }
+    }
+
+    pub(crate) fn program_status(
+        &self,
+        state: ProgramState,
+        running: bool,
+        message: Option<&str>,
+        retry: Option<&Arc<rpi_tui::StatusIndicator>>,
+        aborting: bool,
+    ) {
+        if let Some(indicator) = retry {
+            self.status.replace_children(vec![indicator.clone()]);
+        } else {
+            self.status.clear();
+        }
         // The question overlay blocks input but does not restart the run clock.
-        let working = running && self.terminal_progress;
+        let working = running && self.terminal_progress && retry.is_none() && !aborting;
         if working != self.editor.working().is_some() {
             self.editor
                 .set_working(working.then(|| rpi_tui::editor::WorkingState {
@@ -771,9 +947,15 @@ impl Screen {
                 }));
             self.terminal.request_render(false);
         }
-        if self.title_working.lock().unwrap().replace(running) != Some(running) {
-            self.terminal
-                .set_title(if running { "@ rpi ⟳" } else { "@ rpi" });
+        let title = if retry.is_some() {
+            "@ rpi ↻"
+        } else if running {
+            "@ rpi ⟳"
+        } else {
+            "@ rpi"
+        };
+        if self.title.lock().unwrap().replace(title) != Some(title) {
+            self.terminal.set_title(title);
         }
         if self.terminal_progress {
             self.terminal.set_program_status(&ProgramStatus {
@@ -989,6 +1171,7 @@ impl Screen {
     }
 
     pub(crate) fn apply_editor_edit(&self, mode: &str, text: &str) -> Option<String> {
+        self.set_ghost_suggestion(None);
         let text = safe_text(text);
         let text = match mode {
             "append" => {
@@ -1007,6 +1190,7 @@ impl Screen {
     }
 
     pub(crate) fn take_editor_text(&self) -> String {
+        self.set_ghost_suggestion(None);
         let text = self.editor.get_expanded_text();
         self.editor.clear();
         self.terminal.request_render(false);
@@ -1236,11 +1420,17 @@ impl Screen {
     }
 
     pub(crate) fn open_search(&self, query: &str) {
+        // A completed turn can publish OSC 7501 before its coalesced frame.
+        // Prime the scroll document once on entry, without a full redraw.
+        self.terminal.render_now(false);
         self.search.activate();
         self.set_search_query(query);
     }
 
-    fn close_search(&self) {
+    pub(crate) fn close_search(&self) {
+        if !self.search.is_active() {
+            return;
+        }
         self.search.deactivate();
         self.search_bar.set_visible(false);
         self.terminal.request_render(false);
@@ -1420,13 +1610,27 @@ impl Screen {
                         ))),
                         "image" => images.decode(block).map(AssistantBlock::Image),
                         "toolCall" => {
-                            if let Some(id) = block["id"].as_str() {
-                                let args = safe_excerpt(&block["arguments"].to_string(), 4096);
-                                self.tool_args.insert(id.to_owned(), args.clone());
-                                if let Some(tool) = self.tools.get(id) {
+                            let id = block["id"].as_str().filter(|id| !id.is_empty())?;
+                            let args = safe_excerpt(&block["arguments"].to_string(), 4096);
+                            // Live assistant snapshots precede tool_execution_start. Keep
+                            // the same slot through execution, but never mount a running
+                            // card from a finished message during history replay.
+                            if let Some(tool) = self.tools.get(id) {
+                                if !tool.finished && args != "{}" && args != "null" {
                                     tool.set_args(&args);
                                 }
+                            } else if !finished {
+                                if let Some(name) = ToolRow::preview_name(block) {
+                                    let tool = ToolRow::new(
+                                        &self.rows,
+                                        name,
+                                        &args,
+                                        self.tool_outputs_expanded,
+                                    );
+                                    self.tools.insert(id.to_owned(), tool);
+                                }
                             }
+                            self.tool_args.insert(id.to_owned(), args);
                             None
                         }
                         _ => None,
@@ -1505,7 +1709,15 @@ impl Screen {
                 } else {
                     details.to_string()
                 };
-                self.history_note(&format!("{role}: {body}"));
+                let note = match role {
+                    "compactionSummary" => match details["tokensBefore"].as_i64() {
+                        Some(tokens) => format!("Compacted {tokens} tokens: {body}"),
+                        None => format!("Compaction summary: {body}"),
+                    },
+                    "branchSummary" => format!("Branch summary: {body}"),
+                    _ => format!("{role}: {body}"),
+                };
+                self.history_note(&note);
             }
             _ => return,
         }
@@ -1545,6 +1757,10 @@ impl Screen {
                     }
                 }
             }
+        }
+        // An interrupted stream can end before a preview ever executes.
+        for row in active.into_values().filter(|row| !row.finished) {
+            row.remove_from(&self.rows);
         }
         self.tool_args.clear();
         self.terminal.request_render(false);
@@ -1710,19 +1926,27 @@ impl Screen {
     }
 
     pub(crate) fn copy_selected_text(&self) -> bool {
-        self.copy_selection() || self.editor.copy_selection()
+        if self.copy_mouse_selection(false) {
+            return true;
+        }
+        if self.editor.has_selection() && self.editor.copy_selection() {
+            self.notice("Copied!");
+            return true;
+        }
+        false
     }
 
-    fn copy_selection(&self) -> bool {
+    fn copy_mouse_selection(&self, automatic: bool) -> bool {
         let Some(text) = self.terminal.selection_text() else {
             return false;
         };
-        if let Err(error) = self.copy_text(&text) {
-            self.notice(&error);
-        } else {
-            self.terminal.clear_selection();
+        // Keep the highlight for repeat copies. A failed selection write also
+        // consumes Ctrl+X so it cannot copy a different source instead.
+        if self.copy_text(&text).is_err() {
+            self.notice("Clipboard unavailable. Selection kept; press Ctrl+X to retry.");
+        } else if !automatic {
+            self.notice("Copied selection to the clipboard.");
         }
-        self.terminal.request_render(false);
         true
     }
 
@@ -1910,7 +2134,7 @@ impl Screen {
                     && self.auto_copy.load(Ordering::Relaxed)
                     && self.terminal.selection_dragged()
                 {
-                    self.copy_selection();
+                    self.copy_mouse_selection(true);
                 }
             }
         }
@@ -2246,6 +2470,21 @@ impl Screen {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let question = self.question.lock().expect("question editor");
                 if question.is_none() {
+                    // Tab accepts a ghost only while the main editor owns the
+                    // surface: no dialog, picker, search or completion menu, no
+                    // staged attachments, and an empty draft. Search and
+                    // completion keep priority over the suggestion.
+                    if !picker
+                        && key.code == KeyCode::Tab
+                        && key.modifiers.is_empty()
+                        && !self.search.is_active()
+                        && !self.completion.is_visible()
+                        && !self.has_attachments()
+                        && self.accept_ghost_suggestion()
+                    {
+                        self.terminal.request_render(false);
+                        return Ok(None);
+                    }
                     if !picker
                         && !replay
                         && !self.search.is_active()
@@ -2650,12 +2889,9 @@ mod editor_tests {
         if cfg!(target_os = "linux") {
             assert!(check(None, None), "headless Linux needs OSC 52");
             assert!(check(Some(""), None), "an empty DISPLAY is not X11");
+            assert!(!check(Some(":0"), None), "X11 keeps the native clipboard");
             assert!(
-                check(Some(":0"), None) == false,
-                "X11 keeps the native clipboard"
-            );
-            assert!(
-                check(None, Some("0.118.0")) == false,
+                !check(None, Some("0.118.0")),
                 "Termux keeps its own clipboard"
             );
         } else {
@@ -2701,5 +2937,35 @@ mod editor_tests {
         editor.set_text("first\n甲乙 xyz");
         editor.set_cursor(1, 3);
         assert_eq!(editor_draft(&editor), ("first\n甲乙 xyz".into(), 9));
+    }
+    #[test]
+    fn ghost_editor_renders_dim_suggestion_only_when_empty() {
+        let editor = Arc::new(Editor::simple());
+        editor.set_focused(true);
+        let ghost = Arc::new(Mutex::new(Some("Run the tests".to_string())));
+        let view = GhostEditor {
+            editor: editor.clone(),
+            ghost: ghost.clone(),
+            padding_x: 1,
+        };
+        let rendered = view.render(40).join("\n");
+        assert!(rendered.contains("Run the tests"), "{rendered:?}");
+        assert!(
+            rendered.contains("\x1b[2m"),
+            "ghost must be dim: {rendered:?}"
+        );
+        for line in view.render(40) {
+            assert!(
+                rpi_tui::visible_width(&line) <= 40,
+                "line wider than width: {line:?}"
+            );
+        }
+        editor.set_text("typed");
+        let rendered = view.render(40).join("\n");
+        assert!(!rendered.contains("Run the tests"));
+        editor.set_text("");
+        *ghost.lock().unwrap() = None;
+        let rendered = view.render(40).join("\n");
+        assert!(!rendered.contains("Run the tests"));
     }
 }
