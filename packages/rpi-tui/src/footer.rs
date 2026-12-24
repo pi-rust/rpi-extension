@@ -145,10 +145,14 @@ impl Metrics {
         let count = |value: &Value| value.as_i64().unwrap_or_default().max(0);
         let cached = count(&stats["cachedTokens"]);
         let uncached = count(&stats["uncachedTokens"]);
-        let native_usage = overview["input"].is_i64()
-            || stats["totalTokens"].is_i64()
-            || stats["cachedTokens"].is_i64()
-            || stats["uncachedTokens"].is_i64();
+        let native_usage = overview["input"].as_i64().is_some_and(|value| value > 0)
+            || stats["totalTokens"].as_i64().is_some_and(|value| value > 0)
+            || stats["cachedTokens"]
+                .as_i64()
+                .is_some_and(|value| value > 0)
+            || stats["uncachedTokens"]
+                .as_i64()
+                .is_some_and(|value| value > 0);
         let (usage, hit_rate) = if overview["input"].is_i64() {
             (
                 UsageTotals {
