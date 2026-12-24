@@ -17,6 +17,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- *(web)* hide the empty-session welcome copy while a soft keyboard is open so it cannot collide with the raised composer
+
 ## [0.2.7](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.7) - 2026-12-22
 
 ### Added

@@ -1155,17 +1155,18 @@ export default function App() {
       if (!root) return;
       const composer = root.querySelector<HTMLElement>(".composer");
       const toolbar = root.querySelector<HTMLElement>(".toolbar");
+      const composerArea = root.querySelector<HTMLElement>(".composer-area");
       const viewport = window.visualViewport;
-      const composerTop = composer?.getBoundingClientRect().top;
+      const composerTop = Math.min(
+        composer?.getBoundingClientRect().top ?? Infinity,
+        composerArea?.getBoundingClientRect().top ?? Infinity,
+      );
       const toolbarBottom = toolbar?.getBoundingClientRect().bottom ?? 0;
       const visibleTop = Math.max(toolbarBottom, viewport?.offsetTop ?? 0);
       const visibleBottom = viewport?.height
         ? Math.min(window.innerHeight, viewport.offsetTop + viewport.height)
         : window.innerHeight;
-      const paletteBottom = Math.min(
-        visibleBottom,
-        composerTop ?? visibleBottom,
-      );
+      const paletteBottom = Math.min(visibleBottom, composerTop);
       const available = Math.floor(paletteBottom - visibleTop - 8);
       // Bound the palette by real DOM geometry instead of a percentage of the
       // visible height. On a keyboard-sized phone that percentage can still be
@@ -1198,9 +1199,15 @@ export default function App() {
           viewport.offsetTop < 1 &&
           visible > 0 &&
           visible < Math.round(window.innerHeight);
-        if (keyboardTookBottom)
+        if (keyboardTookBottom) {
           root.style.setProperty("--app-height", `${visible}px`);
-        else root.style.removeProperty("--app-height");
+          setSoftKeyboardOpen(true);
+        } else {
+          root.style.removeProperty("--app-height");
+          setSoftKeyboardOpen(false);
+        }
+      } else {
+        setSoftKeyboardOpen(false);
       }
     };
     const schedule = () => requestAnimationFrame(measure);
@@ -1216,6 +1223,7 @@ export default function App() {
       window.removeEventListener("scroll", schedule, true);
     };
   }, []);
+  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false);
   const draftBySession = useRef(loadDrafts());
   const transcriptRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
@@ -6905,7 +6913,7 @@ export default function App() {
     <div
       className={`workspace${immersive ? " workspace--immersive" : ""}${
         huaweiFullscreen ? " workspace--huawei-fullscreen" : ""
-      }`}
+      }${softKeyboardOpen ? " workspace--soft-keyboard" : ""}`}
       style={
         {
           "--sidebar-width": `${sidebarWidth}px`,
