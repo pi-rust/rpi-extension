@@ -641,6 +641,7 @@ impl Screen {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("rpi-tui requires a terminal on stdin and stdout".into());
         }
+        layout::set_preset(theme::ThemePreset::Dark);
         let rows = Arc::new(Container::new());
         let pending = Arc::new(Container::new());
         let status = Arc::new(Container::new());
