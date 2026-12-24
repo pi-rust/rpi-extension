@@ -105,37 +105,6 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    /// During a run the last completed assistant message can already have
-    /// usage while a tool is waiting for input. The settlement snapshot
-    /// replaces these provisional totals, including after event recovery.
-    pub fn record_assistant(&mut self, message: &Value) {
-        let usage = &message["usage"];
-        let count = |field: &str| usage[field].as_i64().unwrap_or_default().max(0);
-        let input = count("input");
-        let output = count("output");
-        let read = count("cacheRead");
-        let write = count("cacheWrite");
-        self.usage.input = self.usage.input.saturating_add(input);
-        self.usage.output = self.usage.output.saturating_add(output);
-        self.usage.cache_read = self.usage.cache_read.saturating_add(read);
-        self.usage.cache_write = self.usage.cache_write.saturating_add(write);
-        self.usage.cost += usage["cost"]["total"].as_f64().unwrap_or_default().max(0.0);
-        let prompt = input.saturating_add(read).saturating_add(write);
-        if read > 0 || write > 0 {
-            self.hit_rate = Some(100.0 * read as f64 / prompt as f64);
-        }
-        let total = match count("totalTokens") {
-            0 => prompt.saturating_add(output),
-            total => total,
-        };
-        if self.window > 0
-            && total > 0
-            && !matches!(message["stopReason"].as_str(), Some("aborted" | "error"))
-        {
-            self.percent = Some(100.0 * total as f64 / self.window as f64);
-        }
-    }
-
     pub fn read(state: &Value, overview: &Value) -> Self {
         let stats = &state["stats"];
         let context = &state["context"];
@@ -232,31 +201,6 @@ pub(crate) fn model_label(model: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn live_usage_counts_completed_messages_and_preserves_context_on_abort() {
-        let mut metrics = Metrics {
-            window: 1000,
-            ..Default::default()
-        };
-        metrics.record_assistant(&json!({"usage":{
-            "input":10, "output":5, "cacheRead":8, "cacheWrite":2, "cost":{"total":0.25}
-        }}));
-        assert_eq!(metrics.hit_rate, Some(40.0));
-        assert_eq!(metrics.percent, Some(2.5));
-        metrics.record_assistant(&json!({"usage":{"input":5, "output":1, "totalTokens":30}}));
-        assert_eq!(metrics.percent, Some(3.0));
-        metrics.record_assistant(&json!({"stopReason":"aborted", "usage":{"input":1}}));
-        assert_eq!(metrics.usage.input, 16);
-        assert_eq!(metrics.usage.output, 6);
-        assert_eq!(metrics.usage.cache_read, 8);
-        assert_eq!(metrics.usage.cache_write, 2);
-        assert_eq!(metrics.usage.cost, 0.25);
-        assert_eq!(metrics.percent, Some(3.0));
-    }
-
     #[test]
     fn restored_context_prefers_the_measurement_and_preserves_a_compaction_reset() {
         let state = serde_json::json!({"context":{"window":1000, "percent":51.2}});

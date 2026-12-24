@@ -1883,7 +1883,6 @@ impl ViewState {
         }
         if message["role"] == "assistant" {
             self.live_assistant = None;
-            self.footer_metrics.record_assistant(&message);
         }
         if let Some(id) = id {
             message["entryId"] = json!(id);
