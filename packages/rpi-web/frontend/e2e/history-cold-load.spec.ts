@@ -116,7 +116,14 @@ async function mockHost(page: Page) {
       return route.fulfill({
         json: { sessionId, projectId: "project-a", status: "ready" },
       });
-    if (url.pathname.endsWith("/events")) return route.fulfill({ status: 204 });
+    if (url.pathname.endsWith("/events")) {
+      if (url.pathname.includes(`/sessions/${sessionId}/`))
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: 'id: 4\nevent: ready\ndata: {"type":"ready"}\n\n',
+        });
+      return route.fulfill({ status: 204 });
+    }
     const body = route.request().postDataJSON?.();
     if (body?.type === "get_queue")
       return route.fulfill({

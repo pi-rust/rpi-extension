@@ -4224,7 +4224,6 @@ export default function App() {
       const retained = retainEarlierTranscript(previous, earlier, snapshot);
       const first = retained?.firstId ?? snapshot.firstId ?? "";
       if (earlierRequest.current && earlierRequest.current.beforeId !== first) {
-        earlierRequest.current.controller.abort();
         earlierRequest.current = null;
         continueEarlier.current = null;
         autoEarlierCursor.current = null;
@@ -4716,7 +4715,6 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      earlierRequest.current?.controller.abort();
       if (retryEarlierTimer.current !== null) {
         window.clearTimeout(retryEarlierTimer.current);
         retryEarlierTimer.current = null;
