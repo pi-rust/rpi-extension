@@ -327,17 +327,21 @@ pub(crate) fn selectable_tools(catalog: &Value) -> Option<&Vec<Value>> {
 fn tool_override<'a>(source: &'a Value, target: &Value) -> Option<&'a [Value]> {
     let tools = source["activeTools"].as_array()?;
     let available = selectable_tools(target)?;
-    if source["followsRegistry"] == true
-        || source
-            .get("effectiveActiveTools")
-            .is_some_and(|active| active != &source["activeTools"])
-    {
+    if source["followsRegistry"] == true {
         return None;
+    }
+    // The host returns effective names in registry order. A picker appends
+    // newly checked rows, so the same selection can have a different order.
+    if let Some(effective) = source.get("effectiveActiveTools") {
+        let active = effective.as_array()?;
+        if tools.len() != active.len() || !active.iter().all(|name| tools.contains(name)) {
+            return None;
+        }
     }
     (source["toolsEditable"] == true
         && target["toolsEditable"] == true
         && !tools.is_empty()
-        && source["activeTools"] != target["activeTools"]
+        && (target["followsRegistry"] == true || source["activeTools"] != target["activeTools"])
         && tools
             .iter()
             .all(|name| name.is_string() && available.contains(name)))
@@ -419,6 +423,23 @@ mod tests {
             .is_none());
         dest["selectableTools"] = json!([]);
         assert!(tool_override(&source, &dest).is_none());
+    }
+
+    #[test]
+    fn explicit_tool_choices_survive_registry_order_and_matching_defaults() {
+        let mut source = json!({"toolsEditable":true, "followsRegistry":false,
+            "activeTools":["edit", "read"], "effectiveActiveTools":["read", "edit"]});
+        let mut target = json!({"toolsEditable":true, "followsRegistry":true,
+            "tools":["edit", "read"], "activeTools":["read"]});
+        assert_eq!(
+            tool_override(&source, &target).unwrap(),
+            [json!("edit"), json!("read")]
+        );
+        // Explicitly selecting every current tool freezes the list on future refreshes.
+        target["activeTools"] = source["activeTools"].clone();
+        assert!(tool_override(&source, &target).is_some());
+        source["effectiveActiveTools"] = json!(["read", "other"]);
+        assert!(tool_override(&source, &target).is_none());
     }
 
     #[test]
