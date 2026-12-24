@@ -102,15 +102,53 @@ pub(crate) struct Metrics {
     pub window: i64,
     pub percent: Option<f64>,
     pub auto_compact: bool,
+    native_usage: bool,
 }
 
 impl Metrics {
+    /// Keep the message fallback only for legacy hosts without a native usage
+    /// ledger. Native cumulative usage remains the authoritative display source.
+    pub fn record_assistant(&mut self, message: &Value) {
+        if self.native_usage {
+            return;
+        }
+        let usage = &message["usage"];
+        let count = |field: &str| usage[field].as_i64().unwrap_or_default().max(0);
+        let input = count("input");
+        let output = count("output");
+        let read = count("cacheRead");
+        let write = count("cacheWrite");
+        self.usage.input = self.usage.input.saturating_add(input);
+        self.usage.output = self.usage.output.saturating_add(output);
+        self.usage.cache_read = self.usage.cache_read.saturating_add(read);
+        self.usage.cache_write = self.usage.cache_write.saturating_add(write);
+        self.usage.cost += usage["cost"]["total"].as_f64().unwrap_or_default().max(0.0);
+        let prompt = input.saturating_add(read).saturating_add(write);
+        if read > 0 || write > 0 {
+            self.hit_rate = Some(100.0 * read as f64 / prompt as f64);
+        }
+        let total = match count("totalTokens") {
+            0 => prompt.saturating_add(output),
+            total => total,
+        };
+        if self.window > 0
+            && total > 0
+            && !matches!(message["stopReason"].as_str(), Some("aborted" | "error"))
+        {
+            self.percent = Some(100.0 * total as f64 / self.window as f64);
+        }
+    }
+
     pub fn read(state: &Value, overview: &Value) -> Self {
         let stats = &state["stats"];
         let context = &state["context"];
         let count = |value: &Value| value.as_i64().unwrap_or_default().max(0);
         let cached = count(&stats["cachedTokens"]);
         let uncached = count(&stats["uncachedTokens"]);
+        let native_usage = overview["input"].is_i64()
+            || stats["totalTokens"].is_i64()
+            || stats["cachedTokens"].is_i64()
+            || stats["uncachedTokens"].is_i64();
         let (usage, hit_rate) = if overview["input"].is_i64() {
             (
                 UsageTotals {
@@ -153,6 +191,7 @@ impl Metrics {
                 None => context["percent"].as_f64().filter(|_| window > 0),
             },
             auto_compact: context["compactionEnabled"] == true,
+            native_usage,
         }
     }
 }
@@ -201,6 +240,31 @@ pub(crate) fn model_label(model: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_hosts_use_message_usage_only_without_a_native_ledger() {
+        let state = json!({"context":{"window":1000}});
+        let mut legacy = Metrics::read(&state, &Value::Null);
+        legacy.record_assistant(&json!({"usage":{
+            "input":10, "output":5, "cacheRead":8, "cacheWrite":2, "cost":{"total":0.25}
+        }}));
+        assert_eq!(legacy.usage.input, 10);
+        assert_eq!(legacy.usage.output, 5);
+        assert_eq!(legacy.usage.cache_read, 8);
+        assert_eq!(legacy.usage.cache_write, 2);
+        assert_eq!(legacy.usage.cost, 0.25);
+
+        let mut native = Metrics::read(
+            &json!({"stats":{"totalTokens":15},"context":{"window":1000}}),
+            &Value::Null,
+        );
+        let before = native.usage;
+        native.record_assistant(&json!({"usage":{"input":10,"output":5}}));
+        assert_eq!(native.usage, before);
+    }
+
     #[test]
     fn restored_context_prefers_the_measurement_and_preserves_a_compaction_reset() {
         let state = serde_json::json!({"context":{"window":1000, "percent":51.2}});
