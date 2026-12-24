@@ -102,16 +102,12 @@ pub(crate) struct Metrics {
     pub window: i64,
     pub percent: Option<f64>,
     pub auto_compact: bool,
-    native_usage: bool,
 }
 
 impl Metrics {
-    /// Keep the message fallback only for legacy hosts without a native usage
-    /// ledger. Native cumulative usage remains the authoritative display source.
+    /// Keep this as a transient display fallback. Native usage replaces it at
+    /// the next settlement refresh and remains the authoritative ledger.
     pub fn record_assistant(&mut self, message: &Value) {
-        if self.native_usage {
-            return;
-        }
         let usage = &message["usage"];
         let count = |field: &str| usage[field].as_i64().unwrap_or_default().max(0);
         let input = count("input");
@@ -145,14 +141,6 @@ impl Metrics {
         let count = |value: &Value| value.as_i64().unwrap_or_default().max(0);
         let cached = count(&stats["cachedTokens"]);
         let uncached = count(&stats["uncachedTokens"]);
-        let native_usage = overview["input"].as_i64().is_some_and(|value| value > 0)
-            || stats["totalTokens"].as_i64().is_some_and(|value| value > 0)
-            || stats["cachedTokens"]
-                .as_i64()
-                .is_some_and(|value| value > 0)
-            || stats["uncachedTokens"]
-                .as_i64()
-                .is_some_and(|value| value > 0);
         let (usage, hit_rate) = if overview["input"].is_i64() {
             (
                 UsageTotals {
@@ -195,7 +183,6 @@ impl Metrics {
                 None => context["percent"].as_f64().filter(|_| window > 0),
             },
             auto_compact: context["compactionEnabled"] == true,
-            native_usage,
         }
     }
 }
@@ -248,25 +235,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn legacy_hosts_use_message_usage_only_without_a_native_ledger() {
+    fn message_usage_fallback_is_replaced_by_native_settlement_data() {
         let state = json!({"context":{"window":1000}});
-        let mut legacy = Metrics::read(&state, &Value::Null);
-        legacy.record_assistant(&json!({"usage":{
+        let mut metrics = Metrics::read(&state, &Value::Null);
+        metrics.record_assistant(&json!({"usage":{
             "input":10, "output":5, "cacheRead":8, "cacheWrite":2, "cost":{"total":0.25}
         }}));
-        assert_eq!(legacy.usage.input, 10);
-        assert_eq!(legacy.usage.output, 5);
-        assert_eq!(legacy.usage.cache_read, 8);
-        assert_eq!(legacy.usage.cache_write, 2);
-        assert_eq!(legacy.usage.cost, 0.25);
+        assert_eq!(metrics.usage.input, 10);
+        assert_eq!(metrics.usage.output, 5);
 
-        let mut native = Metrics::read(
+        let settled = Metrics::read(
             &json!({"stats":{"totalTokens":15},"context":{"window":1000}}),
             &Value::Null,
         );
-        let before = native.usage;
-        native.record_assistant(&json!({"usage":{"input":10,"output":5}}));
-        assert_eq!(native.usage, before);
+        assert_eq!(settled.usage.input, 0);
+        assert_eq!(settled.usage.output, 15);
     }
 
     #[test]
