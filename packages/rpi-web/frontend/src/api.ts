@@ -207,6 +207,12 @@ export interface ContextUsage {
   trailingTokens: number;
 }
 
+export interface CompactionSettings {
+  enabled: boolean;
+  reserveTokens: number;
+  keepRecentTokens: number;
+}
+
 export interface RuntimeQueue {
   steering?: string[];
   followUp?: string[];
@@ -1507,6 +1513,17 @@ export const api = {
     request<SessionSummary>(`/sessions/${id}/open`, { method: "POST", signal }),
   runtimeState: (id: string, signal?: AbortSignal) =>
     commandData<RuntimeState>(id, "get_state", {}, signal),
+  compactionSettings: (id: string) =>
+    commandData<CompactionSettings>(id, "get_compaction_settings", {}),
+  setCompactionSettings: (
+    id: string,
+    settings: {
+      enabled: boolean;
+      reserveTokens?: number;
+      keepRecentTokens?: number;
+    },
+  ) =>
+    commandData<CompactionSettings>(id, "set_compaction_settings", settings),
   stats: (id: string, signal?: AbortSignal) =>
     commandData<unknown>(id, "get_stats", {}, signal),
   branchOverview: (id: string, signal?: AbortSignal) =>
