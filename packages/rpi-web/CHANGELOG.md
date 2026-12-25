@@ -36,6 +36,15 @@
 
 ## [Unreleased]
 
+## [0.2.12-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.11...rpi-web-v0.2.12-preview) - 2026-12-25
+
+### Fixed
+
+- *(voice-input)* Space push-to-talk uses a 300ms threshold (short press types a normal space, long hold blocks all space characters) and has no max recording duration cap
+- *(voice-input)* recording, STT and polish stages all show 0.1s-step timers in the toast and button labels
+- *(voice-input)* clear touch tap residue (`:hover` / `:active` / `:focus` / tap-highlight) on mic and polish buttons following #468/#484/#595/#601
+- *(voice-input)* lift axum's 2 MiB default body limit and upstream/proxy request timeouts on the STT/polish routes so long recordings are never truncated or timed out
+
 ## [0.2.7](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.7) - 2026-12-22
 
 ### Added

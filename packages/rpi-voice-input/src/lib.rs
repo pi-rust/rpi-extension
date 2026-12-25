@@ -46,7 +46,7 @@ fn voice_input_command(_args_json, out, _user_data) {
         "configPresent": config_path.is_file(),
         "webAssetsInstalled": web_assets.join("manifest.json").is_file(),
         "webUi": format!("/extensions/{EXTENSION_NAME}/index.html"),
-        "hint": "Hold Space in rpi Web to dictate; click the polish button to tidy the prompt."
+        "hint": "Hold Space >300ms in rpi Web to dictate (no duration cap); click the polish button to tidy the prompt."
     }).to_string());
     0
 }

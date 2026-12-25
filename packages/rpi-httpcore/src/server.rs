@@ -91,7 +91,17 @@ pub async fn serve_until_with_host_area(
     stop: impl std::future::Future<Output = ()> + Send + 'static,
     area: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_with_native(config, frontend, on_listen, stop, area, None, None, WebExtensionRegistry::default()).await
+    serve_with_native(
+        config,
+        frontend,
+        on_listen,
+        stop,
+        area,
+        None,
+        None,
+        WebExtensionRegistry::default(),
+    )
+    .await
 }
 
 pub async fn serve_until_with_local_host_socket(
@@ -101,9 +111,20 @@ pub async fn serve_until_with_local_host_socket(
     stop: impl std::future::Future<Output = ()> + Send + 'static,
     socket: std::path::PathBuf,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_with_native(config, frontend, on_listen, stop, None, Some(socket), None, WebExtensionRegistry::default()).await
+    serve_with_native(
+        config,
+        frontend,
+        on_listen,
+        stop,
+        None,
+        Some(socket),
+        None,
+        WebExtensionRegistry::default(),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)] // pre-existing host area/socket/tools + web_extensions
 pub async fn serve_until_with_client_tools(
     config: crate::config::AppConfig,
     frontend: Router,
@@ -114,9 +135,20 @@ pub async fn serve_until_with_client_tools(
     tools: ClientTools,
     web_extensions: WebExtensionRegistry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_with_native(config, frontend, on_listen, stop, area, socket, Some(tools), web_extensions).await
+    serve_with_native(
+        config,
+        frontend,
+        on_listen,
+        stop,
+        area,
+        socket,
+        Some(tools),
+        web_extensions,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_with_native(
     mut config: crate::config::AppConfig,
     frontend: Router,

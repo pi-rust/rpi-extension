@@ -15,7 +15,7 @@
 use super::AppState;
 use crate::security::{self, RequestAuthorization};
 use axum::{
-    extract::{Extension, State},
+    extract::{DefaultBodyLimit, Extension, State},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -25,13 +25,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const EXTENSION_NAME: &str = "rpi-voice-input";
 
-const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TEXT_BYTES: usize = 64 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+// Self-hosted dictation has no recording duration cap. Base64 inflates payload
+// size by 4/3 (~10 MB/min for 16 kHz mono Opus/WebM is far smaller, but raw WAV
+// or high-bitrate codecs can reach several MB/min); lift axum's 2 MiB default
+// JSON limit on the STT route so long recordings reach the handler and our
+// explicit 256 MiB payload guard instead of failing with an opaque 413.
+const MAX_AUDIO_BYTES: usize = 256 * 1024 * 1024;
+const STT_JSON_BODY_LIMIT: usize = MAX_AUDIO_BYTES * 4 / 3 + 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+// No client or proxy request timeout is imposed for STT / polish: long
+// recordings can take the self-hosted ASR backend several minutes.
+// `reqwest::Client` without `.timeout(...)` has no total request deadline.
 const DEFAULT_DASHSCOPE_BASE: &str = "https://dashscope.aliyuncs.com/api/v1";
 const DASHSCOPE_MULTIMODAL_SUFFIX: &str = "/services/aigc/multimodal-generation/generation";
 
@@ -76,7 +83,12 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "qwen-audio-3.1-asr-flash",
     ),
-    ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+    (
+        "openai",
+        "OpenAI",
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+    ),
     (
         "deepseek",
         "DeepSeek",
@@ -165,8 +177,13 @@ impl Config {
             "whisper-1",
         );
         let configured_model = !self.stt.model.trim().is_empty()
-            || !std::env::var("RPI_VOICE_INPUT_STT_MODEL").unwrap_or_default().trim().is_empty();
-        if !configured_model && uses_dashscope_native_asr(&endpoint.base_url, "qwen-audio-3.1-asr-flash") {
+            || !std::env::var("RPI_VOICE_INPUT_STT_MODEL")
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
+        if !configured_model
+            && uses_dashscope_native_asr(&endpoint.base_url, "qwen-audio-3.1-asr-flash")
+        {
             endpoint.model = "qwen-audio-3.1-asr-flash".to_owned();
         }
         endpoint
@@ -252,7 +269,9 @@ impl EndpointConfig {
 }
 
 fn merge_endpoint(target: &mut EndpointConfig, value: &Value, name: &str) -> Result<(), String> {
-    let obj = value.as_object().ok_or(format!("{name} must be an object"))?;
+    let obj = value
+        .as_object()
+        .ok_or(format!("{name} must be an object"))?;
     if let Some(v) = obj.get("baseUrl") {
         let v = v
             .as_str()
@@ -348,10 +367,13 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/extensions/rpi-voice-input/api/config",
             get(get_config).post(set_config),
         )
-        .route("/api/v1/extensions/rpi-voice-input/api/stt", post(stt))
+        .route(
+            "/api/v1/extensions/rpi-voice-input/api/stt",
+            post(stt).layer(DefaultBodyLimit::max(STT_JSON_BODY_LIMIT)),
+        )
         .route(
             "/api/v1/extensions/rpi-voice-input/api/polish",
-            post(polish),
+            post(polish).layer(DefaultBodyLimit::disable()),
         )
 }
 
@@ -405,7 +427,7 @@ async fn stt(
     if audio.len() > MAX_AUDIO_BYTES {
         return error_response(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "audio exceeds the 16 MiB limit",
+            "audio exceeds the 256 MiB size limit",
         );
     }
     let mime = request
@@ -437,7 +459,9 @@ async fn stt(
         .map(str::to_owned)
         .or_else(|| config.effective_language());
     let endpoint = config.effective_stt();
-    let client = match reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build() {
+    // No `.timeout(...)` on the HTTP client or server route: long recordings
+    // are never interrupted by a fixed recognition deadline.
+    let client = match reqwest::Client::builder().build() {
         Ok(client) => client,
         Err(error) => {
             return error_response(
@@ -457,12 +481,8 @@ async fn stt(
             Ok(url) => url,
             Err(error) => return bad_request(&error),
         };
-        let payload = build_dashscope_asr_payload(
-            &endpoint.model,
-            audio_b64,
-            mime,
-            language.as_deref(),
-        );
+        let payload =
+            build_dashscope_asr_payload(&endpoint.model, audio_b64, mime, language.as_deref());
         let mut builder = client
             .post(&url)
             .bearer_auth(&endpoint.api_key)
@@ -571,7 +591,7 @@ async fn polish(
     if text.len() > MAX_TEXT_BYTES {
         return error_response(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "text exceeds the 64 KiB limit",
+            "text exceeds the 256 KiB limit",
         );
     }
     let config = Config::load();
@@ -580,7 +600,7 @@ async fn polish(
         Ok(url) => url,
         Err(error) => return bad_request(&error),
     };
-    let client = match reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build() {
+    let client = match reqwest::Client::builder().build() {
         Ok(client) => client,
         Err(error) => {
             return error_response(
@@ -617,7 +637,10 @@ async fn polish(
     if !status.is_success() {
         return error_response(
             axum::http::StatusCode::BAD_GATEWAY,
-            &format!("polish API error ({status}): {}", truncate(&response_text, 400)),
+            &format!(
+                "polish API error ({status}): {}",
+                truncate(&response_text, 400)
+            ),
         );
     }
     let parsed: Value = match serde_json::from_str(&response_text) {
@@ -689,12 +712,19 @@ fn dashscope_native_url(base_url: &str) -> Result<String, String> {
             Ok(format!("{trimmed}/api/v1{DASHSCOPE_MULTIMODAL_SUFFIX}"))
         }
     } else {
-        Ok(format!("{DEFAULT_DASHSCOPE_BASE}{DASHSCOPE_MULTIMODAL_SUFFIX}"))
+        Ok(format!(
+            "{DEFAULT_DASHSCOPE_BASE}{DASHSCOPE_MULTIMODAL_SUFFIX}"
+        ))
     }
 }
 
 fn audio_format_for_mime(mime: &str) -> &'static str {
-    let base = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
     match base.as_str() {
         "audio/wav" | "audio/wave" | "audio/x-wav" => "wav",
         "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "mp4",
@@ -720,7 +750,9 @@ fn build_dashscope_asr_payload(
         .to_ascii_lowercase();
     let data_uri = format!("data:{clean_mime};base64,{audio_b64}");
     let is_qwen3 = model.trim().to_ascii_lowercase().starts_with("qwen3-asr");
-    let language = language.map(str::trim).filter(|l| !l.is_empty() && *l != "auto");
+    let language = language
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "auto");
 
     if is_qwen3 {
         let mut parameters = json!({});
@@ -844,10 +876,7 @@ mod tests {
                 "polish": {"baseUrl": "https://api.deepseek.com/v1", "model": "deepseek-chat", "apiKey": "k2"}
             }))
             .unwrap();
-        assert_eq!(
-            config.effective_stt().base_url,
-            "http://127.0.0.1:9000/v1"
-        );
+        assert_eq!(config.effective_stt().base_url, "http://127.0.0.1:9000/v1");
         assert_eq!(config.effective_polish().api_key, "k2");
         config.update(&json!({"stt": {"apiKey": ""}})).unwrap();
         assert_eq!(config.effective_stt().api_key, "");
@@ -936,7 +965,10 @@ mod tests {
         config.stt.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
         assert_eq!(config.effective_stt().model, "qwen-audio-3.1-asr-flash");
         config.stt.model = "qwen-audio-3.1-asr-flash-message".into();
-        assert_eq!(config.effective_stt().model, "qwen-audio-3.1-asr-flash-message");
+        assert_eq!(
+            config.effective_stt().model,
+            "qwen-audio-3.1-asr-flash-message"
+        );
     }
 
     #[test]
@@ -954,14 +986,12 @@ mod tests {
             p31["input"]["messages"][0]["content"][0]["input_audio"]["data"],
             "data:audio/webm;base64,QUJD"
         );
-        assert_eq!(p31["input"]["messages"][0]["content"][0]["type"], "input_audio");
-
-        let p3 = build_dashscope_asr_payload(
-            "qwen3-asr-flash",
-            "QUJD",
-            "audio/mp4",
-            Some("zh"),
+        assert_eq!(
+            p31["input"]["messages"][0]["content"][0]["type"],
+            "input_audio"
         );
+
+        let p3 = build_dashscope_asr_payload("qwen3-asr-flash", "QUJD", "audio/mp4", Some("zh"));
         assert_eq!(
             p3["input"]["messages"][0]["content"][0]["audio"],
             "data:audio/mp4;base64,QUJD"
@@ -982,5 +1012,202 @@ mod tests {
 
         assert!(extract_dashscope_transcript(r#"{"output":{}}"#).is_err());
         assert!(extract_dashscope_transcript("not json").is_err());
+    }
+
+    #[tokio::test]
+    async fn stt_and_polish_routes_lift_body_and_text_size_caps() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use rpi_extcore::service::{BackendConfig, Service};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        // Serialize tests that mutate RPI_AGENT_DIR inside this binary.
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
+
+        // Local mock upstream that accepts STT + polish POSTs and returns fixed
+        // JSON, so no external network is ever touched by unit tests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", listener.local_addr().unwrap());
+        let mock_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8 * 1024 * 1024];
+                    let mut read = 0usize;
+                    loop {
+                        let n = match stream.read(&mut buf[read..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        read += n;
+                        if let Some(header_end) = find_subslice(&buf[..read], b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let content_length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if read >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                        if read == buf.len() {
+                            break;
+                        }
+                    }
+                    let is_polish = find_subslice(&buf[..read], b"/chat/completions").is_some();
+                    let body = if is_polish {
+                        br#"{"choices":[{"message":{"content":"polished ok"}}]}"#.as_slice()
+                    } else {
+                        br#"{"text":"transcribed ok"}"#.as_slice()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("rpi-vi-body-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_json = json!({
+            "stt": {"baseUrl": format!("{upstream_base}/v1"), "model": "mock-whisper", "apiKey": "k"},
+            "polish": {"baseUrl": format!("{upstream_base}/v1"), "model": "mock-chat", "apiKey": "k"}
+        });
+        std::fs::write(
+            root.join("voice-input.json"),
+            serde_json::to_vec(&config_json).unwrap(),
+        )
+        .unwrap();
+        std::env::set_var("RPI_AGENT_DIR", &root);
+
+        let backend = Service::new(BackendConfig {
+            project: root.clone(),
+            registry: root.join("registry.json"),
+            session_dir: Some(root.join("sessions")),
+            ..BackendConfig::default()
+        })
+        .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let app_config = crate::config::AppConfig {
+            project: root.clone(),
+            ..crate::config::AppConfig::default()
+        };
+        let mut state = super::super::super::app_state(backend, &app_config, rx);
+        state.security = Arc::new(security::Security::new(["localhost:3030".to_owned()], None));
+        let security = state.security.clone();
+        let router = routes()
+            .layer(axum::middleware::from_fn_with_state(
+                security,
+                security::guard,
+            ))
+            .with_state(state);
+
+        // 2.5 MiB of raw audio -> ~3.4 MiB base64 JSON. Must clear both axum's
+        // 2 MiB DefaultBodyLimit and the old 16 MiB cap and round-trip upstream.
+        let raw = vec![7u8; 2_500_000];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let stt_body = serde_json::to_vec(&json!({"audio": b64, "mimeType": "audio/wav"})).unwrap();
+        assert!(stt_body.len() > 2 * 1024 * 1024);
+        let stt_response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/extensions/rpi-voice-input/api/stt")
+                    .header("host", "localhost:3030")
+                    .header("content-type", "application/json")
+                    .header("x-rpi-web", "1")
+                    .body(Body::from(stt_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let stt_status = stt_response.status();
+        let stt_bytes = axum::body::to_bytes(stt_response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            stt_status,
+            StatusCode::OK,
+            "STT >2 MiB must reach upstream, got {stt_status}: {}",
+            String::from_utf8_lossy(&stt_bytes)
+        );
+        let stt_json: Value = serde_json::from_slice(&stt_bytes).unwrap();
+        assert_eq!(stt_json["text"], "transcribed ok");
+
+        // 100 KiB polish text (above the old 64 KiB cap) must round-trip.
+        let text_100k = "a".repeat(100 * 1024);
+        let polish_body = serde_json::to_vec(&json!({"text": text_100k})).unwrap();
+        let polish_response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/extensions/rpi-voice-input/api/polish")
+                    .header("host", "localhost:3030")
+                    .header("content-type", "application/json")
+                    .header("x-rpi-web", "1")
+                    .body(Body::from(polish_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let polish_status = polish_response.status();
+        let polish_bytes = axum::body::to_bytes(polish_response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            polish_status,
+            StatusCode::OK,
+            "polish 100 KiB must succeed, got {polish_status}: {}",
+            String::from_utf8_lossy(&polish_bytes)
+        );
+        let polish_json: Value = serde_json::from_slice(&polish_bytes).unwrap();
+        assert_eq!(polish_json["text"], "polished ok");
+
+        // Beyond our explicit 256 KiB polish text guard, return our JSON 413
+        // (proves DefaultBodyLimit is raised above 2 MiB on the route too).
+        let huge_text = "a".repeat(3 * 1024 * 1024);
+        let huge_body = serde_json::to_vec(&json!({"text": huge_text})).unwrap();
+        let huge_response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/extensions/rpi-voice-input/api/polish")
+                    .header("host", "localhost:3030")
+                    .header("content-type", "application/json")
+                    .header("x-rpi-web", "1")
+                    .body(Body::from(huge_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(huge_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(huge_response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("256 KiB"),
+            "expected our JSON size guard, got: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        std::env::remove_var("RPI_AGENT_DIR");
+        mock_server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
     }
 }
