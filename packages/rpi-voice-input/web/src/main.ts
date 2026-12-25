@@ -99,6 +99,36 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+/** Retries microphone constraints for Android WebView / Droitong containers that
+ * cannot open WebRTC hardware audio processing (NotReadableError: Could not start
+ * audio source). Turning off echoCancellation/noiseSuppression/autoGainControl
+ * keeps Chromium from switching into MODE_IN_COMMUNICATION. */
+function isRetryableCaptureError(error: unknown): boolean {
+  const name = (error as { name?: string } | null)?.name || "";
+  const msg = String((error as { message?: string } | null)?.message || error || "");
+  if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") return false;
+  return name === "NotReadableError" || name === "AbortError" || name === "OverconstrainedError"
+    || /could not start audio source/i.test(msg);
+}
+
+async function openMicStream(): Promise<MediaStream> {
+  const attempts: MediaStreamConstraints[] = [
+    { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } },
+    { audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } },
+    { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } },
+  ];
+  let lastError: unknown = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (error) {
+      lastError = error;
+      if (!isRetryableCaptureError(error)) throw error;
+    }
+  }
+  throw lastError;
+}
+
 function pickMime(): string {
   const candidates = [
     "audio/webm;codecs=opus",
@@ -488,9 +518,7 @@ class VoiceInputPlugin {
 
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
+      stream = await openMicStream();
     } catch (error) {
       if (token !== this.attempt) return;
       this.resetToIdle();
@@ -499,7 +527,9 @@ class VoiceInputPlugin {
         ? tr("麦克风权限被拒绝。请在系统/浏览器设置中允许本网站和 App 的麦克风权限后再试。", "Microphone permission denied. Allow microphone access in system/browser settings and try again.")
         : errName === "NotFoundError" || errName === "DevicesNotFoundError"
           ? tr("未找到可用的麦克风设备。", "No microphone device found.")
-          : tr(`无法打开麦克风：${String(error)}`, `Cannot open microphone: ${String(error)}`);
+          : errName === "NotReadableError"
+            ? tr("无法读取麦克风音频（可能被其他通话/录音应用占用，或容器音频路由受限）。请关闭其他占用麦克风的应用后重试。", "Microphone audio could not be read (busy or blocked by another app/container). Close other apps using the microphone and retry.")
+            : tr(`无法打开麦克风：${String(error)}`, `Cannot open microphone: ${String(error)}`);
       this.notify(msg, "error", 6500, true);
       return;
     }
