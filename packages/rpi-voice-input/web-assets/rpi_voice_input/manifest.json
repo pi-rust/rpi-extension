@@ -1,6 +1,6 @@
 {
   "name": "rpi-voice-input",
-  "version": "0.1.0-preview",
+  "version": "0.1.0",
   "title": "Voice Input",
   "ui": "/extensions/rpi-voice-input/voice-input.js",
   "assetsPrefix": "/extensions/rpi-voice-input",
