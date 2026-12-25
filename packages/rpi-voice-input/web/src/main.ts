@@ -424,9 +424,9 @@ class VoiceInputPlugin {
   <div class="vi-settings-head"><h3>${tr("语音输入接口设置", "Voice Input Settings")}</h3><button type="button" class="vi-btn vi-close">✕</button></div>
   <div class="vi-error"></div>
   <div class="vi-settings-section">
-    <h4>${tr("语音识别 STT（OpenAI 兼容）", "Speech to Text (OpenAI-compatible)")}</h4>
-    <div class="vi-row"><label>Base URL</label><input data-field="stt.baseUrl" value="${escapeHtml(cfg.stt.baseUrl)}" placeholder="https://api.openai.com/v1"/></div>
-    <div class="vi-row"><label>Model</label><input data-field="stt.model" value="${escapeHtml(cfg.stt.model)}" placeholder="whisper-1"/></div>
+    <h4>${tr("语音识别 STT（OpenAI 兼容或 DashScope 原生）", "Speech to Text (OpenAI-compatible or DashScope native)")}</h4>
+    <div class="vi-row"><label>Base URL</label><input data-field="stt.baseUrl" value="${escapeHtml(cfg.stt.baseUrl)}" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"/></div>
+    <div class="vi-row"><label>Model</label><input data-field="stt.model" value="${escapeHtml(cfg.stt.model)}" placeholder="qwen-audio-3.1-asr-flash"/></div>
     <div class="vi-row"><label>API Key${cfg.stt.hasApiKey ? " (已保存，留空保持不变)" : ""}</label><input data-field="stt.apiKey" type="password" placeholder="${cfg.stt.hasApiKey ? "••••••••" : "sk-..."}"/></div>
     <div class="vi-row"><label>${tr("语言提示（可选，如 zh / en）", "Language hint (optional: zh / en)")}</label><input data-field="language" value="${escapeHtml(cfg.language)}"/></div>
   </div>
@@ -460,8 +460,15 @@ class VoiceInputPlugin {
       if (model) model.value = chosen.model;
       const sttBase = field("stt.baseUrl");
       const sttModel = field("stt.model");
-      if (sttBase && !sttBase.value) sttBase.value = chosen.baseUrl;
-      if (sttModel && !sttModel.value) sttModel.value = chosen.id === "openai" ? "whisper-1" : "paraformer-v2";
+      if (sttBase) sttBase.value = chosen.id === "openai" ? "https://api.openai.com/v1" : chosen.baseUrl;
+      if (sttModel) {
+        sttModel.value =
+          chosen.id === "openai"
+            ? "whisper-1"
+            : chosen.id === "qwen"
+              ? "qwen-audio-3.1-asr-flash"
+              : "paraformer-v2";
+      }
     });
     overlay.querySelector(".vi-save")?.addEventListener("click", async () => {
       const errorEl = overlay.querySelector<HTMLElement>(".vi-error");

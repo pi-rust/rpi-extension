@@ -7,7 +7,7 @@ Web 语音输入与提示词润色插件（rpi-web 专用）。
 - **桌面端长按空格键**：按住 `Space` 录音，松开即转文字并插入输入框光标处（增量输入，可先录音、改动、再在光标处继续录音）。
 - **移动端按键**：输入框工具栏提供麦克风按键，按住录音、松开转文字。
 - **润色（Polish）**：一键整理提示词，去除语气词、理顺逻辑，不改原意。
-- **自定义接口**：STT 与润色均走 OpenAI 兼容协议，支持自定义 Base URL / Model / API Key / 额外 Header；内置 Qwen（DashScope）、OpenAI、DeepSeek 预设，也兼容 DeepSeek、千问及其他 OpenAI 兼容网关。
+- **自定义接口**：STT 支持 OpenAI 兼容 `multipart /audio/transcriptions` 和千问百炼 DashScope 原生多模态 ASR 协议（`qwen-audio-3.1-asr-flash` 等最新模型，自动识别百炼地址并切换原生接口）；润色走 OpenAI 兼容 Chat Completions。支持自定义 Base URL / Model / API Key / 额外 Header；内置 Qwen（默认 `qwen-audio-3.1-asr-flash`）、OpenAI、DeepSeek 预设。
 
 ## 安装
 
@@ -23,7 +23,7 @@ Web 输入框旁边的 ⚙ 按钮可配置接口；也可编辑 `~/.rpi/agent/vo
 
 ```json
 {
-  "stt": {"baseUrl": "https://api.openai.com/v1", "model": "whisper-1", "apiKey": "sk-..."},
+  "stt": {"baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-audio-3.1-asr-flash", "apiKey": "sk-..."},
   "polish": {"baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus", "apiKey": "sk-..."},
   "language": "zh"
 }
