@@ -226,18 +226,31 @@ test.describe("rpi-voice-input core behaviors", () => {
 
     // Long press (>300ms): the single space typed at keydown is stripped,
     // recording starts, and OS key-repeat never appends spaces.
+    // Measure from `is-recording` (mic opened + recorder.start() resolved),
+    // NOT from keydown (which spends ~300ms in holdTimer before recording).
     await page.keyboard.down("Space");
-    await page.waitForTimeout(500);
-    await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/);
+    await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/, {
+      timeout: 5000,
+    });
+    const recStart = Date.now();
     for (let i = 0; i < 5; i++) {
       await page.keyboard.down("Space");
-      await page.waitForTimeout(25);
+      await page.waitForTimeout(30);
     }
+    const remaining = Math.max(0, 600 - (Date.now() - recStart));
+    await page.waitForTimeout(remaining);
     await page.keyboard.up("Space");
     await expect(composer).toHaveValue("你好 识别的文字");
 
-    // Long recording (>60s) must NOT auto-stop. Drive Date.now directly so
-    // MediaRecorder / getUserMedia microtasks are not starved by fake clocks.
+    // Long recording (>60s) must NOT auto-stop. Mock Date.now inside the page
+    // to advance virtual elapsed time without relying on wall-clock sleeps for
+    // long durations; keep waits on real intervals via a separate wall clock.
+    await composer.evaluate((el: HTMLTextAreaElement) => {
+      el.value = "";
+      el.setSelectionRange(0, 0);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await composer.focus();
     await page.evaluate(() => {
       const realNow = Date.now.bind(Date);
       let offset = 0;
@@ -248,30 +261,22 @@ test.describe("rpi-voice-input core behaviors", () => {
         offset += ms;
       };
     });
-    await page.locator(".composer .vi-mic").click(); // no-op guard if idle
-    await composer.evaluate((el: HTMLTextAreaElement) => {
-      el.value = "";
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await composer.focus();
     await page.keyboard.down("Space");
-    await page.evaluate(() =>
-      (
-        window as unknown as { __advanceNow: (ms: number) => void }
-      ).__advanceNow(350),
-    );
-    await page.waitForTimeout(380);
+    // Trigger 300ms hold timer (wall-clock timer uses monotonic clock, unaffected by Date.now).
+    await page.waitForTimeout(350);
     await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/);
-
+    // Advance virtual recording time past the old 60s cutoff and let the 0.1s
+    // interval repaint the elapsed label.
     await page.evaluate(() =>
       (
         window as unknown as { __advanceNow: (ms: number) => void }
       ).__advanceNow(61_000),
     );
-    await page.waitForTimeout(250);
+    await expect(page.locator(".vi-mic .vi-label")).toHaveText(
+      /录音中 61\.\ds/,
+      { timeout: 3000 },
+    );
     await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/);
-    const label = await page.locator(".vi-mic .vi-label").textContent();
-    expect(label).toMatch(/录音中 61\.\ds/);
 
     await page.keyboard.up("Space");
     await expect(page.locator(".vi-mic")).not.toHaveClass(/is-recording/);
