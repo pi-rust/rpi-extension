@@ -15,6 +15,18 @@
 - *(web)* scope touch press suppression to the tapped control so overlays keep their paint ([#601](https://github.com/pi-rust/rpi-extension/pull/601))
 - *(extcore)* report the first backend stop reason ([#599](https://github.com/pi-rust/rpi-extension/pull/599))
 
+## [0.2.11](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.10-preview...rpi-web-v0.2.11) - 2026-12-25
+
+### Added
+
+- *(web)* default-off web extension mount point (`/api/v1/extensions`, `/extensions/{name}`); only mounts extra routes when a plugin's web-assets manifest exists on disk, so stock rpi-web is unchanged
+- *(web)* built-in voice-input API: STT/polish proxy with Qwen(DashScope)/OpenAI/DeepSeek presets and custom OpenAI-compatible endpoints, config stored at `~/.rpi/agent/voice-input.json`
+- *(voice-input)* web dictation + prompt polish plugin: hold Space (desktop, 200ms) or the mic button (desktop/mobile), LLM polishes the transcript and inserts it at the caret, repeatable
+
+### Fixed
+
+- *(voice-input)* load only the published SDK 0.31.0 ABI slots; no more segfault from registering a Web handler into an unpublished slot the installed host interprets as `register_before_provider_headers`
+
 ## [0.2.10-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.9-preview...rpi-web-v0.2.10-preview) - 2026-12-24
 
 ### Fixed

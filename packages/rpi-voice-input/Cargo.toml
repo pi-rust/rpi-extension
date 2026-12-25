@@ -1,6 +1,6 @@
 [package]
 name = "rpi-voice-input"
-version = "0.1.0-preview"
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
