@@ -481,6 +481,12 @@ async fn stt(
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
+            if text.contains("DECODE_ERROR") {
+                return error_response(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "DECODE_ERROR: audio could not be decoded (recording too short or unsupported codec)",
+                );
+            }
             return error_response(
                 axum::http::StatusCode::BAD_GATEWAY,
                 &format!("DashScope ASR error ({status}): {}", truncate(&text, 400)),

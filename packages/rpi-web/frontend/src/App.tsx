@@ -3825,8 +3825,11 @@ export default function App() {
         void loadWebExtensions(
           caps.webExtensions,
           () => document.querySelector<HTMLTextAreaElement>(".composer textarea"),
-          () => draftBySession.current.get(sessionId ?? "") ?? "",
-          (value) => updateDraft(value, sessionId),
+          // Resolve the active session at call time: `sessionId` captured by
+          // this mount-only effect is null until the first session opens and
+          // goes stale after switching sessions, which dropped transcripts.
+          () => draftBySession.current.get(activeSessionRef.current ?? "") ?? "",
+          (value) => updateDraft(value, activeSessionRef.current),
           (message) => note(message),
         );
         if (
