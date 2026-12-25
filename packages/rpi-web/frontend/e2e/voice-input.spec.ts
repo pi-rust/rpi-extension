@@ -1,8 +1,10 @@
 /* Regression tests for the rpi-voice-input Web plugin:
  * 1. Space hold >300ms records without ever inserting a space; <=300ms types a space.
- * 2. Recording, STT and polish timers update every 0.1s in the toast and button label.
- * 3. Recording has no max-duration cutoff (keeps recording past 60s until release).
- * 4. Touch taps on mic/polish buttons leave no hover/active/focus/rpi-touch-press residue.
+ * 2. Toolbar buttons are icon-only, frameless, 12px icons, larger hit area and zero tap feedback.
+ * 3. Recording, STT and polish timers update every 0.1s in the top toast (no button labels).
+ * 4. Recording has no max-duration cutoff (keeps recording past 60s until release).
+ * 5. Sliding up while holding the mic cancels: visible trace + top 取消语音 prompt, no STT request.
+ * 6. DeepSeek STT endpoints receive a 16 kHz mono 16-bit PCM WAV upload instead of WebM.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -26,7 +28,7 @@ const capabilities = {
   webExtensions: [
     {
       name: "rpi-voice-input",
-      version: "0.1.0-voice.1",
+      version: "0.1.0-voice.2",
       ui: "/extensions/rpi-voice-input/voice-input.js",
       apiPrefix: "/api/v1/extensions/rpi-voice-input",
     },
@@ -49,7 +51,11 @@ const builtBundle = readFileSync(
   "utf8",
 );
 
-async function mockHost(page: Page) {
+async function mockHost(
+  page: Page,
+  sttBaseUrl = "http://127.0.0.1:1/v1",
+  sttModel = "whisper-1",
+) {
   await page.route("**/api/v1/**", (route) => {
     const { pathname } = new URL(route.request().url());
     const response = (data: unknown, command = "mock") => ({
@@ -65,8 +71,8 @@ async function mockHost(page: Page) {
             ok: true,
             config: {
               stt: {
-                baseUrl: "http://127.0.0.1:1/v1",
-                model: "whisper-1",
+                baseUrl: sttBaseUrl,
+                model: sttModel,
                 hasApiKey: true,
                 headers: {},
               },
@@ -213,6 +219,43 @@ test.describe("rpi-voice-input core behaviors", () => {
     await page.goto(`/?session=${sessionId}`);
     await page.locator(".composer .vi-mic").waitFor({ state: "visible" });
 
+    // Toolbar controls are icon-only, frameless, 12px icons and zero feedback.
+    const toolbarAudit = await page.evaluate(() => {
+      const buttons = Array.from(
+        document.querySelectorAll<HTMLButtonElement>(
+          ".composer-options .vi-tool-btn",
+        ),
+      );
+      return buttons.map((button) => {
+        const style = getComputedStyle(button);
+        const icon = button.querySelector("svg")!;
+        const iconStyle = getComputedStyle(icon);
+        const rect = button.getBoundingClientRect();
+        return {
+          text: (button.textContent || "").trim(),
+          children: button.children.length,
+          title: button.getAttribute("title"),
+          border: style.borderTopWidth,
+          background: style.backgroundColor,
+          width: rect.width,
+          height: rect.height,
+          iconWidth: parseFloat(iconStyle.width),
+          iconHeight: parseFloat(iconStyle.height),
+        };
+      });
+    });
+    expect(toolbarAudit.map((item) => item.text)).toEqual(["", "", ""]);
+    for (const item of toolbarAudit) {
+      expect(item.children).toBe(1);
+      expect(item.title).toBeNull();
+      expect(item.border).toBe("0px");
+      expect(item.background).toBe("rgba(0, 0, 0, 0)");
+      expect(item.iconWidth).toBe(12);
+      expect(item.iconHeight).toBe(12);
+      expect(item.width).toBeGreaterThanOrEqual(30);
+      expect(item.height).toBeGreaterThanOrEqual(27);
+    }
+
     const composer = page.locator(".composer textarea").first();
     await composer.click();
     await composer.fill("你好");
@@ -266,14 +309,14 @@ test.describe("rpi-voice-input core behaviors", () => {
     await page.waitForTimeout(350);
     await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/);
     // Advance virtual recording time past the old 60s cutoff and let the 0.1s
-    // interval repaint the elapsed label.
+    // interval repaint the elapsed toast (button labels no longer exist).
     await page.evaluate(() =>
       (
         window as unknown as { __advanceNow: (ms: number) => void }
       ).__advanceNow(61_000),
     );
-    await expect(page.locator(".vi-mic .vi-label")).toHaveText(
-      /录音中 61\.\ds/,
+    await expect(page.locator(".vi-toast")).toHaveText(
+      /● 正在录音 61\.\ds（松开结束）/,
       { timeout: 3000 },
     );
     await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/);
@@ -282,7 +325,7 @@ test.describe("rpi-voice-input core behaviors", () => {
     await expect(page.locator(".vi-mic")).not.toHaveClass(/is-recording/);
   });
 
-  test("recording, STT and polish timers tick every 0.1s in toast and labels", async ({
+  test("recording, STT and polish timers tick every 0.1s in the top toast only", async ({
     page,
     browserName,
   }) => {
@@ -372,18 +415,16 @@ test.describe("rpi-voice-input core behaviors", () => {
           .forEach((fn) => fn());
       });
 
-    // 1) Polish timer (toast + polish button label).
+    // 1) Polish timer (top toast only; icon buttons carry no text).
     await composer.fill("原始提示词");
     await page.locator(".vi-polish").click();
     await expect(page.locator(".vi-toast")).toContainText(/正在润色 \d+\.\ds/);
     await assertTenthSecondTicks(".vi-toast", 520);
-    await expect(page.locator(".vi-polish .vi-label")).toContainText(
-      /润色中 \d+\.\ds/,
-    );
+    await expect(page.locator(".vi-polish")).toHaveText("");
     await flushPending();
     await expect(composer).toHaveValue("延迟润色");
 
-    // 2) Recording timer (toast + mic button label).
+    // 2) Recording timer (top toast only).
     await composer.evaluate((el: HTMLTextAreaElement) => {
       el.value = "";
       el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -395,11 +436,9 @@ test.describe("rpi-voice-input core behaviors", () => {
     });
     await expect(page.locator(".vi-mic")).toHaveClass(/is-recording/);
     await assertTenthSecondTicks(".vi-toast", 520);
-    await expect(page.locator(".vi-mic .vi-label")).toContainText(
-      /录音中 \d+\.\ds/,
-    );
+    await expect(page.locator(".vi-mic")).toHaveText("");
 
-    // 3) STT timer (toast + mic button label).
+    // 3) STT timer (top toast only).
     await page.locator(".vi-mic").dispatchEvent("pointerup", {
       pointerId: 1,
       pointerType: "mouse",
@@ -409,9 +448,7 @@ test.describe("rpi-voice-input core behaviors", () => {
       /正在识别语音 \d+\.\ds/,
     );
     await assertTenthSecondTicks(".vi-toast", 520);
-    await expect(page.locator(".vi-mic .vi-label")).toContainText(
-      /识别中 \d+\.\ds/,
-    );
+    await expect(page.locator(".vi-mic")).toHaveText("");
     await flushPending();
     await expect(composer).toHaveValue("延迟识别");
   });
@@ -482,6 +519,208 @@ test.describe("rpi-voice-input core behaviors", () => {
     await expect(page.locator(".vi-mic")).not.toHaveClass(/is-recording/);
     await page.keyboard.up("Space");
   });
+
+  test("sliding up while holding the mic cancels with a visible trace and skips STT", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "chromium-only");
+    await mockHost(page);
+    let sttCalls = 0;
+    await page.route(
+      "**/api/v1/extensions/rpi-voice-input/api/stt",
+      (route) => {
+        sttCalls += 1;
+        return route.fulfill({ json: { ok: true, text: "识别的文字" } });
+      },
+    );
+    await page.goto(`/?session=${sessionId}`);
+    const mic = page.locator(".composer .vi-mic");
+    await mic.waitFor({ state: "visible" });
+    const composer = page.locator(".composer textarea").first();
+    await composer.fill("不要变");
+
+    const rect = await mic.boundingBox();
+    if (!rect) throw new Error("mic button has no bounding box");
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+
+    // Hold the mic and slide up past the trace start but below the cancel threshold.
+    await mic.dispatchEvent("pointerdown", {
+      bubbles: true,
+      pointerId: 41,
+      pointerType: "touch",
+      buttons: 1,
+      clientX: cx,
+      clientY: cy,
+    });
+    await expect(mic).toHaveClass(/is-recording/);
+    await mic.dispatchEvent("pointermove", {
+      bubbles: true,
+      pointerId: 41,
+      pointerType: "touch",
+      buttons: 1,
+      clientX: cx,
+      clientY: cy - 24,
+    });
+    await expect(page.locator(".vi-cancel-trace")).toHaveClass(/is-visible/);
+    await expect(page.locator(".vi-cancel-trace")).not.toHaveClass(/is-armed/);
+    await expect(page.locator(".vi-toast")).toContainText("↑ 上滑取消语音");
+
+    // Slide past the 64px cancel threshold -> armed, top prompt switches to 取消语音.
+    await mic.dispatchEvent("pointermove", {
+      bubbles: true,
+      pointerId: 41,
+      pointerType: "touch",
+      buttons: 1,
+      clientX: cx,
+      clientY: cy - 80,
+    });
+    await expect(page.locator(".vi-cancel-trace")).toHaveClass(/is-armed/);
+    await expect(page.locator(".vi-cancel-trace-label")).toHaveText(/取消语音/);
+    await expect(page.locator(".vi-toast")).toHaveText("取消语音");
+    const traceBox = await page.locator(".vi-cancel-trace-track").boundingBox();
+    const micBox = await mic.boundingBox();
+    expect(traceBox && micBox && traceBox.y < micBox.y).toBe(true);
+
+    // Release while armed -> cancel, no STT request, nothing inserted, trace hidden.
+    await mic.dispatchEvent("pointerup", {
+      bubbles: true,
+      pointerId: 41,
+      pointerType: "touch",
+      buttons: 0,
+      clientX: cx,
+      clientY: cy - 80,
+    });
+    await expect(page.locator(".vi-cancel-trace")).not.toHaveClass(
+      /is-visible/,
+    );
+    await expect(page.locator(".vi-toast")).toContainText("已取消语音");
+    await page.waitForTimeout(700);
+    expect(sttCalls).toBe(0);
+    await expect(composer).toHaveValue("不要变");
+    await expect(mic).not.toHaveClass(/is-recording/);
+
+    // Sliding back below the threshold before release disarms the cancel and
+    // restores the normal recording toast (release then transcribes).
+    await mic.dispatchEvent("pointerdown", {
+      bubbles: true,
+      pointerId: 42,
+      pointerType: "touch",
+      buttons: 1,
+      clientX: cx,
+      clientY: cy,
+    });
+    await expect(mic).toHaveClass(/is-recording/);
+    await mic.dispatchEvent("pointermove", {
+      bubbles: true,
+      pointerId: 42,
+      pointerType: "touch",
+      buttons: 1,
+      clientX: cx,
+      clientY: cy - 80,
+    });
+    await expect(page.locator(".vi-cancel-trace")).toHaveClass(/is-armed/);
+    await mic.dispatchEvent("pointermove", {
+      bubbles: true,
+      pointerId: 42,
+      pointerType: "touch",
+      buttons: 1,
+      clientX: cx,
+      clientY: cy,
+    });
+    await expect(page.locator(".vi-cancel-trace")).not.toHaveClass(
+      /is-visible/,
+    );
+    await expect(page.locator(".vi-toast")).toContainText(/正在录音/);
+    await page.waitForTimeout(520);
+    await mic.dispatchEvent("pointerup", {
+      bubbles: true,
+      pointerId: 42,
+      pointerType: "touch",
+      buttons: 0,
+      clientX: cx,
+      clientY: cy,
+    });
+    await expect.poll(() => sttCalls).toBe(1);
+    await expect(composer).toHaveValue("不要变 识别的文字");
+  });
+
+  test("DeepSeek STT endpoints upload a 16kHz mono 16-bit PCM WAV recording", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "chromium-only");
+    await page.addInitScript(() => {
+      // Browsers cannot decode a synthetic WebM blob without a real codec; stub
+      // decodeAudioData so the WAV conversion path can be verified end-to-end
+      // (header, sample rate, mono, 16-bit PCM, non-empty samples).
+      class MockAudioContext {
+        async decodeAudioData(_buffer: ArrayBuffer) {
+          const sampleRate = 48000;
+          const frames = 4800; // 0.1s
+          const channel = new Float32Array(frames);
+          for (let i = 0; i < frames; i++) {
+            channel[i] = Math.sin((i / sampleRate) * 2 * Math.PI * 440) * 0.25;
+          }
+          return {
+            duration: frames / sampleRate,
+            sampleRate,
+            numberOfChannels: 1,
+            length: frames,
+            getChannelData: () => channel,
+          };
+        }
+        async close() {}
+      }
+      (window as unknown as { AudioContext: unknown }).AudioContext =
+        MockAudioContext;
+    });
+    await mockHost(page, "https://api.deepseek.com/v1", "deepseek-asr");
+    let sttBody: { audio?: string; mimeType?: string } | null = null;
+    await page.route(
+      "**/api/v1/extensions/rpi-voice-input/api/stt",
+      (route) => {
+        sttBody = route.request().postDataJSON() as {
+          audio?: string;
+          mimeType?: string;
+        };
+        return route.fulfill({ json: { ok: true, text: "深度识别" } });
+      },
+    );
+    await page.goto(`/?session=${sessionId}`);
+    const mic = page.locator(".vi-mic");
+    await mic.waitFor({ state: "visible" });
+    const composer = page.locator(".composer textarea").first();
+    await composer.fill("测试");
+
+    await mic.dispatchEvent("pointerdown", {
+      bubbles: true,
+      pointerId: 55,
+      pointerType: "mouse",
+      buttons: 1,
+    });
+    await expect(mic).toHaveClass(/is-recording/);
+    await page.waitForTimeout(520);
+    await mic.dispatchEvent("pointerup", {
+      bubbles: true,
+      pointerId: 55,
+      pointerType: "mouse",
+      buttons: 0,
+    });
+
+    await expect(composer).toHaveValue("测试 深度识别");
+    expect(sttBody).not.toBeNull();
+    expect(sttBody?.mimeType).toBe("audio/wav");
+    const buffer = Buffer.from(sttBody?.audio ?? "", "base64");
+    expect(buffer.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(buffer.subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(buffer.readUInt16LE(20)).toBe(1); // PCM
+    expect(buffer.readUInt16LE(22)).toBe(1); // mono
+    expect(buffer.readUInt32LE(24)).toBe(16000); // 16 kHz
+    expect(buffer.readUInt16LE(34)).toBe(16); // 16-bit
+    expect(buffer.readUInt32LE(40)).toBeGreaterThan(0);
+  });
 });
 
 test.describe("mobile touch tap residue", () => {
@@ -544,17 +783,44 @@ test.describe("mobile touch tap residue", () => {
     const measure = async (selector: string) =>
       page.locator(selector).evaluate((el) => {
         const s = getComputedStyle(el);
+        const icon = el.querySelector("svg")!;
+        const iconStyle = getComputedStyle(icon);
+        const rect = el.getBoundingClientRect();
         return {
           background: s.backgroundColor,
+          border: s.borderTopWidth,
+          color: s.color,
           opacity: s.opacity,
           tapHighlight: s.webkitTapHighlightColor,
           focused: document.activeElement === el,
           hasTouchClass: el.classList.contains("rpi-touch-press"),
+          text: (el.textContent || "").trim(),
+          iconWidth: parseFloat(iconStyle.width),
+          iconHeight: parseFloat(iconStyle.height),
+          width: rect.width,
+          height: rect.height,
         };
       });
 
     const micIdle = await measure(".vi-mic");
     expect(micIdle.tapHighlight).toBe("rgba(0, 0, 0, 0)");
+    expect(micIdle.border).toBe("0px");
+    expect(micIdle.text).toBe("");
+    expect(micIdle.iconWidth).toBe(12);
+    expect(micIdle.iconHeight).toBe(12);
+    // Coarse pointer hit area is enlarged for touch (>= 34px).
+    expect(micIdle.width).toBeGreaterThanOrEqual(34);
+    expect(micIdle.height).toBeGreaterThanOrEqual(34);
+    const polishIdle = await measure(".vi-polish");
+    const settingsIdle = await measure(".vi-settings-btn");
+    for (const idle of [polishIdle, settingsIdle]) {
+      expect(idle.border).toBe("0px");
+      expect(idle.background).toBe("rgba(0, 0, 0, 0)");
+      expect(idle.text).toBe("");
+      expect(idle.iconWidth).toBe(12);
+      expect(idle.width).toBeGreaterThanOrEqual(34);
+      expect(idle.height).toBeGreaterThanOrEqual(34);
+    }
 
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("DOM.enable");
@@ -581,6 +847,9 @@ test.describe("mobile touch tap residue", () => {
     expect(polishAfter.focused).toBe(false);
     expect(polishAfter.hasTouchClass).toBe(false);
     expect(polishAfter.opacity).toBe("1");
+    expect(polishAfter.background).toBe(polishIdle.background);
+    expect(polishAfter.color).toBe(polishIdle.color);
+    expect(polishAfter.border).toBe(polishIdle.border);
 
     // Mic button: touch press -> release -> after STT returns to idle,
     // no :hover / :focus / :active background remains.
@@ -632,6 +901,8 @@ test.describe("mobile touch tap residue", () => {
     expect(micAfter.focused).toBe(false);
     expect(micAfter.hasTouchClass).toBe(false);
     expect(micAfter.background).toBe(micIdle.background);
+    expect(micAfter.color).toBe(micIdle.color);
+    expect(micAfter.border).toBe(micIdle.border);
     await expect(page.locator(".vi-mic")).toHaveCSS("opacity", "1");
     await cdp.detach();
   });

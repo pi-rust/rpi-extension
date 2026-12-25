@@ -3,8 +3,16 @@
  *
  * Mounted automatically when the `rpi-voice-input` extension is installed.
  *
- * - Hold Space (desktop) or hold the mic button (mobile / mouse) to record;
- *   release to transcribe and insert at the current caret.
+ * - Hold Space >300ms (desktop) or hold the mic button (mobile / mouse) to
+ *   record; release to transcribe and insert at the current caret. Short Space
+ *   presses keep normal native space input.
+ * - While holding the mic button, sliding upward shows a vertical cancel trace
+ *   and a top "取消语音" prompt; releasing past the threshold discards the
+ *   recording without sending any STT request.
+ * - Composer toolbar controls are icon-only and frameless (12px icons matching
+ *   the 12px host Paperclip icon) with zero hover / active / focus / tap
+ *   feedback on any pointer. Phase progress and results are shown only in the
+ *   top toast (recording, STT and polish all tick every 0.1s).
  * - Survives the permission-dialog race: if `getUserMedia()` resolves after the
  *   user already released their finger/key (typical on the first permission
  *   prompt), the stream is immediately closed and a clear toast asks them to
@@ -21,6 +29,14 @@ const MIN_RECORD_MS = 450;
 // recording continues until the user releases Space or the mic button.
 const TIMER_TICK_MS = 100;
 const REQUEST_TIMEOUT_MS = 0; // 0 = no client-side timeout on long recordings' STT / polish calls
+// Upward swipe-to-cancel gesture on the mic button.
+const CANCEL_TRACE_START_PX = 8;
+const CANCEL_SWIPE_PX = 64;
+// Speech-to-text services (e.g. DeepSeek ASR) require 16-bit PCM WAV or Ogg
+// Opus; browsers record WebM/MP4, so recordings are converted to 16 kHz mono
+// WAV client-side before upload. The generic OpenAI/DashScope endpoints accept
+// WAV too.
+const STT_SAMPLE_RATE = 16000;
 
 function formatElapsedSeconds(ms: number): string {
   return (Math.max(0, ms) / 1000).toFixed(1);
@@ -250,40 +266,131 @@ function escapeHtml(text: string): string {
   );
 }
 
+function encodeMonoPcm16Wav(pcm: Int16Array, sampleRate: number): Blob {
+  const dataBytes = pcm.length * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const ascii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+  ascii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  ascii(8, "WAVE");
+  ascii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  ascii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  new Int16Array(buffer, 44, pcm.length).set(pcm);
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+/**
+ * Decode whatever container MediaRecorder produced (WebM/Opus on desktop
+ * Chromium, MP4/AAC on Safari/iOS) and re-encode it as 16 kHz mono 16-bit PCM
+ * WAV. Self-hosted STT providers such as DeepSeek ASR only accept PCM WAV or
+ * Ogg Opus and reject browser WebM/MP4 uploads.
+ */
+async function convertBlobToWav(blob: Blob): Promise<Blob | null> {
+  const AudioCtx =
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) return null;
+  const ctx = new AudioCtx();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+  } catch {
+    return null;
+  } finally {
+    try {
+      await ctx.close();
+    } catch {
+      /* ignore context close failure */
+    }
+  }
+  const targetRate = STT_SAMPLE_RATE;
+  const sourceRate = decoded.sampleRate;
+  const sourceLength = decoded.length;
+  if (!sourceLength || !sourceRate) return null;
+  const frames = Math.max(1, Math.round(decoded.duration * targetRate));
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < Math.min(2, Math.max(1, decoded.numberOfChannels)); c++) {
+    channels.push(decoded.getChannelData(c));
+  }
+  const pcm = new Int16Array(frames);
+  const ratio = sourceRate / targetRate;
+  for (let i = 0; i < frames; i++) {
+    const pos = i * ratio;
+    const i0 = Math.min(sourceLength - 1, Math.floor(pos));
+    const i1 = Math.min(sourceLength - 1, i0 + 1);
+    const frac = pos - i0;
+    let sum = 0;
+    for (const channel of channels) {
+      const a = channel[i0] ?? 0;
+      const b = channel[i1] ?? a;
+      sum += a + (b - a) * frac;
+    }
+    let sample = sum / channels.length;
+    sample = Math.max(-1, Math.min(1, sample));
+    pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+  }
+  return encodeMonoPcm16Wav(pcm, targetRate);
+}
+
+/** Speech-to-text services such as DeepSeek ASR only accept 16-bit PCM WAV
+ * (or Ogg Opus) and reject browser WebM/MP4 recordings; other endpoints keep
+ * the compact original recording so long recordings stay small. */
+function isDeepSeekSttEndpoint(endpoint: EndpointPublic | undefined): boolean {
+  if (!endpoint) return false;
+  const base = (endpoint.baseUrl || "").toLowerCase();
+  const model = (endpoint.model || "").toLowerCase();
+  return base.includes("deepseek.com") || model.startsWith("deepseek-asr");
+}
+
 function createStyles() {
   const style = document.createElement("style");
   style.textContent = `
 .composer-options{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-.workspace .composer-options .vi-btn,.vi-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:28px;height:28px;padding:0 8px;border:1px solid var(--line,#d9d9e0);border-radius:7px;background:transparent;color:var(--text,var(--muted,#333));font-size:12px;cursor:pointer;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;touch-action:manipulation;outline:none;transform:none;box-shadow:none;transition:background-color .12s,border-color .12s,color .12s}
-.vi-btn:focus,.vi-btn:focus-visible,.workspace .composer-options .vi-btn:focus-visible{outline:none;box-shadow:none}
-@media (hover:hover) and (pointer:fine){
-  .workspace .composer-options .vi-btn:not(.is-starting):not(.is-recording):not(.is-polishing):hover:not(:disabled){background:var(--hover,var(--surface,#f2f2f6));border-color:var(--blue,#4b7bec);color:var(--text,#333)}
+/* Settings dialog buttons keep their normal bordered look. */
+.vi-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:28px;height:28px;padding:0 10px;border:1px solid var(--line,#d9d9e0);border-radius:7px;background:var(--bg,#fff);color:var(--text,#333);font-size:12px;cursor:pointer;user-select:none;-webkit-user-select:none;outline:none}
+.vi-btn:focus,.vi-btn:focus-visible{outline:none;box-shadow:none}
+/* Composer toolbar controls: icon-only, frameless, with zero tap/hover/
+   active/focus feedback on any pointer. Status is shown only in the top toast
+   and in the swipe-to-cancel trace; the icon itself never changes paint. */
+.workspace .composer-options .vi-tool-btn,.vi-tool-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;min-width:30px;min-height:27px;height:27px;padding:4px 8px;margin:0;border:0!important;border-radius:6px;background:transparent!important;color:var(--muted,#73736e);font-size:0;line-height:0;cursor:pointer;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;touch-action:manipulation;outline:none!important;box-shadow:none!important;transform:none!important;filter:none!important;transition:none!important;appearance:none;-webkit-appearance:none}
+.workspace .composer-options .vi-tool-btn:is(:hover,:active,:focus,:focus-visible),
+.vi-tool-btn:is(:hover,:active,:focus,:focus-visible){background:transparent!important;border:0!important;color:var(--muted,#73736e)!important;outline:none!important;box-shadow:none!important;opacity:1!important;transform:none!important;filter:none!important}
+.vi-tool-btn::-moz-focus-inner{border:0;padding:0}
+.vi-tool-btn > svg{width:12px!important;height:12px!important;flex:none;pointer-events:none}
+.vi-mic{touch-action:none}
+.vi-tool-btn:disabled{opacity:1!important;cursor:default}
+@media (pointer:coarse),(max-width:767px){
+  .workspace .composer-options .vi-tool-btn,.vi-tool-btn{min-width:36px;min-height:34px;height:34px;padding:0 10px}
 }
-/* Touch residue guard (PR #27/#468/#484/#595/#601): WebKit/Android WebView latch
-   :hover/:focus/:active after a tap. On coarse/no-hover pointers neutralize all
-   pseudo-state paint when the button is NOT actively starting/recording/
-   polishing, and clear .rpi-touch-press on release/cancel in JS. */
-@media (hover:none),(pointer:coarse){
-  .workspace .composer-options .vi-btn:not(.is-starting):not(.is-recording):not(.is-polishing):is(:hover,:active,:focus),
-  .vi-btn:not(.is-starting):not(.is-recording):not(.is-polishing):is(:hover,:active,:focus){
-    background:transparent;border-color:var(--line,#d9d9e0);color:var(--muted,var(--text,#555));opacity:1;transform:none;filter:none;box-shadow:none;outline:none
-  }
-}
-.vi-btn.rpi-touch-press:not(.is-starting):not(.is-recording):not(.is-polishing),
-.workspace .composer-options .vi-btn.rpi-touch-press:not(.is-starting):not(.is-recording):not(.is-polishing):is(:hover,:active,:focus,:focus-visible){
-  background:transparent!important;border-color:var(--line,#d9d9e0)!important;color:var(--muted,var(--text,#555))!important;opacity:1!important;transform:none!important;filter:none!important;box-shadow:none!important;outline:none!important
-}
-.workspace .composer-options .vi-btn.is-starting,.vi-btn.is-starting,.vi-btn.is-starting:is(:hover,:active,:focus){border-color:#e6a23c;background:rgba(230,162,60,.14);color:#d48806;opacity:1;transform:none}
-.workspace .composer-options .vi-btn.is-recording,.vi-btn.is-recording,.vi-btn.is-recording:is(:hover,:active,:focus){border-color:#e5484d;background:rgba(229,72,77,.14);color:#e5484d;opacity:1;transform:none}
-.workspace .composer-options .vi-btn.is-polishing,.vi-btn.is-polishing,.vi-btn.is-polishing:is(:hover,:active,:focus){border-color:var(--blue,#4b7bec);background:rgba(75,123,236,.14);color:var(--blue,#4b7bec);opacity:.85;transform:none}
-.workspace .composer-options .vi-btn.is-busy:not(.is-polishing),.vi-btn.is-busy:not(.is-polishing){opacity:.78}
-.workspace .composer-options .vi-btn:disabled,.vi-btn:disabled{opacity:.45;cursor:not-allowed}
-.vi-btn .vi-label{font-variant-numeric:tabular-nums;font-feature-settings:"tnum";white-space:nowrap}
-.vi-btn .vi-dot{width:8px;height:8px;border-radius:50%;background:var(--text,#555);flex:none}
-.vi-btn.is-starting .vi-dot{background:#e6a23c;animation:vi-pulse 1s infinite}
-.vi-btn.is-recording .vi-dot{background:#e5484d;animation:vi-pulse 1s infinite}
-.vi-btn svg{width:14px;height:14px;flex:none}
-@keyframes vi-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(1.35)}}
+.vi-cancel-trace{position:fixed;z-index:100001;display:none;flex-direction:column;align-items:center;gap:6px;width:72px;margin-left:-36px;pointer-events:none}
+.vi-cancel-trace.is-visible{display:flex}
+.vi-cancel-trace-label{padding:3px 10px;border-radius:999px;background:rgba(24,24,28,.88);color:#fff;font-size:11px;font-weight:600;line-height:1.3;white-space:nowrap;box-shadow:0 2px 10px rgba(0,0,0,.24)}
+.vi-cancel-trace-track{position:relative;width:48px;height:120px}
+.vi-cancel-trace-track::before{content:"";position:absolute;bottom:0;left:50%;width:4px;height:100%;margin-left:-2px;border-radius:2px;background:repeating-linear-gradient(to top,rgba(115,115,110,.6) 0 8px,transparent 8px 14px)}
+.vi-cancel-trace-track::after{content:"";position:absolute;top:-2px;left:50%;width:24px;height:2px;margin-left:-12px;border-radius:1px;background:rgba(115,115,110,.45)}
+.vi-cancel-trace-fill{position:absolute;bottom:0;left:50%;width:4px;height:var(--vi-cancel-fill,0%);margin-left:-2px;border-radius:2px;background:var(--muted,#73736e);transition:height .06s linear}
+.vi-cancel-trace-thumb{position:absolute;left:50%;bottom:calc(var(--vi-cancel-fill,0%) - 13px);width:26px;height:26px;margin-left:-13px;border-radius:50%;border:2px solid var(--muted,#73736e);background:var(--bg,#fff);box-shadow:0 3px 12px rgba(0,0,0,.25);transition:bottom .06s linear,transform .08s,background-color .08s,border-color .08s}
+.vi-cancel-trace-thumb::after{content:"";position:absolute;inset:6px;border-radius:50%;background:var(--muted,#73736e);opacity:.35}
+.vi-cancel-trace.is-armed .vi-cancel-trace-label{background:#e5484d}
+.vi-cancel-trace.is-armed .vi-cancel-trace-track::before{background:repeating-linear-gradient(to top,rgba(229,72,77,.85) 0 8px,transparent 8px 14px)}
+.vi-cancel-trace.is-armed .vi-cancel-trace-track::after{background:rgba(229,72,77,.8)}
+.vi-cancel-trace.is-armed .vi-cancel-trace-fill{background:#e5484d;box-shadow:0 0 10px rgba(229,72,77,.65)}
+.vi-cancel-trace.is-armed .vi-cancel-trace-thumb{border-color:#e5484d;background:#e5484d;box-shadow:0 0 0 6px rgba(229,72,77,.18),0 3px 12px rgba(0,0,0,.25);transform:scale(1.08)}
+.vi-cancel-trace.is-armed .vi-cancel-trace-thumb::after{background:#fff;opacity:.92}
 .vi-toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:100000;max-width:min(92vw,520px);padding:10px 16px;border-radius:10px;background:rgba(24,24,28,.94);color:#fff;font-size:13px;line-height:1.45;box-shadow:0 8px 28px rgba(0,0,0,.28);text-align:center;pointer-events:none;opacity:0;transition:opacity .16s;white-space:pre-wrap;word-break:break-word}
 .vi-toast.is-visible{opacity:1}
 .vi-toast.vi-error{background:rgba(185,28,28,.96)}
@@ -308,6 +415,7 @@ function createStyles() {
 
 const MIC_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`;
 const POLISH_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z"/></svg>`;
+const SETTINGS_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`;
 
 type Phase = "idle" | "starting" | "recording" | "transcribing" | "polishing";
 type HoldSource = "pointer" | "key";
@@ -334,6 +442,11 @@ class VoiceInputPlugin {
   private stageTicker: number | null = null;
   private stageStartedAt = 0;
   private toastStage: TimerPurpose | null = null;
+  private pointerId: number | null = null;
+  private pointerStartY: number | null = null;
+  private cancelArmed = false;
+  private cancelTraceVisible = false;
+  private cancelTraceEl: HTMLDivElement | null = null;
   private recorder: MediaRecorder | null = null;
   private stream: MediaStream | null = null;
   private chunks: Blob[] = [];
@@ -363,6 +476,12 @@ class VoiceInputPlugin {
       case "starting":
         return tr(`● 正在开启麦克风 ${secs}s`, `● Opening microphone ${secs}s`);
       case "recording":
+        if (this.cancelArmed) {
+          return tr("取消语音", "Release to cancel voice input");
+        }
+        if (this.cancelTraceVisible) {
+          return tr("↑ 上滑取消语音", "↑ Slide up to cancel");
+        }
         return tr(
           `● 正在录音 ${secs}s（松开结束）`,
           `● Recording ${secs}s (release to finish)`,
@@ -374,42 +493,14 @@ class VoiceInputPlugin {
     }
   }
 
+  private refreshStageToast() {
+    if (!this.toastStage || !this.toastEl) return;
+    const text = this.stageToastText(this.toastStage);
+    if (this.toastEl.textContent !== text) this.toastEl.textContent = text;
+  }
+
   private updateStageToast() {
-    if (!this.toastStage) return;
-    if (this.toastEl) {
-      const text = this.stageToastText(this.toastStage);
-      if (this.toastEl.textContent !== text) this.toastEl.textContent = text;
-    }
-    const elapsed = formatElapsedSeconds(Date.now() - this.stageStartedAt);
-    const setLabel = (btn: HTMLButtonElement | null, text: string) => {
-      const label = btn?.querySelector(".vi-label");
-      if (label && label.textContent !== text) label.textContent = text;
-    };
-    switch (this.toastStage) {
-      case "starting":
-        if (this.phase === "starting") {
-          setLabel(this.micBtn, tr(`开启中 ${elapsed}s`, `Open ${elapsed}s`));
-        }
-        break;
-      case "recording":
-        if (this.phase === "recording") {
-          setLabel(this.micBtn, tr(`录音中 ${elapsed}s`, `Rec ${elapsed}s`));
-        }
-        break;
-      case "transcribing":
-        if (this.phase === "transcribing") {
-          setLabel(this.micBtn, tr(`识别中 ${elapsed}s`, `STT ${elapsed}s`));
-        }
-        break;
-      case "polishing":
-        if (this.phase === "polishing") {
-          setLabel(
-            this.polishBtn,
-            tr(`润色中 ${elapsed}s`, `Polish ${elapsed}s`),
-          );
-        }
-        break;
-    }
+    this.refreshStageToast();
   }
 
   private startStageTimer(stage: TimerPurpose) {
@@ -508,51 +599,88 @@ class VoiceInputPlugin {
     };
   }
 
-  /** Clear touch press/focus residue on a plugin button after release. */
-  private clearTouchResidue(button: HTMLButtonElement) {
-    button.classList.remove("rpi-touch-press");
-    if (document.activeElement === button) button.blur();
-  }
-
-  private bindTouchResidueGuard(button: HTMLButtonElement) {
-    const isTouchLike = (e: Event) =>
-      (e instanceof PointerEvent && e.pointerType === "touch") ||
-      e.type === "touchstart" ||
-      e.type === "touchend" ||
-      e.type === "touchcancel";
+  /** Touch taps must never leave keyboard focus on an icon button. */
+  private bindTouchFocusGuard(button: HTMLButtonElement) {
+    const blur = () => {
+      if (document.activeElement === button) button.blur();
+    };
+    const blurAfterTap = () => {
+      window.setTimeout(blur, 0);
+      window.setTimeout(blur, 80);
+    };
     button.addEventListener(
-      "pointerdown",
+      "pointerup",
       (e) => {
-        if (e.pointerType === "touch") button.classList.add("rpi-touch-press");
+        if (e.pointerType === "touch") blurAfterTap();
       },
       true,
     );
-    button.addEventListener(
-      "touchstart",
-      () => button.classList.add("rpi-touch-press"),
-      { passive: true, capture: true },
-    );
-    const release = (e: Event) => {
-      // Blur after the browser's synthesized compatibility click/focus settles.
-      window.setTimeout(() => this.clearTouchResidue(button), 0);
-      window.setTimeout(() => this.clearTouchResidue(button), 80);
-      if (isTouchLike(e)) {
-        // Never let a touch tap leave focus on the button (Space on a focused
-        // button would otherwise trigger native button activation on keyup).
-        button.blur();
-      }
-    };
-    button.addEventListener("pointerup", release, true);
-    button.addEventListener("pointercancel", release, true);
-    button.addEventListener("touchend", release, {
+    button.addEventListener("pointercancel", blurAfterTap, true);
+    button.addEventListener("touchend", blurAfterTap, {
       passive: true,
       capture: true,
     });
-    button.addEventListener("touchcancel", release, {
+    button.addEventListener("touchcancel", blurAfterTap, {
       passive: true,
       capture: true,
     });
-    button.addEventListener("click", release, true);
+    button.addEventListener("click", blurAfterTap, true);
+  }
+
+  private ensureCancelTrace(): HTMLDivElement {
+    if (!this.cancelTraceEl) {
+      const el = document.createElement("div");
+      el.className = "vi-cancel-trace";
+      el.setAttribute("aria-hidden", "true");
+      el.innerHTML =
+        '<div class="vi-cancel-trace-label">↑ 上滑取消</div><div class="vi-cancel-trace-track"><div class="vi-cancel-trace-fill"></div><div class="vi-cancel-trace-thumb"></div></div>';
+      document.body.appendChild(el);
+      this.cancelTraceEl = el;
+    }
+    return this.cancelTraceEl;
+  }
+
+  private showCancelTrace(mic: HTMLButtonElement, dy: number) {
+    const trace = this.ensureCancelTrace();
+    const rect = mic.getBoundingClientRect();
+    trace.style.left = `${rect.left + rect.width / 2}px`;
+    trace.style.bottom = `${Math.max(0, window.innerHeight - rect.top + 10)}px`;
+    trace.classList.add("is-visible");
+    trace.classList.toggle("is-armed", this.cancelArmed);
+    const label = trace.querySelector(".vi-cancel-trace-label");
+    if (label) {
+      label.textContent = this.cancelArmed
+        ? tr("取消语音", "Cancel voice")
+        : tr("↑ 上滑取消", "↑ Slide to cancel");
+    }
+    const pct = Math.max(0, Math.min(100, (dy / CANCEL_SWIPE_PX) * 100));
+    trace.style.setProperty("--vi-cancel-fill", `${pct}%`);
+  }
+
+  private hideCancelTrace() {
+    this.cancelTraceVisible = false;
+    this.cancelArmed = false;
+    this.cancelTraceEl?.classList.remove("is-visible", "is-armed");
+    this.micBtn?.classList.remove("is-cancelling");
+  }
+
+  private cancelRecording() {
+    const hadAttempt = this.phase === "starting" || this.phase === "recording";
+    const recorder = this.recorder;
+    this.recorder = null;
+    this.chunks = [];
+    this.pointerHeld = false;
+    this.spaceHeld = false;
+    this.hideCancelTrace();
+    try {
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+    } catch {
+      /* ignore */
+    }
+    this.resetToIdle();
+    if (hadAttempt) {
+      this.notify(tr("已取消语音", "Voice input cancelled"), "info", 1600);
+    }
   }
 
   private detachControls() {
@@ -569,19 +697,22 @@ class VoiceInputPlugin {
   private installControls(_composer: HTMLElement, options: HTMLElement) {
     const mic = document.createElement("button");
     mic.type = "button";
-    mic.className = "vi-btn vi-mic";
-    mic.innerHTML = `<span class="vi-dot"></span>${MIC_ICON}<span class="vi-label">${tr("语音", "Voice")}</span>`;
-    const micTitle = tr(
-      "按住说话，松开转文字（桌面端也可长按空格键 300ms）",
-      "Hold to dictate, release to transcribe (or hold Space >300ms)",
+    mic.className = "vi-tool-btn vi-mic";
+    mic.innerHTML = MIC_ICON;
+    const micLabel = tr(
+      "按住说话，松开转文字；上滑取消语音（桌面端也可长按空格键 300ms）",
+      "Hold to dictate, release to transcribe; slide up to cancel (or hold Space >300ms)",
     );
-    mic.title = micTitle;
-    mic.setAttribute("aria-label", micTitle);
+    mic.setAttribute("aria-label", micLabel);
 
     mic.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       this.pointerHeld = true;
+      this.pointerId = e.pointerId;
+      this.pointerStartY = e.clientY;
+      this.hideCancelTrace();
       try {
         mic.setPointerCapture?.(e.pointerId);
       } catch {
@@ -589,47 +720,72 @@ class VoiceInputPlugin {
       }
       void this.startRecording("pointer");
     });
+    mic.addEventListener("pointermove", (e) => {
+      if (!this.pointerHeld || e.pointerId !== this.pointerId) return;
+      if (this.phase !== "starting" && this.phase !== "recording") return;
+      if (this.pointerStartY === null) return;
+      const dy = this.pointerStartY - e.clientY;
+      if (dy >= CANCEL_TRACE_START_PX) {
+        this.cancelTraceVisible = true;
+        this.cancelArmed = dy >= CANCEL_SWIPE_PX;
+        this.showCancelTrace(mic, dy);
+        mic.classList.add("is-cancelling");
+        this.refreshStageToast();
+      } else if (this.cancelTraceVisible) {
+        this.hideCancelTrace();
+        this.refreshStageToast();
+      }
+    });
     const onPointerEnd = (e: PointerEvent) => {
       if (!this.pointerHeld) return;
+      if (this.pointerId !== null && e.pointerId !== this.pointerId) return;
+      const cancelled = this.cancelArmed;
       this.pointerHeld = false;
+      this.pointerId = null;
+      this.pointerStartY = null;
       try {
         if (mic.hasPointerCapture?.(e.pointerId))
           mic.releasePointerCapture(e.pointerId);
       } catch {
         /* ignore */
       }
-      this.releaseRecording("pointer");
+      this.hideCancelTrace();
+      if (cancelled) {
+        this.cancelRecording();
+      } else {
+        this.releaseRecording("pointer");
+      }
     };
     mic.addEventListener("pointerup", onPointerEnd);
     mic.addEventListener("pointercancel", onPointerEnd);
     mic.addEventListener("lostpointercapture", (e) => {
       // When pointer capture is lost mid-hold, stop recording cleanly.
-      if (this.pointerHeld && e.buttons === 0) onPointerEnd(e);
+      if (this.pointerHeld && this.pointerId === e.pointerId && e.buttons === 0)
+        onPointerEnd(e);
     });
     mic.addEventListener("contextmenu", (e) => e.preventDefault());
-    this.bindTouchResidueGuard(mic);
+    this.bindTouchFocusGuard(mic);
 
     const polish = document.createElement("button");
     polish.type = "button";
-    polish.className = "vi-btn vi-polish";
-    polish.innerHTML = `${POLISH_ICON}<span class="vi-label">${tr("润色", "Polish")}</span>`;
-    polish.title = tr(
+    polish.className = "vi-tool-btn vi-polish";
+    polish.innerHTML = POLISH_ICON;
+    const polishLabel = tr(
       "整理提示词逻辑，去除语气词",
       "Clean up filler words and organize the prompt",
     );
+    polish.setAttribute("aria-label", polishLabel);
     polish.addEventListener("click", () => void this.polish());
-    polish.addEventListener("pointerup", (e) => {
-      if (e.pointerType === "touch") this.clearTouchResidue(polish);
-    });
-    this.bindTouchResidueGuard(polish);
+    this.bindTouchFocusGuard(polish);
 
     const settings = document.createElement("button");
     settings.type = "button";
-    settings.className = "vi-btn vi-settings-btn";
-    settings.textContent = "⚙";
-    settings.title = tr("语音输入接口设置", "Voice input API settings");
+    settings.className = "vi-tool-btn vi-settings-btn";
+    settings.innerHTML = SETTINGS_ICON;
+    const settingsLabel = tr("语音输入接口设置", "Voice input API settings");
+    settings.setAttribute("aria-label", settingsLabel);
     settings.addEventListener("click", () => this.openSettings());
-    this.bindTouchResidueGuard(settings);
+    this.bindTouchFocusGuard(settings);
 
     options.append(mic, polish, settings);
     this.micBtn = mic;
@@ -647,18 +803,21 @@ class VoiceInputPlugin {
         "is-busy",
         this.phase === "transcribing" || this.phase === "polishing",
       );
-      const label = mic.querySelector(".vi-label");
-      if (label) {
-        const elapsed = formatElapsedSeconds(Date.now() - this.stageStartedAt);
-        label.textContent =
-          this.phase === "starting"
-            ? tr(`开启中 ${elapsed}s`, `Open ${elapsed}s`)
-            : this.phase === "recording"
-              ? tr(`录音中 ${elapsed}s`, `Rec ${elapsed}s`)
-              : this.phase === "transcribing"
-                ? tr(`识别中 ${elapsed}s`, `STT ${elapsed}s`)
-                : tr("语音", "Voice");
-      }
+      const label =
+        this.phase === "starting"
+          ? tr("正在开启麦克风…", "Opening microphone…")
+          : this.phase === "recording"
+            ? tr(
+                "正在录音，松开结束，上滑取消",
+                "Recording — release to finish, slide up to cancel",
+              )
+            : this.phase === "transcribing"
+              ? tr("正在识别语音…", "Transcribing…")
+              : tr(
+                  "按住说话，松开转文字；上滑取消语音（桌面端也可长按空格键 300ms）",
+                  "Hold to dictate, release to transcribe; slide up to cancel (or hold Space >300ms)",
+                );
+      mic.setAttribute("aria-label", label);
     }
     if (this.polishBtn) {
       this.polishBtn.disabled = this.phase !== "idle";
@@ -667,16 +826,6 @@ class VoiceInputPlugin {
         "is-polishing",
         this.phase === "polishing",
       );
-      const label = this.polishBtn.querySelector(".vi-label");
-      if (label) {
-        label.textContent =
-          this.phase === "polishing"
-            ? tr(
-                `润色中 ${formatElapsedSeconds(Date.now() - this.stageStartedAt)}s`,
-                `Polish ${formatElapsedSeconds(Date.now() - this.stageStartedAt)}s`,
-              )
-            : tr("润色", "Polish");
-      }
     }
     if (this.settingsBtn) {
       this.settingsBtn.disabled = this.phase !== "idle";
@@ -711,11 +860,14 @@ class VoiceInputPlugin {
   private resetToIdle() {
     this.clearTimers();
     this.stopTracks();
+    this.hideCancelTrace();
     this.recorder = null;
     this.chunks = [];
     this.phase = "idle";
     this.spaceHeld = false;
     this.pointerHeld = false;
+    this.pointerId = null;
+    this.pointerStartY = null;
     this.holdTriggered = false;
     this.holdTarget = null;
     this.resetSpaceTracking();
@@ -943,9 +1095,12 @@ class VoiceInputPlugin {
     if (this.phase === "starting") return;
     this.spaceHeld = false;
     this.pointerHeld = false;
+    this.pointerId = null;
+    this.pointerStartY = null;
     this.holdTriggered = false;
     this.holdTarget = null;
     this.resetSpaceTracking();
+    this.hideCancelTrace();
     if (this.holdTimer !== null) {
       window.clearTimeout(this.holdTimer);
       this.holdTimer = null;
@@ -962,6 +1117,7 @@ class VoiceInputPlugin {
       this.pointerHeld = false;
       this.spaceHeld = false;
       this.holdTriggered = false;
+      this.hideCancelTrace();
       this.finishRecordingAttempt(true);
     }
   };
@@ -988,6 +1144,8 @@ class VoiceInputPlugin {
           ),
           "info",
           2000,
+          false,
+          this.toastStage !== null,
         );
       }
       return;
@@ -1258,6 +1416,26 @@ class VoiceInputPlugin {
   }
 
   private friendlyError(raw: string): string {
+    if (
+      /Unsupported audio format|expected 16-bit PCM WAV|Ogg Opus/i.test(raw)
+    ) {
+      return tr(
+        "录音格式不受当前语音识别服务支持（需要 16-bit PCM WAV 或 Ogg Opus）。请刷新页面重试，或点设置图标检查识别接口。",
+        "The STT service rejected the audio format (needs 16-bit PCM WAV or Ogg Opus). Refresh and retry, or check the STT settings.",
+      );
+    }
+    if (/\b413\b|too large|exceeds.*8 MiB|payload too large/i.test(raw)) {
+      return tr(
+        "录音文件过大（DeepSeek 语音识别通常限制 8 MiB / 120 秒），请缩短录音后重试",
+        "Recording is too large (DeepSeek ASR typically limits 8 MiB / 120 seconds) — shorten it and retry",
+      );
+    }
+    if (/\b408\b|\b504\b|120 seconds|duration.*limit/i.test(raw)) {
+      return tr(
+        "录音过长或识别超时（DeepSeek 语音识别限制单段 120 秒），请缩短录音后重试",
+        "Recording is too long or recognition timed out (DeepSeek ASR limits a request to 120 seconds) — shorten it and retry",
+      );
+    }
     if (/DECODE_ERROR|InvalidParameter|format|decode/i.test(raw)) {
       return tr(
         "录音格式无法识别或录音太短。请按住按钮正常说话至少 1 秒后再松开。",
@@ -1266,14 +1444,20 @@ class VoiceInputPlugin {
     }
     if (/InvalidApiKey|401|Unauthorized/i.test(raw)) {
       return tr(
-        "语音识别 API Key 无效，请点 ⚙ 检查设置",
-        "Invalid STT API key — check settings (⚙)",
+        "语音识别 API Key 无效，请点设置图标检查设置",
+        "Invalid STT API key — check the settings icon",
       );
     }
     if (/ModelNotFound|model_not_found|Model not exist/i.test(raw)) {
       return tr(
-        "语音识别模型名不存在，请点 ⚙ 检查模型名",
-        "STT model not found — check model name in settings (⚙)",
+        "语音识别模型名不存在，请点设置图标检查模型名",
+        "STT model not found — check model name in the settings icon",
+      );
+    }
+    if (/not_found_error|404 Not Found|\(404\b/i.test(raw)) {
+      return tr(
+        "语音识别接口地址不存在（404），请点设置图标检查 Base URL 与模型配置",
+        "STT endpoint not found (404) — check Base URL and model in the settings icon",
       );
     }
     if (/failed to fetch|networkerror|load failed/i.test(raw)) {
@@ -1290,15 +1474,45 @@ class VoiceInputPlugin {
     this.startStageTimer("transcribing");
     this.syncButtonUi();
     try {
-      const audio = await blobToBase64(blob);
-      const result = await apiRequest<{
-        ok: boolean;
-        text?: string;
-        error?: string;
-      }>("/stt", {
-        audio,
-        mimeType: recorderMime || blob.type || "audio/webm",
-      });
+      // Browser MediaRecorder emits WebM/Opus (Chromium) or MP4/AAC (Safari),
+      // which DeepSeek ASR rejects. Only WAV-only endpoints get a 16 kHz mono
+      // 16-bit PCM WAV conversion; DashScope/OpenAI-compatible endpoints keep
+      // the compact original recording so long recordings stay small. If an
+      // unknown endpoint rejects the container, retry once with WAV.
+      const sendToStt = async (useWav: boolean) => {
+        let upload = blob;
+        let mimeType = recorderMime || blob.type || "audio/webm";
+        if (useWav) {
+          const wav = await convertBlobToWav(blob);
+          if (!wav) {
+            throw new Error(
+              "Unsupported audio format: could not encode 16-bit PCM WAV",
+            );
+          }
+          upload = wav;
+          mimeType = "audio/wav";
+        }
+        const audio = await blobToBase64(upload);
+        return apiRequest<{
+          ok: boolean;
+          text?: string;
+          error?: string;
+        }>("/stt", { audio, mimeType });
+      };
+      let result: { ok: boolean; text?: string; error?: string };
+      try {
+        result = await sendToStt(isDeepSeekSttEndpoint(this.config?.stt));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (
+          !/Unsupported audio format|expected 16-bit PCM WAV|Ogg Opus/i.test(
+            message,
+          )
+        ) {
+          throw error;
+        }
+        result = await sendToStt(true);
+      }
       const text = (result.text || "").trim();
       if (!text) {
         this.resetToIdle();
@@ -1406,7 +1620,7 @@ class VoiceInputPlugin {
   <div class="vi-settings-head"><h3>${tr("语音输入接口设置", "Voice Input Settings")}</h3><button type="button" class="vi-btn vi-close">✕</button></div>
   <div class="vi-error"></div>
   <div class="vi-settings-section">
-    <h4>${tr("语音识别 STT（当前：千问 qwen-audio-3.1-asr-flash）", "Speech to Text (OpenAI-compatible or DashScope native)")}</h4>
+    <h4>${tr("语音识别 STT（OpenAI 兼容 / DashScope / DeepSeek ASR）", "Speech to Text (OpenAI-compatible, DashScope or DeepSeek ASR)")}</h4>
     <div class="vi-row"><label>Base URL</label><input data-field="stt.baseUrl" value="${escapeHtml(cfg.stt.baseUrl)}" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"/></div>
     <div class="vi-row"><label>Model</label><input data-field="stt.model" value="${escapeHtml(cfg.stt.model)}" placeholder="qwen-audio-3.1-asr-flash"/></div>
     <div class="vi-row"><label>API Key${cfg.stt.hasApiKey ? " (已保存，留空保持不变)" : ""}</label><input data-field="stt.apiKey" type="password" placeholder="${cfg.stt.hasApiKey ? "••••••••" : "sk-..."}"/></div>
@@ -1444,16 +1658,23 @@ class VoiceInputPlugin {
       if (model) model.value = chosen.model;
       const sttBase = field("stt.baseUrl");
       const sttModel = field("stt.model");
-      if (sttBase)
+      if (sttBase) {
         sttBase.value =
-          chosen.id === "openai" ? "https://api.openai.com/v1" : chosen.baseUrl;
+          chosen.id === "openai"
+            ? "https://api.openai.com/v1"
+            : chosen.id === "deepseek"
+              ? "https://api.deepseek.com/v1"
+              : chosen.baseUrl;
+      }
       if (sttModel) {
         sttModel.value =
           chosen.id === "openai"
             ? "whisper-1"
             : chosen.id === "qwen"
               ? "qwen-audio-3.1-asr-flash"
-              : "paraformer-v2";
+              : chosen.id === "deepseek"
+                ? "deepseek-asr"
+                : "paraformer-v2";
       }
     });
     overlay.querySelector(".vi-save")?.addEventListener("click", async () => {

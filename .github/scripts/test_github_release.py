@@ -44,7 +44,7 @@ class GitHubReleaseTests(unittest.TestCase):
 
     def test_extension_preview_versions_are_skipped_in_all_and_rejected_when_requested(self):
         fields = dict(repository=f"https://github.com/{self.repository}", targets=[{"crate_types": ["cdylib"]}])
-        voice = dict(id="vi", name="rpi-voice-input", version="0.1.0-voice.1", **fields)
+        voice = dict(id="vi", name="rpi-voice-input", version="0.1.0-voice.2", **fields)
         demo = dict(id="demo", name="demo", version="1.2.3", **fields)
         metadata = dict(packages=[voice, demo], workspace_members=["vi", "demo"])
         catalog = [dict(name=p["name"], prebuilt_manifest="manifest") for p in metadata["packages"]]

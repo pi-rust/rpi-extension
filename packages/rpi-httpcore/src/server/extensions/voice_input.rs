@@ -7,10 +7,12 @@
 //!
 //! Config lives in `~/.rpi/agent/voice-input.json` (overridable via
 //! `RPI_AGENT_DIR`). Polish accepts any OpenAI-compatible chat endpoint.
-//! STT supports OpenAI-compatible `multipart /audio/transcriptions` as well
-//! as DashScope's native multimodal ASR (`qwen-audio-3.1-asr-flash` and other
-//! `qwen-audio-*asr*` / `qwen3-asr*` models), since DashScope does not expose
-//! `/compatible-mode/v1/audio/transcriptions`.
+//! STT supports OpenAI-compatible `multipart /audio/transcriptions`,
+//! DashScope's native multimodal ASR (`qwen-audio-3.1-asr-flash` and other
+//! `qwen-audio-*asr*` / `qwen3-asr*` models, since DashScope does not expose
+//! `/compatible-mode/v1/audio/transcriptions`), and DeepSeek's native
+//! `POST /v1/tools/asr` (file-only multipart accepting 16-bit PCM WAV or Ogg
+//! Opus; DeepSeek has no `/audio/transcriptions` route).
 
 use super::AppState;
 use crate::security::{self, RequestAuthorization};
@@ -181,10 +183,12 @@ impl Config {
                 .unwrap_or_default()
                 .trim()
                 .is_empty();
-        if !configured_model
-            && uses_dashscope_native_asr(&endpoint.base_url, "qwen-audio-3.1-asr-flash")
-        {
-            endpoint.model = "qwen-audio-3.1-asr-flash".to_owned();
+        if !configured_model {
+            if uses_dashscope_native_asr(&endpoint.base_url, "qwen-audio-3.1-asr-flash") {
+                endpoint.model = "qwen-audio-3.1-asr-flash".to_owned();
+            } else if is_deepseek_host(&endpoint.base_url) {
+                endpoint.model = "deepseek-asr".to_owned();
+            }
         }
         endpoint
     }
@@ -467,7 +471,7 @@ async fn stt(
             return error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("HTTP client error: {error}"),
-            )
+            );
         }
     };
 
@@ -495,7 +499,7 @@ async fn stt(
                 return error_response(
                     axum::http::StatusCode::BAD_GATEWAY,
                     &format!("DashScope ASR request failed: {error}"),
-                )
+                );
             }
         };
         let status = response.status();
@@ -523,9 +527,20 @@ async fn stt(
         };
     }
 
-    let url = match endpoint.url("/audio/transcriptions") {
-        Ok(url) => url,
-        Err(error) => return bad_request(&error),
+    // DeepSeek's speech-to-text API lives at `/v1/tools/asr` and accepts a
+    // file-only multipart upload; it does not implement OpenAI's
+    // `/audio/transcriptions` endpoint (404).
+    let deepseek_asr = uses_deepseek_asr(&endpoint.base_url, &endpoint.model);
+    let url = if deepseek_asr {
+        match deepseek_asr_url(&endpoint.base_url) {
+            Ok(url) => url,
+            Err(error) => return bad_request(&error),
+        }
+    } else {
+        match endpoint.url("/audio/transcriptions") {
+            Ok(url) => url,
+            Err(error) => return bad_request(&error),
+        }
     };
     let part = match reqwest::multipart::Part::bytes(audio)
         .file_name(filename.to_owned())
@@ -534,11 +549,15 @@ async fn stt(
         Ok(part) => part,
         Err(error) => return bad_request(&format!("invalid audio part: {error}")),
     };
-    let mut form = reqwest::multipart::Form::new()
-        .text("model", endpoint.model.clone())
-        .part("file", part);
+    let mut form = reqwest::multipart::Form::new();
+    if !deepseek_asr {
+        form = form.text("model", endpoint.model.clone());
+    }
+    form = form.part("file", part);
     if let Some(language) = language {
-        form = form.text("language", language);
+        if !deepseek_asr {
+            form = form.text("language", language);
+        }
     }
     let mut builder = client.post(&url).multipart(form);
     if !endpoint.api_key.is_empty() {
@@ -551,21 +570,28 @@ async fn stt(
             return error_response(
                 axum::http::StatusCode::BAD_GATEWAY,
                 &format!("STT request failed: {error}"),
-            )
+            );
         }
     };
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
+        let hint = if deepseek_asr && status.as_u16() == 413 {
+            " (DeepSeek ASR accepts files up to 8 MiB)"
+        } else if deepseek_asr && (status.as_u16() == 408 || status.as_u16() == 504) {
+            " (DeepSeek ASR accepts recordings up to 120 seconds and uploads within 10 minutes)"
+        } else {
+            ""
+        };
         return error_response(
             axum::http::StatusCode::BAD_GATEWAY,
-            &format!("STT API error ({status}): {}", truncate(&text, 400)),
+            &format!("STT API error ({status}){hint}: {}", truncate(&text, 400)),
         );
     }
     let parsed: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(_) => {
-            return Json(json!({"ok": true, "status": 200, "text": text.trim()})).into_response()
+            return Json(json!({"ok": true, "status": 200, "text": text.trim()})).into_response();
         }
     };
     let transcript = parsed
@@ -606,7 +632,7 @@ async fn polish(
             return error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("HTTP client error: {error}"),
-            )
+            );
         }
     };
     let payload = json!({
@@ -629,7 +655,7 @@ async fn polish(
             return error_response(
                 axum::http::StatusCode::BAD_GATEWAY,
                 &format!("polish request failed: {error}"),
-            )
+            );
         }
     };
     let status = response.status();
@@ -649,7 +675,7 @@ async fn polish(
             return error_response(
                 axum::http::StatusCode::BAD_GATEWAY,
                 &format!("invalid polish JSON: {error}"),
-            )
+            );
         }
     };
     let polished = parsed
@@ -681,6 +707,40 @@ fn is_dashscope_host(base_url: &str) -> bool {
 fn is_default_openai_base(base_url: &str) -> bool {
     let b = base_url.trim().trim_end_matches('/');
     b.is_empty() || b == "https://api.openai.com/v1"
+}
+
+fn is_deepseek_host(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "deepseek.com" || host.ends_with(".deepseek.com")
+}
+
+/// DeepSeek speech-to-text is exposed as `POST /v1/tools/asr` with a
+/// file-only multipart body (WAV or Ogg Opus); there is no OpenAI-compatible
+/// `/audio/transcriptions` route. Also match the `deepseek-asr` model name so
+/// local mock endpoints in tests exercise the same code path.
+fn uses_deepseek_asr(base_url: &str, model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    is_deepseek_host(base_url) || model.starts_with("deepseek-asr")
+}
+
+fn deepseek_asr_url(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("baseUrl must start with http:// or https://".to_owned());
+    }
+    if trimmed.ends_with("/tools/asr") {
+        Ok(trimmed.to_owned())
+    } else if let Some(root) = trimmed.strip_suffix("/v1") {
+        Ok(format!("{root}/v1/tools/asr"))
+    } else {
+        Ok(format!("{trimmed}/v1/tools/asr"))
+    }
 }
 
 /// DashScope ASR models do not implement OpenAI `/audio/transcriptions`;
@@ -950,7 +1010,8 @@ mod tests {
             "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
         );
         assert_eq!(
-            dashscope_native_url("https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1").unwrap(),
+            dashscope_native_url("https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+                .unwrap(),
             "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
         );
         assert_eq!(
@@ -969,6 +1030,43 @@ mod tests {
             config.effective_stt().model,
             "qwen-audio-3.1-asr-flash-message"
         );
+    }
+
+    #[test]
+    fn deepseek_asr_detection_and_url_normalization() {
+        assert!(is_deepseek_host("https://api.deepseek.com/v1"));
+        assert!(uses_deepseek_asr(
+            "https://api.deepseek.com/v1",
+            "deepseek-asr"
+        ));
+        assert!(uses_deepseek_asr("https://api.deepseek.com", "any"));
+        assert!(uses_deepseek_asr(
+            "http://127.0.0.1:9000/v1",
+            "deepseek-asr"
+        ));
+        assert!(!uses_deepseek_asr("https://api.openai.com/v1", "whisper-1"));
+        assert_eq!(
+            deepseek_asr_url("https://api.deepseek.com/v1").unwrap(),
+            "https://api.deepseek.com/v1/tools/asr"
+        );
+        assert_eq!(
+            deepseek_asr_url("https://api.deepseek.com").unwrap(),
+            "https://api.deepseek.com/v1/tools/asr"
+        );
+        assert_eq!(
+            deepseek_asr_url("https://api.deepseek.com/v1/tools/asr").unwrap(),
+            "https://api.deepseek.com/v1/tools/asr"
+        );
+        assert!(deepseek_asr_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn effective_stt_defaults_to_deepseek_asr_when_deepseek_base() {
+        let mut config = Config::default();
+        config.stt.base_url = "https://api.deepseek.com/v1".into();
+        assert_eq!(config.effective_stt().model, "deepseek-asr");
+        config.stt.model = "custom-asr".into();
+        assert_eq!(config.effective_stt().model, "custom-asr");
     }
 
     #[test]
@@ -1014,6 +1112,9 @@ mod tests {
         assert!(extract_dashscope_transcript("not json").is_err());
     }
 
+    // Serialize tests that mutate RPI_AGENT_DIR inside this binary.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn stt_and_polish_routes_lift_body_and_text_size_caps() {
         use axum::{
@@ -1024,8 +1125,6 @@ mod tests {
         use std::sync::Arc;
         use tower::ServiceExt;
 
-        // Serialize tests that mutate RPI_AGENT_DIR inside this binary.
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = ENV_LOCK.lock().await;
 
         // Local mock upstream that accepts STT + polish POSTs and returns fixed
@@ -1201,6 +1300,142 @@ mod tests {
             "expected our JSON size guard, got: {}",
             String::from_utf8_lossy(&bytes)
         );
+
+        std::env::remove_var("RPI_AGENT_DIR");
+        mock_server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn deepseek_asr_uses_tools_asr_multipart_with_file_only() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use rpi_extcore::service::{BackendConfig, Service};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tower::ServiceExt;
+
+        let _guard = ENV_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", listener.local_addr().unwrap());
+        let (captured_tx, captured_rx) = tokio::sync::oneshot::channel::<String>();
+        let mock_server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut read = 0usize;
+            loop {
+                let n = match stream.read(&mut buf[read..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                read += n;
+                if let Some(header_end) = find_subslice(&buf[..read], b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if read >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                if read == buf.len() {
+                    break;
+                }
+            }
+            let _ = captured_tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+            let body = br#"{"request_id":"x","text":"deepseek transcript","duration_ms":10}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let root = std::env::temp_dir().join(format!("rpi-vi-ds-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_json = json!({
+            "stt": {"baseUrl": format!("{upstream_base}/v1"), "model": "deepseek-asr", "apiKey": "k"}
+        });
+        std::fs::write(
+            root.join("voice-input.json"),
+            serde_json::to_vec(&config_json).unwrap(),
+        )
+        .unwrap();
+        std::env::set_var("RPI_AGENT_DIR", &root);
+
+        let backend = Service::new(BackendConfig {
+            project: root.clone(),
+            registry: root.join("registry.json"),
+            session_dir: Some(root.join("sessions")),
+            ..BackendConfig::default()
+        })
+        .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let app_config = crate::config::AppConfig {
+            project: root.clone(),
+            ..crate::config::AppConfig::default()
+        };
+        let mut state = super::super::super::app_state(backend, &app_config, rx);
+        state.security = Arc::new(security::Security::new(["localhost:3030".to_owned()], None));
+        let security = state.security.clone();
+        let router = routes()
+            .layer(axum::middleware::from_fn_with_state(
+                security,
+                security::guard,
+            ))
+            .with_state(state);
+
+        let wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let request_body =
+            serde_json::to_vec(&json!({"audio": b64, "mimeType": "audio/wav"})).unwrap();
+        let response = router
+            .oneshot(
+                Request::post("/api/v1/extensions/rpi-voice-input/api/stt")
+                    .header("host", "localhost:3030")
+                    .header("content-type", "application/json")
+                    .header("x-rpi-web", "1")
+                    .body(Body::from(request_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json_body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json_body["text"], "deepseek transcript");
+
+        let request_text = tokio::time::timeout(std::time::Duration::from_secs(5), captured_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            request_text.starts_with("POST /v1/tools/asr HTTP/1.1"),
+            "unexpected request line: {}",
+            request_text.lines().next().unwrap_or("")
+        );
+        assert!(
+            request_text.contains("name=\"file\""),
+            "multipart must carry file part"
+        );
+        assert!(
+            !request_text.contains("name=\"model\""),
+            "DeepSeek tools/asr expects a file-only multipart body"
+        );
+        assert!(request_text.contains("filename=\"audio.wav\""));
 
         std::env::remove_var("RPI_AGENT_DIR");
         mock_server.abort();
