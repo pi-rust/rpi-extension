@@ -110,7 +110,11 @@ pub(crate) fn discover_web_extensions(_config: &AppConfig) -> WebExtensionRegist
             },
             {
                 let ui_dir = assets_dir.join("ui");
-                if ui_dir.is_dir() { ui_dir } else { assets_dir }
+                if ui_dir.is_dir() {
+                    ui_dir
+                } else {
+                    assets_dir
+                }
             },
         );
     }

@@ -36,6 +36,23 @@
 
 ## [Unreleased]
 
+## [0.2.13-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.12-preview...rpi-web-v0.2.13-preview) - 2026-12-25
+
+### Fixed
+
+- *(voice-input)* DeepSeek speech-to-text now routes to `POST /v1/tools/asr` with a file-only multipart body instead of the nonexistent `/audio/transcriptions` endpoint; default `deepseek-asr` model when the base URL is DeepSeek. The browser converts recordings to 16 kHz mono 16-bit PCM WAV for DeepSeek ASR and surfaces 8 MiB / 120 s / format errors clearly.
+- *(voice-input)* composer toolbar buttons are now frameless icon-only controls (12px icons matching the host attach icon, 36x34 touch targets on coarse pointers) with no hover/active/focus/tap feedback and no text or status labels beside the icons; recording/STT/polish timers and states live only in the top toast.
+- *(voice-input)* restore swipe-up-to-cancel: holding the mic and sliding up shows a visible cancel trace and top 「取消语音」 prompt; releasing past the threshold discards the recording without calling `/stt`.
+
+## [0.2.12-preview](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.11...rpi-web-v0.2.12-preview) - 2026-12-25
+
+### Fixed
+
+- *(voice-input)* Space push-to-talk uses a 300ms threshold (short press types a normal space, long hold blocks all space characters) and has no max recording duration cap
+- *(voice-input)* recording, STT and polish stages all show 0.1s-step timers in the toast and button labels
+- *(voice-input)* clear touch tap residue (`:hover` / `:active` / `:focus` / tap-highlight) on mic and polish buttons following #468/#484/#595/#601
+- *(voice-input)* lift axum's 2 MiB default body limit and upstream/proxy request timeouts on the STT/polish routes so long recordings are never truncated or timed out
+
 ## [0.2.7](https://github.com/pi-rust/rpi-extension/compare/rpi-web-v0.2.0...rpi-web-v0.2.7) - 2026-12-22
 
 ### Added
