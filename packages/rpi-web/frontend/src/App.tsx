@@ -1394,6 +1394,8 @@ export default function App() {
     setConnectionFailed(failed);
   }, []);
   const [connectionError, setConnectionError] = useState("");
+  const [connectionNoticeDismissed, setConnectionNoticeDismissed] =
+    useState(false);
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
   // The right-hand slot owns two mutually exclusive sheets: runtime settings
@@ -4202,6 +4204,7 @@ export default function App() {
     initialSelectionError.current = "";
     setFailedConnection(false);
     setConnectionError("");
+    setConnectionNoticeDismissed(false);
     patchCompacting(false);
     hostClosedRef.current = false;
     setStatus("connecting");
@@ -7941,21 +7944,23 @@ export default function App() {
         {!desktopAttached && interrupted && !recoveryNoticeDismissed && (
           <div className="notice-banner">
             <AlertTriangle size={14} />
-            <span>{t("interruptedRun")}</span>
+            <span title={t("interruptedRun")}>{t("interruptedRun")}</span>
             <button
+              type="button"
               className="icon-button"
               aria-label={t("dismiss")}
+              title={t("dismiss")}
               onClick={() => setRecoveryNoticeDismissed(true)}
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
 
         {!desktopAttached && thinkingPreferenceFailures[sessionId] && (
           <div className="error-banner" role="alert">
-            <AlertTriangle size={14} />
-            <span>
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span className="banner-text">
               {language === "zh"
                 ? `未能应用记住的思考深度 ${thinkingPreferenceFailures[sessionId]}。请在运行时设置中选择可用档位后再发送；偏好已保留，也可改用默认档位。`
                 : `Could not apply remembered thinking level ${thinkingPreferenceFailures[sessionId]}. Select an available level in Runtime settings before sending. The preference is kept; or switch to the default level.`}
@@ -7977,20 +7982,22 @@ export default function App() {
               {language === "zh" ? "改用默认档位" : "Use default level"}
             </button>
             <button
+              type="button"
               className="icon-button"
               aria-label={t("dismiss")}
+              title={t("dismiss")}
               onClick={() =>
                 dismissRuntimeFailure(setThinkingPreferenceFailures, sessionId)
               }
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
         {!desktopAttached && modelPreferenceFailures[sessionId] && (
           <div className="error-banner" role="alert">
-            <AlertTriangle size={14} />
-            <span>
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span className="banner-text">
               {language === "zh"
                 ? `未能应用记住的模型 ${modelPreferenceFailures[sessionId]}。请在运行时设置中选择可用模型后再发送；偏好已保留，也可改用原生默认模型。`
                 : `Could not apply remembered model ${modelPreferenceFailures[sessionId]}. Select an available model in Runtime settings before sending. The preference is kept; or switch to the native default model.`}
@@ -8012,49 +8019,65 @@ export default function App() {
               {language === "zh" ? "改用原生默认模型" : "Use native default"}
             </button>
             <button
+              type="button"
               className="icon-button"
               aria-label={t("dismiss")}
+              title={t("dismiss")}
               onClick={() =>
                 dismissRuntimeFailure(setModelPreferenceFailures, sessionId)
               }
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
-        {connectionFailed && (
+        {connectionFailed && !connectionNoticeDismissed && (
           <div className="error-banner">
             <AlertTriangle size={14} aria-hidden="true" />
-            <span role={connectionError ? "alert" : undefined}>
+            <span
+              className="banner-text"
+              title={connectionError || t("connectionFailed")}
+              role={connectionError ? "alert" : undefined}
+            >
               {connectionError || t("connectionFailed")}
             </span>
-            <button
-              className="banner-action"
-              onClick={() => setConnectionRevision((value) => value + 1)}
-            >
-              {t("retryConnection")}
-            </button>
-            {connectionError && (
+            <div className="banner-controls">
               <button
+                type="button"
+                className="banner-action"
+                onClick={() => {
+                  setConnectionNoticeDismissed(false);
+                  setConnectionRevision((value) => value + 1);
+                }}
+              >
+                {t("retryConnection")}
+              </button>
+              <button
+                type="button"
                 className="icon-button"
                 aria-label={t("dismiss")}
-                onClick={() => setConnectionError("")}
+                title={t("dismiss")}
+                onClick={() => setConnectionNoticeDismissed(true)}
               >
-                <X size={14} />
+                <X size={14} aria-hidden="true" />
               </button>
-            )}
+            </div>
           </div>
         )}
         {error && (
           <div className="error-banner" role="alert">
-            <X size={14} aria-hidden="true" />
-            <span>{error}</span>
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span className="banner-text" title={error}>
+              {error}
+            </span>
             <button
+              type="button"
               className="icon-button"
               aria-label={t("dismiss")}
+              title={t("dismiss")}
               onClick={() => setError("")}
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
