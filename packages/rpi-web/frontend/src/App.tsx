@@ -4425,18 +4425,18 @@ export default function App() {
         streamingAssistant.current = null;
         setAssistantStreamRevision((revision) => revision + 1);
         const restored = installTranscriptWindow(snapshot);
-        setBlockStarts((previous) => {
-          const firstRestored = restored[0]?.id ?? "";
-          return previous.includes(firstRestored) || !firstRestored
-            ? previous
-            : [firstRestored, ...previous];
-        });
-        setRows((previous) =>
-          retainDelegationProgress(
+        setRows((previous) => {
+          const merged = retainDelegationProgress(
             restoreRowsWithNotes(restored, previous),
             previous,
-          ),
-        );
+          );
+          const firstRestored = merged[0]?.id ?? "";
+          if (firstRestored)
+            setBlockStarts((starts) =>
+              starts.includes(firstRestored) ? starts : [firstRestored, ...starts],
+            );
+          return merged;
+        });
         setLeafId(snapshot.leafId ?? "");
         setInterrupted(Boolean(snapshot.pendingResume));
         setFailedRun(
