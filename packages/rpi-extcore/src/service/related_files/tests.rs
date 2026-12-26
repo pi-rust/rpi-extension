@@ -631,11 +631,17 @@ async fn related_download_serves_recorded_outside_files_but_refuses_unrecorded_o
             .await
             .is_err()
     );
-    assert!(
-        download_related_file(&service, &project_id, "session", &project.join(".git/config").to_string_lossy().replace('\\', "/"))
-            .await
-            .is_err()
-    );
+    assert!(download_related_file(
+        &service,
+        &project_id,
+        "session",
+        &project
+            .join(".git/config")
+            .to_string_lossy()
+            .replace('\\', "/")
+    )
+    .await
+    .is_err());
 
     // A file the session never touched cannot be fetched through the related route.
     assert!(download_related_file(
