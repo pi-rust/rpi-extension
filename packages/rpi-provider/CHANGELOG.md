@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `workbuddy` for China subscriptions with SDK sign-in, model discovery, streaming and rpi-managed tools.
+
 ## [0.1.18](https://github.com/pi-rust/rpi-extension/compare/rpi-provider-v0.1.17...rpi-provider-v0.1.18) - 2026-12-22
 
 ### Added
