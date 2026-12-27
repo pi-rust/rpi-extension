@@ -58,7 +58,8 @@ fn check_ui(name: &str, ui: &str, assets: &Path) -> Result<(), String> {
             "cannot validate UI mount, expected a local file under {prefix}"
         ));
     };
-    let expected = assets.join(file);
+    // Join URL segments separately so diagnostics use native separators on Windows.
+    let expected = assets.join(file.split('/').collect::<PathBuf>());
     let mut current = assets.to_owned();
     for part in file.split('/') {
         current.push(part);
