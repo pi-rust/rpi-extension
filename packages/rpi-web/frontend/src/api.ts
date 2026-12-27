@@ -17,6 +17,8 @@ export interface BulkSessionMetadataResult {
   skipped: { sessionId: string; code: string; error: string }[];
 }
 
+import type { WebExtensionDescriptor } from "./webExtensions";
+
 export interface Capabilities {
   desktopAttached?: boolean;
   desktopLivePrompt?: boolean;
@@ -41,6 +43,8 @@ export interface Capabilities {
    * requests that target the session, so browser-local typing does not count.
    */
   sessionIdleTimeoutSeconds?: number | null;
+  /** Optional UI extensions installed on the host (empty by default). */
+  webExtensions?: WebExtensionDescriptor[];
   /**
    * Whether the service asks a model for session names. It is a service
    * setting (`autoName` / `--no-auto-name`), not a browser preference, so the
@@ -207,6 +211,12 @@ export interface ContextUsage {
   trailingTokens: number;
 }
 
+export interface CompactionSettings {
+  enabled: boolean;
+  reserveTokens: number;
+  keepRecentTokens: number;
+}
+
 export interface RuntimeQueue {
   steering?: string[];
   followUp?: string[];
@@ -310,6 +320,10 @@ export interface ModelDescriptor {
 }
 
 export interface ToolCatalog {
+  selectableTools?: string[];
+  effectiveActiveTools?: string[];
+  toolsEditable?: boolean;
+  toolRevision?: string;
   tools: string[];
   activeTools: string[];
 }
@@ -956,10 +970,11 @@ export const api = {
   download: async (
     projectId: string,
     path: string,
-    options: { root?: string; signal?: AbortSignal } = {},
+    options: { root?: string; sessionId?: string; signal?: AbortSignal } = {},
   ) => {
     const query = new URLSearchParams({ path });
     if (options.root) query.set("root", options.root);
+    if (options.sessionId) query.set("sessionId", options.sessionId);
     const response = await fetch(
       `/api/v1/projects/${encodeURIComponent(projectId)}/download?${query}`,
       {
@@ -1331,13 +1346,17 @@ export const api = {
     }),
   toolProgramEventsUrl: (id: string) =>
     `/api/v1/sessions/${id}/tool-program/events`,
-  messages: (id: string, params: { beforeId?: string; limit?: number }) =>
+  messages: (
+    id: string,
+    params: { beforeId?: string; limit?: number },
+    signal?: AbortSignal,
+  ) =>
     commandData<{
       messages: unknown[];
       total: number;
       hasMore: boolean;
       firstId?: string | null;
-    }>(id, "get_messages", { ...params }),
+    }>(id, "get_messages", { ...params }, signal),
   history: (
     id: string,
     params: { afterSeq?: number; beforeSeq?: number; limit?: number } = {},
@@ -1503,6 +1522,17 @@ export const api = {
     request<SessionSummary>(`/sessions/${id}/open`, { method: "POST", signal }),
   runtimeState: (id: string, signal?: AbortSignal) =>
     commandData<RuntimeState>(id, "get_state", {}, signal),
+  compactionSettings: (id: string) =>
+    commandData<CompactionSettings>(id, "get_compaction_settings", {}),
+  setCompactionSettings: (
+    id: string,
+    settings: {
+      enabled: boolean;
+      reserveTokens?: number;
+      keepRecentTokens?: number;
+    },
+  ) =>
+    commandData<CompactionSettings>(id, "set_compaction_settings", settings),
   stats: (id: string, signal?: AbortSignal) =>
     commandData<unknown>(id, "get_stats", {}, signal),
   branchOverview: (id: string, signal?: AbortSignal) =>

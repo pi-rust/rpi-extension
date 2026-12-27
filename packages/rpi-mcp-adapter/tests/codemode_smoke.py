@@ -35,6 +35,8 @@ def exercise(root, provider, args):
         'api': 'openai-completions', 'baseUrl': f'http://127.0.0.1:{provider.server_port}/v1',
         'apiKey': 'fixture', 'models': [{'id': 'local', 'name': 'local'}]}}}))
     env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root), RPI_CODING_AGENT_DIR=str(agent))
+    if args.loadout:
+        (agent / 'plugin-loadout.json').write_text(json.dumps([{'plugin': str(args.codemode), 'tool': 'codemode'}]))
     plugins = [str(args.adapter)] + ([] if args.missing else [str(args.codemode)])
     cmd = [args.runtime, '--mode', 'rpc', '--provider', 'fixture', '--model', 'local']
     if args.exact:
@@ -135,6 +137,12 @@ def exercise(root, provider, args):
                 assert all(t['exposure'] == 'codemode' and t['codeModeCallable'] != args.missing
                            and not t['searchable'] for t in items), items
                 assert 'not found' in invoke(ECHO, {'first': 'guessed'})
+                if not args.missing:
+                    declarations = [t['function'] for t in provider.requests[-2]['tools']]
+                    description = next(t['description'] for t in declarations if t['name'] == 'codemode')
+                    assert (ECHO in description) == args.loadout, description
+                    assert (OLD in description) == (args.loadout and OLD in expected), description
+                    assert 'mcp__demo__denied' not in description, description
                 assert not (root / 'calls').exists()
                 if not args.missing:
                     if args.mixed:
@@ -149,8 +157,14 @@ def exercise(root, provider, args):
                     code = """const a=await tools.mcp__demo__echo({first:'one'});
                         const b=await tools.call('mcp__demo__echo',{first:a.content[0].text});
                         return [a.content[0].text,b.content[0].text];"""
+                    if args.structured:
+                        (root / 'structured').touch()
+                        code = """const a = await tools.mcp__demo__echo({first:'one'});
+                            const b = await tools.call('mcp__demo__echo', {first:a.structuredContent.received});
+                            return [a.content[0].text, b.structuredContent.received];"""
                     summary = call(code)
-                    assert summary['status'] == 'completed' and summary['result'] == ['called echo'] * 2, summary
+                    expected_output = ['called echo', 'one' if args.structured else 'called echo']
+                    assert summary['status'] == 'completed' and summary['result'] == expected_output, summary
                     assert len(summary['calls']) == 2
                     if args.exact:
                         change.update(expectedRevision=receipt['revision'], allow=False)
@@ -176,7 +190,7 @@ def exercise(root, provider, args):
                     assert call("return await tools.call('mcp__demo__echo',{first:'denied'});")['status'] == 'error'
                     expected_calls = [
                         {'name': 'echo', 'arguments': {'first': 'one'}},
-                        {'name': 'echo', 'arguments': {'first': 'called echo'}}]
+                        {'name': 'echo', 'arguments': {'first': expected_output[1]}}]
                     if args.exact:
                         expected_calls.append({'name': 'echo', 'arguments': {'first': 'one'}})
                     assert [json.loads(line) for line in (root / 'calls').read_text().splitlines()] == expected_calls
@@ -196,7 +210,9 @@ if __name__ == '__main__':
     modes = parser.add_mutually_exclusive_group()
     for key in ('exact', 'restricted', 'missing', 'mixed'):
         modes.add_argument('--' + key, action='store_true')
+    parser.add_argument('--structured', action='store_true', help='require native structured result support')
     parser.add_argument('--automatic', action='store_true')
+    parser.add_argument('--loadout', action='store_true', help='grant the CodeMode loadout preview')
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:

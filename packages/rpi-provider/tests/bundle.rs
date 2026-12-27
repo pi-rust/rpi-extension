@@ -43,8 +43,8 @@ fn load() -> (rpi_extensions::ExtensionSession, Vec<Arc<dyn Provider>>) {
 async fn one_library_declares_all_provider_catalogs_and_auth_policies() {
     let (session, providers) = load();
     let snapshot = session.snapshot().expect("bundle loaded");
-    assert_eq!(providers.len(), 9);
-    assert_eq!(snapshot.providers().len(), 9);
+    assert_eq!(providers.len(), 10);
+    assert_eq!(snapshot.providers().len(), 10);
     let oauth = rpi_extensions::list_oauth_providers(snapshot);
     let mut oauth_ids: Vec<_> = oauth.iter().map(|provider| provider.id.as_str()).collect();
     oauth_ids.sort_unstable();
@@ -56,7 +56,8 @@ async fn one_library_declares_all_provider_catalogs_and_auth_policies() {
             "openai",
             "openai-codex",
             "opencode-go",
-            "openrouter"
+            "openrouter",
+            "workbuddy"
         ]
     );
     // Native OpenAI Responses supplies its own provider and catalog.
@@ -72,6 +73,7 @@ async fn one_library_declares_all_provider_catalogs_and_auth_policies() {
         ("antigravity", None, true),
         ("openai-codex", None, true),
         ("github-copilot", None, true),
+        ("workbuddy", None, true),
     ] {
         let manifest = snapshot
             .provider_manifest(id)
@@ -173,6 +175,11 @@ async fn oauth_attempt_is_bound_to_its_library_registration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn simultaneous_requests_use_each_providers_own_factory_and_credentials() {
+    exercise_requests(rpi_ai::CacheRetention::Short).await;
+    exercise_requests(rpi_ai::CacheRetention::None).await;
+}
+
+async fn exercise_requests(retention: rpi_ai::CacheRetention) {
     let (_session, providers) = load();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -239,7 +246,11 @@ async fn simultaneous_requests_use_each_providers_own_factory_and_credentials() 
                 assert_eq!(body["thinking"]["type"], "disabled");
             }
             if id == "opencode-go" {
-                assert!(headers.contains("x-opencode-session: bundle-session"));
+                assert!(headers.contains("x-opencode-session: "));
+                assert_eq!(
+                    headers.contains("x-opencode-session: bundle-session"),
+                    retention != rpi_ai::CacheRetention::None
+                );
                 assert!(headers.contains("user-agent: rpi-provider/"));
                 assert_eq!(body["max_tokens"], 128);
                 assert!(body.get("store").is_none());
@@ -262,6 +273,7 @@ async fn simultaneous_requests_use_each_providers_own_factory_and_credentials() 
                 | rpi_provider::codex::PROVIDER_ID
                 | rpi_provider::google::PROVIDER_ID
                 | "github-copilot"
+                | "workbuddy"
         )
     }) {
         let mut model = provider.models()[0].clone();
@@ -287,6 +299,7 @@ async fn simultaneous_requests_use_each_providers_own_factory_and_credentials() 
                 api_key: Some(format!("fixture-{}", provider.id())),
                 headers: Some(headers),
                 session_id: Some("bundle-session".into()),
+                cache_retention: retention,
                 max_tokens: Some(128),
                 max_retries: Some(0),
                 timeout: Some(Duration::from_secs(5)),

@@ -66,6 +66,7 @@ async function mockHost(
     snapshotMessages?: unknown[];
     messageSummaries?: unknown[];
     nativeMessageQueries?: boolean;
+    onDownload?: (url: URL) => Promise<unknown> | unknown;
   } = {},
 ) {
   // Completion notices are covered by session-loading.spec.ts. Keep this
@@ -83,12 +84,14 @@ async function mockHost(
       id: "project-a",
       name: "pi-rust",
       path: "/workspace/pi-rust",
+      readRoots: ["/workspace"],
       archived: false,
     },
     {
       id: "project-b",
       name: "rpi-package",
       path: "/workspace/rpi-package",
+      readRoots: ["/workspace"],
       archived: false,
     },
   ];
@@ -115,6 +118,12 @@ async function mockHost(
     const url = new URL(request.url());
     const path = url.pathname;
 
+    if (/\/projects\/[^/]+\/download$/.test(path) && options.onDownload) {
+      const result = options.onDownload(url);
+      if (result !== undefined) {
+        return route.fulfill(result as Parameters<typeof route.fulfill>[0]);
+      }
+    }
     if (path === "/api/v1/projects") {
       if (request.method() === "POST") {
         const body = request.postDataJSON();
@@ -531,9 +540,8 @@ test("related files list every touched path and previews project files", async (
   await expect(page.getByRole("tab", { name: "Files" })).toBeVisible();
   await page.getByRole("tab", { name: "Related" }).click();
   // Related rows match the Files tab: a file icon, the basename, and a full
-  // path tooltip. Paths the server refuses to preview are still listed, marked
-  // as not previewable, so the panel never looks like a session that touched
-  // no files.
+  // path tooltip. Every row is an actionable shortcut, including paths the
+  // server may refuse to read.
   const panel = page.locator(".workbench-browser");
   const inside = panel.getByRole("button", {
     name: "main.rs",
@@ -555,26 +563,39 @@ test("related files list every touched path and previews project files", async (
     ".rpi/uploads/b2778cc0-913a-4ff9-972c-b9290975bfb3-screenshot.jpg",
   );
   await expect(panel.locator(".related-file-op")).toHaveCount(0);
-  // Hidden and outside paths stay visible but are never advertised as
-  // previewable, matching what the file endpoints would refuse.
-  const metadata = panel.locator(".workspace-file-row", {
-    hasText: "session-1.jsonl",
+  // Hidden and outside paths are still listed as rows, with the recorded
+  // path in the tooltip, and open through the same source view.
+  const metadata = panel.getByRole("button", {
+    name: "session-1.jsonl",
+    exact: true,
   });
   await expect(metadata).toBeVisible();
-  await expect(metadata.locator(".related-file-scope")).toHaveText(
-    "not previewable",
+  await expect(metadata).toHaveAttribute(
+    "title",
+    "/workspace/pi-rust/.rpi/sessions/session-1.jsonl",
   );
-  const outside = panel.locator(".workspace-file-row", {
-    hasText: "notes.txt",
+  const outside = panel.getByRole("button", {
+    name: "notes.txt",
+    exact: true,
   });
-  await expect(outside).toBeVisible();
-  await expect(outside.locator(".related-file-scope")).toHaveText(
-    "not previewable",
+  await expect(outside).toHaveAttribute(
+    "title",
+    "/home/user/Desktop/notes.txt",
   );
+  await expect(panel.locator(".related-file-scope")).toHaveCount(0);
   // A project-contained path opens the same source preview as the Files tab.
   await inside.click();
   await expect(page.getByLabel("File contents")).toBeVisible();
   await expect(page.locator(".source-heading")).toContainText("src/main.rs");
+  // A row the server refuses to read opens the shared view and shows the
+  // download action instead of copying an absolute path.
+  await metadata.click();
+  await expect(page.locator(".source-heading")).toContainText(
+    "session-1.jsonl",
+  );
+  await expect(
+    page.locator(".source-heading").getByRole("link", { name: /^Download / }),
+  ).toBeVisible();
 });
 
 test("a related row in a linked worktree or read root opens that checkout", async ({
@@ -609,7 +630,7 @@ test("a related row in a linked worktree or read root opens that checkout", asyn
   const rows = panel.locator(".workspace-file-row");
   await expect(rows).toHaveCount(related.length);
   const worktree = rows.filter({
-    has: page.locator('button[title="/workspace/pi-rust-wt/src/main.rs"]'),
+    has: page.locator('button[title="/workspace/pi-rust-wt:src/main.rs"]'),
   });
   await expect(worktree).toBeVisible();
   await worktree.getByRole("button").click();
@@ -620,7 +641,7 @@ test("a related row in a linked worktree or read root opens that checkout", asyn
   });
   // The read root row opens its sibling checkout the same way.
   const sibling = rows.filter({
-    has: page.locator('button[title="/workspace/sibling/docs/plan.md"]'),
+    has: page.locator('button[title="/workspace:sibling/docs/plan.md"]'),
   });
   await sibling.getByRole("button").click();
   expect(opened.at(-1)).toEqual({
@@ -633,8 +654,189 @@ test("a related row in a linked worktree or read root opens that checkout", asyn
     .getByRole("link", { name: /^Download / });
   await expect(download).toHaveAttribute(
     "href",
-    "/api/v1/projects/project-a/download?path=sibling%2Fdocs%2Fplan.md&root=%2Fworkspace",
+    "/api/v1/projects/project-a/download?path=sibling%2Fdocs%2Fplan.md&root=%2Fworkspace&sessionId=session-1",
   );
+});
+
+test("every related row exposes the shared toolbar download with its owning root and session", async ({
+  page,
+}) => {
+  await mockHost(page, {});
+  await page.route("**/api/v1/**", async (route: Route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/projects/project-a/related-files") {
+      return route.fulfill({ json: { files: related, truncated: false } });
+    }
+    if (/\/projects\/[^/]+\/file$/.test(url.pathname)) {
+      return route.fulfill({
+        json: { path: url.searchParams.get("path"), content: "recorded text" },
+      });
+    }
+    return route.fallback();
+  });
+  await page.goto("/?session=session-1");
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Toggle project files" }).click();
+  await page.getByRole("tab", { name: "Related" }).click();
+
+  const cases: Array<{
+    title: string;
+    expectedPath: string;
+    expectedRoot: string | null;
+    fileName: string;
+  }> = [
+    {
+      title: "src/main.rs",
+      expectedPath: "src/main.rs",
+      expectedRoot: null,
+      fileName: "main.rs",
+    },
+    {
+      title: "/home/user/Desktop/notes.txt",
+      expectedPath: "/home/user/Desktop/notes.txt",
+      expectedRoot: null,
+      fileName: "notes.txt",
+    },
+    {
+      title: "/workspace/pi-rust/.rpi/sessions/session-1.jsonl",
+      expectedPath: "/workspace/pi-rust/.rpi/sessions/session-1.jsonl",
+      expectedRoot: null,
+      fileName: "session-1.jsonl",
+    },
+    {
+      title: "/workspace:sibling/docs/plan.md",
+      expectedPath: "sibling/docs/plan.md",
+      expectedRoot: "/workspace",
+      fileName: "plan.md",
+    },
+    {
+      title: "/workspace/pi-rust-wt:src/main.rs",
+      expectedPath: "src/main.rs",
+      expectedRoot: "/workspace/pi-rust-wt",
+      fileName: "main.rs",
+    },
+  ];
+
+  for (const item of cases) {
+    await page
+      .locator(`.workspace-file-row button[title="${item.title}"]`)
+      .click();
+    const download = page.locator(".source-heading").getByRole("link", {
+      name: `Download ${item.expectedPath}`,
+      exact: true,
+    });
+    await expect(download).toBeVisible();
+    const href = new URL((await download.getAttribute("href"))!, "http://x");
+    expect(href.pathname).toBe("/api/v1/projects/project-a/download");
+    expect(href.searchParams.get("path")).toBe(item.expectedPath);
+    expect(href.searchParams.get("root")).toBe(item.expectedRoot);
+    expect(href.searchParams.get("sessionId")).toBe("session-1");
+    await expect(download).toHaveAttribute("download", item.fileName);
+    expect(page.url()).toContain("session=session-1");
+  }
+});
+
+test("related rows download with session context on iPadOS Safari blob path", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (iPad; CPU OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+  });
+  const page = await context.newPage();
+  const downloads: Array<{
+    path: string | null;
+    root: string | null;
+    sessionId: string | null;
+  }> = [];
+  try {
+    await mockHost(page, {});
+    await page.route("**/api/v1/**", async (route: Route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/api/v1/projects/project-a/related-files") {
+        return route.fulfill({
+          json: {
+            files: [
+              {
+                path: "/tmp/报表.csv",
+                relative: "/tmp/报表.csv",
+                scope: "outside",
+                ops: ["read"],
+                count: 1,
+                root: null,
+              },
+              {
+                path: "/workspace/sibling/report.pdf",
+                relative: "sibling/report.pdf",
+                scope: "readRoot",
+                root: "/workspace",
+                ops: ["read"],
+                count: 1,
+              },
+            ],
+            truncated: false,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/download")) {
+        downloads.push({
+          path: url.searchParams.get("path"),
+          root: url.searchParams.get("root"),
+          sessionId: url.searchParams.get("sessionId"),
+        });
+        return route.fulfill({
+          status: 200,
+          contentType: "application/octet-stream",
+          body: Buffer.from("file body"),
+        });
+      }
+      if (url.pathname.endsWith("/file")) {
+        return route.fulfill({
+          status: 403,
+          json: { error: "path is outside the browsable project" },
+        });
+      }
+      return route.fallback();
+    });
+    await page.goto("/?session=session-1");
+    await expect(
+      page.getByRole("heading", { name: "Mock session" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Toggle project files" }).click();
+    await page.getByRole("tab", { name: "Related" }).click();
+
+    // Outside text-like file: preview fails with 403, download still succeeds.
+    await page.getByRole("button", { name: "报表.csv", exact: true }).click();
+    const outsideDownload = page
+      .locator(".source-heading")
+      .getByRole("link", { name: "Download /tmp/报表.csv", exact: true });
+    const first = page.waitForEvent("download");
+    await outsideDownload.click();
+    expect((await first).suggestedFilename()).toBe("报表.csv");
+    expect(page.url()).toContain("session=session-1");
+
+    // Binary readRoot file: opens the shared rich preview dialog, whose
+    // download button must also carry the session context.
+    await page.getByRole("button", { name: "report.pdf", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "File preview" });
+    await expect(dialog).toBeVisible();
+    const second = page.waitForEvent("download");
+    await dialog.locator(".file-preview-icon[aria-label='Download']").click();
+    expect((await second).suggestedFilename()).toBe("report.pdf");
+
+    expect(downloads).toEqual([
+      { path: "/tmp/报表.csv", root: null, sessionId: "session-1" },
+      {
+        path: "sibling/report.pdf",
+        root: "/workspace",
+        sessionId: "session-1",
+      },
+    ]);
+  } finally {
+    await context.close();
+  }
 });
 
 test("related files report which limit cut the list short", async ({
@@ -665,6 +867,95 @@ test("related files report which limit cut the list short", async ({
   );
 });
 
+test("the workbench downloads blob URLs with the exact Unicode name on iPadOS", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (iPad; CPU OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+  });
+  const page = await context.newPage();
+  try {
+    await mockHost(page, {});
+    await page.route("**/api/v1/**", async (route: Route) => {
+      const url = new URL(route.request().url());
+      if (/\/projects\/[^/]+\/download$/.test(url.pathname)) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/octet-stream",
+          body: Buffer.from("# Rust project\n"),
+        });
+      }
+      return route.fallback();
+    });
+    await page.goto("/?session=session-1");
+    await expect(
+      page.getByRole("heading", { name: "Mock session" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Toggle project files" }).click();
+    const workbench = page.getByRole("complementary", {
+      name: "Project files and changes",
+    });
+    await workbench
+      .locator(".workbench-browser")
+      .getByRole("button", { name: "README.md", exact: true })
+      .click();
+    await expect(workbench.getByLabel("File contents")).toBeVisible();
+    const download = workbench
+      .locator(".source-heading")
+      .getByRole("link", { name: "Download README.md", exact: true });
+    const started = page.waitForEvent("download");
+    await download.click();
+    const file = await started;
+    expect(file.url()).toMatch(/^blob:/);
+    expect(file.suggestedFilename()).toBe("README.md");
+  } finally {
+    await context.close();
+  }
+});
+
+test("the workbench reports a failed iPadOS blob download", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (iPad; CPU OS 27_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+  });
+  const page = await context.newPage();
+  try {
+    await mockHost(page, {});
+    await page.route("**/api/v1/**", async (route: Route) => {
+      const url = new URL(route.request().url());
+      if (/\/projects\/[^/]+\/download$/.test(url.pathname)) {
+        return route.fulfill({ status: 500, json: { error: "disk full" } });
+      }
+      return route.fallback();
+    });
+    await page.goto("/?session=session-1");
+    await expect(
+      page.getByRole("heading", { name: "Mock session" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Toggle project files" }).click();
+    const workbench = page.getByRole("complementary", {
+      name: "Project files and changes",
+    });
+    await workbench
+      .locator(".workbench-browser")
+      .getByRole("button", { name: "README.md", exact: true })
+      .click();
+    await expect(workbench.getByLabel("File contents")).toBeVisible();
+    await workbench
+      .locator(".source-heading")
+      .getByRole("link", { name: "Download README.md", exact: true })
+      .click();
+    await expect(workbench.getByRole("alert")).toHaveText(
+      "Download failed: disk full",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
 test("the workbench downloads only from the active file toolbar", async ({
   page,
 }) => {
@@ -681,7 +972,7 @@ test("the workbench downloads only from the active file toolbar", async ({
       return route.fulfill({
         status: 200,
         contentType: "application/octet-stream",
-        body: bytes,
+        body: Buffer.from("# Rust project\n"),
       });
     }
     return route.fallback();
@@ -730,4 +1021,58 @@ test("the workbench downloads only from the active file toolbar", async ({
   await expect(
     panel.getByRole("button", { name: "src/main.rs", exact: true }),
   ).toHaveCount(0);
+});
+
+test("preview preserves an outside PDF's absolute path after a refusal", async ({
+  page,
+}: {
+  page: Page;
+}) => {
+  const path = "/home/user/Desktop/notes.pdf";
+  await mockHost(page, {});
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      value: async (text: string) => {
+        document.body.dataset.copied = text;
+      },
+    });
+  });
+  await page.route("**/api/v1/**", async (route: Route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === `/api/v1/projects/project-a/related-files`) {
+      return route.fulfill({
+        json: {
+          files: [
+            {
+              path,
+              relative: path,
+              scope: "outside",
+              ops: ["read"],
+              count: 1,
+              root: null,
+            },
+          ],
+          truncated: false,
+        },
+      });
+    }
+    if (url.pathname.endsWith("/document"))
+      return route.fulfill({
+        status: 403,
+        json: { error: "Outside the project" },
+      });
+    return route.fallback();
+  });
+  await page.goto("/?session=session-1");
+  await page.getByRole("button", { name: "Toggle project files" }).click();
+  await page.getByRole("tab", { name: "Related" }).click();
+  await page.getByRole("button", { name: "notes.pdf", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "File preview" });
+  await expect(dialog.locator(".file-preview-path")).toHaveText(path);
+  await expect(dialog).toContainText("Outside the project");
+  await dialog.getByRole("button", { name: "Copy path", exact: true }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-copied", path);
+  await expect(
+    dialog.getByRole("button", { name: "Copy relative path" }),
+  ).toBeDisabled();
 });

@@ -37,6 +37,7 @@ import {
   ListOrdered,
   ListTodo,
   Loader2,
+  Image,
   LogOut,
   Maximize2,
   Minimize2,
@@ -64,13 +65,16 @@ import { FilePreview } from "./FilePreview";
 import { readPreviewLink } from "./previewLink";
 import type { ProjectFileLink } from "./messageLinks";
 import { speakableText, splitForSpeech } from "./speech";
+import { loadWebExtensions } from "./webExtensions";
 import { MarkdownBody } from "./MarkdownBody";
 import { ShellCommand } from "./ShellCommand";
 import { GrepResult, parseGrepOutput } from "./GrepResult";
 import {
   extensionToolPresentation,
+  nativeToolPresentation,
   type ExtensionToolGroup,
 } from "./extensionToolPresentation";
+import { NativeToolBlocks } from "./NativeToolBlocks";
 import { StructuredToolResult } from "./StructuredToolResult";
 import { playwrightFailure, ShellTestFailure } from "./ShellTestFailure";
 import { SessionAnswerBadge, SessionIssueBadge } from "./SessionIssueBadge";
@@ -119,10 +123,23 @@ import {
   writeSessionAutoArchivePreference,
   type SessionAutoArchivePreference,
 } from "./sessionAutoArchive";
+import {
+  clampCompactionPercent,
+  compactionPercentOptions,
+  DEFAULT_COMPACTION_SETTINGS,
+  normalizeCompactionSettings,
+  percentToReserveTokens,
+  reserveTokensToPercent,
+  type CompactionSettings as CompactionSettingsValue,
+} from "./compactionSettings";
 import { ResourcePanel } from "./ResourcePanel";
 import { useTheme } from "./useTheme";
 import { useComposerRuntimeLabels } from "./useComposerRuntimeLabels";
 import { useHistoricalMessages } from "./useHistoricalMessages";
+import {
+  segmentBlocks,
+  stripReleasedImages,
+} from "./historyBlocks";
 import { AskCard } from "./AskCard";
 import { askInfo, isAskTool } from "./ask";
 import { DelegationCard } from "./DelegationCard";
@@ -1003,6 +1020,15 @@ export default function App() {
   const [autoArchive, setAutoArchive] = useState<SessionAutoArchivePreference>(
     readSessionAutoArchivePreference,
   );
+  const [compactionSettings, setCompactionSettings] =
+    useState<CompactionSettingsValue | null>(null);
+  // Optimistic toggle state prevents the switch from snapping back while the
+  // host round-trip is in flight (or if the host temporarily rejects a write).
+  const [compactionEnabledDraft, setCompactionEnabledDraft] = useState<
+    boolean | null
+  >(null);
+  const [compactionError, setCompactionError] = useState("");
+  const [compactionBusy, setCompactionBusy] = useState(false);
   const [footerMetrics, setFooterMetrics] = useState<FooterMetricPreference>(
     readFooterMetricPreference,
   );
@@ -1229,6 +1255,16 @@ export default function App() {
   const followingRef = useRef(true);
   const [following, setFollowing] = useState(true);
   const [liveRows, setRows] = useState<Row[]>([]);
+  const [blockStarts, setBlockStarts] = useState<string[]>([]);
+  const [releasedBlocks, setReleasedBlocks] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [coldImageLoading, setColdImageLoading] = useState("");
+  const blocksSession = useRef("");
+  const blockActivity = useRef(0);
+  const blockScanFrame = useRef(0);
+  const releasedBlocksRef = useRef(releasedBlocks);
+  releasedBlocksRef.current = releasedBlocks;
   const [bufferedAssistant, setBufferedAssistant] = useState<
     (BufferedAssistantView & { binding: string }) | null
   >(null);
@@ -1379,6 +1415,11 @@ export default function App() {
   const [runActive, setRunActive] = useState(false);
   const [error, setError] = useState("");
   const [connectionFailed, setConnectionFailed] = useState(false);
+  const connectionFailedRef = useRef(false);
+  const setFailedConnection = useCallback((failed: boolean) => {
+    connectionFailedRef.current = failed;
+    setConnectionFailed(failed);
+  }, []);
   const [connectionError, setConnectionError] = useState("");
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
@@ -1478,9 +1519,16 @@ export default function App() {
   const earlierRequest = useRef<{
     navigation: number;
     beforeId: string;
+    controller: AbortController;
   } | null>(null);
   const autoEarlierCursor = useRef<string | null>(null);
   const failedEarlierCursor = useRef<string | null>(null);
+  const autoEarlierRetries = useRef(new Map<string, number>());
+  const retryEarlierTimer = useRef<number | null>(null);
+  const earlierGlide = useRef<{
+    navigation: number;
+    firstId: string;
+  } | null>(null);
   const continueEarlier = useRef<number | null>(null);
   const viewportFill = useRef({ navigation: -1, pages: 0 });
   const streamBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
@@ -1502,6 +1550,111 @@ export default function App() {
     () => groupConsecutiveGoalWaits(transcriptRows),
     [transcriptRows],
   );
+  useEffect(() => {
+    if (blocksSession.current !== sessionId) {
+      blocksSession.current = sessionId;
+      setBlockStarts([]);
+      setReleasedBlocks(new Set());
+      releasedBlocksRef.current = new Set();
+    }
+  }, [sessionId]);
+  const blocks = useMemo(
+    () => segmentBlocks(displayedRows, blockStarts),
+    [displayedRows, blockStarts],
+  );
+  const renderedBlocks = useMemo(
+    () =>
+      blocks.map((block) =>
+        releasedBlocks.has(block.cursor)
+          ? { ...block, rows: stripReleasedImages(block.rows) }
+          : block,
+      ),
+    [blocks, releasedBlocks],
+  );
+  const expandBlock = useCallback((cursor: string) => {
+    setReleasedBlocks((previous) => {
+      if (!previous.has(cursor)) return previous;
+      const next = new Set(previous);
+      next.delete(cursor);
+      return next;
+    });
+  }, []);
+  const loadColdImage = useCallback(
+    async (row: Extract<Row, { kind: "image" }>) => {
+      const entryId = row.id.replace(/:(image|b)\d+$/, "");
+      if (!entryId || coldImageLoading === row.id || !sessionId) return;
+      setColdImageLoading(row.id);
+      try {
+        const page = await api.messageWindow(sessionId, {
+          anchorId: entryId,
+          limit: 1,
+        });
+        const loaded = rowsFromMessages(page.messages);
+        const image = loaded.find((candidate) => candidate.kind === "image");
+        if (image) {
+          setRows((previous) =>
+            previous.map((candidate) =>
+              candidate.kind === "image" && candidate.id === row.id
+                ? { ...candidate, image: image.image, released: false }
+                : candidate,
+            ),
+          );
+        }
+      } finally {
+        setColdImageLoading("");
+      }
+    },
+    [sessionId, coldImageLoading],
+  );
+  const scanBlocks = useCallback(() => {
+    const idle = performance.now() - blockActivity.current >= 25_000;
+    const node = transcriptRef.current;
+    if (!node || !renderedBlocks.length) return;
+    const box = node.getBoundingClientRect();
+    const margin = Math.max(box.height, 240);
+    const releaseOutside = following || idle;
+    const rects: { cursor: string; top: number; bottom: number }[] = [];
+    node.querySelectorAll<HTMLElement>("[data-block-top]").forEach((element) => {
+      const cursor = element.dataset.blockTop;
+      if (!cursor) return;
+      const rect = element.getBoundingClientRect();
+      rects.push({ cursor, top: rect.top, bottom: rect.bottom });
+    });
+    if (!rects.length) return;
+    const tailCursor = renderedBlocks[renderedBlocks.length - 1]?.cursor ?? "";
+    const next = new Set(releasedBlocksRef.current);
+    let changed = false;
+    for (const rect of rects) {
+      const outside =
+        rect.bottom < box.top - margin || rect.top > box.bottom + margin;
+      if (!outside && next.has(rect.cursor)) {
+        next.delete(rect.cursor);
+        changed = true;
+      } else if (
+        outside &&
+        rect.cursor !== tailCursor &&
+        releaseOutside &&
+        !next.has(rect.cursor)
+      ) {
+        next.add(rect.cursor);
+        changed = true;
+      }
+    }
+    if (changed) {
+      releasedBlocksRef.current = next;
+      setReleasedBlocks(next);
+    }
+    // Only user activity updates the idle anchor; scanning itself must not
+    // postpone the 30s idle release.
+    if (releaseOutside) blockActivity.current = performance.now();
+  }, [following, renderedBlocks]);
+  useEffect(() => {
+    if (!blocks.length) return;
+    const timer = window.setInterval(() => {
+      if (performance.now() - blockActivity.current >= 25_000) scanBlocks();
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [blocks.length, scanBlocks]);
   // The footer totals every finished native run in the session. Per-row timing
   // queries are bounded by the visible transcript window and can exclude older
   // rounds after pagination or a history jump.
@@ -1748,7 +1901,8 @@ export default function App() {
       ),
     };
   }, [todoGroups, sessionId]);
-  const rememberTranscriptPosition = useTranscriptViewport(
+  const [rememberTranscriptPosition, releaseTranscriptAnchor] =
+    useTranscriptViewport(
     transcriptRef,
     followingRef,
     `${sessionId}:${connectionRevision}:${assistantStreamRevision}`,
@@ -2863,10 +3017,19 @@ export default function App() {
     const result = ended ? event.result : event.partialResult;
     const id =
       typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+    const presentation = nativeToolPresentation(
+      event.toolPresentation,
+      String(event.toolName ?? "tool"),
+      started ? "call" : "result",
+    );
     setRows((previous) =>
       upsertTool(previous, String(event.toolCallId ?? seq), {
         nativeToolCallId: id,
         name: String(event.toolName ?? "tool"),
+        presentation,
+        presentationBlocks: presentation && !started
+          ? (event.toolPresentation as Record<string, unknown>).blocks
+          : undefined,
         args: ended ? undefined : event.args,
         result: started ? undefined : result,
         images: started ? undefined : imageBlocksOf(result),
@@ -3787,6 +3950,16 @@ export default function App() {
         const caps = await api.capabilities();
         if (cancelled) return;
         setCapabilities(caps);
+        void loadWebExtensions(
+          caps.webExtensions,
+          () => document.querySelector<HTMLTextAreaElement>(".composer textarea"),
+          // Resolve the active session at call time: `sessionId` captured by
+          // this mount-only effect is null until the first session opens and
+          // goes stale after switching sessions, which dropped transcripts.
+          () => draftBySession.current.get(activeSessionRef.current ?? "") ?? "",
+          (value) => updateDraft(value, activeSessionRef.current),
+          (message) => note(message),
+        );
         if (
           caps.desktopAttached ||
           caps.supportedActions?.includes("projects")
@@ -4043,6 +4216,12 @@ export default function App() {
     earlierRequest.current = null;
     autoEarlierCursor.current = null;
     continueEarlier.current = null;
+    earlierGlide.current = null;
+    if (retryEarlierTimer.current !== null) {
+      window.clearTimeout(retryEarlierTimer.current);
+      retryEarlierTimer.current = null;
+    }
+    autoEarlierRetries.current.clear();
     setLoadingEarlier(false);
     setMutationPending(false);
     setDialogBusy(false);
@@ -4058,7 +4237,7 @@ export default function App() {
     setSeen(0);
     setError(initialSelectionError.current);
     initialSelectionError.current = "";
-    setConnectionFailed(false);
+    setFailedConnection(false);
     setConnectionError("");
     patchCompacting(false);
     hostClosedRef.current = false;
@@ -4123,7 +4302,7 @@ export default function App() {
       if (!isCurrent()) return;
       setStatus("error");
       setLoadingSession(false);
-      setConnectionFailed(true);
+      setFailedConnection(true);
       const identity = JSON.stringify([sessionId, message]);
       if (reportedConnectionErrors.current.has(identity)) return;
       reportedConnectionErrors.current.add(identity);
@@ -4205,6 +4384,11 @@ export default function App() {
         earlierRequest.current = null;
         continueEarlier.current = null;
         autoEarlierCursor.current = null;
+        if (retryEarlierTimer.current !== null) {
+          window.clearTimeout(retryEarlierTimer.current);
+          retryEarlierTimer.current = null;
+        }
+        autoEarlierRetries.current.clear();
         setLoadingEarlier(false);
       }
       earlierPage.current = retained;
@@ -4278,12 +4462,18 @@ export default function App() {
         streamingAssistant.current = null;
         setAssistantStreamRevision((revision) => revision + 1);
         const restored = installTranscriptWindow(snapshot);
-        setRows((previous) =>
-          retainDelegationProgress(
+        setRows((previous) => {
+          const merged = retainDelegationProgress(
             restoreRowsWithNotes(restored, previous),
             previous,
-          ),
-        );
+          );
+          const firstRestored = merged[0]?.id ?? "";
+          if (firstRestored)
+            setBlockStarts((starts) =>
+              starts.includes(firstRestored) ? starts : [firstRestored, ...starts],
+            );
+          return merged;
+        });
         setLeafId(snapshot.leafId ?? "");
         setInterrupted(Boolean(snapshot.pendingResume));
         setFailedRun(
@@ -4538,6 +4728,17 @@ export default function App() {
               ? previous
               : mergeRuntimeRead(previous, state),
           );
+          if (capabilities?.supportedCommands?.includes("get_compaction_settings")) {
+            void api
+              .compactionSettings(sessionId)
+              .then((settings) => {
+                if (isCurrent()) {
+                  setCompactionSettings(normalizeCompactionSettings(settings));
+                  setCompactionEnabledDraft(null);
+                }
+              })
+              .catch(() => null);
+          }
           const activeCompacting = state.activeOperation?.kind === "compact";
           if (activeCompacting || !state.activeOperation) {
             patchCompacting(activeCompacting);
@@ -4688,6 +4889,10 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (retryEarlierTimer.current !== null) {
+        window.clearTimeout(retryEarlierTimer.current);
+        retryEarlierTimer.current = null;
+      }
       requests.abort();
       previewRequest.abort();
       if (liveConnection.current?.requests === requests)
@@ -5711,6 +5916,7 @@ export default function App() {
       source: "transcript" | "timeline" = "transcript",
     ) => {
       const navigation = navigationRevision.current;
+      const cursor = `${navigation}:${sessionId}:${firstId}`;
       if (
         !sessionId ||
         !firstId ||
@@ -5718,44 +5924,60 @@ export default function App() {
         historical.active ||
         loadingSession ||
         mutationPending ||
-        earlierRequest.current?.navigation === navigation ||
+        earlierRequest.current ||
         (!desktopAttached && !supported.has("get_messages"))
       )
         return;
-      const request = { navigation, beforeId: firstId };
+      const controller = new AbortController();
+      const request = { navigation, beforeId: firstId, controller };
       earlierRequest.current = request;
       continueEarlier.current = null;
-      // A failed/no-progress cursor is retried only after leaving the top or by button.
-      const cursor = `${navigation}:${sessionId}:${firstId}`;
+      if (retryEarlierTimer.current !== null) {
+        window.clearTimeout(retryEarlierTimer.current);
+        retryEarlierTimer.current = null;
+      }
+      // A no-progress cursor is still suppressed until the reader leaves the top.
       autoEarlierCursor.current = cursor;
+      failedEarlierCursor.current = null;
       setLoadingEarlier(true);
+      // Abort stalled reads so the progress ring never spins forever on a hung host.
+      let timedOut = false;
+      const timeout = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 20_000);
       try {
         const query = {
           beforeId: historical.nextBeforeId || firstId,
           limit: 48,
         };
+        const signal = controller.signal;
         const page = desktopAttached
-          ? await api.messageWindow(
-              sessionId,
-              { ...query, leafId },
-              sessionReadsAbort.current?.signal,
-            )
-          : await api.messages(sessionId, query);
+          ? await api.messageWindow(sessionId, { ...query, leafId }, signal)
+          : await api.messages(sessionId, query, signal);
         if (
           navigation !== navigationRevision.current ||
-          earlierRequest.current !== request
+          earlierRequest.current !== request ||
+          signal.aborted
         )
           return;
-        if (failedEarlierCursor.current === cursor)
-          failedEarlierCursor.current = null;
+        autoEarlierRetries.current.delete(cursor);
         const older = rowsFromMessages(page.messages);
         const nextId = page.firstId ?? "";
+        const blockStart = older[0]?.id ?? nextId;
+        setBlockStarts((previous) =>
+          previous.includes(blockStart)
+            ? previous
+            : [blockStart, ...previous],
+        );
         const more = Boolean(
           ("hasMoreBefore" in page ? page.hasMoreBefore : page.hasMore) &&
           nextId &&
           nextId !== request.beforeId,
         );
         // Capture at response time: the reader may have moved while the request ran.
+        const nodeAtResponse = transcriptRef.current;
+        const atTop = nodeAtResponse ? nodeAtResponse.scrollTop <= 160 : true;
         rememberTranscriptPosition();
         earlierPage.current = {
           messages: [...page.messages, ...(earlierPage.current?.messages ?? [])],
@@ -5772,17 +5994,52 @@ export default function App() {
           // An anchor restoration after a rail page must not start the
           // transcript's automatic continuation on the newly advanced cursor.
           autoEarlierCursor.current = `${navigation}:${sessionId}:${nextId}`;
+        } else if (atTop && !followingRef.current && older.length > 0) {
+          // Cold loading at the top glides the reader into the newly loaded
+          // history once it lands. Never pull a tail-following / viewport-filling
+          // layout away from the bottom, or override someone who scrolled down.
+          earlierGlide.current = { navigation, firstId: nextId };
         }
-        if (automatic && more) continueEarlier.current = navigation;
+        if (automatic && more && older.length === 0)
+          continueEarlier.current = navigation;
       } catch (cause) {
         if (
           navigation !== navigationRevision.current ||
-          earlierRequest.current !== request
+          earlierRequest.current !== request ||
+          (controller.signal.aborted && !timedOut)
         )
           return;
         failedEarlierCursor.current = cursor;
-        setError(errorText(cause));
+        if (!automatic) setError(errorText(cause));
+        const attempts = (autoEarlierRetries.current.get(cursor) ?? 0) + 1;
+        autoEarlierRetries.current.set(cursor, attempts);
+        // Bound consecutive backoff retries per cursor (about 12s total).
+        // Scrolling away, tapping again, or a new cursor resets the budget.
+        const status = cause instanceof ApiError ? cause.status : 0;
+        const retryable = status === 0 || status === 408 || status >= 500;
+        if (
+          source === "transcript" &&
+          retryable &&
+          attempts <= 5 &&
+          navigation === navigationRevision.current &&
+          !connectionFailedRef.current
+        ) {
+          retryEarlierTimer.current = window.setTimeout(() => {
+            retryEarlierTimer.current = null;
+            if (
+              navigation !== navigationRevision.current ||
+              earlierRequest.current !== null ||
+              connectionFailedRef.current
+            )
+              return;
+            const node = transcriptRef.current;
+            if (!node || node.scrollTop > 160 || followingRef.current) return;
+            autoEarlierCursor.current = null;
+            void loadEarlier(true);
+          }, 400 * 2 ** (attempts - 1));
+        }
       } finally {
+        window.clearTimeout(timeout);
         if (earlierRequest.current === request) {
           earlierRequest.current = null;
           setLoadingEarlier(false);
@@ -5803,6 +6060,22 @@ export default function App() {
       rememberTranscriptPosition,
     ],
   );
+
+  useLayoutEffect(() => {
+    const glide = earlierGlide.current;
+    if (!glide || loadingEarlier) return;
+    earlierGlide.current = null;
+    if (glide.navigation !== navigationRevision.current) return;
+    if (firstId !== glide.firstId) return;
+    const node = transcriptRef.current;
+    if (!node || followingRef.current) return;
+    // The anchor restoration and the glide can both produce scroll events.
+    // Consume the new cursor before paint. Leaving the top or pressing the
+    // button explicitly re-arms it, even when there are many pages left.
+    autoEarlierCursor.current = `${glide.navigation}:${sessionId}:${firstId}`;
+    releaseTranscriptAnchor();
+    node.scrollTop = 0;
+  }, [firstId, loadingEarlier, rows, releaseTranscriptAnchor, sessionId]);
 
   useEffect(() => {
     if (loadingEarlier || continueEarlier.current === null) return;
@@ -7205,6 +7478,127 @@ export default function App() {
               ]}
             />
             {!desktopAttached && <>
+            {!desktopAttached &&
+              capabilities?.supportedCommands?.includes(
+                "get_compaction_settings",
+              ) && (
+                <div className="auto-compaction-settings">
+                  <div className="settings-row">
+                    <div className="settings-row-label">
+                      <label htmlFor="settings-auto-compaction-enabled">
+                        {language === "zh"
+                          ? "自动压缩会话上下文"
+                          : "Auto-compact conversation context"}
+                      </label>
+                      <span className="settings-row-hint">
+                        {language === "zh"
+                          ? "上下文占用达到上限时自动生成摘要，保留最近对话"
+                          : "Summarize automatically when context reaches the limit, keeping recent messages"}
+                      </span>
+                    </div>
+                    <label className="settings-switch">
+                      <input
+                        id="settings-auto-compaction-enabled"
+                        type="checkbox"
+                        checked={
+                          compactionEnabledDraft ??
+                          compactionSettings?.enabled ??
+                          true
+                        }
+                        disabled={compactionBusy || !sessionId}
+                        onChange={(event) => {
+                          const nextEnabled = event.target.checked;
+                          setCompactionEnabledDraft(nextEnabled);
+                          setCompactionError("");
+                          setCompactionBusy(true);
+                          void api
+                            .setCompactionSettings(sessionId, {
+                              enabled: nextEnabled,
+                            })
+                            .then((settings) => {
+                              setCompactionSettings(
+                                normalizeCompactionSettings(settings),
+                              );
+                              setCompactionEnabledDraft(null);
+                            })
+                            .catch((cause: unknown) => {
+                              setCompactionEnabledDraft(null);
+                              setCompactionError(errorText(cause));
+                            })
+                            .finally(() => setCompactionBusy(false));
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="settings-row settings-row-days">
+                    <div className="settings-row-label">
+                      <label htmlFor="settings-auto-compaction-threshold">
+                        {language === "zh"
+                          ? "自动压缩上限"
+                          : "Auto-compaction limit"}
+                      </label>
+                      <span className="settings-row-hint">
+                        {language === "zh"
+                          ? "上下文用量达到模型窗口的该百分比时触发压缩"
+                          : "Compact when context usage reaches this percent of the model window"}
+                      </span>
+                    </div>
+                    <MenuSelect
+                      id="settings-auto-compaction-threshold"
+                      label={
+                        language === "zh"
+                          ? "自动压缩上限"
+                          : "Auto-compaction limit"
+                      }
+                      value={String(
+                        reserveTokensToPercent(
+                          compactionSettings?.reserveTokens ??
+                            DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+                          runtime?.context?.window ?? 0,
+                        ),
+                      )}
+                      disabled={compactionBusy || !sessionId}
+                      onChange={(value) => {
+                        const percent = clampCompactionPercent(value);
+                        const reserveTokens = percentToReserveTokens(
+                          percent,
+                          runtime?.context?.window ?? 0,
+                        );
+                        setCompactionError("");
+                        setCompactionBusy(true);
+                        void api
+                          .setCompactionSettings(sessionId, {
+                            enabled: compactionSettings?.enabled ?? true,
+                            reserveTokens,
+                          })
+                          .then((settings) => {
+                            setCompactionSettings(
+                              normalizeCompactionSettings(settings),
+                            );
+                            setCompactionEnabledDraft(null);
+                          })
+                          .catch((cause: unknown) =>
+                            setCompactionError(errorText(cause)),
+                          )
+                          .finally(() => setCompactionBusy(false));
+                      }}
+                      options={compactionPercentOptions(
+                        reserveTokensToPercent(
+                          compactionSettings?.reserveTokens ??
+                            DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+                          runtime?.context?.window ?? 0,
+                        ),
+                      ).map((percent) => ({
+                        value: String(percent),
+                        label: `${percent}%`,
+                      }))}
+                    />
+                  </div>
+                  {compactionError && (
+                    <p className="form-hint update-error">{compactionError}</p>
+                  )}
+                </div>
+              )}
             <div className="auto-archive-settings">
               <div className="settings-row settings-row-days">
                 <div className="settings-row-label">
@@ -7863,6 +8257,12 @@ export default function App() {
                 }}
                 onScroll={(event) => {
                   const node = event.currentTarget;
+                  if (!blockScanFrame.current)
+                    blockScanFrame.current = requestAnimationFrame(() => {
+                      blockScanFrame.current = 0;
+                      scanBlocks();
+                    });
+                  blockActivity.current = performance.now();
                   if (historical.active) {
                     followingRef.current = false;
                     setFollowing(false);
@@ -7888,6 +8288,11 @@ export default function App() {
                   rememberTranscriptPosition();
                   if (node.scrollTop > 160) {
                     autoEarlierCursor.current = null;
+                    autoEarlierRetries.current.clear();
+                    if (retryEarlierTimer.current !== null) {
+                      window.clearTimeout(retryEarlierTimer.current);
+                      retryEarlierTimer.current = null;
+                    }
                   } else if (
                     !nearBottom &&
                     !loadingSession &&
@@ -7922,15 +8327,28 @@ export default function App() {
                     <div className="load-earlier" aria-busy={loadingEarlier}>
                       <button
                         type="button"
-                        title={t("scrollForEarlier")}
-                        onClick={() => void loadEarlier()}
+                        aria-label={t("loadEarlier")}
+                        title={
+                          loadingEarlier
+                            ? t("loadingEarlierMessages")
+                            : t("scrollForEarlier")
+                        }
+                        onClick={() => {
+                          autoEarlierCursor.current = null;
+                          autoEarlierRetries.current.clear();
+                          void loadEarlier();
+                        }}
                         disabled={loadingEarlier}
                       >
                         <Loader2
                           size={13}
                           className={loadingEarlier ? "spin" : undefined}
                         />
-                        {t("loadEarlier")}
+                        <span aria-hidden={loadingEarlier || undefined}>
+                          {loadingEarlier
+                            ? t("loadingEarlierMessages")
+                            : t("loadEarlier")}
+                        </span>
                       </button>
                       {loadingEarlier && (
                         <span className="sr-only" role="status">
@@ -8061,7 +8479,22 @@ export default function App() {
                       sessionId={sessionId}
                       enabled={!desktopAttached && !loadingSession && !connectionFailed}
                     >
-                      {displayedRows.map((row) => {
+                      {renderedBlocks.map((block) => {
+                        if (releasedBlocks.has(block.cursor))
+                          return (
+                            <button
+                              key={block.cursor}
+                              type="button"
+                              className="history-block-collapsed"
+                              data-block-top={block.cursor}
+                              onClick={() => expandBlock(block.cursor)}
+                              aria-label={t("historyBlockExpand")}
+                              title={t("historyBlockExpand")}
+                            >
+                              <span aria-hidden="true">···</span>
+                            </button>
+                          );
+                        return block.rows.map((row, index) => {
                         // A historical window may begin mid-run, without all run
                         // boundaries. Keep every update visible instead of folding
                         // separate executions into an apparently current todo card.
@@ -8074,6 +8507,9 @@ export default function App() {
                           <div
                             className="transcript-row"
                             data-transcript-row={row.id}
+                            data-block-top={
+                              index === 0 ? block.cursor : undefined
+                            }
                             key={row.id}
                           >
                             {group !== null && !foldedTool && (
@@ -8117,6 +8553,10 @@ export default function App() {
                                     `${streamingAssistant.current}:`,
                                   )
                                 }
+                                onLoadColdImage={loadColdImage}
+                                coldImagePending={
+                                  coldImageLoading === row.id
+                                }
                               />
                             )}
                             {!desktopAttached && group !== null && !foldedTool &&
@@ -8137,6 +8577,7 @@ export default function App() {
                             ))}
                           </div>
                         );
+                      });
                       })}
                     </ToolProgramProvider>
                     {visibleBufferedAssistant?.rows.map((row) => (
@@ -8187,7 +8628,7 @@ export default function App() {
                     followingRef.current = false;
                     setFollowing(false);
                     continueEarlier.current = null;
-                    historical.open(target);
+                    historical.open(target, true);
                   }}
                   rows={displayedRows}
                   transcript={transcriptRef}
@@ -9289,6 +9730,38 @@ function ImagePreview({
   );
 }
 
+function ImageColdEntry({
+  row,
+  language,
+  onLoad,
+  pending,
+}: {
+  row: Extract<Row, { kind: "image" }>;
+  language: Language;
+  onLoad?: (row: Extract<Row, { kind: "image" }>) => void;
+  pending?: boolean;
+}) {
+  const t = (key: MessageKey) => translate(language, key);
+  return (
+    <figure className="transcript-image image-cold">
+      <button
+        type="button"
+        className="image-cold-entry"
+        onClick={() => void onLoad?.(row)}
+        disabled={pending || !onLoad}
+        aria-label={t("imageColdLoad")}
+        title={t("imageColdLoad")}
+      >
+        {pending ? (
+          <Loader2 size={14} className="spin" aria-hidden="true" />
+        ) : (
+          <Image size={14} aria-hidden="true" />
+        )}
+      </button>
+    </figure>
+  );
+}
+
 const RowView = memo(function RowView({
   row,
   language,
@@ -9304,6 +9777,8 @@ const RowView = memo(function RowView({
   rewindPending,
   assistantStreamRevision,
   thinkingStreaming,
+  onLoadColdImage,
+  coldImagePending,
 }: {
   row: Row;
   language: Language;
@@ -9320,6 +9795,8 @@ const RowView = memo(function RowView({
   /** Changes when a streaming assistant turn starts or ends. */
   assistantStreamRevision?: number;
   thinkingStreaming?: boolean;
+  onLoadColdImage?: (row: Extract<Row, { kind: "image" }>) => void;
+  coldImagePending?: boolean;
 }) {
   const t = (key: MessageKey) => translate(language, key);
   if (row.kind === "boundary") return null;
@@ -9373,6 +9850,15 @@ const RowView = memo(function RowView({
   }
 
   if (row.kind === "image") {
+    if (row.released || (!row.image.url && !row.image.data))
+      return (
+        <ImageColdEntry
+          row={row}
+          language={language}
+          onLoad={onLoadColdImage}
+          pending={coldImagePending}
+        />
+      );
     return <ImagePreview image={row.image} language={language} />;
   }
   if (row.kind === "thinking") {
@@ -9620,7 +10106,9 @@ function ToolRowView({
       language={language}
     />
   ));
-  const summary = toolSummary(row.name, row.args, row.status, language);
+  const summary = row.presentation
+    ? { summaryLabel: row.presentation, target: "" }
+    : toolSummary(row.name, row.args, row.status, language);
   const outputHeading = (resultKind === "search" ? "toolMatches" : resultKind === "directory" ? "toolDirectoryContents" : resultKind === "page" ? "toolPageExcerpt" : undefined) ??
     (formattedJson ? "toolStructuredOutput" : "output");
   return (
@@ -9639,6 +10127,7 @@ function ToolRowView({
         }
       >
         <div className="tool-detail">
+          <NativeToolBlocks blocks={row.presentationBlocks} />
           {!showReadImages && (
             readResultText !== null ? (
               <ReadCode path={readPath} text={readResultText} range={readRange} language={language} />
@@ -10449,7 +10938,12 @@ function RuntimePanel({
       entry.id === runtime?.modelId && entry.provider === runtime?.provider,
   );
   const level = normalizeLevel(runtime?.thinkingLevel);
-  const active = new Set(catalog?.activeTools ?? runtime?.activeTools ?? []);
+  const active = new Set(
+    catalog?.effectiveActiveTools ??
+      catalog?.activeTools ??
+      runtime?.activeTools ??
+      [],
+  );
   const heading = (
     <div className="panel-heading">
       <h2>{t("runtimeAndContext")}</h2>
@@ -10646,32 +11140,47 @@ function RuntimePanel({
       <h3 className="panel-heading">{zh ? "启用的工具" : "Active tools"}</h3>
       {catalog ? (
         <div className="tool-stack">
-          {catalog.tools.map((tool) => (
+          {(catalog.selectableTools ?? catalog.tools).map((tool) => (
             <label key={tool} className="stat-row">
               <span>{tool}</span>
               <input
                 type="checkbox"
                 checked={active.has(tool)}
-                disabled={!supported.has("set_active_tools") || pending !== ""}
+                disabled={
+                  !supported.has("set_active_tools") ||
+                  catalog.toolsEditable === false ||
+                  (catalog.toolRevision !== undefined &&
+                    active.size === 1 &&
+                    active.has(tool)) ||
+                  pending !== ""
+                }
                 onChange={(event) => {
                   const next = new Set(active);
                   if (event.target.checked) next.add(tool);
                   else next.delete(tool);
-                  const tools = [...next];
-                  void run(
-                    "tools",
-                    async () => {
+                  const revision = settingsRevision.current;
+                  void run("tools", async () => {
+                    try {
                       await commandData(sessionId, "set_active_tools", {
-                        tools,
+                        tools: [...next],
+                        expectedToolRevision: catalog.toolRevision,
                       });
-                      return api.runtimeState(sessionId);
-                    },
-                    (state) =>
-                      setCatalog({
-                        tools: catalog.tools,
-                        activeTools: state?.activeTools ?? tools,
-                      }),
-                  );
+                    } finally {
+                      // A rejected write may mean another client replaced a tool.
+                      if (
+                        mounted.current &&
+                        settingsRevision.current === revision
+                      ) {
+                        const fresh = await api.tools(sessionId);
+                        if (
+                          mounted.current &&
+                          settingsRevision.current === revision
+                        )
+                          setCatalog(fresh);
+                      }
+                    }
+                    return api.runtimeState(sessionId);
+                  });
                 }}
               />
             </label>

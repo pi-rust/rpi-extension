@@ -302,6 +302,45 @@ def configure(root, port, version):
     }
 
 
+def verify_regular_exit(host, tui, extension, root, port, version):
+    """Replay real terminal cells, including the output after raw mode ends."""
+    from tui_screen import screen
+    env = configure(root, port, version)
+    (root / "agent/.setup_done").touch()
+    commands = ([tui, "--rpi", host, "--tui-mode", "regular"],
+                [host, "--extension", extension, "--tui", "--tui-screen=regular"])
+    for command in commands:
+        for footer, rows in (("full", 2), ("context", 1), ("hidden", 0)):
+            with Terminal([*command, "--tui-footer", footer], root / "project", env) as terminal:
+                terminal.resize(60, 140)
+                terminal.wait_for(b"\x1b]7501;state=idle:app=rpi-tui", visible=False)
+                terminal.send(b"exit draft")
+                terminal.wait_screen("exit draft")
+                # A PTY read can stop in the middle of the bottom border.
+                deadline = time.monotonic() + 5
+                while True:
+                    before, _ = screen(terminal.output, *terminal.size)
+                    border = before.index(" exit draft") + 1
+                    if (before[border] == "─" * terminal.size[1]
+                            and (not rows or before[border + 1].endswith("/project"))
+                            and (rows != 2 or "parity-model" in before[border + 2])
+                            and terminal.output.rfind(b"\x1b[?2026l") > terminal.output.rfind(b"\x1b[?2026h")):
+                        break
+                    assert time.monotonic() < deadline, (footer, before)
+                    terminal.receive(.05)
+                terminal.send(b"\x03\x03\x03\x03")
+                terminal.finish(0)
+                terminal.assert_restored()
+                assert ALT_ENTER not in terminal.output and ALT_EXIT not in terminal.output
+                assert b"^C" not in terminal.output
+                after, cursor = screen(terminal.output, *terminal.size)
+                hint = border + rows + 1
+                assert after[border:hint] == before[border:hint], (footer, before, after)
+                assert re.fullmatch(r"To resume this session: rpi --session [0-9a-f-]{36}", after[hint]), after
+                assert after[hint + 1:hint + 3] == ["", "Goodbye!"], after
+                assert cursor == (hint + 3, 0), (footer, cursor, after)
+
+
 def verify_transcript(terminal, server):
     terminal.wait_for(b"(fixture) parity-model", timeout=90)
     terminal.resize(33, 100)
@@ -437,7 +476,11 @@ def verify_abort_reclaims_images(host, tui, root, env, server, *, remote=None, d
                 elif pending_switch == "clone":
                     terminal.wait_for(b"Session switch cancelled.", offset=abort_at, timeout=35)
                 else:
-                    terminal.wait_for(b"Recovered 2 queued draft(s)", timeout=35)
+                    # The final abort event can replace the recovery notice in
+                    # the same repaint. Check the restored editor, then submit
+                    # both drafts below and verify the provider's image pairs.
+                    terminal.wait_screen("Images attached: 1", timeout=35)
+                    terminal.wait_screen("queue fixture recovered red", after="Images attached: 1")
             terminal.wait_settled(offset=abort_at, state=b"idle", timeout=30)
             server.queue_release.set()
             terminal.wait_screen("Images attached: 1")
@@ -805,7 +848,10 @@ def verify_prompt_recall(host, tui, root, env, server):
         offset = len(terminal.output)
         try:
             terminal.send(b"tree fixture searchsample\r")
-            terminal.wait_screen("Working")
+            terminal.wait_for(b"Working", offset=offset)
+            # Working can precede insertion of the submitted user row. The
+            # provider remains gated while the scroll document catches up.
+            terminal.wait_screen("tree fixture searchsample")
             terminal.send(b"\x1b[102;6usearchsample")
             terminal.wait_screen("Search: searchsample")
             terminal.wait_screen("1/1")
@@ -1966,6 +2012,8 @@ def main():
                     verify_installed_default(host, tui, extension, root, server, version,
                                              args.installer_tests.resolve(), args.cwd_extension)
                     return
+                verify_regular_exit(host, tui, extension, root / "exit", server.server_port, version)
+                print("PASS regular Ctrl+C restores the shell below all footer modes", flush=True)
                 env = configure(root, server.server_port, version)
                 extensions = root / "agent" / "extensions"
                 extensions.mkdir()

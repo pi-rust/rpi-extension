@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "packages/rpi-context-api",
+    "packages/rpi-context",
     "packages/rpi-run-stats",
     "packages/rpi-mcp-adapter",
     "packages/rpi-mcp-core",
@@ -38,6 +40,7 @@ members = [
     "packages/rpi-tts",
     "packages/rpi-provider",
     "packages/rpi-web",
+    "packages/rpi-voice-input",
     "packages/rpi-extcore",
     "packages/rpi-host",
     "packages/rpi-node-core",

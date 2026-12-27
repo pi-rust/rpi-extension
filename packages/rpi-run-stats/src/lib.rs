@@ -3,7 +3,7 @@
 use rpi_plugin_sdk::{EventTag, PluginApi, RuntimeActionId, StbStringRef};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     ffi::c_void,
     sync::{mpsc, Arc, LazyLock, Mutex},
     thread::{self, JoinHandle},
@@ -119,23 +119,11 @@ struct Stats {
     supports_highlights: Option<bool>,
     enabled: bool,
     anchor: String,
-    running: bool,
-    rounds: u64,
-    steps: u64,
-    tools: u64,
-    errors: u64,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
-    cost: Option<f64>,
-    pricing_available: Option<bool>,
-    request: Option<Instant>,
-    first: Option<Instant>,
-    ttft: Option<f64>,
-    latency: Option<f64>,
-    speed: Option<f64>,
-    recent: VecDeque<(Instant, u64)>,
+    // Standalone mode shares the exact same reducer. While a producer is
+    // present we only consume the frame for this registration's session.
+    live: rpi_context_api::Live,
+    source: Option<std::path::PathBuf>,
+    connected: bool,
 }
 impl Default for Stats {
     fn default() -> Self {
@@ -148,155 +136,90 @@ impl Default for Stats {
             supports_highlights: None,
             enabled: false,
             anchor: "top-right".into(),
-            running: false,
-            rounds: 0,
-            steps: 0,
-            tools: 0,
-            errors: 0,
-            input: 0,
-            output: 0,
-            cache_read: 0,
-            cache_write: 0,
-            cost: None,
-            pricing_available: None,
-            request: None,
-            first: None,
-            ttft: None,
-            latency: None,
-            speed: None,
-            recent: VecDeque::new(),
+            live: Default::default(),
+            source: None,
+            connected: false,
         }
     }
-}
-fn count(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
-}
-fn assistant(v: &Value) -> bool {
-    v.get("role")
-        .or_else(|| v.get("kind"))
-        .and_then(Value::as_str)
-        == Some("assistant")
 }
 impl Stats {
     fn update(&mut self, tag: EventTag, v: &Value, now: Instant) {
         match tag {
-            EventTag::SessionStart => {
-                let enabled = self.enabled;
-                let anchor = self.anchor.clone();
-                *self = Self::default();
-                self.enabled = enabled;
-                self.anchor = anchor;
-            }
             #[cfg(rpi_plugin_events)]
             EventTag::SessionTree => self.todo_progress = None,
-            EventTag::AgentStart => {
-                self.rounds += 1;
-                self.running = true;
+            EventTag::SessionStart | EventTag::SessionBeforeSwitch => {
+                #[cfg(rpi_plugin_events)]
+                {
+                    self.todo_progress = None;
+                }
+                self.live = Default::default();
+                self.source = None;
+                self.connected = false;
             }
-            EventTag::AgentEnd => {
-                self.running = false;
-                self.request = None;
-                self.first = None;
+            EventTag::BeforeAgentStart => {
+                self.source = v["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| {
+                        rpi_context_api::agent_dir()
+                            .map(|root| rpi_context_api::live_path(&root, id))
+                    });
             }
             EventTag::BeforeProviderRequest => {
-                self.steps += 1;
-                self.pricing_available = v.get("pricingAvailable").and_then(Value::as_bool);
-                if self.pricing_available == Some(true) {
-                    self.cost.get_or_insert(0.0);
+                if let Some(id) = v["sessionId"].as_str() {
+                    self.source = rpi_context_api::agent_dir()
+                        .map(|root| rpi_context_api::live_path(&root, id));
                 }
-                self.request = Some(now);
-                self.first = None;
-                // Keep the latest measured values until this request supplies
-                // replacements. Reset only the current request's clock/latch.
+                self.connected = self
+                    .source
+                    .as_deref()
+                    .is_some_and(rpi_context_api::producer_present);
+                if !self.connected {
+                    self.live.begin(now);
+                }
             }
-            EventTag::ToolExecutionStart => self.tools += 1,
+            _ if self.connected => (),
+            EventTag::AgentStart => {
+                self.live.rounds += 1;
+                self.live.running = true;
+            }
+            EventTag::AgentEnd => self.live.end(),
+            EventTag::ToolExecutionStart => self.live.tools += 1,
             EventTag::MessageUpdate => {
-                let event = v.get("assistantMessageEvent").unwrap_or(v);
-                let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
-                if self.first.is_none()
-                    && matches!(ty, "text_delta" | "thinking_delta" | "toolcall_delta")
-                    && event
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                {
-                    if let Some(start) = self.request {
-                        self.first = Some(now);
-                        self.ttft = Some(now.duration_since(start).as_secs_f64());
-                    }
-                }
+                self.live.delta(v, now);
             }
-            EventTag::MessageEnd if assistant(v) => {
-                // Only finalize an open request; duplicate terminal events cannot double count.
-                let Some(start) = self.request.take() else {
-                    return;
-                };
-                self.latency = Some(now.duration_since(start).as_secs_f64());
-                if matches!(
-                    v.get("stopReason").and_then(Value::as_str),
-                    Some("error" | "aborted")
-                ) {
-                    self.errors += 1;
-                }
-                if let Some(usage) = v.get("usage") {
-                    let output = count(usage, "output");
-                    self.input += count(usage, "input");
-                    self.output += output;
-                    self.cache_read += count(usage, "cacheRead");
-                    self.cache_write += count(usage, "cacheWrite");
-                    if let Some(cost) = usage
-                        .pointer("/cost/total")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                    {
-                        // Older hosts lack the pricing flag: only a positive
-                        // reported cost proves that their model has pricing.
-                        if self.pricing_available.unwrap_or(cost > 0.0) {
-                            self.cost = Some(self.cost.unwrap_or(0.0) + cost);
-                            self.pricing_available = Some(true);
-                        }
-                    }
-                    let total = usage
-                        .get("totalTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| {
-                            count(usage, "input")
-                                + output
-                                + count(usage, "cacheRead")
-                                + count(usage, "cacheWrite")
-                        });
-                    self.recent.push_back((now, total));
-                    // Include TTFT in throughput: true end-to-end output tokens / request second.
-                    if let Some(seconds) = self.latency.filter(|seconds| *seconds > 0.0) {
-                        if let Some(output) = usage.get("output").and_then(Value::as_u64) {
-                            self.speed = Some(output as f64 / seconds);
-                        }
-                    }
-                }
-                self.first = None;
+            EventTag::MessageEnd
+                if v.get("role")
+                    .or_else(|| v.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("assistant") =>
+            {
+                self.live.finish(v, now);
             }
-            _ => {}
-        }
-    }
-    fn prune_recent(&mut self, now: Instant) {
-        while self
-            .recent
-            .front()
-            .is_some_and(|(at, _)| now.duration_since(*at).as_secs_f64() >= 60.0)
-        {
-            self.recent.pop_front();
+            _ => (),
         }
     }
     fn snapshot(&mut self, now: Instant) -> Value {
-        self.prune_recent(now);
-        json!({"version":1,"running":self.running,"rounds":self.rounds,"steps":self.steps,"tools":self.tools,
-            "errors":self.errors,"input":self.input,"output":self.output,"cacheRead":self.cache_read,
-            "cacheWrite":self.cache_write,"cost":self.cost,"ttft":self.ttft,"latency":self.latency,
-            "pricingAvailable":self.pricing_available.unwrap_or(false),
-            "speed":self.speed,"tpm":self.recent.iter().map(|(_,tokens)|tokens).sum::<u64>(),
-            "waiting":self.request.filter(|_|self.first.is_none())
-                .map(|start|now.duration_since(start).as_secs_f64())})
+        if self.connected {
+            if let Some(frame) = self.source.as_deref().and_then(rpi_context_api::read_frame) {
+                return frame;
+            }
+            // The writer owns the session lock before its first frame is ready.
+            if self
+                .source
+                .as_deref()
+                .is_some_and(rpi_context_api::producer_present)
+            {
+                return self.live.snapshot(now);
+            }
+            self.connected = false;
+            self.live = Default::default();
+        }
+        self.live.snapshot(now)
     }
+}
+fn count(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 fn metric(v: &Value, key: &str, precision: usize, suffix: &str, width: usize) -> String {
     let text = v[key]
@@ -315,11 +238,6 @@ fn metric(v: &Value, key: &str, precision: usize, suffix: &str, width: usize) ->
     text
 }
 fn panel(snapshot: &Value, _anchor: &str) -> Value {
-    let cost = if snapshot["pricingAvailable"].as_bool() == Some(true) {
-        format!(" ${}", metric(snapshot, "cost", 3, "", 7))
-    } else {
-        String::new()
-    };
     // Single-cell text symbols share a quiet monochrome style. Give each
     // symbol its own cell and a space before the value, especially tools.
     let errors = format!("! {}", compact(count(snapshot, "errors")));
@@ -353,12 +271,12 @@ fn panel(snapshot: &Value, _anchor: &str) -> Value {
     json!({"version":1,"layout":"footer","width":240,"maxHeight":1,"border":false,
         "highlights":highlights,
         // Separate counts, response performance, and usage with only two dividers.
-        "lines":[format!("↻ {} ◇ {} ⌘ {}{} │ {}t/s {} ◷ {}{} │ {}/m{}",
+        "lines":[format!("↻ {} ◇ {} ⌘ {}{} │ {}t/s {} ◷ {}{} │ {}/m",
             compact(count(snapshot,"rounds")),compact(count(snapshot,"steps")),
             compact(count(snapshot,"tools")),
             if count(snapshot,"errors") > 0 { format!(" {errors}") } else { String::new() },
             metric(snapshot,"speed",0,"",5),ttft,
-            metric(snapshot,"latency",1,"s",6),wait_hint,compact(count(snapshot,"tpm")),cost)]})
+            metric(snapshot,"latency",1,"s",6),wait_hint,compact(count(snapshot,"tpm")))]})
 }
 fn compact(n: u64) -> String {
     if n < 1_000 {
@@ -388,13 +306,13 @@ fn publish(runtime: &PluginApi, stats: &mut Stats) {
     if stats.last_visibility.is_none() {
         let register = json!({"op":"register","id":KEY,"type":"text","slot":"footer.after","width":240,"maxHeight":1,"border":false,"visible":false});
         if !component_action(runtime, &register.to_string()) {
-            stats.prune_recent(now);
+            stats.live.prune_recent(now);
             return;
         }
         stats.last_visibility = Some(false);
     }
     if !stats.enabled {
-        stats.prune_recent(now);
+        stats.live.prune_recent(now);
         if stats.last_visibility == Some(true)
             && component_action(runtime, &json!({"op":"hide","id":KEY}).to_string())
         {
@@ -454,19 +372,21 @@ fn event(event, owner) {
         }
         return 0;
     }
+    let mut stats = registration.stats.lock().unwrap_or_else(|p| p.into_inner());
+    if event.tag()==EventTag::MessageUpdate && (stats.connected || stats.live.first.is_some()) {return 0;}
+    if event.tag()==EventTag::MessageEnd && stats.connected {return 0;}
     // Events are borrowed during host fan-out; the host frees their payloads
     // once all subscribers have returned (dispatch_to_handlers contract).
     let payload = match event.tag() {
         EventTag::MessageUpdate | EventTag::MessageEnd => {
             event.message_text()
         }
-        EventTag::BeforeProviderRequest => event.data_text(),
+        EventTag::BeforeAgentStart => event.data_text(),
         _ => None,
     };
     let value = payload
         .map(|s| serde_json::from_str(&s).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    let mut stats = registration.stats.lock().unwrap_or_else(|p| p.into_inner());
     stats.update(event.tag(), &value, Instant::now());
     // Stream deltas only latch TTFT. The one-second timer publishes ongoing
     // timing; request/lifecycle boundaries still publish immediately.
@@ -584,6 +504,8 @@ fn register(api: &PluginApi, cleanup: Option<lifecycle::Register>) -> i32 {
         EventTag::SessionStart,
         #[cfg(rpi_plugin_events)]
         EventTag::SessionTree,
+        EventTag::SessionBeforeSwitch,
+        EventTag::BeforeAgentStart,
         EventTag::SessionShutdown,
         EventTag::AgentStart,
         EventTag::AgentEnd,
@@ -668,6 +590,31 @@ mod tests {
     use super::*;
     use rpi_plugin_sdk::StbString;
     #[test]
+    fn a_live_publisher_owns_the_request_and_only_the_ui_is_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = rpi_context_api::live_path(dir.path(), "a");
+        let source = rpi_context_api::Publisher::open(path.clone()).unwrap();
+        let mut stats = Stats {
+            source: Some(path),
+            ..Stats::default()
+        };
+        let now = Instant::now();
+        source
+            .send(&json!({"version":1,"steps":9,"speed":31.5}))
+            .unwrap();
+        stats.update(EventTag::BeforeProviderRequest, &Value::Null, now);
+        stats.update(
+            EventTag::MessageUpdate,
+            &json!({"type":"text_delta","delta":"x"}),
+            now,
+        );
+        assert_eq!(stats.live.steps, 0);
+        assert_eq!(stats.snapshot(now)["speed"], 31.5);
+        drop(source);
+        stats.update(EventTag::BeforeProviderRequest, &Value::Null, now);
+        assert_eq!(stats.live.steps, 1);
+    }
+    #[test]
     fn f8_toggles_once_and_modified_or_unrelated_keys_are_not_claimed() {
         use rpi_plugin_sdk::{EVENT_HANDLER_CLAIMED, EVENT_HANDLER_CONTINUE};
         let mut stats = Stats::default();
@@ -708,12 +655,12 @@ mod tests {
     #[test]
     fn compact_row_uses_theme_highlights_for_errors_and_first_token_wait() {
         let view = panel(
-            &json!({"rounds":7,"steps":12,"tools":18,"cost":0.086,
-            "pricingAvailable":true,"speed":42,"ttft":1.2,"latency":8.4,"tpm":192_000}),
+            &json!({"rounds":7,"steps":12,"tools":18,
+            "speed":42,"ttft":1.2,"latency":8.4,"tpm":192_000}),
             "top-right",
         );
         let line = view["lines"][0].as_str().unwrap();
-        assert_eq!(line, "↻ 7 ◇ 12 ⌘ 18 │ 42t/s ◴ 1.2s ◷ 8.4s │ 192k/m $0.086");
+        assert_eq!(line, "↻ 7 ◇ 12 ⌘ 18 │ 42t/s ◴ 1.2s ◷ 8.4s │ 192k/m");
         assert_eq!(view["highlights"], json!([]));
         for (wait, color) in [(10.0, "warning"), (30.0, "error")] {
             let view = panel(&json!({"waiting":wait,"errors":1}), "top-right");
@@ -739,7 +686,7 @@ mod tests {
             assert_eq!(line, line.trim());
             assert!(!line.contains("  "));
             assert!(line.chars().count() <= 80, "row too long: {line}");
-            assert_eq!(line.contains('$'), snapshot["pricingAvailable"] == true);
+            assert!(!line.contains('$'));
             assert_eq!(line.contains(" ! "), count(snapshot, "errors") > 0);
             let groups: Vec<_> = line.split(" │ ").collect();
             assert_eq!(groups.len(), 3);
@@ -753,19 +700,15 @@ mod tests {
             assert!(!groups[0].contains('$') && !groups[1].contains('$'));
             assert_eq!(
                 line.split_whitespace().count(),
-                14 + usize::from(snapshot["pricingAvailable"] == true)
-                    + 2 * usize::from(count(snapshot, "errors") > 0)
+                14 + 2 * usize::from(count(snapshot, "errors") > 0)
             );
         };
-        for priced in [false, true] {
-            check(&json!({"pricingAvailable":priced}));
-            for n in [0, 9, 10, 999, 1_000, 999_949, 999_950, 1_000_000, u64::MAX] {
-                check(&json!({"rounds":n,"steps":n,"tools":n,"speed":n,"ttft":n,
-                    "latency":n,"tpm":n,"errors":n,"cost":n,"pricingAvailable":priced}));
-            }
-            check(&json!({"speed":f64::MAX,"ttft":f64::MAX,
-                "latency":f64::MAX,"cost":f64::MAX,"pricingAvailable":priced}));
+        check(&json!({}));
+        for n in [0, 9, 10, 999, 1_000, 999_949, 999_950, 1_000_000, u64::MAX] {
+            check(&json!({"rounds":n,"steps":n,"tools":n,"speed":n,"ttft":n,
+                "latency":n,"tpm":n,"errors":n}));
         }
+        check(&json!({"speed":f64::MAX,"ttft":f64::MAX,"latency":f64::MAX}));
         assert_eq!(metric(&json!({"ttft":1.25}), "ttft", 2, "s", 7), "1.25s");
         assert_eq!(metric(&json!({}), "ttft", 2, "s", 7), "—");
         assert_eq!(compact(999_499), "999k");
@@ -929,12 +872,13 @@ mod tests {
             ),
             0
         );
-        assert_eq!(first.stats.lock().unwrap().rounds, 0);
-        assert_eq!(second.stats.lock().unwrap().rounds, 1);
+        assert_eq!(first.stats.lock().unwrap().live.rounds, 0);
+        assert_eq!(second.stats.lock().unwrap().live.rounds, 1);
         second
             .stats
             .lock()
             .unwrap()
+            .live
             .recent
             .push_back((Instant::now() - Duration::from_secs(61), 500));
         for _ in 0..10 {
@@ -948,8 +892,8 @@ mod tests {
         }
         {
             let stats = second.stats.lock().unwrap();
-            assert_eq!(stats.tools, 10);
-            assert!(stats.recent.is_empty());
+            assert_eq!(stats.live.tools, 10);
+            assert!(stats.live.recent.is_empty());
         }
         let ui = UI.lock().unwrap();
         assert!(ui
@@ -1037,7 +981,7 @@ mod tests {
             &json!({"assistantMessageEvent":{"type":"start"}}),
             now,
         );
-        assert_eq!(s.ttft, None);
+        assert_eq!(s.live.ttft, None);
         s.update(
             EventTag::MessageUpdate,
             &json!({"assistantMessageEvent":{"type":"thinking_delta","delta":"x"}}),
@@ -1055,10 +999,9 @@ mod tests {
             &message,
             now + std::time::Duration::from_secs(2),
         );
-        assert_eq!((s.rounds, s.steps, s.input, s.output), (1, 1, 100, 252));
-        assert_eq!(s.ttft, Some(1.0));
-        assert_eq!(s.speed, Some(126.0));
-        assert_eq!(s.cost, Some(0.01));
+        assert_eq!((s.live.rounds, s.live.steps), (1, 1));
+        assert_eq!(s.live.ttft, Some(1.0));
+        assert_eq!(s.live.speed, Some(126.0));
         assert_eq!(
             s.snapshot(now + std::time::Duration::from_secs(3))["tpm"],
             372
@@ -1095,7 +1038,7 @@ mod tests {
         s.update(EventTag::BeforeProviderRequest, &Value::Null, at(6));
         for seconds in [6, 15] {
             assert_eq!(
-                (s.ttft, s.latency, s.speed),
+                (s.live.ttft, s.live.latency, s.live.speed),
                 (Some(1.0), Some(4.0), Some(30.0))
             );
             let view = panel(&s.snapshot(at(seconds)), "top-right");
@@ -1120,7 +1063,7 @@ mod tests {
         );
         s.update(EventTag::MessageUpdate, &delta, at(19));
         assert_eq!(
-            (s.ttft, s.latency, s.speed),
+            (s.live.ttft, s.live.latency, s.live.speed),
             (Some(13.0), Some(4.0), Some(30.0))
         );
         assert!(s.snapshot(at(25))["waiting"].is_null());
@@ -1130,7 +1073,7 @@ mod tests {
             at(26),
         );
         assert_eq!(
-            (s.ttft, s.latency, s.speed),
+            (s.live.ttft, s.live.latency, s.live.speed),
             (Some(13.0), Some(20.0), Some(5.0))
         );
 
@@ -1139,7 +1082,7 @@ mod tests {
         s.update(EventTag::ToolExecutionStart, &Value::Null, at(27));
         s.update(EventTag::BeforeProviderRequest, &Value::Null, at(27));
         assert_eq!(
-            (s.ttft, s.latency, s.speed),
+            (s.live.ttft, s.live.latency, s.live.speed),
             (Some(13.0), Some(20.0), Some(5.0))
         );
         s.update(
@@ -1148,7 +1091,7 @@ mod tests {
             at(30),
         );
         assert_eq!(
-            (s.ttft, s.latency, s.speed),
+            (s.live.ttft, s.live.latency, s.live.speed),
             (Some(13.0), Some(3.0), Some(5.0))
         );
         s.update(EventTag::BeforeProviderRequest, &Value::Null, at(31));
@@ -1157,16 +1100,19 @@ mod tests {
             &json!({"role":"assistant","usage":{"output":100}}),
             at(31),
         );
-        assert_eq!(s.speed, Some(5.0));
+        assert_eq!(s.live.speed, Some(5.0));
         s.update(EventTag::BeforeProviderRequest, &Value::Null, at(32));
         s.update(EventTag::AgentEnd, &Value::Null, at(33));
         assert!(s.snapshot(at(33))["waiting"].is_null());
         assert_eq!(
-            (s.ttft, s.latency, s.speed),
+            (s.live.ttft, s.live.latency, s.live.speed),
             (Some(13.0), Some(0.0), Some(5.0))
         );
         s.update(EventTag::SessionStart, &Value::Null, at(34));
-        assert_eq!((s.ttft, s.latency, s.speed), (None, None, None));
+        assert_eq!(
+            (s.live.ttft, s.live.latency, s.live.speed),
+            (None, None, None)
+        );
     }
     #[test]
     fn tool_executions_count_once_per_start_including_failures_and_reset_with_the_session() {
@@ -1185,7 +1131,10 @@ mod tests {
             );
         }
         let snapshot = stats.snapshot(now);
-        assert_eq!((stats.rounds, stats.steps, stats.tools), (1, 1, 2));
+        assert_eq!(
+            (stats.live.rounds, stats.live.steps, stats.live.tools),
+            (1, 1, 2)
+        );
         assert_eq!(snapshot["tools"], 2);
         let view = panel(&snapshot, "top-right");
         let line = view["lines"][0].as_str().unwrap();
@@ -1194,89 +1143,29 @@ mod tests {
         assert_eq!(stats.snapshot(now)["tools"], 0);
     }
     #[test]
-    fn reported_model_costs_accumulate_without_double_counting_terminal_events() {
+    fn extension_keeps_derived_metrics_without_repeating_native_usage_ledger() {
         let mut stats = Stats::default();
         let now = Instant::now();
-        assert!(stats.snapshot(now)["cost"].is_null());
-        for cost in [Some(0.0123), None, Some(0.0), Some(-1.0), Some(0.01)] {
-            stats.update(EventTag::BeforeProviderRequest, &Value::Null, now);
-            let message = json!({"role":"assistant", "usage":{"output":5,"cost":{"total":cost}}});
-            stats.update(EventTag::MessageEnd, &message, now);
-            stats.update(EventTag::MessageEnd, &message, now);
-        }
-        assert!((stats.cost.unwrap() - 0.0223).abs() < 1e-12);
-        let view = panel(&stats.snapshot(now), "top-right");
-        let line = view["lines"][0].as_str().unwrap();
-        assert!(line.contains("$0.022"));
-        // Keep costs visible even when a narrow terminal clips later metrics.
-        assert!(line[..line.find("0.022").unwrap()].chars().count() + 6 <= 80);
-        stats.update(EventTag::SessionStart, &Value::Null, now);
-        assert!(stats.snapshot(now)["cost"].is_null());
-    }
-    #[test]
-    fn usd_is_hidden_without_pricing_and_tracks_model_switches_including_free_models() {
-        let mut stats = Stats::default();
-        let now = Instant::now();
-        let shows_usd = |stats: &mut Stats| {
-            let view = panel(&stats.snapshot(now), "top-right");
-            view["lines"][0].as_str().unwrap().contains('$')
-        };
-        assert!(!shows_usd(&mut stats));
-        // Default zero usage from an older host is not evidence of pricing.
         stats.update(EventTag::BeforeProviderRequest, &Value::Null, now);
         stats.update(
             EventTag::MessageEnd,
-            &json!({"role":"assistant","usage":{"cost":{"total":0}}}),
-            now,
+            &json!({"role":"assistant","usage":{"input":100,"output":5,
+                "cacheRead":20,"cacheWrite":3,"cost":{"total":0.01}}}),
+            now + std::time::Duration::from_secs(2),
         );
-        assert!(!shows_usd(&mut stats));
-        assert_eq!(stats.cost, None);
-        // Explicit zero rates are configured prices and remain visible.
-        stats.update(
-            EventTag::BeforeProviderRequest,
-            &json!({"pricingAvailable":true}),
-            now,
+        let snapshot = stats.snapshot(now);
+        assert!(snapshot.get("input").is_none());
+        assert!(snapshot.get("output").is_none());
+        assert!(snapshot.get("cacheRead").is_none());
+        assert!(snapshot.get("cacheWrite").is_none());
+        assert!(snapshot.get("cost").is_none());
+        assert_eq!(snapshot["tpm"], 128);
+        assert!(
+            !panel(&snapshot, "top-right")["lines"].as_array().unwrap()[0]
+                .as_str()
+                .unwrap()
+                .contains('$')
         );
-        assert!(shows_usd(&mut stats));
-        assert_eq!(stats.cost, Some(0.0));
-        stats.update(
-            EventTag::MessageEnd,
-            &json!({"role":"assistant","usage":{"cost":{"total":0}}}),
-            now,
-        );
-        assert!(shows_usd(&mut stats));
-        stats.update(
-            EventTag::BeforeProviderRequest,
-            &json!({"pricingAvailable":true}),
-            now,
-        );
-        stats.update(
-            EventTag::MessageEnd,
-            &json!({"role":"assistant","usage":{"cost":{"total":0.0123}}}),
-            now,
-        );
-        // Previous spending must not leave USD visible on an unpriced model.
-        stats.update(
-            EventTag::BeforeProviderRequest,
-            &json!({"pricingAvailable":false}),
-            now,
-        );
-        assert!(!shows_usd(&mut stats));
-        stats.update(
-            EventTag::MessageEnd,
-            &json!({"role":"assistant","usage":{"cost":{"total":0}}}),
-            now,
-        );
-        assert!(!shows_usd(&mut stats));
-        stats.update(
-            EventTag::BeforeProviderRequest,
-            &json!({"pricingAvailable":true}),
-            now,
-        );
-        assert!(shows_usd(&mut stats));
-        assert_eq!(stats.cost, Some(0.0123));
-        stats.update(EventTag::SessionStart, &Value::Null, now);
-        assert!(!shows_usd(&mut stats));
     }
     #[test]
     fn session_reset_preserves_off_and_nonstreaming_has_no_invented_ttft() {
@@ -1290,11 +1179,11 @@ mod tests {
             &json!({"role":"assistant","stopReason":"error"}),
             now,
         );
-        assert_eq!(s.ttft, None);
-        assert_eq!(s.errors, 1);
+        assert_eq!(s.live.ttft, None);
+        assert_eq!(s.live.errors, 1);
         s.update(EventTag::SessionStart, &Value::Null, now);
         assert!(!s.enabled);
         assert_eq!(s.anchor, "bottom-left");
-        assert_eq!(s.steps, 0);
+        assert_eq!(s.live.steps, 0);
     }
 }

@@ -142,8 +142,10 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
         result = run_local(service.clone(), &mut screen, options.open, options.launcher_session.as_deref(), mode, initial, suggest_bin, remote) => result,
         _ = &mut stop => Ok(None),
     };
-    drop(screen);
+    // Keep the input reader in raw mode through child shutdown. Otherwise
+    // a repeated Ctrl+C can echo into the transcript before the exit hint.
     service.shutdown().await;
+    drop(screen);
     if let Some((id, mode)) = result? {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
@@ -3448,8 +3450,7 @@ impl ViewState {
 
     fn tool_rows(data: &Value) -> Result<Vec<OptionRow>, String> {
         let active = effective_tools(data)?;
-        Ok(data["tools"]
-            .as_array()
+        Ok(crate::session::selectable_tools(data)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
@@ -3463,7 +3464,10 @@ impl ViewState {
                     }
                 ),
                 current: false,
-                pick: Pick::ToggleTool(name.to_owned()),
+                pick: Pick::ToggleTool(
+                    name.to_owned(),
+                    data["toolRevision"].as_str().map(str::to_owned),
+                ),
             })
             .collect())
     }
@@ -4338,8 +4342,16 @@ impl ViewState {
                 apply_images(screen, visible);
                 self.options = None;
             }
-            Some(Pick::ToggleTool(name)) => {
+            Some(Pick::ToggleTool(name, revision)) => {
                 let data = session.available_tools().await?;
+                if revision.as_deref() != data["toolRevision"].as_str() {
+                    if let Some(picker) = &mut self.options {
+                        picker.update_tools(Self::tool_rows(&data)?)?;
+                    }
+                    return Err(
+                        "Tools changed. Review the refreshed list before selecting again.".into(),
+                    );
+                }
                 if data["toolsEditable"] == false {
                     return Err("This session has fixed tool permissions.".into());
                 }
@@ -4347,7 +4359,7 @@ impl ViewState {
                 if let Some(index) = tools.iter().position(|tool| tool == &name) {
                     if tools.len() == 1 {
                         return Err(
-                            "Keep at least one tool enabled. An empty selection enables all tools."
+                            "Keep at least one tool enabled. An empty selection restores defaults."
                                 .into(),
                         );
                     }
@@ -4355,13 +4367,15 @@ impl ViewState {
                 } else {
                     tools.push(json!(name));
                 }
-                session
-                    .command(json!({"type":"set_active_tools","tools":tools}))
-                    .await?;
-                let confirmed = session.available_tools().await?;
-                if let Some(picker) = &mut self.options {
-                    picker.update_tools(Self::tool_rows(&confirmed)?)?;
+                let result = session
+                    .command(crate::session::tool_selection_request(&data, &tools))
+                    .await;
+                let confirmed = session.available_tools().await;
+                if let (Some(picker), Ok(updated)) = (&mut self.options, &confirmed) {
+                    picker.update_tools(Self::tool_rows(updated)?)?;
                 }
+                result?;
+                confirmed?;
             }
             None => {}
         }

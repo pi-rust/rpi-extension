@@ -11,9 +11,12 @@ mod file_theme;
 mod help;
 mod images;
 mod keybindings;
+mod layout;
+mod markdown;
 mod panels;
 mod provider;
 mod side;
+mod tool_blocks;
 mod tools;
 mod welcome;
 #[cfg(any(windows, test))]
@@ -36,9 +39,8 @@ use rpi_tui::{
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container,
-    Editor, EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, Markdown,
-    ProcessTerminal, ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack,
-    TUI,
+    Editor, EditorOptions, EditorStyle, Focusable, KeybindingId, Keybindings, ProcessTerminal,
+    ScrollView, SearchBar, StackChild, StackEntry, Text, TuiAltScreen, VStack, TUI,
 };
 use serde_json::Value;
 
@@ -639,6 +641,7 @@ impl Screen {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("rpi-tui requires a terminal on stdin and stdout".into());
         }
+        layout::set_preset(theme::ThemePreset::Dark);
         let rows = Arc::new(Container::new());
         let pending = Arc::new(Container::new());
         let status = Arc::new(Container::new());
@@ -1382,7 +1385,7 @@ impl Screen {
     }
 
     pub(crate) fn markdown(&self, text: &str) {
-        self.add_notice_row(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+        self.add_notice_row(Arc::new(markdown::ThemedMarkdown::new(safe_text(text))));
         self.add_notice_row(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
@@ -1690,7 +1693,7 @@ impl Screen {
                 let text = message["content"].as_str().unwrap_or_default();
                 if message["markdown"] == true {
                     self.rows
-                        .add_child(Arc::new(Markdown::new(safe_text(text), 1, 0)));
+                        .add_child(Arc::new(markdown::ThemedMarkdown::new(safe_text(text))));
                     self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
                 } else {
                     self.history_note(text);
@@ -1865,6 +1868,7 @@ impl Screen {
                 self.tool_outputs_expanded,
             )
         });
+        row.present(event);
         let finished = event["type"] == "tool_execution_end";
         if !row.finished && event["type"] != "tool_execution_start" {
             let output = if finished {
@@ -2646,9 +2650,41 @@ impl Screen {
     }
 }
 
+// Regular mode stops with CRLF at the hardware cursor, which normally sits
+// inside the editor. Let the renderer move to the last painted row using its
+// own scrollback ledger. No fixed footer height or absolute row is reliable.
+struct ExitLayout(Arc<dyn Component>);
+
+impl Component for ExitLayout {
+    fn render(&self, width: usize) -> Vec<String> {
+        let mut lines = self.0.render(width);
+        if let Some(last) = lines.last_mut() {
+            // The main-screen renderer uses the last row with a cursor marker
+            // and strips all markers before diffing the text.
+            last.insert_str(0, rpi_tui::CURSOR_MARKER);
+        }
+        lines
+    }
+
+    fn invalidate(&self) {
+        self.0.invalidate();
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
         drop(self.input.take());
+        if !self.fullscreen && !std::thread::panicking() {
+            if let Some(root) = self.terminal.get_layout_root() {
+                self.terminal
+                    .set_layout_root(Some(Arc::new(ExitLayout(root))));
+                self.terminal.render_now(false);
+            }
+        }
         self.terminal.stop(Default::default());
     }
 }

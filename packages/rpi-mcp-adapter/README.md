@@ -40,7 +40,13 @@ The registered schemas live in `src/tool_schemas/*.json` and are included
 verbatim by the registrar in `src/lib.rs`. All fields have guidance; optional
 fields remain optional and top-level objects remain open for host-injected
 `__rpi` context. Defaults describe omission behavior, not runtime insertion of
-missing values by a schema validator.
+missing values by a schema validator. Before checking target and action
+requirements, the adapter treats the following as omitted: `""` for `server`,
+`url`, `configPath`, `protocolVersion`, and `mcp_forget`'s `tool`; `0` for
+`offset` and `retainSchemaTurns`; and `tools` arrays with no entries or only
+empty strings. The native host drops `null` for optional fields whose schema
+does not accept it. The adapter does not normalize `uri`, remote `arguments`,
+or raw JSON-RPC `params` and `id`.
 
 | Tool | Required target / parameters | Omission defaults |
 | --- | --- | --- |
@@ -211,6 +217,11 @@ brings it to the front; a DOM snapshot can show updated state while a background
 tab still has stale rendered content. Then call `browser_take_screenshot` with a
 filename such as `.rpi/browser-output/lightbox.png`. In extension mode, a filename
 may resolve against the workspace directory, even with `--output-dir` configured.
+
+On hosts with structured tool results, CodeMode can read the MCP server's
+`structuredContent` directly from the child result. The adapter keeps its
+existing text projection and `details.mcpResult` for compatibility. A redactor
+should check the text, structured output and raw result independently.
 
 ## Resources and live updates
 
@@ -405,6 +416,18 @@ cargo build --locked -p rpi-codemode --lib
 python3 -B packages/rpi-mcp-adapter/tests/codemode_smoke.py "$native/target/debug/rpi" "$plugin" target/debug/librpi_codemode.dylib --exact --automatic
 ```
 
+On a matching preview host, automatic discovery declares a pending namespace
+before connecting. `mcp__demo` has alias `demo`. CodeMode can wait for the
+matching generation and call a newly published tool within one execution.
+Cancellation or failure ends the attempt. A reconnect has its own generation.
+Older hosts that lack the optional actions receive the original batch format.
+The following test exercises a real loopback model, a stdio MCP fixture and
+both dynamic libraries. Adjust the library suffix for your platform.
+
+```sh
+python3 -B packages/rpi-mcp-adapter/tests/live_native_smoke.py "$native/target/debug/rpi" "$plugin" --pending-codemode target/debug/librpi_codemode.dylib
+```
+
 ### Automatic discovery, recovery and configuration changes
 
 Opt in per trusted server in the selected `mcp.json`. This requires the live
@@ -452,12 +475,13 @@ Run the smoke command above with `--automatic`, optionally adding `--deferred`,
 
 ### Regression checks
 
-The guidance/schema regression tests consume the same metadata helper and JSON
-files as tool registration, checking field descriptions/defaults, target
-exclusivity, action requirements, and compatibility with host metadata:
+The schema regression tests use the same JSON files as tool registration and
+check field guidance, defaults, and action enums. The registration tests check
+target exclusivity and action requirements through the plugin callbacks:
 
 ```sh
 cargo test --locked -p rpi-mcp-adapter registered_schemas
+cargo test --locked -p rpi-mcp-adapter --test registration_isolation
 ```
 
 The registration integration test exercises compact discovery, argument checks,
