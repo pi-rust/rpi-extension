@@ -1808,10 +1808,11 @@
   /* Keep the menu anchored to the composer, with the rest of the visible
      height available above it while the keyboard is open. */
   .workspace.workspace--soft-keyboard .empty-conversation .transcript-frame {
-    flex: 1 1 auto;
+    flex: 1 1 0;
   }
   .workspace.workspace--soft-keyboard .empty-conversation .composer-area {
-    flex: 0 0 auto;
+    /* The attachment strip can shrink and scroll above a long draft. */
+    flex: 0 1 auto;
   }
   .workspace .empty-conversation .composer-area {
     flex: 1 1 auto;
