@@ -241,6 +241,9 @@ test("connection failure banner keeps close on mobile and re-arms on session rev
   await page.waitForTimeout(300);
   expect(openCalls).toBe(opensBeforeDismiss);
   await expect(page.locator(".connection")).toHaveClass(/offline/);
+  await expect(
+    page.locator(".toolbar").getByRole("button", { name: "重试连接" }),
+  ).toBeVisible();
 
   // Revisiting the session runs a fresh open attempt, so a still-failing host
   // shows a closable notice again (the repeated text is deduplicated to the

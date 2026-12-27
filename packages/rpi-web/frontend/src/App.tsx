@@ -1415,6 +1415,10 @@ export default function App() {
   const [connectionError, setConnectionError] = useState("");
   const [connectionNoticeDismissed, setConnectionNoticeDismissed] =
     useState(false);
+  function retryConnection() {
+    setConnectionNoticeDismissed(false);
+    setConnectionRevision((value) => value + 1);
+  }
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
   // The right-hand slot owns two mutually exclusive sheets: runtime settings
@@ -7962,7 +7966,17 @@ export default function App() {
             >
               <Maximize2 size={17} aria-hidden="true" />
             </button>
-            {!activeSessionRunning && (
+            {connectionFailed && connectionNoticeDismissed ? (
+              <button
+                className="connection offline icon-button"
+                type="button"
+                aria-label={t("retryConnection")}
+                title={`${connectionLabel} · ${t("retryConnection")}`}
+                onClick={retryConnection}
+              >
+                <RotateCcw size={16} aria-hidden="true" />
+              </button>
+            ) : !activeSessionRunning && (
               <span
                 className={`connection ${status === "error" ? "offline" : ""}`}
                 title={connectionLabel}
@@ -8206,10 +8220,7 @@ export default function App() {
               <button
                 type="button"
                 className="banner-action"
-                onClick={() => {
-                  setConnectionNoticeDismissed(false);
-                  setConnectionRevision((value) => value + 1);
-                }}
+                onClick={retryConnection}
               >
                 {t("retryConnection")}
               </button>

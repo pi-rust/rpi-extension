@@ -418,12 +418,12 @@ test("each connection error is shown once across retries, recovery, and reload",
   failure = "Host startup failed";
   await retry.click();
   await expect(detail).toHaveText(failure);
-  // Dismissing hides the failure notice (Retry included), while an explicit
-  // retry on a later attempt still reports a new connection error once.
+  // Dismissal keeps explicit retry available without requiring a page reload.
   await banner.getByRole("button", { name: "Dismiss" }).click();
   await expect(banner).toHaveCount(0);
   failure = "Host startup failed again";
-  await page.reload();
+  await expect(retry).toBeVisible();
+  await retry.click();
   await expect.poll(() => failedOpens).toBe(4);
   await expect(detail).toHaveText(failure);
   await retry.click();

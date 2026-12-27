@@ -28,7 +28,7 @@ Open **Project files** from the chat toolbar. The files panel starts closed on
 desktop and mobile. **Message search / 搜索消息** is available with Ctrl / Cmd + F.
 Open runtime details from the composer or model menu.
 
-Error, connection-failure, preference and interrupted-run banners wrap or clamp long messages so their controls stay inside narrow viewports, and each has a right-aligned **Dismiss / 关闭提示** button. Dismissing a connection-failure banner hides that notice (including its Retry action) without reconnecting; the toolbar still reflects the failed connection, and revisiting the session or encountering a new failure shows a closable notice again.
+Error, connection-failure, preference and interrupted-run banners wrap or clamp long messages so their controls stay inside narrow viewports, and each has a right-aligned **Dismiss / 关闭提示** button. Dismissing a connection-failure banner moves **Retry connection** to the toolbar without reconnecting. Revisiting the session or retrying a failed connection can show the notice again.
 
 Session lists on desktop and mobile show **Interrupted / 异常中断** for reported errors or failed runs, and **Needs resume / 待恢复** when the latest settlement explicitly reports a pending resume. Running/starting/input-waiting sessions suppress older failure markers; normal stops and declined operations are not labeled as abnormal. Successful completion clears the marker when the refreshed summary clears the error. This uses existing session-list metadata only, with no per-session history scan or extra RPC requests. It does **not** detect every offline crash: if a host restart leaves only an offline registry entry without error/settlement evidence, the UI does not invent a persisted interruption status.
 
