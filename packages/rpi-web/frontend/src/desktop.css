@@ -1805,17 +1805,13 @@
     flex: 0 1 auto;
     min-height: 0;
   }
-  /* Hiding the welcome copy collapses the empty transcript frame, which would
-     otherwise pull the composer down and leave the slash palette clipped under
-     the toolbar. Let the pane fill the gap until the composer takes over. */
+  /* Keep the menu anchored to the composer, with the rest of the visible
+     height available above it while the keyboard is open. */
   .workspace.workspace--soft-keyboard .empty-conversation .transcript-frame {
     flex: 1 1 auto;
   }
-  .workspace.workspace--soft-keyboard .empty-conversation .transcript {
-    flex: 1 1 auto;
-  }
-  .workspace.workspace--soft-keyboard .empty-conversation .message-list {
-    flex: 1 1 auto;
+  .workspace.workspace--soft-keyboard .empty-conversation .composer-area {
+    flex: 0 0 auto;
   }
   .workspace .empty-conversation .composer-area {
     flex: 1 1 auto;

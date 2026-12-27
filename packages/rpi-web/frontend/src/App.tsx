@@ -1179,10 +1179,36 @@ export default function App() {
     const measure = () => {
       const root = document.querySelector<HTMLElement>(".workspace");
       if (!root) return;
+      const viewport = window.visualViewport;
+      // Phones: size the shell from the visible area so the composer's bottom
+      // edge lands on the soft keyboard instead of behind it. `100dvh` follows
+      // the layout viewport, which Chromium keeps at the full screen while the
+      // keyboard only shrinks the visual viewport; that mismatch produced a
+      // tall blank band under the composer.
+      // Only an unscaled, top-anchored, shortened visual viewport means "the
+      // keyboard took the bottom of the screen". A pinch zoom changes `scale`,
+      // a panned viewport reports `offsetTop`, and browsers that already resize
+      // the layout viewport report the same height for both, so each of those
+      // keeps the CSS viewport height.
+      if (viewport) {
+        const visible = Math.round(viewport.height);
+        const keyboardTookBottom =
+          viewport.scale === 1 &&
+          viewport.offsetTop < 1 &&
+          visible > 0 &&
+          visible < Math.round(window.innerHeight);
+        if (keyboardTookBottom) {
+          root.style.setProperty("--app-height", `${visible}px`);
+          root.classList.add("workspace--soft-keyboard");
+        } else {
+          root.style.removeProperty("--app-height");
+          root.classList.remove("workspace--soft-keyboard");
+        }
+      }
+      // Measure after the keyboard height and empty-state rules take effect.
       const composer = root.querySelector<HTMLElement>(".composer");
       const toolbar = root.querySelector<HTMLElement>(".toolbar");
       const composerArea = root.querySelector<HTMLElement>(".composer-area");
-      const viewport = window.visualViewport;
       const composerTop = Math.min(
         composer?.getBoundingClientRect().top ?? Infinity,
         composerArea?.getBoundingClientRect().top ?? Infinity,
@@ -1208,33 +1234,6 @@ export default function App() {
         "--slash-keyboard-align",
         paletteBottom < visibleBottom ? "flex-start" : "flex-end",
       );
-      // Phones: size the shell from the visible area so the composer's bottom
-      // edge lands on the soft keyboard instead of behind it. `100dvh` follows
-      // the layout viewport, which Chromium keeps at the full screen while the
-      // keyboard only shrinks the visual viewport; that mismatch produced a
-      // tall blank band under the composer.
-      // Only an unscaled, top-anchored, shortened visual viewport means "the
-      // keyboard took the bottom of the screen". A pinch zoom changes `scale`,
-      // a panned viewport reports `offsetTop`, and browsers that already resize
-      // the layout viewport report the same height for both, so each of those
-      // keeps the CSS viewport height.
-      if (viewport) {
-        const visible = Math.round(viewport.height);
-        const keyboardTookBottom =
-          viewport.scale === 1 &&
-          viewport.offsetTop < 1 &&
-          visible > 0 &&
-          visible < Math.round(window.innerHeight);
-        if (keyboardTookBottom) {
-          root.style.setProperty("--app-height", `${visible}px`);
-          setSoftKeyboardOpen(true);
-        } else {
-          root.style.removeProperty("--app-height");
-          setSoftKeyboardOpen(false);
-        }
-      } else {
-        setSoftKeyboardOpen(false);
-      }
     };
     const schedule = () => requestAnimationFrame(measure);
     measure();
@@ -1249,7 +1248,6 @@ export default function App() {
       window.removeEventListener("scroll", schedule, true);
     };
   }, []);
-  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false);
   const draftBySession = useRef(loadDrafts());
   const transcriptRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
@@ -7186,7 +7184,7 @@ export default function App() {
     <div
       className={`workspace${immersive ? " workspace--immersive" : ""}${
         huaweiFullscreen ? " workspace--huawei-fullscreen" : ""
-      }${softKeyboardOpen ? " workspace--soft-keyboard" : ""}`}
+      }`}
       style={
         {
           "--sidebar-width": `${sidebarWidth}px`,
