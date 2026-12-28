@@ -21,19 +21,14 @@ import {
   AlertTriangle,
   ArrowDown,
   Blocks,
-  ArrowDownToLine,
   ArrowUp,
-  ArrowUpFromLine,
   Bot,
   Check,
   ChevronDown,
   Code2,
   Copy,
-  Database,
-  DatabaseZap,
   Download,
   Files,
-  Gauge,
   GitBranch,
   ListOrdered,
   ListTodo,
@@ -58,10 +53,7 @@ import {
   Timer,
   Volume2,
   VolumeX,
-  Watch,
   X,
-  Zap,
-  type LucideIcon,
 } from "lucide-react";
 import { useInstallApp } from "./installApp";
 import { FilePreview } from "./FilePreview";
@@ -112,6 +104,7 @@ import { rememberConnectionError } from "./connectionErrors";
 import {
   FOOTER_METRICS,
   FOOTER_METRIC_LABELS,
+  FOOTER_METRIC_SYMBOLS,
   normalizeFooterMetrics,
   readFooterMetricPreference,
   writeFooterMetricPreference,
@@ -726,17 +719,6 @@ function formatOutputTokens(value: number | null) {
     return `${Math.floor(value / 1_000)}.2k`;
   return formatTokens(value);
 }
-
-const FOOTER_METRIC_ICONS: Partial<Record<FooterMetric, LucideIcon>> = {
-  input: ArrowDownToLine,
-  output: ArrowUpFromLine,
-  cached: DatabaseZap,
-  cache: Database,
-  context: Gauge,
-  work: Timer,
-  ttft: Watch,
-  tbt: Zap,
-};
 
 function formatFooterTokens(value: number | null) {
   return value == null ? "—" : formatTokens(value);
@@ -3866,7 +3848,7 @@ export default function App() {
             const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
             const value = footerValues[metric];
             const name = `${t(label)}: ${value}`;
-            const Icon = FOOTER_METRIC_ICONS[metric];
+            const symbol = shortLabel ? t(shortLabel) : FOOTER_METRIC_SYMBOLS[metric];
             return (
               <span
                 className="composer-metric"
@@ -3878,8 +3860,7 @@ export default function App() {
                 }
                 aria-label={name}
               >
-                {Icon && <Icon size={12} aria-hidden="true" />}
-                {shortLabel && <span>{t(shortLabel)}</span>}
+                <span aria-hidden="true">{symbol}</span>
                 <strong>{value}</strong>
               </span>
             );

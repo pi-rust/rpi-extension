@@ -259,7 +259,7 @@ for (const [name, stats, expected] of [
     await page.goto(`/?session=${sessionId}`);
     await diagnostics;
     await expect(
-      page.getByLabel(`Output tokens: ${expected}`, { exact: true }),
+      page.getByLabel(`↑ Output tokens: ${expected}`, { exact: true }),
     ).toBeVisible();
   });
 }

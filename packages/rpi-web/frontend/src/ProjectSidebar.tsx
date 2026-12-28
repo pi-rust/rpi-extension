@@ -71,11 +71,8 @@ export function Modal({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => {
-    const input = ref.current?.querySelector<HTMLInputElement>(
-      'input:not([type="checkbox"])',
-    );
-    input?.focus();
-    input?.select();
+    // Do not auto-focus modal inputs: on mobile this pops the soft keyboard
+    // and selects the first field (e.g. Base URL) as soon as settings open.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onCloseRef.current();
     };
