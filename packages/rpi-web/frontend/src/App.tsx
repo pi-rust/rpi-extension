@@ -21,6 +21,7 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  Blocks,
   ArrowDownToLine,
   ArrowUp,
   ArrowUpFromLine,
@@ -69,6 +70,13 @@ import { readPreviewLink } from "./previewLink";
 import type { ProjectFileLink } from "./messageLinks";
 import { speakableText, splitForSpeech } from "./speech";
 import { loadWebExtensions } from "./webExtensions";
+import {
+  ComposerDock,
+  ExtensionSettingsSections,
+  ExtensionToolbar,
+} from "./composerDock";
+import { autoGrowTextarea } from "./composerSize";
+import { resolveComposerDock, useExtensionStore } from "./extensionHost";
 import { MarkdownBody } from "./MarkdownBody";
 import { ShellCommand } from "./ShellCommand";
 import { GrepResult, parseGrepOutput } from "./GrepResult";
@@ -1031,6 +1039,32 @@ export default function App() {
   const [deletePending, setDeletePending] = useState(false);
   const deleteInFlight = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const extensionStore = useExtensionStore();
+  const extensionDock = resolveComposerDock(extensionStore);
+  const hasExtensionDock = extensionDock.hasDock;
+  const openExtensionsSettings = useCallback(() => {
+    setExtensionsOpen(true);
+  }, []);
+  const textareaGrow = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      autoGrowTextarea(node);
+      if (!node) return;
+      if (
+        typeof ResizeObserver === "undefined" ||
+        (node as HTMLTextAreaElement & { __rpiGrow?: ResizeObserver })
+          .__rpiGrow
+      )
+        return;
+      const observer = new ResizeObserver(() => autoGrowTextarea(node));
+      observer.observe(node);
+      (
+        node as HTMLTextAreaElement & { __rpiGrow?: ResizeObserver }
+      ).__rpiGrow = observer;
+    },
+    [],
+  );
+
   const [toolMessageDisplay, setToolMessageDisplay] =
     useState<ToolMessageDisplay>(readToolMessageDisplay);
   const [autoArchive, setAutoArchive] = useState<SessionAutoArchivePreference>(
@@ -2750,6 +2784,10 @@ export default function App() {
   // run. `compacting` is cleared on settlement, close, rejection and session
   // switch, so it stays authoritative for the current operation.
   const activeCompacting = compacting && busy;
+  useEffect(() => {
+    const ta = document.querySelector<HTMLTextAreaElement>(".composer textarea");
+    autoGrowTextarea(ta);
+  }, [desktopComposerReady, draft, extensionStore.version]);
   const stopping = stopPending?.navigation === navigationRevision.current;
   useEffect(() => {
     if (!stopPending) return;
@@ -4011,16 +4049,25 @@ export default function App() {
         const caps = await api.capabilities();
         if (cancelled) return;
         setCapabilities(caps);
-        void loadWebExtensions(
-          caps.webExtensions,
-          () => document.querySelector<HTMLTextAreaElement>(".composer textarea"),
+        void loadWebExtensions(caps.webExtensions, {
+          getElement: () =>
+            document.querySelector<HTMLTextAreaElement>(".composer textarea"),
           // Resolve the active session at call time: `sessionId` captured by
           // this mount-only effect is null until the first session opens and
           // goes stale after switching sessions, which dropped transcripts.
-          () => draftBySession.current.get(activeSessionRef.current ?? "") ?? "",
-          (value) => updateDraft(value, activeSessionRef.current),
-          (message) => setExtensionNotes((pending) => [...pending, message]),
-        );
+          getDraft: () =>
+            draftBySession.current.get(activeSessionRef.current ?? "") ?? "",
+          setDraft: (value) => updateDraft(value, activeSessionRef.current),
+          isDisabled: () =>
+            Boolean(
+              document.querySelector(
+                "dialog[open], .dialog-card, .composer-queue-editing",
+              ),
+            ),
+          isMobile: () => window.matchMedia("(max-width: 760px)").matches,
+          note: (message) =>
+            setExtensionNotes((pending) => [...pending, message]),
+        });
         const features = workspaceFeatures(caps);
         if (
           features.attached ||
@@ -7800,6 +7847,20 @@ export default function App() {
           </div>
         </Modal>
       )}
+      {extensionsOpen && (
+        <Modal
+          language={language}
+          title={t("extensionsSettings")}
+          onClose={() => setExtensionsOpen(false)}
+        >
+          <div className="project-form workspace-preferences extension-settings-dialog">
+            <p className="form-hint">{t("extensionsSettingsHint")}</p>
+            <ExtensionSettingsSections
+              extensions={capabilities?.webExtensions ?? []}
+            />
+          </div>
+        </Modal>
+      )}
       {sidebar && !immersive && (
         <>
           <button
@@ -7912,6 +7973,15 @@ export default function App() {
               <button
                 type="button"
                 className="slim-settings"
+                onClick={() => setExtensionsOpen(true)}
+                title={t("extensionsSettings")}
+              >
+                <Blocks size={14} />
+                <span>{t("extensionsSettings")}</span>
+              </button>
+              <button
+                type="button"
+                className="slim-settings"
                 onClick={() => setSettingsOpen(true)}
                 title={language === "zh" ? "设置" : "Settings"}
               >
@@ -8001,6 +8071,7 @@ export default function App() {
             </button>
           </div>
           <div className="toolbar-actions">
+            <ExtensionToolbar capacity={isMobileViewport() ? 2 : 4} />
             {liveOnly && (
               <span className="desktop-read-only">
                 {t(desktopLivePrompt ? "desktopAttached" : "desktopReadOnly")}
@@ -8795,9 +8866,15 @@ export default function App() {
             )}
 
             {desktopComposerReady && (
-              <form className="composer-area" onSubmit={submitDesktopPrompt}>
+              <form
+                className={`composer-area${hasExtensionDock ? " has-dock" : ""}`}
+                onSubmit={submitDesktopPrompt}
+              >
+                <ComposerDock onOpenExtensions={openExtensionsSettings} />
                 <div className="composer">
                   <textarea
+                    ref={textareaGrow}
+                    rows={1}
                     value={draft}
                     onChange={(event) =>
                       updateDraft(event.target.value, sessionId)
@@ -8832,9 +8909,10 @@ export default function App() {
               </form>
             )}
             {workspace.composer && <form
-              className={`composer-area${dialog ? " composer-area-answering" : ""}`}
+              className={`composer-area${dialog ? " composer-area-answering" : ""}${hasExtensionDock ? " has-dock" : ""}`}
               onSubmit={submit}
             >
+              {!dialog && <ComposerDock onOpenExtensions={openExtensionsSettings} />}
               {/* The pending question covers the composer's own box instead of
                   stacking above it: the column keeps its height, the answer box
                   appears where the user already types, and nothing has to be
@@ -8947,7 +9025,11 @@ export default function App() {
                   </div>
                 )}
                 <textarea
-                  ref={composerInputRef}
+                  ref={(node) => {
+                    composerInputRef.current = node;
+                    textareaGrow(node);
+                  }}
+                  rows={1}
                   value={draft}
                   readOnly={Boolean(visiblePreview)}
                   onPaste={(event) => {
