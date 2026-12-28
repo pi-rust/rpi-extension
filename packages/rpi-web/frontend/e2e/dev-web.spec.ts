@@ -21321,9 +21321,14 @@ test("settings and extension dialogs do not auto-focus an input", async ({
   await expect(
     page.getByRole("heading", { name: "Mock session" }),
   ).toBeVisible();
+  const composer = page.locator(".composer textarea");
+  await composer.focus();
   await page.keyboard.press("Control+,");
   const settings = page.getByRole("dialog");
   await expect(settings).toBeVisible();
+  await expect(settings.locator(".dialog-heading button")).toBeFocused();
+  await page.keyboard.type("test");
+  await expect(composer).toHaveValue("");
   await expect(settings.locator("input:focus")).toHaveCount(0);
   await expect(settings.locator("textarea:focus")).toHaveCount(0);
   await page.keyboard.press("Escape");
@@ -21647,7 +21652,6 @@ test("optional footer readouts use existing session data and fit on mobile", asy
   await page.keyboard.press("Escape");
   await expect(settings).toHaveCount(0);
   for (const [label, value, symbol] of readouts) {
-    const meaning = label.slice(2);
     const metric = strip.getByLabel(`${label}: ${value}`, { exact: true });
     await expect(metric).toBeVisible();
     await expect(metric).toHaveText(`${symbol}${value}`);

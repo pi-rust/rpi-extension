@@ -71,8 +71,15 @@ export function Modal({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => {
-    // Do not auto-focus modal inputs: on mobile this pops the soft keyboard
-    // and selects the first field (e.g. Base URL) as soon as settings open.
+    // Keep explicit autoFocus for editing dialogs. Settings should take focus
+    // off the composer without opening the mobile keyboard.
+    const dialog = ref.current;
+    const active = document.activeElement;
+    if (dialog && !dialog.contains(active)) {
+      dialog.querySelector<HTMLButtonElement>(".dialog-heading button")?.focus({ preventScroll: true });
+    } else if (active instanceof HTMLInputElement) {
+      active.select();
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onCloseRef.current();
     };
@@ -203,11 +210,13 @@ export function ConfirmDialog({
 export function ProjectDialog({
   language,
   root,
+  canOpenFolder = true,
   onClose,
   onCreated,
 }: {
   language: Language;
   root: string;
+  canOpenFolder?: boolean;
   onClose: () => void;
   onCreated: (project: Project) => Promise<void>;
 }) {
@@ -426,7 +435,7 @@ export function ProjectDialog({
             ? "每个项目都有自己的文件、代码变更和会话。"
             : "Keep files, changes, and conversations together in a project."}
         </p>
-        <div
+        {canOpenFolder && <div
           className="project-mode"
           role="group"
           aria-label={zh ? "项目来源" : "Project source"}
@@ -449,7 +458,7 @@ export function ProjectDialog({
             <FolderOpen size={16} />
             {zh ? "打开已有目录" : "Open folder"}
           </button>
-        </div>
+        </div>}
         <label htmlFor="project-name">{zh ? "项目名称" : "Project name"}</label>
         <input
           id="project-name"
@@ -941,6 +950,7 @@ interface SidebarProps {
   language: Language;
   creating: boolean;
   canManage: boolean;
+  canManageProjects: boolean;
   canClone: boolean;
   canCreate: boolean;
   onSelectProject: (project: Project) => void;
@@ -956,7 +966,7 @@ interface SidebarProps {
   onBulkDelete: (sessions: SessionSummary[]) => Promise<void>;
   onRenameProject: (project: Project) => void;
   onProjectMetadata: (project: Project, archived: boolean) => Promise<void>;
-  onEditTags: (session: SessionSummary) => void;
+  onEditTags?: (session: SessionSummary) => void;
   onDelete: (session: SessionSummary) => void;
   onMetadata: (
     session: SessionSummary,
@@ -973,6 +983,7 @@ export function ProjectSidebar({
   language,
   creating,
   canManage,
+  canManageProjects,
   canClone,
   canCreate,
   onSelectProject,
@@ -1091,7 +1102,7 @@ export function ProjectSidebar({
       setSelected(new Set([session.sessionId]));
     },
     onRename: (session) => onRename(session),
-    onEditTags: (session) => onEditTags(session),
+    onEditTags,
     onPin: (session, pinned) => void metadata(session, { pinned }),
     onArchive: (session, archived) => void metadata(session, { archived }),
     onDelete: (session) => onDelete(session),
@@ -1582,7 +1593,7 @@ export function ProjectSidebar({
                   )}
                   <span>{project.name}</span>
                 </button>
-                {canManage && (
+                {canManageProjects && (
                   <>
                     <button
                       className="icon-button project-menu-trigger"
