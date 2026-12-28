@@ -71,6 +71,7 @@ async fn run_terminal(mut options: Options, stop: impl Future<Output = ()>) -> R
         let mut commands = JoinSet::new();
         let mut state = ViewState {
             native_bin: options.native.clone(),
+            remote: true,
             ..Default::default()
         };
         let result = tokio::select! {

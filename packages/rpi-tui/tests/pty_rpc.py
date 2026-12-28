@@ -1804,9 +1804,19 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 if daemon.poll() is not None or time.monotonic() >= deadline:
                     raise AssertionError(log.read_text(errors="replace")[-2000:])
                 time.sleep(.05)
-            with Terminal([tui, "--connect", address], root / "project",
-                          dict(env, RPI_SERVER_TOKEN=token)) as terminal:
+            # A client's local suggestion opt-in must never apply to mirrored turns.
+            marker = root / "remote-suggestion-started"
+            probe = root / "suggestion-probe"
+            probe.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n")
+            probe.chmod(0o700)
+            client = dict(env, RPI_SERVER_TOKEN=token, RPI_PROMPT_SUGGEST="1",
+                          RPI_PROMPT_SUGGEST_RPI_BIN=str(probe))
+            with Terminal([tui, "--connect", address], root / "project", client) as terminal:
                 terminal.wait_for(b"(fixture) parity-model", timeout=60)
+                server.finish_response.set()
+                terminal.send(b"tree fixture remote suggestion\r")
+                terminal.wait_for(b"Native branch response tree fixture remote suggestion")
+                terminal.wait_for("↑10 ↓5".encode())
                 terminal.send(b"/name TCP fixture session\r")
                 terminal.wait_for(b'Session renamed to "TCP fixture session".', timeout=30)
                 terminal.send(b"/export md\r")
@@ -1815,6 +1825,7 @@ def verify_remote_server(host, tui, extension, root, env, server, *, queue_draft
                 terminal.send(b"/models\r")
                 terminal.wait_for(b"fixture/alternate-model", timeout=25)
                 terminal.quit()
+            assert not marker.exists(), "remote turn started a local suggestion process"
             if queue_drafts:
                 verify_abort_reclaims_images(host, tui, root, dict(env, RPI_SERVER_TOKEN=token), server,
                                              remote=address)
