@@ -302,6 +302,43 @@ def configure(root, port, version):
     }
 
 
+def verify_startup_updates(host, tui, extension, root, port, version):
+    """Query the real host with a fresh cache and an unreachable loopback proxy."""
+    from tui_screen import screen
+    env = configure(root, port, version)
+    env.pop("RPI_DISABLE_UPDATE_CHECK")
+    env.update(dict.fromkeys(("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"), "http://127.0.0.1:1"))
+    agent = root / "agent"
+    (agent / ".setup_done").touch()
+    (agent / "native-packages.json").write_text(json.dumps([
+        {"name": "fixture-addon", "version": "1.0.0", "artifacts": ["fixture-addon.so"]}]))
+    (agent / "update-check.json").write_text(json.dumps({
+        "checkedAt": int(time.time() * 1000), "rpiLatest": "99.0.1",
+        "nativePackages": {"fixture-addon": "2.0.0"}}))
+    for regular, command in [
+            (False, [tui, "--rpi", host, "--tui-mode", "fullscreen"]),
+            (True, [host, "--extension", extension, "--tui", "--tui-screen=regular"])]:
+        with Terminal([*command, "--no-session"], root / "project", env) as terminal:
+            terminal.resize(52, 116)
+            terminal.wait_for(b":app=rpi-tui", visible=False)
+            terminal.wait_screen("New version 99.0.1 is available. Run rpi update.")
+            terminal.wait_screen("Run rpi extension update fixture-addon")
+            if regular:
+                terminal.wait_screen("Update: rpi 99.0.1 available | rpi update")
+            terminal.send(b"tree fixture updates\r")
+            terminal.wait_screen("Native branch response tree fixture updates")
+            terminal.wait_screen("↑10 ↓5")
+            rows, _ = screen(terminal.output, *terminal.size)
+            assert rows.count(" Update Available") == rows.count(" Package Update Available") == 1, rows
+            assert rows.index(" fixture-addon 1.0.0 -> 2.0.0") < rows.index(" tree fixture updates"), rows
+            assert any(row.startswith("Update: ") for row in rows) == regular, rows
+            terminal.send(b"/new\r")
+            terminal.wait_screen("Started a new ephemeral session")
+            rows, _ = screen(terminal.output, *terminal.size)
+            assert not any("Update Available" in row or row.startswith("Update: ") for row in rows), rows
+            terminal.quit()
+
+
 def verify_regular_exit(host, tui, extension, root, port, version):
     """Replay real terminal cells, including the output after raw mode ends."""
     from tui_screen import screen
@@ -2012,6 +2049,12 @@ def main():
                     verify_installed_default(host, tui, extension, root, server, version,
                                              args.installer_tests.resolve(), args.cwd_extension)
                     return
+                server.finish_response.set()
+                verify_startup_updates(host, tui, extension, root / "updates", server.server_port, version)
+                server.finish_response.clear()
+                server.prompts.clear()
+                server.tree_requests.clear()
+                print("PASS startup updates for host and packages in fullscreen and regular modes", flush=True)
                 verify_regular_exit(host, tui, extension, root / "exit", server.server_port, version)
                 print("PASS regular Ctrl+C restores the shell below all footer modes", flush=True)
                 env = configure(root, server.server_port, version)
