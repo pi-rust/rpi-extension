@@ -236,6 +236,10 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
         if name == "alignment partial quote":
             # The editor publishes the path before the directory scan finishes.
             ready = ready and any("→ 0.png 0.png" in row for row in lines)
+        if name in ("stop watching", "theme command"):
+            # A native theme save can publish its notice before the submitted
+            # command leaves the editor. Compare the settled prompt in both UIs.
+            ready = ready and lines[-4] == "" and "parity-model" in lines[-1]
         if name == "widget panels":
             # The registration reply and the panel snapshot arrive independently.
             ready = (ready and any("Registered panel" in line for line in lines)
