@@ -209,15 +209,12 @@ for (const reducedMotion of ["no-preference", "reduce"] as const) {
         return route.fulfill({
           json: response(
             {
-              messages: [
-                {
-                  role: "user",
-                  entryId: "scroll-oldest",
-                  content:
-                    "Cold loaded earlier message\nLine 2\nLine 3\nLine 4",
-                },
-              ],
-              firstId: "scroll-oldest",
+              messages: Array.from({ length: 12 }, (_, i) => ({
+                role: "user",
+                entryId: `cold-${i}`,
+                content: `Cold loaded earlier message ${i}\nLine 2\nLine 3\nLine 4`,
+              })),
+              firstId: "cold-0",
               hasMore: false,
             },
             "get_messages",
@@ -227,8 +224,7 @@ for (const reducedMotion of ["no-preference", "reduce"] as const) {
     );
 
     await page.goto("/");
-    await expect(page.locator(".message.user")).toHaveCount(20);
-    await scrollPagingTo(page, 120);
+    await expect.poll(() => requests, { timeout: 8_000 }).toBe(3);
 
     // Third attempt is now in flight after two automatic failures, with no tap.
     await expect.poll(() => requests, { timeout: 8_000 }).toBe(3);
@@ -251,21 +247,23 @@ for (const reducedMotion of ["no-preference", "reduce"] as const) {
 
     // Release the response: history prepends automatically without tapping.
     releaseThird();
-    await expect(page.locator(".message.user")).toHaveCount(21);
+    await expect
+      .poll(() => page.locator(".message.user").count())
+      .toBeGreaterThan(20);
     await expect(page.locator(".message.user").first()).toContainText(
-      "Cold loaded earlier message",
+      "Cold loaded earlier message 0",
     );
     await expect(button).toHaveCount(0);
     expect(requests).toBe(3);
   });
 }
 
-test("tapping Load earlier glides up to the loaded history", async ({
+test("tapping Load earlier keeps the visible message in place", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockHost(page);
-  const older = Array.from({ length: 4 }, (_, index) => ({
+  const older = Array.from({ length: 12 }, (_, index) => ({
     role: "user",
     entryId: `older-${index}`,
     content: `Tap loaded history ${index}\nSecond line\nThird line\nFourth line`,
@@ -273,12 +271,20 @@ test("tapping Load earlier glides up to the loaded history", async ({
   await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
     const body = route.request().postDataJSON();
     if (body.type !== "get_messages" || !body.beforeId) return route.fallback();
+    const expanded = body.beforeId === "scroll-current-0";
+    const messages = expanded
+      ? Array.from({ length: 48 }, (_, i) => ({
+          role: "user",
+          entryId: `fill-${i}`,
+          content: `Fill ${i}\nSecond line\nThird line\nFourth line`,
+        }))
+      : older;
     return route.fulfill({
       json: response(
         {
-          messages: older,
-          firstId: "older-0",
-          hasMore: false,
+          messages,
+          firstId: messages[0].entryId,
+          hasMore: expanded,
         },
         "get_messages",
       ),
@@ -286,16 +292,16 @@ test("tapping Load earlier glides up to the loaded history", async ({
   });
 
   await page.goto("/");
-  await expect(page.locator(".message.user")).toHaveCount(20);
+  await expect(page.locator(".message.user")).toHaveCount(68);
+  await scrollPagingTo(page, 300);
+  const anchor = await visiblePagingAnchor(page);
   const button = page.getByRole("button", { name: "加载更早的消息" });
-  await button.click();
-  await expect(page.locator(".message.user")).toHaveCount(24);
+  await button.evaluate((element) => element.click());
+  await expect(page.locator(".message.user")).toHaveCount(80);
   await expect(page.locator(".message.user").first()).toContainText(
     "Tap loaded history 0",
   );
-  await expect
-    .poll(() => page.locator(".transcript").evaluate((el) => el.scrollTop))
-    .toBe(0);
+  await expectPagingAnchor(page, anchor);
 });
 
 test("a stalled earlier-page read times out and retries instead of spinning forever", async ({
@@ -322,17 +328,32 @@ test("a stalled earlier-page read times out and retries instead of spinning fore
         await new Promise<void>(() => {});
         return;
       }
+      if (requests === 2) {
+        // First recovered page fills the viewport, leaving a retryable top state.
+        return route.fulfill({
+          json: response(
+            {
+              messages: Array.from({ length: 48 }, (_, i) => ({
+                role: "user",
+                entryId: `fill-${i}`,
+                content: `Fill ${i}\nLine 2\nLine 3`,
+              })),
+              firstId: "fill-0",
+              hasMore: true,
+            },
+            "get_messages",
+          ),
+        });
+      }
       return route.fulfill({
         json: response(
           {
-            messages: [
-              {
-                role: "user",
-                entryId: "after-timeout",
-                content: "Recovered after timeout\nLine 2\nLine 3",
-              },
-            ],
-            firstId: "after-timeout",
+            messages: Array.from({ length: 12 }, (_, i) => ({
+              role: "user",
+              entryId: `after-timeout-${i}`,
+              content: `Recovered after timeout ${i}\nLine 2\nLine 3`,
+            })),
+            firstId: "after-timeout-0",
             hasMore: false,
           },
           "get_messages",
@@ -342,25 +363,20 @@ test("a stalled earlier-page read times out and retries instead of spinning fore
   );
 
   await page.goto("/");
-  await expect(page.locator(".message.user")).toHaveCount(20);
-  await page.clock.runFor(200);
-  await scrollPagingTo(page, 120);
   await expect.poll(() => requests).toBe(1);
+  await page.clock.runFor(200);
   const button = page.getByRole("button", { name: "加载更早的消息" });
   await expect(button).toBeDisabled();
 
   // Advance past the 20s request timeout plus the first 400ms backoff.
   await page.clock.runFor(21_000);
   await expect.poll(() => requests).toBe(2);
-  await expect(page.locator(".message.user")).toHaveCount(21);
-  await expect(page.locator(".message.user").first()).toContainText(
-    "Recovered after timeout",
-  );
-  await expect(button).toHaveCount(0);
+  await expect(page.locator(".message.user")).toHaveCount(68);
+  await expect(page.locator(".message.user").first()).toContainText("Fill 0");
   expect(failedUrls.some((reason) => reason.includes("ABORTED"))).toBe(true);
 });
 
-test("one scroll loads one visible page until the reader returns to the top", async ({
+test("two upward gestures or reaching the top load continuous history without a tap", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -388,18 +404,112 @@ test("one scroll loads one visible page until the reader returns to the top", as
     },
   );
   await page.goto("/");
-  const rows = page.locator(".message.user");
-  await expect(rows).toHaveCount(20);
-  await scrollPagingTo(page, 120);
-  await expect(rows.first()).toContainText("Earlier 1 row 0");
-  await expect
-    .poll(() => page.locator(".transcript").evaluate((el) => el.scrollTop))
-    .toBe(0);
+  await expect.poll(() => cursors.length).toBe(1);
+  await expect(page.locator(".message.user")).toHaveCount(68);
+  await page.waitForTimeout(300);
+
+  // Two deliberate upward gestures load the next page without tapping the button.
+  await scrollPagingTo(page, 1000);
+  await scrollPagingTo(page, 960);
+  await scrollPagingTo(page, 1200);
+  await scrollPagingTo(page, 1000);
+  await scrollPagingTo(page, 960);
+  await expect.poll(() => cursors.length).toBeGreaterThanOrEqual(2);
+  await page.waitForTimeout(600);
+  const anchor = await visiblePagingAnchor(page);
+  const beforeTop = cursors.length;
+
+  // Reaching the top loads again without a tap and keeps the visible row stable.
   await scrollPagingTo(page, 0);
-  expect(cursors).toEqual(["scroll-current-0"]);
-  await scrollPagingTo(page, 400);
-  await scrollPagingTo(page, 120);
-  await expect(rows.first()).toContainText("Earlier 2 row 0");
-  await scrollPagingTo(page, 0);
-  expect(cursors).toEqual(["scroll-current-0", "page-1-0"]);
+  await expect.poll(() => cursors.length).toBeGreaterThan(beforeTop);
+  const topAnchor = await visiblePagingAnchor(page);
+  await page.waitForTimeout(300);
+  await expectPagingAnchor(page, topAnchor);
 });
+
+test("history loads one message at a time instead of jumping a whole 12-row block", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockHost(page);
+  const older = Array.from({ length: 12 }, (_, index) => ({
+    role: "user",
+    entryId: `block-${index}`,
+    content: `Block row ${index}\nSecond line\nThird line\nFourth line`,
+  }));
+  await page.route(`**/api/v1/sessions/${sessionId}/commands`, (route) => {
+    const body = route.request().postDataJSON();
+    if (body.type !== "get_messages" || !body.beforeId) return route.fallback();
+    const older = Array.from({ length: 12 }, (_, i) => ({
+      role: "user",
+      entryId: `block-${i}`,
+      content: `Block row ${i}\nSecond line\nThird line\nFourth line`,
+    }));
+    const messages =
+      body.beforeId === "scroll-current-0"
+        ? Array.from({ length: 48 }, (_, i) => ({
+            role: "user",
+            entryId: `fill-${i}`,
+            content: `Fill ${i}\nSecond line\nThird line\nFourth line`,
+          }))
+        : older;
+    return route.fulfill({
+      json: response(
+        {
+          messages,
+          firstId: messages[0].entryId,
+          hasMore: body.beforeId === "scroll-current-0",
+        },
+        "get_messages",
+      ),
+    });
+  });
+  await page.goto("/");
+  await expect(page.locator(".message.user")).toHaveCount(68);
+  await scrollPagingTo(page, 300);
+  await page.waitForTimeout(100);
+  const anchor = await visiblePagingAnchor(page);
+
+  await page
+    .getByRole("button", { name: "加载更早的消息" })
+    .evaluate((element) => element.click());
+  await expect(page.locator(".message.user")).toHaveCount(80);
+  // The reader stays on the same message (e.g. 36 -> 35) rather than jumping
+  // to the top of the freshly prepended 12-row disclosure block (e.g. 24).
+  await expectPagingAnchor(page, anchor);
+});
+
+async function visiblePagingAnchor(page: Page) {
+  return page.locator(".transcript").evaluate((element) => {
+    const top = element.getBoundingClientRect().top;
+    const row = Array.from(
+      element.querySelectorAll("[data-transcript-row]"),
+    ).find((item) => item.getBoundingClientRect().bottom > top + 20);
+    if (!row) throw new Error("Expected a visible transcript row");
+    return {
+      id: row.getAttribute("data-transcript-row")!,
+      offset: row.getBoundingClientRect().top - top,
+    };
+  });
+}
+
+async function expectPagingAnchor(
+  page: Page,
+  anchor: { id: string; offset: number },
+) {
+  await expect
+    .poll(() =>
+      page.locator(".transcript").evaluate((element, saved) => {
+        const row = Array.from(
+          element.querySelectorAll("[data-transcript-row]"),
+        ).find((item) => item.getAttribute("data-transcript-row") === saved.id);
+        if (!row) return Number.MAX_SAFE_INTEGER;
+        return Math.abs(
+          row.getBoundingClientRect().top -
+            element.getBoundingClientRect().top -
+            saved.offset,
+        );
+      }, anchor),
+    )
+    .toBeLessThanOrEqual(3);
+}

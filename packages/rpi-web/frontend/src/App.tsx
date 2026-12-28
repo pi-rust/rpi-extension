@@ -126,10 +126,7 @@ import { ResourcePanel } from "./ResourcePanel";
 import { useTheme } from "./useTheme";
 import { useComposerRuntimeLabels } from "./useComposerRuntimeLabels";
 import { useHistoricalMessages } from "./useHistoricalMessages";
-import {
-  segmentBlocks,
-  stripReleasedImages,
-} from "./historyBlocks";
+import { segmentBlocks, stripReleasedImages } from "./historyBlocks";
 import { AskCard } from "./AskCard";
 import { askInfo, isAskTool } from "./ask";
 import { DelegationCard } from "./DelegationCard";
@@ -553,6 +550,20 @@ async function snapshotOf(
   }
 }
 
+function captureVisibleAnchor(
+  node: HTMLDivElement | null,
+): { element: HTMLElement; offset: number } | null {
+  if (!node) return null;
+  const top = node.getBoundingClientRect().top;
+  const rows = node.querySelectorAll<HTMLElement>("[data-transcript-row]");
+  const element = Array.from(rows).find(
+    (row) => row.getBoundingClientRect().bottom > top + 1,
+  );
+  return element
+    ? { element, offset: element.getBoundingClientRect().top - top }
+    : null;
+}
+
 function Mark({ large = false }: { large?: boolean }) {
   return (
     <div className={`brand-mark ${large ? "large" : ""}`} aria-hidden="true">
@@ -630,14 +641,26 @@ function fencedCode(text: string, syntax: string) {
 }
 
 function nativeReadRange(args: unknown, text: string) {
-  const offset = args && typeof args === "object" && "offset" in args ? args.offset : 1;
-  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || !text || /^\[Line \d+ is /.test(text)) return;
+  const offset =
+    args && typeof args === "object" && "offset" in args ? args.offset : 1;
+  if (
+    typeof offset !== "number" ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !text ||
+    /^\[Line \d+ is /.test(text)
+  )
+    return;
   const first = Math.max(offset, 1);
   const normalized = text.replace(/\r\n/g, "\n");
-  const suffix = /\n\n(\[(?:Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\])$/.exec(normalized);
+  const suffix =
+    /\n\n(\[(?:Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\])$/.exec(
+      normalized,
+    );
   const source = suffix ? normalized.slice(0, suffix.index) : normalized;
   const last = first + source.split("\n").length - 1;
-  if (Number.isSafeInteger(last)) return { first, last, source, notice: suffix?.[1] };
+  if (Number.isSafeInteger(last))
+    return { first, last, source, notice: suffix?.[1] };
 }
 
 /** Render read results as source code instead of wrapping them as prose. */
@@ -662,18 +685,31 @@ function ReadCode({
         language={language}
         allowCodeWrap
         firstCodeLine={range?.first}
-        codeHeader={title ? (
-          <span className="read-code-file">
-            <span className="read-code-path" title={path}>{title}</span>
-            {range ? (
-              <span className="read-code-syntax">
-                {range.first === range.last
-                  ? translate(language, "readCodeLine", { line: range.first })
-                  : translate(language, "readCodeLines", { first: range.first, last: range.last })}
+        codeHeader={
+          title ? (
+            <span className="read-code-file">
+              <span className="read-code-path" title={path}>
+                {title}
               </span>
-            ) : syntax !== "text" && <span className="read-code-syntax">{syntax.toUpperCase()}</span>}
-          </span>
-        ) : undefined}
+              {range ? (
+                <span className="read-code-syntax">
+                  {range.first === range.last
+                    ? translate(language, "readCodeLine", { line: range.first })
+                    : translate(language, "readCodeLines", {
+                        first: range.first,
+                        last: range.last,
+                      })}
+                </span>
+              ) : (
+                syntax !== "text" && (
+                  <span className="read-code-syntax">
+                    {syntax.toUpperCase()}
+                  </span>
+                )
+              )}
+            </span>
+          ) : undefined
+        }
       />
       {range?.notice && <p className="read-code-notice">{range.notice}</p>}
     </div>
@@ -929,11 +965,14 @@ export default function App() {
     );
   }
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
-  const [sessionSelectionInitialized, setSessionSelectionInitialized] = useState(false);
+  const [sessionSelectionInitialized, setSessionSelectionInitialized] =
+    useState(false);
   const desktopAttached = capabilities?.desktopAttached === true;
   const desktopLivePrompt =
     desktopAttached && capabilities?.desktopLivePrompt === true;
-  const [missingDesktopSession, setMissingDesktopSession] = useState<string | null>(null);
+  const [missingDesktopSession, setMissingDesktopSession] = useState<
+    string | null
+  >(null);
   const sessionPush = !desktopAttached && capabilities?.sessionPush === true;
   const [nativeMessageQueries, setNativeMessageQueries] = useState(false);
   // `/capabilities` describes the Web service's static command surface, not the
@@ -1256,11 +1295,14 @@ export default function App() {
   const streamingAssistant = useRef<string | null>(null);
   const [assistantStreamRevision, setAssistantStreamRevision] = useState(0);
   const rowsBySession = useRef(
-    new Map<string, {
-      rows: Row[];
-      window?: TranscriptWindow;
-      earlier?: EarlierTranscriptPage | null;
-    }>(),
+    new Map<
+      string,
+      {
+        rows: Row[];
+        window?: TranscriptWindow;
+        earlier?: EarlierTranscriptPage | null;
+      }
+    >(),
   );
   const rowsSessionRef = useRef(sessionId);
   const earlierPage = useRef<EarlierTranscriptPage | null>(null);
@@ -1498,10 +1540,19 @@ export default function App() {
   const failedEarlierCursor = useRef<string | null>(null);
   const autoEarlierRetries = useRef(new Map<string, number>());
   const retryEarlierTimer = useRef<number | null>(null);
-  const earlierGlide = useRef<{
-    navigation: number;
-    firstId: string;
-  } | null>(null);
+  // Count distinct upward scroll gestures toward the top of the transcript.
+  // Two gestures or reaching the top starts continuous history loading.
+  const pendingAnchor = useRef<{ rowId: string; offset: number } | null>(null);
+  const upwardScrolls = useRef({
+    navigation: -1,
+    cursor: "",
+    count: 0,
+    lastTop: -1,
+    inRun: false,
+    runDistance: 0,
+    runCounted: false,
+    lastUpwardAt: 0,
+  });
   const continueEarlier = useRef<number | null>(null);
   const viewportFill = useRef({ navigation: -1, pages: 0 });
   const streamBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
@@ -1515,8 +1566,8 @@ export default function App() {
   const hasHistoricalContext = historical.active;
   const hasTranscriptRows = Boolean(
     rows.length ||
-      hasHistoricalContext ||
-      visibleBufferedAssistant?.rows.length,
+    hasHistoricalContext ||
+    visibleBufferedAssistant?.rows.length,
   );
   const transcriptRows = hasHistoricalContext ? historical.rows : rows;
   const displayedRows = useMemo(
@@ -1587,12 +1638,14 @@ export default function App() {
     const margin = Math.max(box.height, 240);
     const releaseOutside = following || idle;
     const rects: { cursor: string; top: number; bottom: number }[] = [];
-    node.querySelectorAll<HTMLElement>("[data-block-top]").forEach((element) => {
-      const cursor = element.dataset.blockTop;
-      if (!cursor) return;
-      const rect = element.getBoundingClientRect();
-      rects.push({ cursor, top: rect.top, bottom: rect.bottom });
-    });
+    node
+      .querySelectorAll<HTMLElement>("[data-block-top]")
+      .forEach((element) => {
+        const cursor = element.dataset.blockTop;
+        if (!cursor) return;
+        const rect = element.getBoundingClientRect();
+        rects.push({ cursor, top: rect.top, bottom: rect.bottom });
+      });
     if (!rects.length) return;
     const tailCursor = renderedBlocks[renderedBlocks.length - 1]?.cursor ?? "";
     const next = new Set(releasedBlocksRef.current);
@@ -1874,8 +1927,7 @@ export default function App() {
       ),
     };
   }, [todoGroups, sessionId]);
-  const [rememberTranscriptPosition, releaseTranscriptAnchor] =
-    useTranscriptViewport(
+  const rememberTranscriptPosition = useTranscriptViewport(
     transcriptRef,
     followingRef,
     `${sessionId}:${connectionRevision}:${assistantStreamRevision}`,
@@ -1883,6 +1935,30 @@ export default function App() {
     displayedRows,
     status,
   );
+  // Keep the exact visible row fixed when older history is prepended. This
+  // runs after useTranscriptViewport's own restore effect for the same render.
+  // Match by
+  // row id (React remounts rows on prepend) and apply the delta twice because
+  // `scrollTop` rounds to integer device pixels.
+  useLayoutEffect(() => {
+    const saved = pendingAnchor.current;
+    const node = transcriptRef.current;
+    if (!saved || !node) return;
+    const row = Array.from(
+      node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
+    ).find((item) => item.dataset.transcriptRow === saved.rowId);
+    if (!row) return;
+    for (let pass = 0; pass < 4; pass++) {
+      const delta =
+        row.getBoundingClientRect().top -
+        node.getBoundingClientRect().top -
+        saved.offset;
+      if (Math.abs(delta) < 0.5) break;
+      node.scrollTop += delta;
+    }
+    pendingAnchor.current = null;
+  }, [rows]);
+
   useLayoutEffect(() => {
     const node = transcriptRef.current;
     if (!node || !capabilities || historical.active) return;
@@ -1960,7 +2036,12 @@ export default function App() {
       node.scrollTop = 0;
     }
     rememberTranscriptPosition();
-  }, [historical.page, historical.rows, historical.cursor, rememberTranscriptPosition]);
+  }, [
+    historical.page,
+    historical.rows,
+    historical.cursor,
+    rememberTranscriptPosition,
+  ]);
   const [mutationPending, setMutationPending] = useState(false);
   const [forkPending, setForkPending] = useState(false);
   const forkInFlight = useRef(false);
@@ -2004,13 +2085,16 @@ export default function App() {
   const footerCacheHit = cacheHitRatio(displayStats);
   const operationCounts = displayStats?.operationCounts;
   const footerValues: Record<FooterMetric, string> = {
-    cache: footerCacheHit == null ? "—" : `${Math.round(footerCacheHit * 100)}%`,
+    cache:
+      footerCacheHit == null ? "—" : `${Math.round(footerCacheHit * 100)}%`,
     context: displayContext
       ? `${formatTokens(displayContext.tokens)} / ${formatTokens(displayContext.window)}`
       : "—",
     work: "—",
     input: formatFooterTokens(inputTokenCount(displayStats)),
-    output: formatOutputTokens(cumulativeBranchOutput ?? cumulativeLegacyOutput),
+    output: formatOutputTokens(
+      cumulativeBranchOutput ?? cumulativeLegacyOutput,
+    ),
     total: formatFooterTokens(totalTokenCount(displayStats)),
     cached: formatFooterTokens(cachedTokenCount(displayStats)),
     tools: loadedToolCallCount == null ? "—" : String(loadedToolCallCount),
@@ -2637,8 +2721,9 @@ export default function App() {
   const metadataQueues = useRef(new Map<string, Promise<void>>());
   const metadataRevisions = useRef(new Map<string, number>());
   const source = useRef<ReturnType<typeof openSessionEventStream> | null>(null);
-  const [desktopPromptStream, setDesktopPromptStream] =
-    useState<ReturnType<typeof openSessionEventStream> | null>(null);
+  const [desktopPromptStream, setDesktopPromptStream] = useState<ReturnType<
+    typeof openSessionEventStream
+  > | null>(null);
   const desktopSendingRef = useRef(false);
   const [desktopSending, setDesktopSending] = useState(false);
 
@@ -3000,9 +3085,10 @@ export default function App() {
         nativeToolCallId: id,
         name: String(event.toolName ?? "tool"),
         presentation,
-        presentationBlocks: presentation && !started
-          ? (event.toolPresentation as Record<string, unknown>).blocks
-          : undefined,
+        presentationBlocks:
+          presentation && !started
+            ? (event.toolPresentation as Record<string, unknown>).blocks
+            : undefined,
         args: ended ? undefined : event.args,
         result: started ? undefined : result,
         images: started ? undefined : imageBlocksOf(result),
@@ -3028,29 +3114,32 @@ export default function App() {
    * as the cache-hit stat (message_end → usage), instead of freezing until a
    * settlement or page reload.
    */
-  const refreshRuntimeContext = useCallback((seq: number) => {
-    const id = activeSessionRef.current;
-    if (desktopAttached || !id) return;
-    // A settlement read started after this one reports a newer estimate; its
-    // full state patch owns the runtime, so this partial patch must stand down.
-    const settlement = lastRuntimeSettlement.current;
-    contextReadSeq.current = seq;
-    void api
-      .runtimeState(id)
-      .then((state) => {
-        if (
-          activeSessionRef.current !== id ||
-          lastRuntimeSettlement.current !== settlement ||
-          contextReadSeq.current !== seq ||
-          !state.context
-        )
-          return;
-        setRuntime((previous) =>
-          previous ? { ...previous, context: state.context } : previous,
-        );
-      })
-      .catch(() => {});
-  }, [desktopAttached]);
+  const refreshRuntimeContext = useCallback(
+    (seq: number) => {
+      const id = activeSessionRef.current;
+      if (desktopAttached || !id) return;
+      // A settlement read started after this one reports a newer estimate; its
+      // full state patch owns the runtime, so this partial patch must stand down.
+      const settlement = lastRuntimeSettlement.current;
+      contextReadSeq.current = seq;
+      void api
+        .runtimeState(id)
+        .then((state) => {
+          if (
+            activeSessionRef.current !== id ||
+            lastRuntimeSettlement.current !== settlement ||
+            contextReadSeq.current !== seq ||
+            !state.context
+          )
+            return;
+          setRuntime((previous) =>
+            previous ? { ...previous, context: state.context } : previous,
+          );
+        })
+        .catch(() => {});
+    },
+    [desktopAttached],
+  );
 
   const applyEvent = useCallback(
     (event: SeqEvent, seq: number) => {
@@ -3839,10 +3928,22 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (!capabilities || sessionPush || !authChecked || (authRequired && !authenticated))
+    if (
+      !capabilities ||
+      sessionPush ||
+      !authChecked ||
+      (authRequired && !authenticated)
+    )
       return;
     return startVisibleInterval(5000, () => void refreshSessions(false));
-  }, [capabilities, sessionPush, authChecked, authRequired, authenticated, refreshSessions]);
+  }, [
+    capabilities,
+    sessionPush,
+    authChecked,
+    authRequired,
+    authenticated,
+    refreshSessions,
+  ]);
 
   /**
    * Keep the selected host alive on legacy servers without push subscriptions.
@@ -3859,7 +3960,12 @@ export default function App() {
     ? null
     : (capabilities?.sessionIdleTimeoutSeconds ?? null);
   useEffect(() => {
-    if (sessionPush || !sessionId || !idleTimeoutSeconds || idleTimeoutSeconds <= 0)
+    if (
+      sessionPush ||
+      !sessionId ||
+      !idleTimeoutSeconds ||
+      idleTimeoutSeconds <= 0
+    )
       return;
     if (!authChecked || (authRequired && !authenticated)) return;
     const probe = () => {
@@ -3879,7 +3985,14 @@ export default function App() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", probe);
     };
-  }, [sessionId, sessionPush, idleTimeoutSeconds, authChecked, authRequired, authenticated]);
+  }, [
+    sessionId,
+    sessionPush,
+    idleTimeoutSeconds,
+    authChecked,
+    authRequired,
+    authenticated,
+  ]);
 
   useEffect(() => {
     saveLanguage(language);
@@ -4091,10 +4204,13 @@ export default function App() {
     refreshSessions,
   ]);
 
-  const sessionWebSocket = !desktopAttached && capabilities?.sessionWebSocket === true;
-  const needsInventoryStream = !sessionId || connectionFailed || status === "closed";
+  const sessionWebSocket =
+    !desktopAttached && capabilities?.sessionWebSocket === true;
+  const needsInventoryStream =
+    !sessionId || connectionFailed || status === "closed";
   useEffect(() => {
-    if (!sessionPush || !sessionSelectionInitialized || !needsInventoryStream) return;
+    if (!sessionPush || !sessionSelectionInitialized || !needsInventoryStream)
+      return;
     if (!authChecked || (authRequired && !authenticated)) return;
     const requests = new AbortController();
     const navigation = navigationRevision.current;
@@ -4179,7 +4295,16 @@ export default function App() {
     earlierRequest.current = null;
     autoEarlierCursor.current = null;
     continueEarlier.current = null;
-    earlierGlide.current = null;
+    upwardScrolls.current = {
+      navigation: -1,
+      cursor: "",
+      count: 0,
+      lastTop: -1,
+      inRun: false,
+      runDistance: 0,
+      runCounted: false,
+      lastUpwardAt: 0,
+    };
     if (retryEarlierTimer.current !== null) {
       window.clearTimeout(retryEarlierTimer.current);
       retryEarlierTimer.current = null;
@@ -4337,9 +4462,12 @@ export default function App() {
       snapshot: Awaited<ReturnType<typeof snapshotOf>>,
       initial = false,
     ) => {
-      const previous = initial && previewWindow ? previewWindow : snapshotWindow;
+      const previous =
+        initial && previewWindow ? previewWindow : snapshotWindow;
       const earlier = initial
-        ? (previewWindow ? null : (cachedTranscript?.earlier ?? null))
+        ? previewWindow
+          ? null
+          : (cachedTranscript?.earlier ?? null)
         : earlierPage.current;
       const retained = retainEarlierTranscript(previous, earlier, snapshot);
       const first = retained?.firstId ?? snapshot.firstId ?? "";
@@ -4347,6 +4475,16 @@ export default function App() {
         earlierRequest.current = null;
         continueEarlier.current = null;
         autoEarlierCursor.current = null;
+        upwardScrolls.current = {
+          navigation: -1,
+          cursor: "",
+          count: 0,
+          lastTop: -1,
+          inRun: false,
+          runDistance: 0,
+          runCounted: false,
+          lastUpwardAt: 0,
+        };
         if (retryEarlierTimer.current !== null) {
           window.clearTimeout(retryEarlierTimer.current);
           retryEarlierTimer.current = null;
@@ -4513,7 +4651,9 @@ export default function App() {
         if (name === "resync_required") {
           let terminal = false;
           try {
-            const hint = JSON.parse(event.data) as { terminal?: boolean } | null;
+            const hint = JSON.parse(event.data) as {
+              terminal?: boolean;
+            } | null;
             terminal = hint?.terminal === true;
           } catch {
             // Older services may omit the recovery details.
@@ -5031,9 +5171,7 @@ export default function App() {
           if (runActive) {
             const timestamp = value.openOperations?.find((record) => {
               const intent = record.intent as
-                | { kind?: unknown }
-                | null
-                | undefined;
+                { kind?: unknown } | null | undefined;
               return record.lane === "main" && intent?.kind === "run";
             })?.timestamp;
             if (
@@ -5087,9 +5225,13 @@ export default function App() {
   // invalidate it after native acceptance and delivery.
   useEffect(() => {
     if (
-      desktopAttached || sessionPush || !sessionId ||
-      (!runActive && !pendingSend) || !sessionHydrated
-    ) return;
+      desktopAttached ||
+      sessionPush ||
+      !sessionId ||
+      (!runActive && !pendingSend) ||
+      !sessionHydrated
+    )
+      return;
     if (!supported.has("get_queue")) return;
     return startVisibleInterval(1500, () => {
       if (!queueAbort.current) void refreshQueue(sessionId);
@@ -5106,7 +5248,8 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (desktopAttached || !sessionId || loadingSession || !sessionHydrated) return;
+    if (desktopAttached || !sessionId || loadingSession || !sessionHydrated)
+      return;
     const timer = window.setTimeout(() => {
       void refreshDiagnostics(sessionId, !sessionPush);
     }, 450);
@@ -5880,6 +6023,10 @@ export default function App() {
         (!desktopAttached && !supported.has("get_messages"))
       )
         return;
+      // Capture the visible row immediately before the prepend commits, only
+      // when the reader is not following the live tail.
+      const restorePosition = !followingRef.current;
+      if (restorePosition) rememberTranscriptPosition();
       const controller = new AbortController();
       const request = { navigation, beforeId: firstId, controller };
       earlierRequest.current = request;
@@ -5888,8 +6035,8 @@ export default function App() {
         window.clearTimeout(retryEarlierTimer.current);
         retryEarlierTimer.current = null;
       }
-      // A no-progress cursor is still suppressed until the reader leaves the top.
-      autoEarlierCursor.current = cursor;
+      // Only a no-progress cursor is suppressed until the reader leaves the
+      // top; normal pages re-arm automatic loading for the next cursor.
       failedEarlierCursor.current = null;
       setLoadingEarlier(true);
       // Abort stalled reads so the progress ring never spins forever on a hung host.
@@ -5918,21 +6065,33 @@ export default function App() {
         const nextId = page.firstId ?? "";
         const blockStart = older[0]?.id ?? nextId;
         setBlockStarts((previous) =>
-          previous.includes(blockStart)
-            ? previous
-            : [blockStart, ...previous],
+          previous.includes(blockStart) ? previous : [blockStart, ...previous],
         );
         const more = Boolean(
           ("hasMoreBefore" in page ? page.hasMoreBefore : page.hasMore) &&
           nextId &&
           nextId !== request.beforeId,
         );
-        // Capture at response time: the reader may have moved while the request ran.
-        const nodeAtResponse = transcriptRef.current;
-        const atTop = nodeAtResponse ? nodeAtResponse.scrollTop <= 160 : true;
-        rememberTranscriptPosition();
+        // Re-capture at response time when the reader was not following the
+        // tail: they may have scrolled while the request ran.
+        if (restorePosition) rememberTranscriptPosition();
+        const captured = followingRef.current
+          ? null
+          : captureVisibleAnchor(transcriptRef.current);
+        pendingAnchor.current = captured
+          ? {
+              rowId: captured.element.dataset.transcriptRow ?? "",
+              offset:
+                captured.offset +
+                (transcriptRef.current?.scrollTop ?? 0) -
+                Math.round(transcriptRef.current?.scrollTop ?? 0),
+            }
+          : null;
         earlierPage.current = {
-          messages: [...page.messages, ...(earlierPage.current?.messages ?? [])],
+          messages: [
+            ...page.messages,
+            ...(earlierPage.current?.messages ?? []),
+          ],
           rows: prependRows(older, earlierPage.current?.rows ?? []),
           firstId: nextId,
           hasMore: more,
@@ -5943,16 +6102,18 @@ export default function App() {
         setFirstId(nextId);
         setHasMore(more);
         if (source === "timeline") {
-          // An anchor restoration after a rail page must not start the
-          // transcript's automatic continuation on the newly advanced cursor.
+          // A rail page owns its own cursor; do not auto-continue from the
+          // transcript's newly advanced cursor.
           autoEarlierCursor.current = `${navigation}:${sessionId}:${nextId}`;
-        } else if (atTop && !followingRef.current && older.length > 0) {
-          // Cold loading at the top glides the reader into the newly loaded
-          // history once it lands. Never pull a tail-following / viewport-filling
-          // layout away from the bottom, or override someone who scrolled down.
-          earlierGlide.current = { navigation, firstId: nextId };
+        } else if (older.length === 0) {
+          // A page that advanced the cursor without adding rows is a no-progress
+          // cursor: suppress automatic retries until the reader leaves the top.
+          autoEarlierCursor.current = `${navigation}:${sessionId}:${nextId}`;
         }
-        if (automatic && more && older.length === 0)
+        // Continuous loading: leaving the top re-arms automatic paging for the
+        // next two upward gestures (or arriving at the top again). The reading
+        // anchor preserves the current position instead of jumping to the top.
+        if (automatic && more && older.length > 0)
           continueEarlier.current = navigation;
       } catch (cause) {
         if (
@@ -5976,19 +6137,22 @@ export default function App() {
           navigation === navigationRevision.current &&
           !connectionFailedRef.current
         ) {
-          retryEarlierTimer.current = window.setTimeout(() => {
-            retryEarlierTimer.current = null;
-            if (
-              navigation !== navigationRevision.current ||
-              earlierRequest.current !== null ||
-              connectionFailedRef.current
-            )
-              return;
-            const node = transcriptRef.current;
-            if (!node || node.scrollTop > 160 || followingRef.current) return;
-            autoEarlierCursor.current = null;
-            void loadEarlier(true);
-          }, 400 * 2 ** (attempts - 1));
+          retryEarlierTimer.current = window.setTimeout(
+            () => {
+              retryEarlierTimer.current = null;
+              if (
+                navigation !== navigationRevision.current ||
+                earlierRequest.current !== null ||
+                connectionFailedRef.current
+              )
+                return;
+              const node = transcriptRef.current;
+              if (!node || node.scrollTop > 160 || followingRef.current) return;
+              autoEarlierCursor.current = null;
+              void loadEarlier(true);
+            },
+            400 * 2 ** (attempts - 1),
+          );
         }
       } finally {
         window.clearTimeout(timeout);
@@ -6012,22 +6176,6 @@ export default function App() {
       rememberTranscriptPosition,
     ],
   );
-
-  useLayoutEffect(() => {
-    const glide = earlierGlide.current;
-    if (!glide || loadingEarlier) return;
-    earlierGlide.current = null;
-    if (glide.navigation !== navigationRevision.current) return;
-    if (firstId !== glide.firstId) return;
-    const node = transcriptRef.current;
-    if (!node || followingRef.current) return;
-    // The anchor restoration and the glide can both produce scroll events.
-    // Consume the new cursor before paint. Leaving the top or pressing the
-    // button explicitly re-arms it, even when there are many pages left.
-    autoEarlierCursor.current = `${glide.navigation}:${sessionId}:${firstId}`;
-    releaseTranscriptAnchor();
-    node.scrollTop = 0;
-  }, [firstId, loadingEarlier, rows, releaseTranscriptAnchor, sessionId]);
 
   useEffect(() => {
     if (loadingEarlier || continueEarlier.current === null) return;
@@ -6174,7 +6322,10 @@ export default function App() {
         const actionLink =
           isCodex &&
           parseAuthorizationUrl(url)?.origin === "https://auth.openai.com"
-            ? { url, label: t("oauthOpenAuthorization", { provider: "ChatGPT" }) }
+            ? {
+                url,
+                label: t("oauthOpenAuthorization", { provider: "ChatGPT" }),
+              }
             : undefined;
         if (url && !actionLink)
           window.open(url, "rpi-oauth", "noopener,noreferrer");
@@ -6195,7 +6346,8 @@ export default function App() {
           value: value.trim(),
         });
       }
-      if (isCurrent()) await reportOAuth(provider, result.status, onAuthenticated);
+      if (isCurrent())
+        await reportOAuth(provider, result.status, onAuthenticated);
     } catch (cause) {
       if (!isCurrent()) return;
       if (isCodex && mode === "device") {
@@ -6768,7 +6920,11 @@ export default function App() {
   function select(
     id: string,
     selectedProjectId?: string,
-    options: { keepSidebarOpen?: boolean; panel?: PanelView; readOnly?: boolean } = {},
+    options: {
+      keepSidebarOpen?: boolean;
+      panel?: PanelView;
+      readOnly?: boolean;
+    } = {},
   ) {
     pendingNotificationContinue.current = null;
     // refreshSessions publishes this ref before React renders: URL initialization
@@ -7429,116 +7585,122 @@ export default function App() {
                 { value: "en", label: "English" },
               ]}
             />
-            {!desktopAttached && <>
-            <div className="auto-archive-settings">
-              <div className="settings-row settings-row-days">
-                <div className="settings-row-label">
-                  <label htmlFor="settings-auto-archive-days">
-                    {language === "zh"
-                      ? "自动归档不活跃的聊天"
-                      : "Auto-archive inactive chats"}
-                  </label>
-                  <span className="settings-row-hint">
-                    {language === "zh"
-                      ? "将一段时间未活动的本地聊天归档"
-                      : "Archive local chats after a period of inactivity"}
-                  </span>
-                </div>
-                <MenuSelect
-                  id="settings-auto-archive-days"
-                  label={
-                    language === "zh"
-                      ? "自动归档不活跃的聊天"
-                      : "Auto-archive inactive chats"
-                  }
-                  value={
-                    autoArchive.enabled && autoArchive.days > 0
-                      ? String(
-                          normalizeSessionAutoArchiveDays(autoArchive.days),
-                        )
-                      : "never"
-                  }
-                  onChange={(value) =>
-                    setAutoArchive((previous) => ({
-                      ...previous,
-                      enabled: value !== "never",
-                      days:
-                        value === "never"
-                          ? previous.days
-                          : normalizeSessionAutoArchiveDays(value),
-                    }))
-                  }
-                  options={[
-                    {
-                      value: "never",
-                      label: language === "zh" ? "永不" : "Never",
-                    },
-                    ...sessionAutoArchiveOptions(autoArchive.days).map(
-                      (days) => ({
-                        value: String(days),
-                        label:
-                          language === "zh"
-                            ? `${days} 天`
-                            : `${days} day${days === 1 ? "" : "s"}`,
-                      }),
-                    ),
-                  ]}
-                />
-              </div>
-            </div>
-            <div className="footer-metric-settings">
-              <details className="footer-metric-collapse">
-                <summary className="settings-row footer-metric-summary">
-                  <div className="settings-row-label">
-                    <label>{t("footerMetrics")}</label>
-                    <span className="settings-row-hint">
-                      {t("footerMetricsHint")}
-                    </span>
-                  </div>
-                </summary>
-                {FOOTER_METRICS.map((metric) => (
-                  <div className="settings-row" key={metric}>
+            {!desktopAttached && (
+              <>
+                <div className="auto-archive-settings">
+                  <div className="settings-row settings-row-days">
                     <div className="settings-row-label">
-                      <label htmlFor={`settings-footer-${metric}`}>
-                        {t(FOOTER_METRIC_LABELS[metric].label)}
+                      <label htmlFor="settings-auto-archive-days">
+                        {language === "zh"
+                          ? "自动归档不活跃的聊天"
+                          : "Auto-archive inactive chats"}
                       </label>
+                      <span className="settings-row-hint">
+                        {language === "zh"
+                          ? "将一段时间未活动的本地聊天归档"
+                          : "Archive local chats after a period of inactivity"}
+                      </span>
                     </div>
-                    <span className="settings-switch">
-                      <input
-                        id={`settings-footer-${metric}`}
-                        type="checkbox"
-                        checked={footerMetrics.includes(metric)}
-                        onChange={(event) =>
-                          setFooterMetrics((previous) =>
-                            normalizeFooterMetrics(
-                              event.target.checked
-                                ? [...previous, metric]
-                                : previous.filter((item) => item !== metric),
-                            ),
-                          )
-                        }
-                      />
-                    </span>
+                    <MenuSelect
+                      id="settings-auto-archive-days"
+                      label={
+                        language === "zh"
+                          ? "自动归档不活跃的聊天"
+                          : "Auto-archive inactive chats"
+                      }
+                      value={
+                        autoArchive.enabled && autoArchive.days > 0
+                          ? String(
+                              normalizeSessionAutoArchiveDays(autoArchive.days),
+                            )
+                          : "never"
+                      }
+                      onChange={(value) =>
+                        setAutoArchive((previous) => ({
+                          ...previous,
+                          enabled: value !== "never",
+                          days:
+                            value === "never"
+                              ? previous.days
+                              : normalizeSessionAutoArchiveDays(value),
+                        }))
+                      }
+                      options={[
+                        {
+                          value: "never",
+                          label: language === "zh" ? "永不" : "Never",
+                        },
+                        ...sessionAutoArchiveOptions(autoArchive.days).map(
+                          (days) => ({
+                            value: String(days),
+                            label:
+                              language === "zh"
+                                ? `${days} 天`
+                                : `${days} day${days === 1 ? "" : "s"}`,
+                          }),
+                        ),
+                      ]}
+                    />
                   </div>
-                ))}
-                <div className="settings-row">
-                  <button
-                    type="button"
-                    onClick={() => setFooterMetrics([...DEFAULT_FOOTER_METRICS])}
-                  >
-                    {t("restoreFooterDefaults")}
-                  </button>
                 </div>
-              </details>
-            </div>
-            {capabilities?.autoName !== undefined && (
-              <p className="form-hint">
-                {capabilities.autoName
-                  ? t("smartNamesHint")
-                  : t("smartNamesDisabled")}
-              </p>
+                <div className="footer-metric-settings">
+                  <details className="footer-metric-collapse">
+                    <summary className="settings-row footer-metric-summary">
+                      <div className="settings-row-label">
+                        <label>{t("footerMetrics")}</label>
+                        <span className="settings-row-hint">
+                          {t("footerMetricsHint")}
+                        </span>
+                      </div>
+                    </summary>
+                    {FOOTER_METRICS.map((metric) => (
+                      <div className="settings-row" key={metric}>
+                        <div className="settings-row-label">
+                          <label htmlFor={`settings-footer-${metric}`}>
+                            {t(FOOTER_METRIC_LABELS[metric].label)}
+                          </label>
+                        </div>
+                        <span className="settings-switch">
+                          <input
+                            id={`settings-footer-${metric}`}
+                            type="checkbox"
+                            checked={footerMetrics.includes(metric)}
+                            onChange={(event) =>
+                              setFooterMetrics((previous) =>
+                                normalizeFooterMetrics(
+                                  event.target.checked
+                                    ? [...previous, metric]
+                                    : previous.filter(
+                                        (item) => item !== metric,
+                                      ),
+                                ),
+                              )
+                            }
+                          />
+                        </span>
+                      </div>
+                    ))}
+                    <div className="settings-row">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFooterMetrics([...DEFAULT_FOOTER_METRICS])
+                        }
+                      >
+                        {t("restoreFooterDefaults")}
+                      </button>
+                    </div>
+                  </details>
+                </div>
+                {capabilities?.autoName !== undefined && (
+                  <p className="form-hint">
+                    {capabilities.autoName
+                      ? t("smartNamesHint")
+                      : t("smartNamesDisabled")}
+                  </p>
+                )}
+              </>
             )}
-            </>}
             {authRequired && (
               <button
                 type="button"
@@ -8107,7 +8269,8 @@ export default function App() {
                     else if (
                       !historical.loading &&
                       historical.hasMoreAfter &&
-                      node.scrollHeight - node.scrollTop - node.clientHeight <= 24
+                      node.scrollHeight - node.scrollTop - node.clientHeight <=
+                        24
                     )
                       historical.later();
                     return;
@@ -8116,22 +8279,66 @@ export default function App() {
                     node.scrollHeight - node.scrollTop - node.clientHeight < 80;
                   followingRef.current = nearBottom;
                   setFollowing(nearBottom);
-                  rememberTranscriptPosition();
-                  if (node.scrollTop > 160) {
+                  const top = node.scrollTop;
+                  const navigation = navigationRevision.current;
+                  const cursor = `${navigation}:${sessionId}:${firstId}`;
+                  const gesture = upwardScrolls.current;
+                  if (
+                    gesture.navigation !== navigation ||
+                    gesture.cursor !== cursor
+                  ) {
+                    gesture.navigation = navigation;
+                    gesture.cursor = cursor;
+                    gesture.count = 0;
+                    gesture.lastTop = top;
+                    gesture.inRun = false;
+                    gesture.runDistance = 0;
+                    gesture.runCounted = false;
+                    gesture.lastUpwardAt = 0;
+                  }
+                  // An upward scroll run is one gesture. A downward scroll
+                  // (including the anchor-restore bounce after a prepend) or a
+                  // short pause ends the run, so two upward swipes count as two
+                  // even when each swipe emits many scroll events.
+                  const now = performance.now();
+                  const delta = top - gesture.lastTop;
+                  if (delta < -2) {
+                    if (!gesture.inRun) {
+                      gesture.inRun = true;
+                      gesture.runDistance = 0;
+                      gesture.runCounted = false;
+                    }
+                    gesture.runDistance += -delta;
+                    gesture.lastUpwardAt = now;
+                    if (!gesture.runCounted && gesture.runDistance >= 40) {
+                      gesture.count = Math.min(2, gesture.count + 1);
+                      gesture.runCounted = true;
+                    }
+                  } else if (delta > 2 || now - gesture.lastUpwardAt > 600) {
+                    gesture.inRun = false;
+                    gesture.runDistance = 0;
+                    gesture.runCounted = false;
+                  }
+                  gesture.lastTop = top;
+                  // Leaving the top re-arms retries and the next cursor.
+                  if (top > 160 || nearBottom) {
                     autoEarlierCursor.current = null;
                     autoEarlierRetries.current.clear();
                     if (retryEarlierTimer.current !== null) {
                       window.clearTimeout(retryEarlierTimer.current);
                       retryEarlierTimer.current = null;
                     }
-                  } else if (
-                    !nearBottom &&
+                  }
+                  if (
+                    (top <= 24 || gesture.count >= 2) &&
                     !loadingSession &&
-                    !connectionFailed
+                    !connectionFailed &&
+                    !earlierRequest.current &&
+                    autoEarlierCursor.current !== cursor
                   ) {
-                    const cursor = `${navigationRevision.current}:${sessionId}:${firstId}`;
-                    if (autoEarlierCursor.current !== cursor)
-                      void loadEarlier(true);
+                    // Two upward gestures or reaching the top starts loading;
+                    // earlierRequest.current deduplicates in-flight requests.
+                    void loadEarlier(true);
                   }
                 }}
               >
@@ -8304,11 +8511,15 @@ export default function App() {
                       </div>
                     ))}
 
-                  <ProjectImageContext.Provider value={desktopAttached ? undefined : project}>
+                  <ProjectImageContext.Provider
+                    value={desktopAttached ? undefined : project}
+                  >
                     <ToolProgramProvider
                       key={`${streamBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
                       sessionId={sessionId}
-                      enabled={!desktopAttached && !loadingSession && !connectionFailed}
+                      enabled={
+                        !desktopAttached && !loadingSession && !connectionFailed
+                      }
                     >
                       {renderedBlocks.map((block) => {
                         if (releasedBlocks.has(block.cursor))
@@ -8326,89 +8537,91 @@ export default function App() {
                             </button>
                           );
                         return block.rows.map((row, index) => {
-                        // A historical window may begin mid-run, without all run
-                        // boundaries. Keep every update visible instead of folding
-                        // separate executions into an apparently current todo card.
-                        const group = historical.active
-                          ? undefined
-                          : todoGroups.get(row.id);
-                        const toolGroup = toolGroups.groups.get(row.id);
-                        const foldedTool = toolGroups.folded.has(row.id);
-                        return (
-                          <div
-                            className="transcript-row"
-                            data-transcript-row={row.id}
-                            data-block-top={
-                              index === 0 ? block.cursor : undefined
-                            }
-                            key={row.id}
-                          >
-                            {group !== null && !foldedTool && (
-                              <RowView
-                                row={group?.latest ?? row}
-                                todoHistory={group?.previous}
-                                groupedTools={toolGroup}
-                                language={language}
-                                onSpeak={desktopAttached ? undefined : speakMessage}
-                                readingRowId={readingRowId}
-                                onFork={
-                                  desktopAttached || visiblePreview
-                                    ? undefined
-                                    : (entryId) => void forkCurrent(entryId)
-                                }
-                                forkPending={forkPending}
-                                onEdit={
-                                  liveReady &&
-                                  actions.has("history_mutation") &&
-                                  hostSupports("navigate") &&
-                                  row.entryId !== undefined &&
-                                  row.entryId === editablePromptEntryId
-                                    ? (edited) => void editUserPrompt(edited)
-                                    : undefined
-                                }
-                                editPending={busy || mutationPending}
-                                onRewind={
-                                  visiblePreview ||
-                                  !actions.has("history_mutation")
-                                    ? undefined
-                                    : (entryId) => void rewindTo(entryId)
-                                }
-                                rewindPending={mutationPending}
-                                assistantStreamRevision={
-                                  assistantStreamRevision
-                                }
-                                thinkingStreaming={
-                                  !historical.active &&
-                                  streamingAssistant.current !== null &&
-                                  row.id.startsWith(
-                                    `${streamingAssistant.current}:`,
-                                  )
-                                }
-                                onLoadColdImage={loadColdImage}
-                                coldImagePending={
-                                  coldImageLoading === row.id
-                                }
-                              />
-                            )}
-                            {!desktopAttached && group !== null && !foldedTool &&
-                              row.kind === "tool" &&
-                              parentToolCallId(row) && (
-                                <ToolProgramChildren
-                                  rootCallId={parentToolCallId(row)!}
-                                  rootToolName={row.name}
+                          // A historical window may begin mid-run, without all run
+                          // boundaries. Keep every update visible instead of folding
+                          // separate executions into an apparently current todo card.
+                          const group = historical.active
+                            ? undefined
+                            : todoGroups.get(row.id);
+                          const toolGroup = toolGroups.groups.get(row.id);
+                          const foldedTool = toolGroups.folded.has(row.id);
+                          return (
+                            <div
+                              className="transcript-row"
+                              data-transcript-row={row.id}
+                              data-block-top={
+                                index === 0 ? block.cursor : undefined
+                              }
+                              key={row.id}
+                            >
+                              {group !== null && !foldedTool && (
+                                <RowView
+                                  row={group?.latest ?? row}
+                                  todoHistory={group?.previous}
+                                  groupedTools={toolGroup}
                                   language={language}
+                                  onSpeak={
+                                    desktopAttached ? undefined : speakMessage
+                                  }
+                                  readingRowId={readingRowId}
+                                  onFork={
+                                    desktopAttached || visiblePreview
+                                      ? undefined
+                                      : (entryId) => void forkCurrent(entryId)
+                                  }
+                                  forkPending={forkPending}
+                                  onEdit={
+                                    liveReady &&
+                                    actions.has("history_mutation") &&
+                                    hostSupports("navigate") &&
+                                    row.entryId !== undefined &&
+                                    row.entryId === editablePromptEntryId
+                                      ? (edited) => void editUserPrompt(edited)
+                                      : undefined
+                                  }
+                                  editPending={busy || mutationPending}
+                                  onRewind={
+                                    visiblePreview ||
+                                    !actions.has("history_mutation")
+                                      ? undefined
+                                      : (entryId) => void rewindTo(entryId)
+                                  }
+                                  rewindPending={mutationPending}
+                                  assistantStreamRevision={
+                                    assistantStreamRevision
+                                  }
+                                  thinkingStreaming={
+                                    !historical.active &&
+                                    streamingAssistant.current !== null &&
+                                    row.id.startsWith(
+                                      `${streamingAssistant.current}:`,
+                                    )
+                                  }
+                                  onLoadColdImage={loadColdImage}
+                                  coldImagePending={coldImageLoading === row.id}
                                 />
                               )}
-                            {runFooters.get(row.id)?.map((timing) => (
-                              <RunElapsed
-                                key={timing.runId}
-                                timing={timing}
-                                language={language}
-                              />
-                            ))}
-                          </div>
-                        );
-                      });
+                              {!desktopAttached &&
+                                group !== null &&
+                                !foldedTool &&
+                                row.kind === "tool" &&
+                                parentToolCallId(row) && (
+                                  <ToolProgramChildren
+                                    rootCallId={parentToolCallId(row)!}
+                                    rootToolName={row.name}
+                                    language={language}
+                                  />
+                                )}
+                              {runFooters.get(row.id)?.map((timing) => (
+                                <RunElapsed
+                                  key={timing.runId}
+                                  timing={timing}
+                                  language={language}
+                                />
+                              ))}
+                            </div>
+                          );
+                        });
                       })}
                     </ToolProgramProvider>
                     {visibleBufferedAssistant?.rows.map((row) => (
@@ -8554,329 +8767,345 @@ export default function App() {
                 </div>
               </form>
             )}
-            {!desktopAttached && <form
-              className={`composer-area${dialog ? " composer-area-answering" : ""}`}
-              onSubmit={submit}
-            >
-              {/* The pending question covers the composer's own box instead of
+            {!desktopAttached && (
+              <form
+                className={`composer-area${dialog ? " composer-area-answering" : ""}`}
+                onSubmit={submit}
+              >
+                {/* The pending question covers the composer's own box instead of
                   stacking above it: the column keeps its height, the answer box
                   appears where the user already types, and nothing has to be
                   paged or scrolled to reach it. The composer stays mounted (its
                   draft, attachments and pending state survive) and is simply
                   painted over until the question is answered. */}
-              {dialog && (
-                <DialogDock
-                  key={dialog.requestId}
-                  dialog={dialog}
-                  answer={dialogAnswer}
-                  busy={dialogBusy}
-                  language={language}
-                  onAnswer={setDialogAnswer}
-                  onSubmit={(value) => void answerDialog(value)}
-                  onCancel={() => void answerDialog(null, true)}
-                />
-              )}
-              {slashMatches.length > 0 && (
-                <div className="slash-menu">
-                  {slashMatches.map((command) => (
-                    <button
-                      type="button"
-                      key={command.name}
-                      className="slash-item"
-                      disabled={
-                        !command.enabled ||
-                        (!liveReady && !LOCAL_SLASH_COMMANDS.has(command.name))
-                      }
-                      onClick={() => void runSlash(command.name)}
-                    >
-                      <code>{command.usage}</code>
-                      <span className="muted">{command.hint}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {pendingQueueItems.length > 0 && (
-                <div
-                  className={`composer-queue-panel${queueOpen ? " is-open" : ""}`}
-                  aria-label={t("queue")}
-                >
-                  <button
-                    type="button"
-                    className="composer-queue-heading"
-                    aria-label={t(queueOpen ? "closeQueue" : "viewQueue")}
-                    aria-expanded={queueOpen}
-                    onClick={() => setQueueOpen((value) => !value)}
-                  >
-                    <span>
-                      <ListTodo size={13} aria-hidden="true" />
-                      <em>{pendingQueueItems.length}</em>
-                      {!queueOpen && pendingQueueItems[0]?.text && (
-                        <span className="composer-queue-preview">
-                          {pendingQueueItems[0].text}
-                        </span>
-                      )}
-                    </span>
-                    <ChevronDown size={14} aria-hidden="true" />
-                  </button>
-                  <div className="composer-queue-list">
-                    {pendingQueueItems.map((item) => (
-                      <div className="composer-queue-item" key={item.entryId}>
-                        <span>{item.text || t("nonTextMessage")}</span>
-                        {isEditableQueueItem(item) && renderQueueActions(item)}
-                      </div>
+                {dialog && (
+                  <DialogDock
+                    key={dialog.requestId}
+                    dialog={dialog}
+                    answer={dialogAnswer}
+                    busy={dialogBusy}
+                    language={language}
+                    onAnswer={setDialogAnswer}
+                    onSubmit={(value) => void answerDialog(value)}
+                    onCancel={() => void answerDialog(null, true)}
+                  />
+                )}
+                {slashMatches.length > 0 && (
+                  <div className="slash-menu">
+                    {slashMatches.map((command) => (
+                      <button
+                        type="button"
+                        key={command.name}
+                        className="slash-item"
+                        disabled={
+                          !command.enabled ||
+                          (!liveReady &&
+                            !LOCAL_SLASH_COMMANDS.has(command.name))
+                        }
+                        onClick={() => void runSlash(command.name)}
+                      >
+                        <code>{command.usage}</code>
+                        <span className="muted">{command.hint}</span>
+                      </button>
                     ))}
                   </div>
-                </div>
-              )}
-              {attachments.length > 0 && (
-                <div
-                  className="composer-attachments"
-                  aria-label={t("attachedFiles")}
-                >
-                  {attachments.map((file) => (
-                    <AttachmentCard
-                      key={file.path}
-                      {...file}
-                      language={language}
-                      onRemove={() => removeAttachment(file.path)}
-                    />
-                  ))}
-                </div>
-              )}
-              <div
-                className={`composer${dropping ? " composer-dropping" : ""}`}
-                onDragEnter={onComposerDragEnter}
-                onDragOver={onComposerDragOver}
-                onDragLeave={onComposerDragLeave}
-                onDrop={onComposerDrop}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  hidden
-                  onChange={(event) => {
-                    const files = Array.from(event.currentTarget.files ?? []);
-                    // Reset before uploading so cancellation and selecting the
-                    // identical file again always produce a fresh change event.
-                    event.currentTarget.value = "";
-                    void uploadFiles(files);
-                  }}
-                />
-                {dropping && (
-                  <div className="composer-drop-hint" aria-hidden="true">
-                    <Paperclip size={14} />
-                    <span>{t("dropFilesHere")}</span>
+                )}
+                {pendingQueueItems.length > 0 && (
+                  <div
+                    className={`composer-queue-panel${queueOpen ? " is-open" : ""}`}
+                    aria-label={t("queue")}
+                  >
+                    <button
+                      type="button"
+                      className="composer-queue-heading"
+                      aria-label={t(queueOpen ? "closeQueue" : "viewQueue")}
+                      aria-expanded={queueOpen}
+                      onClick={() => setQueueOpen((value) => !value)}
+                    >
+                      <span>
+                        <ListTodo size={13} aria-hidden="true" />
+                        <em>{pendingQueueItems.length}</em>
+                        {!queueOpen && pendingQueueItems[0]?.text && (
+                          <span className="composer-queue-preview">
+                            {pendingQueueItems[0].text}
+                          </span>
+                        )}
+                      </span>
+                      <ChevronDown size={14} aria-hidden="true" />
+                    </button>
+                    <div className="composer-queue-list">
+                      {pendingQueueItems.map((item) => (
+                        <div className="composer-queue-item" key={item.entryId}>
+                          <span>{item.text || t("nonTextMessage")}</span>
+                          {isEditableQueueItem(item) &&
+                            renderQueueActions(item)}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
-                <textarea
-                  ref={composerInputRef}
-                  value={draft}
-                  readOnly={Boolean(visiblePreview)}
-                  onPaste={(event) => {
-                    if (visiblePreview || !sessionId || !projectId) return;
-                    const clipboard = event.clipboardData;
-                    const files = Array.from(clipboard.files);
-                    // Some browsers expose clipboard files only through items.
-                    if (!files.length) {
-                      for (const item of Array.from(clipboard.items)) {
-                        if (item.kind !== "file") continue;
-                        const file = item.getAsFile();
-                        if (file) files.push(file);
+                {attachments.length > 0 && (
+                  <div
+                    className="composer-attachments"
+                    aria-label={t("attachedFiles")}
+                  >
+                    {attachments.map((file) => (
+                      <AttachmentCard
+                        key={file.path}
+                        {...file}
+                        language={language}
+                        onRemove={() => removeAttachment(file.path)}
+                      />
+                    ))}
+                  </div>
+                )}
+                <div
+                  className={`composer${dropping ? " composer-dropping" : ""}`}
+                  onDragEnter={onComposerDragEnter}
+                  onDragOver={onComposerDragOver}
+                  onDragLeave={onComposerDragLeave}
+                  onDrop={onComposerDrop}
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(event) => {
+                      const files = Array.from(event.currentTarget.files ?? []);
+                      // Reset before uploading so cancellation and selecting the
+                      // identical file again always produce a fresh change event.
+                      event.currentTarget.value = "";
+                      void uploadFiles(files);
+                    }}
+                  />
+                  {dropping && (
+                    <div className="composer-drop-hint" aria-hidden="true">
+                      <Paperclip size={14} />
+                      <span>{t("dropFilesHere")}</span>
+                    </div>
+                  )}
+                  <textarea
+                    ref={composerInputRef}
+                    value={draft}
+                    readOnly={Boolean(visiblePreview)}
+                    onPaste={(event) => {
+                      if (visiblePreview || !sessionId || !projectId) return;
+                      const clipboard = event.clipboardData;
+                      const files = Array.from(clipboard.files);
+                      // Some browsers expose clipboard files only through items.
+                      if (!files.length) {
+                        for (const item of Array.from(clipboard.items)) {
+                          if (item.kind !== "file") continue;
+                          const file = item.getAsFile();
+                          if (file) files.push(file);
+                        }
                       }
-                    }
-                    // A pasted `file://` URL or local path is text, not an
-                    // upload. Prefer the browser's native text paste so the
-                    // current selection is replaced normally; providers that
-                    // expose only a path File get an explicit text insert.
-                    if (!files.length) return;
-                    const pathFiles = files.filter(isPathLikePastedFile);
-                    if (pathFiles.length) {
-                      const text = clipboard.getData("text/plain");
-                      if (!text) {
-                        event.preventDefault();
-                        const insert = pathFiles
-                          .map((file) => file.name)
-                          .join("\n");
-                        const start = event.currentTarget.selectionStart;
-                        const end = event.currentTarget.selectionEnd;
-                        updateDraft(
-                          draft.slice(0, start) + insert + draft.slice(end),
-                          sessionId,
+                      // A pasted `file://` URL or local path is text, not an
+                      // upload. Prefer the browser's native text paste so the
+                      // current selection is replaced normally; providers that
+                      // expose only a path File get an explicit text insert.
+                      if (!files.length) return;
+                      const pathFiles = files.filter(isPathLikePastedFile);
+                      if (pathFiles.length) {
+                        const text = clipboard.getData("text/plain");
+                        if (!text) {
+                          event.preventDefault();
+                          const insert = pathFiles
+                            .map((file) => file.name)
+                            .join("\n");
+                          const start = event.currentTarget.selectionStart;
+                          const end = event.currentTarget.selectionEnd;
+                          updateDraft(
+                            draft.slice(0, start) + insert + draft.slice(end),
+                            sessionId,
+                          );
+                        }
+                        const realFiles = files.filter(
+                          (file) => !isPathLikePastedFile(file),
                         );
+                        if (realFiles.length) void uploadFiles(realFiles);
+                        return;
                       }
-                      const realFiles = files.filter(
-                        (file) => !isPathLikePastedFile(file),
-                      );
-                      if (realFiles.length) void uploadFiles(realFiles);
-                      return;
-                    }
-                    event.preventDefault();
-                    void uploadFiles(files);
-                  }}
-                  onChange={(event) => {
-                    updateDraft(event.target.value, sessionId);
-                  }}
-                  onCompositionStart={() => {
-                    composerComposing.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    composerComposing.current = false;
-                  }}
-                  onBlur={() => {
-                    composerComposing.current = false;
-                    composerShiftEnter.current = false;
-                  }}
-                  onKeyUp={(event) => {
-                    composerShiftEnter.current = event.shiftKey;
-                  }}
-                  onKeyDown={(event) => {
-                    composerShiftEnter.current = event.shiftKey;
-                    if (
-                      event.key !== "Enter" ||
-                      event.shiftKey ||
-                      // Touch keyboards have no Shift; Enter inserts a newline.
-                      isMobileViewport() ||
-                      composerComposing.current ||
-                      event.nativeEvent.isComposing ||
-                      event.nativeEvent.keyCode === 229
-                    ) {
-                      return;
-                    }
-                    event.preventDefault();
-                    void submit();
-                  }}
-                  placeholder={t("sendPlaceholder")}
-                  disabled={!sessionId}
-                  aria-label={t("sendPlaceholder")}
-                  aria-keyshortcuts="Shift+Enter"
-                  // Tell soft keyboards this field takes newlines; a "send"
-                  // hint makes long-press Enter send instead of breaking lines.
-                  enterKeyHint={isMobileViewport() ? "enter" : undefined}
-                />
-                <div className="composer-footer">
-                  <div className="composer-options">
-                    <div className="composer-attachment-control">
+                      event.preventDefault();
+                      void uploadFiles(files);
+                    }}
+                    onChange={(event) => {
+                      updateDraft(event.target.value, sessionId);
+                    }}
+                    onCompositionStart={() => {
+                      composerComposing.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composerComposing.current = false;
+                    }}
+                    onBlur={() => {
+                      composerComposing.current = false;
+                      composerShiftEnter.current = false;
+                    }}
+                    onKeyUp={(event) => {
+                      composerShiftEnter.current = event.shiftKey;
+                    }}
+                    onKeyDown={(event) => {
+                      composerShiftEnter.current = event.shiftKey;
+                      if (
+                        event.key !== "Enter" ||
+                        event.shiftKey ||
+                        // Touch keyboards have no Shift; Enter inserts a newline.
+                        isMobileViewport() ||
+                        composerComposing.current ||
+                        event.nativeEvent.isComposing ||
+                        event.nativeEvent.keyCode === 229
+                      ) {
+                        return;
+                      }
+                      event.preventDefault();
+                      void submit();
+                    }}
+                    placeholder={t("sendPlaceholder")}
+                    disabled={!sessionId}
+                    aria-label={t("sendPlaceholder")}
+                    aria-keyshortcuts="Shift+Enter"
+                    // Tell soft keyboards this field takes newlines; a "send"
+                    // hint makes long-press Enter send instead of breaking lines.
+                    enterKeyHint={isMobileViewport() ? "enter" : undefined}
+                  />
+                  <div className="composer-footer">
+                    <div className="composer-options">
+                      <div className="composer-attachment-control">
+                        <button
+                          type="button"
+                          className="composer-attach"
+                          aria-label={t("attachFiles")}
+                          title={
+                            uploadPercent === null
+                              ? t(uploading ? "uploading" : "attachFiles")
+                              : `${t("uploading")} ${uploadPercent}%`
+                          }
+                          disabled={
+                            Boolean(visiblePreview) ||
+                            !sessionId ||
+                            !projectId ||
+                            uploading
+                          }
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          {uploading && uploadPercent === null ? (
+                            <Loader2
+                              className="spin"
+                              size={14}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Paperclip size={14} aria-hidden="true" />
+                          )}
+                        </button>
+                        {uploading && (
+                          <span
+                            className={
+                              uploadPercent === null
+                                ? "sr-only"
+                                : "composer-upload-ring"
+                            }
+                            role="progressbar"
+                            aria-label={t("uploading")}
+                            aria-valuenow={uploadPercent ?? undefined}
+                            style={
+                              uploadPercent === null
+                                ? undefined
+                                : ({
+                                    "--upload-progress": `${uploadPercent}%`,
+                                  } as CSSProperties)
+                            }
+                          />
+                        )}
+                      </div>
+                      <div className="composer-runtime-controls">
+                        {supported.has("set_model") && (
+                          <ModelPicker
+                            language={language}
+                            runtime={runtime}
+                            modelName={composerRuntimeLabels.modelName}
+                            models={models}
+                            supported={supported}
+                            pending={modelPending}
+                            onSelect={(entry) => void selectModel(entry)}
+                            onRuntime={() => {
+                              setWorkbenchOpen(false);
+                              setPanel("settings");
+                            }}
+                          />
+                        )}
+                        {supported.has("set_thinking_level") && (
+                          <ThinkingPicker
+                            language={language}
+                            runtime={runtime}
+                            displayLevel={composerRuntimeLabels.thinkingLevel}
+                            levels={levels}
+                            supported={supported}
+                            pending={thinkingPending}
+                            onSelect={(level) =>
+                              void selectThinkingLevel(level)
+                            }
+                          />
+                        )}
+                      </div>
+                      {queueEditId && (
+                        <button
+                          type="button"
+                          className="composer-queue-editing"
+                          onClick={cancelQueueEdit}
+                          title={t("cancelQueueEdit")}
+                        >
+                          {t("editQueued")} <X size={11} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="composer-controls">
                       <button
+                        // Never `submit`: an implicit form submit turns a soft
+                        // keyboard's Enter into "send" on some Android IMEs, which
+                        // makes long-press-for-newline impossible. The button and
+                        // the desktop Enter handler both call `submit()` instead.
                         type="button"
-                        className="composer-attach"
-                        aria-label={t("attachFiles")}
-                        title={
-                          uploadPercent === null
-                            ? t(uploading ? "uploading" : "attachFiles")
-                            : `${t("uploading")} ${uploadPercent}%`
+                        className={`send-button${pendingComposerAction === "stop" || (!pendingComposerAction && composerStopping) ? " composer-action-stop" : pendingComposerAction === "continue" || (!pendingComposerAction && composerContinue) ? " composer-action-continue" : ""}${pendingComposerAction ? " composer-action-pending" : ""}`}
+                        aria-label={composerActionLabel}
+                        title={composerActionLabel}
+                        disabled={!composerReady}
+                        onClick={
+                          composerStopping
+                            ? () => void abort()
+                            : () => void submit()
                         }
-                        disabled={
-                          Boolean(visiblePreview) ||
-                          !sessionId ||
-                          !projectId ||
-                          uploading
-                        }
-                        onClick={() => fileInputRef.current?.click()}
+                        aria-busy={pendingComposerAction !== null}
                       >
-                        {uploading && uploadPercent === null ? (
-                          <Loader2 className="spin" size={14} aria-hidden="true" />
+                        {pendingComposerAction ? (
+                          <span
+                            className="composer-action-progress"
+                            aria-hidden="true"
+                          >
+                            {pendingComposerAction === "stop" ? (
+                              <span className="stop-indicator" />
+                            ) : pendingComposerAction === "continue" ? (
+                              <Play size={15} aria-hidden="true" />
+                            ) : (
+                              <ArrowUp size={15} />
+                            )}
+                          </span>
+                        ) : composerStopping ? (
+                          <span className="stop-indicator" aria-hidden="true" />
+                        ) : composerContinue ? (
+                          <Play size={17} aria-hidden="true" />
                         ) : (
-                          <Paperclip size={14} aria-hidden="true" />
+                          <ArrowUp size={17} />
                         )}
                       </button>
-                      {uploading && (
-                        <span
-                          className={uploadPercent === null ? "sr-only" : "composer-upload-ring"}
-                          role="progressbar"
-                          aria-label={t("uploading")}
-                          aria-valuenow={uploadPercent ?? undefined}
-                          style={
-                            uploadPercent === null
-                              ? undefined
-                              : ({ "--upload-progress": `${uploadPercent}%` } as CSSProperties)
-                          }
-                        />
-                      )}
                     </div>
-                    <div className="composer-runtime-controls">
-                      {supported.has("set_model") && (
-                        <ModelPicker
-                          language={language}
-                          runtime={runtime}
-                          modelName={composerRuntimeLabels.modelName}
-                          models={models}
-                          supported={supported}
-                          pending={modelPending}
-                          onSelect={(entry) => void selectModel(entry)}
-                          onRuntime={() => {
-                            setWorkbenchOpen(false);
-                            setPanel("settings");
-                          }}
-                        />
-                      )}
-                      {supported.has("set_thinking_level") && (
-                        <ThinkingPicker
-                          language={language}
-                          runtime={runtime}
-                          displayLevel={composerRuntimeLabels.thinkingLevel}
-                          levels={levels}
-                          supported={supported}
-                          pending={thinkingPending}
-                          onSelect={(level) => void selectThinkingLevel(level)}
-                        />
-                      )}
-                    </div>
-                    {queueEditId && (
-                      <button
-                        type="button"
-                        className="composer-queue-editing"
-                        onClick={cancelQueueEdit}
-                        title={t("cancelQueueEdit")}
-                      >
-                        {t("editQueued")} <X size={11} />
-                      </button>
-                    )}
                   </div>
-                  <div className="composer-controls">
-                    <button
-                      // Never `submit`: an implicit form submit turns a soft
-                      // keyboard's Enter into "send" on some Android IMEs, which
-                      // makes long-press-for-newline impossible. The button and
-                      // the desktop Enter handler both call `submit()` instead.
-                      type="button"
-                      className={`send-button${pendingComposerAction === "stop" || (!pendingComposerAction && composerStopping) ? " composer-action-stop" : pendingComposerAction === "continue" || (!pendingComposerAction && composerContinue) ? " composer-action-continue" : ""}${pendingComposerAction ? " composer-action-pending" : ""}`}
-                      aria-label={composerActionLabel}
-                      title={composerActionLabel}
-                      disabled={!composerReady}
-                      onClick={
-                        composerStopping
-                          ? () => void abort()
-                          : () => void submit()
-                      }
-                      aria-busy={pendingComposerAction !== null}
-                    >
-                      {pendingComposerAction ? (
-                        <span
-                          className="composer-action-progress"
-                          aria-hidden="true"
-                        >
-                          {pendingComposerAction === "stop" ? (
-                            <span className="stop-indicator" />
-                          ) : pendingComposerAction === "continue" ? (
-                            <Play size={15} aria-hidden="true" />
-                          ) : (
-                            <ArrowUp size={15} />
-                          )}
-                        </span>
-                      ) : composerStopping ? (
-                        <span className="stop-indicator" aria-hidden="true" />
-                      ) : composerContinue ? (
-                        <Play size={17} aria-hidden="true" />
-                      ) : (
-                        <ArrowUp size={17} />
-                      )}
-                    </button>
-                  </div>
+                  {renderComposerMetrics()}
                 </div>
-                {renderComposerMetrics()}
-              </div>
-            </form>}
+              </form>
+            )}
           </div>
 
           {(panel || (workbenchOpen && project && actions.has("files"))) && (
@@ -8968,7 +9197,6 @@ export default function App() {
               ) : null}
             </SessionDetailsPanel>
           )}
-
         </main>
       </section>
     </div>
@@ -9888,45 +10116,61 @@ function ToolRowView({
       />
     );
   const resultKind = toolResultSummaryKind(row.name);
-  const resultMetadata = row.status === "done" && resultKind
-    ? toolResultMetadata(row.name, resultKind, row.result)
-    : undefined;
+  const resultMetadata =
+    row.status === "done" && resultKind
+      ? toolResultMetadata(row.name, resultKind, row.result)
+      : undefined;
   const formatMetadata = (metadata: NonNullable<typeof resultMetadata>) => {
     if (metadata.key === "toolHttpStatus")
       return translate(language, metadata.key, { code: metadata.code });
-    const key = metadata.count !== 1
-      ? metadata.key
-      : metadata.key === "toolEntryCount" ? "toolSingleEntry" : "toolSingleMatch";
+    const key =
+      metadata.count !== 1
+        ? metadata.key
+        : metadata.key === "toolEntryCount"
+          ? "toolSingleEntry"
+          : "toolSingleMatch";
     return translate(language, key, { count: metadata.count });
   };
   const extension = extensionToolPresentation(row.name);
-  const resultRecord = row.result && typeof row.result === "object" && !Array.isArray(row.result)
-    ? row.result as Record<string, unknown>
-    : undefined;
+  const resultRecord =
+    row.result && typeof row.result === "object" && !Array.isArray(row.result)
+      ? (row.result as Record<string, unknown>)
+      : undefined;
   const envelope = Array.isArray(resultRecord?.content);
-  const resultDetails = extension?.group && envelope ? resultRecord?.details : undefined;
-  const resultText = (
+  const resultDetails =
+    extension?.group && envelope ? resultRecord?.details : undefined;
+  const resultText =
     resultKind || (extension && envelope)
       ? readOutput(row.result)
       : typeof row.result === "string"
         ? row.result
         : extension && row.result != null && !row.images?.length
           ? safeJson(row.result)
-          : null
-  );
+          : null;
   const formattedJson = resultText ? formattedToolJson(resultText) : undefined;
   const isRead = fileToolKind(row.name) === "read";
   const readResultText =
     isRead && row.status !== "error" ? readOutput(row.result) : null;
   const readPath = isRead ? pathOfArgs(row.args) : "";
-  const toolName = row.name.trim().toLowerCase().replace(/^functions\./, "");
-  const grep = row.status === "done" && (toolName === "grep" || toolName === "rg") && resultText && !formattedJson
-    ? parseGrepOutput(resultText)
-    : null;
-  const grepPattern = grep && row.args && typeof row.args === "object" && "pattern" in row.args
-    ? row.args.pattern
-    : undefined;
-  const readRange = readResultText && toolName === "read" ? nativeReadRange(row.args, readResultText) : undefined;
+  const toolName = row.name
+    .trim()
+    .toLowerCase()
+    .replace(/^functions\./, "");
+  const grep =
+    row.status === "done" &&
+    (toolName === "grep" || toolName === "rg") &&
+    resultText &&
+    !formattedJson
+      ? parseGrepOutput(resultText)
+      : null;
+  const grepPattern =
+    grep && row.args && typeof row.args === "object" && "pattern" in row.args
+      ? row.args.pattern
+      : undefined;
+  const readRange =
+    readResultText && toolName === "read"
+      ? nativeReadRange(row.args, readResultText)
+      : undefined;
   const showReadImages =
     isRead && row.status !== "error" && !!row.images?.length;
   const filename = readPath.split(/[\\/]/).pop();
@@ -9940,8 +10184,14 @@ function ToolRowView({
   const summary = row.presentation
     ? { summaryLabel: row.presentation, target: "" }
     : toolSummary(row.name, row.args, row.status, language);
-  const outputHeading = (resultKind === "search" ? "toolMatches" : resultKind === "directory" ? "toolDirectoryContents" : resultKind === "page" ? "toolPageExcerpt" : undefined) ??
-    (formattedJson ? "toolStructuredOutput" : "output");
+  const outputHeading =
+    (resultKind === "search"
+      ? "toolMatches"
+      : resultKind === "directory"
+        ? "toolDirectoryContents"
+        : resultKind === "page"
+          ? "toolPageExcerpt"
+          : undefined) ?? (formattedJson ? "toolStructuredOutput" : "output");
   return (
     <>
       <ToolDisclosure
@@ -9959,40 +10209,55 @@ function ToolRowView({
       >
         <div className="tool-detail">
           <NativeToolBlocks blocks={row.presentationBlocks} />
-          {!showReadImages && (
-            readResultText !== null ? (
-              <ReadCode path={readPath} text={readResultText} range={readRange} language={language} />
+          {!showReadImages &&
+            (readResultText !== null ? (
+              <ReadCode
+                path={readPath}
+                text={readResultText}
+                range={readRange}
+                language={language}
+              />
             ) : (
               <ToolOutputPane title={t(outputHeading)}>
                 {resultText !== null && resultText.trim() ? (
                   grep ? (
-                    <GrepResult result={grep} query={typeof grepPattern === "string" ? grepPattern : ""} />
+                    <GrepResult
+                      result={grep}
+                      query={typeof grepPattern === "string" ? grepPattern : ""}
+                    />
                   ) : formattedJson && extension ? (
-                    <StructuredToolResult text={formattedJson} language={language} />
+                    <StructuredToolResult
+                      text={formattedJson}
+                      language={language}
+                    />
                   ) : !formattedJson && isMarkdownText(resultText) ? (
                     <MarkdownBody text={resultText} language={language} />
                   ) : (
-                    <pre className="tool-result-pre">{formattedJson ?? resultText}</pre>
+                    <pre className="tool-result-pre">
+                      {formattedJson ?? resultText}
+                    </pre>
                   )
-                ) : resultText === null && row.result !== undefined &&
-                    (!extension || !envelope || (!row.images?.length && resultDetails == null)) ? (
+                ) : resultText === null &&
+                  row.result !== undefined &&
+                  (!extension ||
+                    !envelope ||
+                    (!row.images?.length && resultDetails == null)) ? (
                   <pre>{safeJson(row.result)}</pre>
-                ) : !images?.length && (
-                  <pre className="muted">{t("noOutput")}</pre>
+                ) : (
+                  !images?.length && (
+                    <pre className="muted">{t("noOutput")}</pre>
+                  )
                 )}
                 {images}
               </ToolOutputPane>
-            )
-          )}
+            ))}
           {resultDetails != null && (
             <ToolDetailDisclosure label={t("toolResultDetails")}>
               <pre className="tool-arguments">{safeJson(resultDetails)}</pre>
             </ToolDetailDisclosure>
           )}
           {row.args !== undefined && (
-            <ToolDetailDisclosure
-              label={t("toolCallArguments")}
-            >
+            <ToolDetailDisclosure label={t("toolCallArguments")}>
               <pre className="tool-arguments">{safeJson(row.args)}</pre>
             </ToolDetailDisclosure>
           )}
@@ -10189,9 +10454,7 @@ function GroupedToolCard({
   const t = (key: MessageKey, values?: Record<string, string | number>) =>
     translate(language, key, values);
   const all = [row, ...members];
-  const command = isShellTool(row.name)
-    ? shellCommand(row.args).command
-    : "";
+  const command = isShellTool(row.name) ? shellCommand(row.args).command : "";
   const secondary =
     groupedExtensionSummary(all, language) ||
     (command
@@ -10532,7 +10795,8 @@ function ShellCard({
   const t = (key: MessageKey) => translate(language, key);
   const { command, description, meta } = shellCommand(row.args);
   const { output, exitCode, stderr } = shellResult(row.result);
-  const testFailure = row.status === "error" ? playwrightFailure(output) : undefined;
+  const testFailure =
+    row.status === "error" ? playwrightFailure(output) : undefined;
   const metaParts = [
     meta,
     exitCode === undefined ? "" : "exit " + exitCode,
@@ -10563,9 +10827,15 @@ function ShellCard({
       language={language}
       target={command || row.name}
       targetClassName="shell-command"
-      meta={testFailure
-        ? translate(language, "shellTestsFailed", { count: testFailure.count })
-        : exitCode !== undefined && exitCode !== 0 ? `exit ${exitCode}` : undefined}
+      meta={
+        testFailure
+          ? translate(language, "shellTestsFailed", {
+              count: testFailure.count,
+            })
+          : exitCode !== undefined && exitCode !== 0
+            ? `exit ${exitCode}`
+            : undefined
+      }
       timing={
         row.timing && <ToolElapsed timing={row.timing} language={language} />
       }
@@ -10584,16 +10854,26 @@ function ShellCard({
               <button
                 type="button"
                 className="shell-copy"
-                aria-label={t(copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand")}
-                title={t(copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand")}
+                aria-label={t(
+                  copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand",
+                )}
+                title={t(
+                  copied ? "copied" : copyFailed ? "copyFailed" : "copyCommand",
+                )}
                 onClick={() => void copyCommand()}
               >
-                {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                {copied ? (
+                  <Check size={12} aria-hidden="true" />
+                ) : (
+                  <Copy size={12} aria-hidden="true" />
+                )}
               </button>
             )}
             {(description || metaParts.length > 0) && (
               <div className="shell-command-context">
-                {description && <span className="shell-description">{description}</span>}
+                {description && (
+                  <span className="shell-description">{description}</span>
+                )}
                 {metaParts.length > 0 && (
                   <span className="shell-meta">{metaParts.join(" · ")}</span>
                 )}
@@ -10604,7 +10884,10 @@ function ShellCard({
             {testFailure ? (
               <>
                 <ShellTestFailure result={testFailure} language={language} />
-                <ToolDetailDisclosure label={t("shellTerminalOutput")} className="shell-full-output">
+                <ToolDetailDisclosure
+                  label={t("shellTerminalOutput")}
+                  className="shell-full-output"
+                >
                   <pre className="shell-output">{output}</pre>
                 </ToolDetailDisclosure>
               </>
@@ -10612,7 +10895,13 @@ function ShellCard({
               <pre className="shell-output">{output}</pre>
             ) : (
               <pre className="shell-empty muted">
-                {t(row.status === "pending" ? "toolWaitingToStart" : row.status === "running" ? "toolWaitingForOutput" : "noOutput")}
+                {t(
+                  row.status === "pending"
+                    ? "toolWaitingToStart"
+                    : row.status === "running"
+                      ? "toolWaitingForOutput"
+                      : "noOutput",
+                )}
               </pre>
             )}
           </div>

@@ -10,10 +10,12 @@ export function useTranscriptViewport(
   status: string,
 ) {
   const anchor = useRef<{ element: HTMLElement; offset: number } | null>(null);
+  const latest = useRef({ transcript, following });
+  latest.current = { transcript, following };
 
   const remember = useCallback(() => {
-    const node = transcript.current;
-    if (!node || following.current) {
+    const node = latest.current.transcript.current;
+    if (!node || latest.current.following.current) {
       anchor.current = null;
       return;
     }
@@ -32,12 +34,12 @@ export function useTranscriptViewport(
     anchor.current = element
       ? { element, offset: element.getBoundingClientRect().top - top }
       : null;
-  }, [transcript, following]);
+  }, []);
 
   const restore = useCallback(() => {
-    const node = transcript.current;
+    const node = latest.current.transcript.current;
     if (!node) return;
-    if (following.current) {
+    if (latest.current.following.current) {
       anchor.current = null;
       node.scrollTop = node.scrollHeight - node.clientHeight;
       return;
@@ -49,10 +51,6 @@ export function useTranscriptViewport(
       node.getBoundingClientRect().top -
       saved.offset;
     if (Math.abs(delta) > 0.5) node.scrollTop += delta;
-  }, [transcript, following]);
-
-  const release = useCallback(() => {
-    anchor.current = null;
   }, []);
 
   useLayoutEffect(() => {
@@ -62,7 +60,7 @@ export function useTranscriptViewport(
   useLayoutEffect(restore, [restore, content, status]);
 
   useLayoutEffect(() => {
-    const node = transcript.current;
+    const node = latest.current.transcript.current;
     const list = node?.querySelector(".message-list");
     if (!ready || !node || !list) return;
     // Prepending, images and composer panels can all change the visible tail.
@@ -70,7 +68,7 @@ export function useTranscriptViewport(
     observer.observe(list);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [transcript, restore, revision, ready]);
+  }, [restore, revision, ready]);
 
-  return [remember, release] as const;
+  return remember;
 }
