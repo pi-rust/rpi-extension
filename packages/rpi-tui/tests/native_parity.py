@@ -96,6 +96,10 @@ def normalized_time(line):
 
 def capture_frame(terminal, name, keys, marker, *, live=False):
     size = terminal.size
+    # The static happy stage can first paint using the viewport measured
+    # while the command menu was open. Allow one 320 ms document refresh
+    # plus one input poll before comparing its full geometry and styles.
+    stable_for = .40 if name in ("widget pet", "widget pet-work") else .08
     if keys:
         terminal.send(keys)
     deadline = time.monotonic() + 10
@@ -310,7 +314,7 @@ def capture_frame(terminal, name, keys, marker, *, live=False):
             stable_since = None
         elif previous != (lines, cursor) or stable_since is None:
             stable_since = now
-        elif live or now - stable_since >= .08:
+        elif live or now - stable_since >= stable_for:
             break
         previous = (lines, cursor)
         assert now < deadline, (name, marker, lines)
