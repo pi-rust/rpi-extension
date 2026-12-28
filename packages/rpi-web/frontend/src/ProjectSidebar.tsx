@@ -944,6 +944,7 @@ interface SidebarProps {
   language: Language;
   creating: boolean;
   canManage: boolean;
+  canManageProjects: boolean;
   canClone: boolean;
   canCreate: boolean;
   onSelectProject: (project: Project) => void;
@@ -959,7 +960,7 @@ interface SidebarProps {
   onBulkDelete: (sessions: SessionSummary[]) => Promise<void>;
   onRenameProject: (project: Project) => void;
   onProjectMetadata: (project: Project, archived: boolean) => Promise<void>;
-  onEditTags: (session: SessionSummary) => void;
+  onEditTags?: (session: SessionSummary) => void;
   onDelete: (session: SessionSummary) => void;
   onMetadata: (
     session: SessionSummary,
@@ -976,6 +977,7 @@ export function ProjectSidebar({
   language,
   creating,
   canManage,
+  canManageProjects,
   canClone,
   canCreate,
   onSelectProject,
@@ -1094,7 +1096,7 @@ export function ProjectSidebar({
       setSelected(new Set([session.sessionId]));
     },
     onRename: (session) => onRename(session),
-    onEditTags: (session) => onEditTags(session),
+    onEditTags,
     onPin: (session, pinned) => void metadata(session, { pinned }),
     onArchive: (session, archived) => void metadata(session, { archived }),
     onDelete: (session) => onDelete(session),
@@ -1585,7 +1587,7 @@ export function ProjectSidebar({
                   )}
                   <span>{project.name}</span>
                 </button>
-                {canManage && (
+                {canManageProjects && (
                   <>
                     <button
                       className="icon-button project-menu-trigger"

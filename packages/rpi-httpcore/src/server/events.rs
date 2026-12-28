@@ -66,7 +66,7 @@ impl IntoResponse for SubscriptionError {
     }
 }
 
-async fn events(
+pub(super) async fn events(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -500,7 +500,6 @@ fn event_frame(mut event: BufferedEvent) -> SessionEventFrame {
 
 pub(super) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
-        .route("/api/v1/sessions/{id}/events", axum::routing::get(events))
         .route("/api/v1/sessions/{id}/socket", axum::routing::get(socket))
         .route("/api/v1/live/events", axum::routing::get(live_events))
         .route("/api/v1/live/socket", axum::routing::get(live_socket))

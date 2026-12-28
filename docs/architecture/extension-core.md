@@ -28,6 +28,14 @@ stdio adapters. ACP and MCP own framing, queues, timeout policy and connection
 cleanup. Native child lifetime and run settlement remain owned by extcore.
 The Windows pipe calls are isolated inside the byte transport crate.
 
+## Browser workspace backends
+
+`rpi-httpcore/src/server/workspace.rs` binds the common `/api/v1` operations to a `WorkspaceBackend`. The standalone implementation calls the existing typed Axum handlers on its `AppState`. The attached implementation uses a private loopback transport to the WorkrPi workspace, which resolves registered projects and owns native processes, lifecycle admission, command validation and replay. The two processes share a versioned HTTP contract. They need no common Rust ABI or checkout. `rpi-web` owns the single bundled frontend in either mode.
+
+The desktop supervisor explicitly opts in to negotiation through `RPI_WEB_DESKTOP_WORKSPACE=1`. This requires authenticated access. The private listener returns `workspaceAccessV1` in its capabilities. Missing and unknown values keep the live-only observer contract. `preview` adds project reads. `manage` also enables session and upload operations. The adapter registers routes for the negotiated grant only, filters actions and strips unsupported transports. The node checks the grant and native command policy independently. The old text prompt grant remains separate. No browser authorization headers or cookies reach the node.
+
+A change of grant retires the old private listener and its credential. Closing a stream or revoking browser access leaves the owner's session intact. A fresh snapshot supplies the event epoch and sequence. Reconnection uses them to resume SSE or request resynchronization. Standalone WebSocket, registry and extension-management routes remain owner-specific. New shared operations need a route binding, host-side authorization, compatible payloads, and coverage for both backends and denied grants.
+
 ## Reusable MCP foundation
 
 `rpi-mcp-adapter -> rpi-mcp-core` remains the reusable-library boundary;

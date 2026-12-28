@@ -110,6 +110,7 @@ class MockHost {
   offline = new Set<string>();
   previews: Record<string, string> = {};
   desktopAttached = false;
+  workspaceAccessV1?: "preview" | "manage";
   desktopLivePrompt = false;
   timingPages: Record<string, Json> = {};
   sessionSettlements: Record<string, Json | null> = { [A]: null, [B]: null };
@@ -216,9 +217,11 @@ class MockHost {
             sessionPush: this.sessionPush,
             sessionIdleTimeoutSeconds: this.idleTimeoutSeconds,
             desktopAttached: this.desktopAttached,
+            workspaceAccessV1: this.workspaceAccessV1,
             desktopLivePrompt: this.desktopLivePrompt,
             supportedCommands: this.commands,
             supportedActions: [
+              ...(this.workspaceAccessV1 ? ["files", "git_diff"] : []),
               "projects",
               "session_metadata",
               "history",
@@ -865,6 +868,39 @@ test("late previews cannot paint after navigation or a live snapshot", async ({ 
   await Promise.all([obsolete.finished.promise, opening.finished.promise, late.finished.promise]);
   await expect(rows(page)).toHaveText(`History ${B}`);
   expect(host.count(A, "snapshot")).toBe(0);
+});
+
+test("desktop project previews resolve table images without opening the session", async ({ page, host }) => {
+  host.desktopAttached = true;
+  host.workspaceAccessV1 = "preview";
+  host.snapshots[B] = snapshot(B, { messages: [{ role: "user", entryId: `${B}-question`, content: "Report" }, { role: "assistant", entryId: "plot", content: [{type: "text", text: "| A | B |\n|---|---|\n| ![first](a.png) | ![second](b.png) |"}] }], total: 2, lastId: "plot" });
+  await page.route("**/projects/loading-project/image?*", (route) => route.fulfill({
+    contentType: "image/png",
+    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+  }));
+  await page.goto(`/?session=${B}`);
+  await received(host, B, "events");
+  for (const name of ["a", "b"]) {
+    const image = page.locator(`table img[src*="/projects/loading-project/image?path=${name}.png"]`).first();
+    await expect(image).toBeVisible();
+    await expect.poll(() => image.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  }
+  await expect(page.locator(".composer-area")).toHaveCount(0);
+  expect(host.count(B, "open")).toBe(0);
+});
+
+test("managed workspace reuses the standard composer and live events", async ({ page, host }) => {
+  host.desktopAttached = true;
+  host.workspaceAccessV1 = "manage";
+  await start(page, host, B);
+  await received(host, B, "events");
+  await hydrated(page, host, B);
+  await composer(page).fill("Submit through the shared owner");
+  await send(page).click();
+  await received(host, B, "prompt");
+  const prompt = host.calls.find((call) => call.kind === "prompt");
+  expect(prompt?.url.pathname).toBe(`/api/v1/sessions/${B}/commands`);
+  expect(host.count(B, "open")).toBe(1);
 });
 
 test("desktop attachment reads the requested live session without opening or mutating it", async ({

@@ -535,6 +535,12 @@ Open [http://127.0.0.1:3030/](http://127.0.0.1:3030/). Keep the service process 
 
 Model API keys and the Web login password serve different purposes: API keys authorize model requests, while `RPI_WEB_PASSWORD` protects workspace access. See the [host configuration guide](https://github.com/bigfish1913/pi-rust/blob/main/crates/rpi-cli/README.md) for credentials, custom models, and gateways. Custom models are typically configured in `~/.rpi/agent/models.json`.
 
+## Connect to a WorkrPi desktop workspace
+
+Launching the installed extension through WorkrPi Browser Access connects this frontend to the desktop owner. The default is observation, with a separate optional live text prompt. To see project images in chat, save a shared password and enable **Allow Project Previews** on desktop. This also grants read and download access to registered project files and Git diffs.
+
+**Allow Workspace Management** additionally enables opening dormant sessions, creating or deleting sessions, uploading attachments, using models and running tools. Only grant it to trusted users. Sign in again after changing permissions. Older hosts or extensions retain the observer path. Running `rpi --webserver` independently still uses its own service.
+
 ## First conversation
 
 1. Select a project in the sidebar and click its **New session** action.
