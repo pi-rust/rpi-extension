@@ -1200,6 +1200,10 @@ struct ViewState {
     messages: Vec<Value>,
     // Count from the end so prepending older pages never shifts this window.
     unsettled_messages: usize,
+    // Live-run bookkeeping for the collapsed post-run summary line. Never
+    // persisted: recovered history keeps its original rows.
+    run_started: Option<std::time::Instant>,
+    run_tools: usize,
     resource_echo: Option<ResourceEcho>,
     before: Option<String>,
     history_leaf: Option<String>,
@@ -2174,6 +2178,9 @@ impl ViewState {
             }
             Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
                 if self.history_starts.is_empty() {
+                    if event["type"] == "tool_execution_start" {
+                        self.run_tools += 1;
+                    }
                     screen.tool_event(event);
                 }
             }
@@ -2209,7 +2216,13 @@ impl ViewState {
                     } else {
                         screen.settle_tools(&self.messages[start..]);
                     }
+                    // Collapsed one-line summary for a run that actually used
+                    // tools. Live turns only; the line is not session data.
+                    if let Some(started) = self.run_started.take() {
+                        screen.run_summary(started.elapsed(), self.run_tools);
+                    }
                 }
+                self.run_tools = 0;
                 self.unsettled_messages = 0;
                 self.queue_visible = false;
                 screen.pending_queue(&Value::Null);
@@ -2236,6 +2249,8 @@ impl ViewState {
                 self.retry = None;
                 self.running = true;
                 self.navigated_leaf = None;
+                self.run_started = Some(std::time::Instant::now());
+                self.run_tools = 0;
             }
             Some("model_changed") => {
                 if let Some(model) = event["modelId"].as_str() {
@@ -2264,6 +2279,8 @@ impl ViewState {
                 self.running = false;
                 self.retry = None;
                 self.aborting = false;
+                self.run_started = None;
+                self.run_tools = 0;
                 self.settled_status = settled_status(event);
                 self.settled_error = (self.settled_status == ProgramState::Error).then(|| {
                     event["error"]

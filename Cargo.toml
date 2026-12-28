@@ -88,3 +88,9 @@ strip = "symbols"
 # Keep one KeyEvent type across the CLI and its terminal widgets.
 [patch.crates-io]
 crossterm = { path = "vendor/crossterm" }
+
+# Draft PR: temporary source for the pi-rust change in bigfish1913/pi-rust#837.
+# Remove this block and pin the `rpi-tui` dependency rev on bigfish1913/pi-rust
+# once that PR is merged.
+[patch."https://github.com/bigfish1913/pi-rust.git"]
+rpi-tui = { git = "https://github.com/ljm2002cn/pi-rust.git", rev = "fe2c08ba9af12857801ad0be7e07955504e6e5dc" }

@@ -127,6 +127,14 @@ impl ToolRow {
         }
         card.set_result(&safe_text(&text.join("\n")), message["isError"] == true);
         card.set_result_markdown(message["details"]["markdown"] == true);
+        if let Some(note) = header_note(
+            name,
+            message["isError"] == true,
+            &text.join("\n"),
+            &message["details"],
+        ) {
+            card.set_header_note(note);
+        }
         slot.replace_children(output);
         card
     }
@@ -305,6 +313,15 @@ impl ToolRow {
                 Arc::new(rpi_tui::Text::new(&self.blocks, 1, 0)) as Arc<dyn rpi_tui::Component>
             );
         }
+        if finished {
+            if let Card::Tool(card) = &self.card {
+                if !is_ask_user_tool(&self.name) {
+                    if let Some(note) = header_note(&self.name, error, &text, details) {
+                        card.set_header_note(note);
+                    }
+                }
+            }
+        }
         self.finished = finished;
         self.output.replace_children(rows);
     }
@@ -319,6 +336,71 @@ pub(super) fn safe_excerpt(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}…", safe_text(&text[..end]))
+}
+
+/// Compact note for the collapsed tool header: result stats on success and the
+/// first error line on failure. Presentation only — never touches the result
+/// the model sees. `None` when the tool has no useful summary.
+pub(super) fn header_note(
+    name: &str,
+    is_error: bool,
+    text: &str,
+    details: &Value,
+) -> Option<String> {
+    if is_error {
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+        return Some(format!("✗ {}", clamp_chars(line, 120)));
+    }
+    match name {
+        // `read` only fills `details.truncation` when output was truncated;
+        // otherwise count the visible result lines directly.
+        "read" => {
+            let lines = details["truncation"]["outputLines"]
+                .as_u64()
+                .or_else(|| details["truncation"]["output_lines"].as_u64())
+                .map(|n| n as usize)
+                .unwrap_or_else(|| count_result_lines(text));
+            (lines > 0).then(|| format!("→ {lines} lines"))
+        }
+        // `edit` and `write` share the mutation diff details.
+        "edit" | "write" => {
+            let changes = details
+                .get("line_changes")
+                .or_else(|| details.get("lineChanges"))?;
+            let added = changes["added"].as_u64().unwrap_or(0);
+            let removed = changes["removed"].as_u64().unwrap_or(0);
+            (added + removed > 0).then(|| format!("→ +{added}/-{removed}"))
+        }
+        "powershell" => details["exitCode"]
+            .as_i64()
+            .or_else(|| details["exit_code"].as_i64())
+            .map(|code| format!("→ exit {code}")),
+        _ => None,
+    }
+}
+
+/// Visible result lines, ignoring trailing blank rows and the bracketed
+/// notices the read tool appends (`[Showing lines …]`).
+fn count_result_lines(text: &str) -> usize {
+    let mut lines: Vec<&str> = text.lines().collect();
+    while let Some(last) = lines.last() {
+        let trimmed = last.trim();
+        if trimmed.is_empty() || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    lines.len()
+}
+
+fn clamp_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 // Keep the native question display separate from the transport payload.
@@ -547,6 +629,53 @@ mod tests {
             display,
             r#"{"questions":[{"id":"choice","question":"Choose","allowMultiple":true,"options":["One"]}]}"#
         );
+    }
+
+    #[test]
+    fn header_note_reports_stats_and_first_error_line() {
+        let read = header_note(
+            "read",
+            false,
+            "a\nb\nc\n\n[Showing lines 1-3 of 9. Use offset=4 to continue.]",
+            &json!({}),
+        );
+        assert_eq!(read.as_deref(), Some("→ 3 lines"));
+        let truncated = header_note(
+            "read",
+            false,
+            "a",
+            &json!({"truncation": {"outputLines": 40}}),
+        );
+        assert_eq!(truncated.as_deref(), Some("→ 40 lines"));
+        let edit = header_note(
+            "edit",
+            false,
+            "ok",
+            &json!({"line_changes": {"added": 4, "removed": 1}}),
+        );
+        assert_eq!(edit.as_deref(), Some("→ +4/-1"));
+        let failed = header_note("bash", true, "\n  exit code 2\nmore", &json!({}));
+        assert_eq!(failed.as_deref(), Some("✗ exit code 2"));
+        assert!(header_note("bash", false, "out", &json!({})).is_none());
+        let long = header_note("bash", true, &"x".repeat(200), &json!({})).unwrap();
+        assert_eq!(long.chars().count(), 2 + 120);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn collapsed_history_shows_result_stats_note() {
+        let rows = Container::new();
+        let message = json!({"toolName":"read","content":"one\ntwo\nthree","details":null});
+        ToolRow::history(
+            &rows,
+            None,
+            &message,
+            "{\"path\":\"src/a.ts\"}",
+            false,
+            false,
+        );
+        let text = rpi_tui::strip_ansi(&rows.render(100).join("\n"));
+        assert!(text.contains("→ 3 lines"), "{text}");
     }
 
     #[test]

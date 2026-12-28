@@ -923,7 +923,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2661,7 +2661,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3606,7 +3606,7 @@ dependencies = [
  "rpi-durable",
  "rpi-extcore",
  "rpi-plugin-sdk",
- "rpi-tui 1.2.1",
+ "rpi-tui 1.5.0",
  "semver",
  "serde",
  "serde_json",
@@ -3617,8 +3617,8 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
-version = "1.2.1"
-source = "git+https://github.com/bigfish1913/pi-rust.git?rev=4cc622cac4957cb8e76c18cbc3452e0a83c61e3f#4cc622cac4957cb8e76c18cbc3452e0a83c61e3f"
+version = "1.5.0"
+source = "git+https://github.com/ljm2002cn/pi-rust.git?rev=fe2c08ba9af12857801ad0be7e07955504e6e5dc#fe2c08ba9af12857801ad0be7e07955504e6e5dc"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -3666,14 +3666,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-width 0.2.3",
-]
-
-[[package]]
-name = "web-voice"
-version = "0.1.0-voice.3"
-dependencies = [
- "rpi-plugin-sdk",
- "serde_json",
 ]
 
 [[package]]
@@ -3789,7 +3781,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3857,7 +3849,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4339,7 +4331,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5003,6 +4995,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-voice"
+version = "0.1.0-voice.3"
+dependencies = [
+ "rpi-plugin-sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5057,7 +5057,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
