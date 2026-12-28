@@ -30,18 +30,6 @@ struct PluginManifest {
     capabilities: Vec<String>,
 }
 
-fn agent_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("RPI_AGENT_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    let home = if cfg!(windows) {
-        std::env::var_os("USERPROFILE")
-    } else {
-        std::env::var_os("HOME")
-    }?;
-    Some(PathBuf::from(home).join(".rpi").join("agent"))
-}
-
 // Only probe files under the same mount and directory used by the HTTP route.
 // In particular, never treat a manifest URL as an arbitrary filesystem path.
 fn check_ui(name: &str, ui: &str, assets: &Path) -> Result<(), String> {
@@ -81,10 +69,9 @@ fn check_ui(name: &str, ui: &str, assets: &Path) -> Result<(), String> {
 
 pub(crate) fn discover_web_extensions(_config: &AppConfig) -> WebExtensionRegistry {
     let registry = WebExtensionRegistry::default();
-    let Some(agent_dir) = agent_dir() else {
+    let Some(extensions_root) = rpi_httpcore::web_extensions_root() else {
         return registry;
     };
-    let extensions_root = agent_dir.join("extensions");
     // `web-assets/<name>/manifest.json` is the documented layout. Also accept
     // a manifest installed directly under `extensions/` via the sidecar ledger.
     let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
