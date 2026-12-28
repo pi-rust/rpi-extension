@@ -8,6 +8,8 @@ use crate::server::events::{self, SessionEventFrame};
 use axum::extract::{ws::WebSocketUpgrade, Extension, FromRequestParts};
 
 pub(super) const FEATURES: &str = "workspaceFeaturesV1";
+// Opt in only on the private startup request, never relay this from a browser.
+const WORKSPACE_VERSION: &str = "x-rpi-workspace-version";
 const FRAME_TYPE: &str = "application/x-ndjson";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -38,6 +40,7 @@ impl DesktopUpstream {
                 Method::GET,
                 format!("http://{}/api/v1/capabilities", self.address),
             )
+            .header(WORKSPACE_VERSION, "1")
             .timeout(UPSTREAM_TIMEOUT)
             .send()
             .await?
@@ -402,6 +405,10 @@ mod tests {
                 assert!(!request.headers().contains_key(header::AUTHORIZATION));
                 let path=request.uri().path();
                 if path=="/api/v1/capabilities" {
+                    if !request.headers().contains_key(WORKSPACE_VERSION) {
+                        return Json(json!({"supportedActions":["files","create_project"],"supportedCommands":["set_model"]})).into_response();
+                    }
+                    assert_eq!(request.headers()[WORKSPACE_VERSION],"1");
                     return Json(json!({WORKSPACE_ACCESS:"preview", "supportedActions":["files","create_project"],"supportedCommands":["set_model"]})).into_response();
                 }
                 tx.send(request.uri().to_string()).unwrap();
@@ -461,6 +468,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(caps[WORKSPACE_ACCESS], "preview");
         assert_eq!(caps["supportedActions"], json!(["projects", "files"]));
         assert_eq!(caps["supportedCommands"], json!(["get_messages"]));
         let path = "/api/v1/projects/id/image?path=charts%2Fpreview.png";
