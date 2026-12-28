@@ -12,7 +12,7 @@ use tokio::sync::watch;
 mod auth;
 mod children;
 mod delegations;
-mod events;
+pub(crate) mod events;
 pub(crate) mod extensions;
 mod listener;
 mod middleware;
@@ -379,9 +379,7 @@ fn routes(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(sessions::routes())
         .merge(workspace::routes(&state))
-        .merge(children::routes())
         .merge(delegations::routes())
-        .merge(events::routes())
         .merge(extensions::routes(state.web_extensions.clone()))
         .layer(from_fn_with_state(state.clone(), admit_owner))
         .layer(from_fn_with_state(state.clone(), touch_session_activity))

@@ -17,7 +17,7 @@ pub(crate) enum Access {
 }
 
 pub(crate) trait WorkspaceBackend: Clone + Send + Sync + 'static {
-    fn allows(&self, access: Access) -> bool;
+    fn allows(&self, access: Access, operation: Operation) -> bool;
     fn execute(
         self,
         operation: Operation,
@@ -33,7 +33,7 @@ macro_rules! workspace {
         pub(crate) enum Operation { $($name,)+ }
 
         impl WorkspaceBackend for AppState {
-            fn allows(&self, _: Access) -> bool { true }
+            fn allows(&self, _: Access, _: Operation) -> bool { true }
             async fn execute(self, operation: Operation, request: Request) -> Response {
                 match operation {
                     $(Operation::$name => $handler.call(request, self).await,)+
@@ -43,7 +43,7 @@ macro_rules! workspace {
 
         pub(crate) fn routes<B: WorkspaceBackend>(backend: &B) -> Router<B> {
             let mut router = Router::new();
-            $(if backend.allows(Access::$scope) {
+            $(if backend.allows(Access::$scope, Operation::$name) {
                 let operation = Operation::$name;
                 let endpoint = routing::$method(move |State(state): State<B>, request: Request| {
                     state.execute(operation, request)
@@ -68,6 +68,11 @@ workspace! {
     Observe get Window "sessions/{id}/message-window" => sessions::message_window;
     Observe post Timings "sessions/{id}/run-timings/query" => sessions::run_timings;
     Observe get Events "sessions/{id}/events" => events::events;
+    Manage get SessionSocket "sessions/{id}/socket" => events::socket;
+    Manage get Inventory "live/events" => events::live_events;
+    Manage get InventorySocket "live/socket" => events::live_socket;
+    Manage get ChildEvents "sessions/{id}/tool-program/events" => children::child_events;
+    Manage get SavedPreview "sessions/{id}/preview" => sessions::session_preview;
     Preview get Files "projects/{id}/files" => projects::project_files;
     Preview get File "projects/{id}/file" => projects::project_file;
     Preview get Image "projects/{id}/image" => projects::project_image;
@@ -76,6 +81,10 @@ workspace! {
     Preview get Related "projects/{id}/related-files" => projects::project_related_files;
     Preview get GitStatus "projects/{id}/git/status" => projects::project_status;
     Preview get GitDiff "projects/{id}/git/diff" => projects::project_diff;
+    Manage post CreateProject "projects" => projects::create_project;
+    Manage post RenameProject "projects/{id}/rename" => projects::rename_project;
+    Manage post ProjectMetadata "projects/{id}/metadata" => projects::project_metadata;
+    Manage get ResourceCatalog "projects/{id}/resources" => projects::project_resources;
     Manage post Create "sessions" => sessions::create_session;
     Manage post Open "sessions/{id}/open" => sessions::open_session;
     Manage post Rename "sessions/{id}/rename" => sessions::rename_session;

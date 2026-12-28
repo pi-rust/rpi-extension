@@ -206,11 +206,13 @@ export function ConfirmDialog({
 export function ProjectDialog({
   language,
   root,
+  canOpenFolder = true,
   onClose,
   onCreated,
 }: {
   language: Language;
   root: string;
+  canOpenFolder?: boolean;
   onClose: () => void;
   onCreated: (project: Project) => Promise<void>;
 }) {
@@ -429,7 +431,7 @@ export function ProjectDialog({
             ? "每个项目都有自己的文件、代码变更和会话。"
             : "Keep files, changes, and conversations together in a project."}
         </p>
-        <div
+        {canOpenFolder && <div
           className="project-mode"
           role="group"
           aria-label={zh ? "项目来源" : "Project source"}
@@ -452,7 +454,7 @@ export function ProjectDialog({
             <FolderOpen size={16} />
             {zh ? "打开已有目录" : "Open folder"}
           </button>
-        </div>
+        </div>}
         <label htmlFor="project-name">{zh ? "项目名称" : "Project name"}</label>
         <input
           id="project-name"

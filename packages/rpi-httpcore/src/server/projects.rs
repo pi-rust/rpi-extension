@@ -311,24 +311,10 @@ pub(super) async fn project_diff(
 }
 
 pub(super) fn routes() -> axum::Router<AppState> {
-    axum::Router::new()
-        .route("/api/v1/projects", axum::routing::post(create_project))
-        .route(
-            "/api/v1/project-folders",
-            axum::routing::get(list_project_folders),
-        )
-        .route(
-            "/api/v1/projects/{id}/rename",
-            axum::routing::post(rename_project),
-        )
-        .route(
-            "/api/v1/projects/{id}/metadata",
-            axum::routing::post(project_metadata),
-        )
-        .route(
-            "/api/v1/projects/{id}/resources",
-            axum::routing::get(project_resources),
-        )
+    axum::Router::new().route(
+        "/api/v1/project-folders",
+        axum::routing::get(list_project_folders),
+    )
 }
 
 #[cfg(test)]

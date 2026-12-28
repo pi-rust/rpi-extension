@@ -150,10 +150,3 @@ pub(super) fn child_update_event(item: &ChildStreamItem) -> Result<Event, serde_
         .id(seq.to_string())
         .data(serde_json::to_string(item)?))
 }
-
-pub(super) fn routes() -> axum::Router<AppState> {
-    axum::Router::new().route(
-        "/api/v1/sessions/{id}/tool-program/events",
-        axum::routing::get(child_events),
-    )
-}

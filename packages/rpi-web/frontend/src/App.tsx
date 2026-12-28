@@ -2778,6 +2778,17 @@ export default function App() {
       // Offline or locked servers keep the previous list; nothing to report.
     }
   }, []);
+  const projectInvalidator = useCallback((signal: AbortSignal, current: () => boolean) => {
+    const refresh = coalesceRefresh(signal, async () => {
+      const result = await api.projects(signal);
+      if (signal.aborted || !current()) return;
+      setProjects(result.projects);
+      setProjectsRoot(result.projectsRoot ?? "");
+    });
+    return (event: MessageEvent<string>) => {
+      if (workspace.attached && JSON.parse(event.data).projectsChanged === true) refresh();
+    };
+  }, [workspace.attached]);
   const previouslyBusy = useRef(busy);
   useEffect(() => {
     if (workspace.images && previouslyBusy.current && !busy)
@@ -4198,6 +4209,7 @@ export default function App() {
     const requests = new AbortController();
     const navigation = navigationRevision.current;
     const isCurrent = () => navigation === navigationRevision.current;
+    const invalidateProjects = projectInvalidator(requests.signal, isCurrent);
     const invalidate = coalesceRefresh(requests.signal, () =>
       refreshSessions(true, { signal: requests.signal, isCurrent }),
     );
@@ -4225,7 +4237,10 @@ export default function App() {
       signal: requests.signal,
       events: ["sessions_changed"],
       onEvent: (event) => {
-        if (isCurrent() && isPushInvalidation(event)) invalidate();
+        if (isCurrent() && isPushInvalidation(event)) {
+          invalidate();
+          invalidateProjects(event);
+        }
       },
       onOpen: () => {
         accessProbed = false;
@@ -4246,6 +4261,7 @@ export default function App() {
     authenticated,
     clearAccess,
     needsInventoryStream,
+    projectInvalidator,
     refreshSessions,
     sessionId,
     sessionPush,
@@ -4593,6 +4609,7 @@ export default function App() {
         );
       };
       const scope = { signal: requests.signal, isCurrent };
+      const invalidateProjects = projectInvalidator(requests.signal, isCurrent);
       const invalidateSessions = coalesceRefresh(requests.signal, () =>
         refreshSessions(true, scope),
       );
@@ -4605,8 +4622,10 @@ export default function App() {
         // EventSource may carry the preceding native ID on an id-less frame.
         if (name === "sessions_changed" || name === "queue_changed") {
           if (isPushInvalidation(event)) {
-            if (name === "sessions_changed") invalidateSessions();
-            else invalidateQueue();
+            if (name === "sessions_changed") {
+              invalidateSessions();
+              invalidateProjects(event);
+            } else invalidateQueue();
           }
           return;
         }
@@ -4976,6 +4995,7 @@ export default function App() {
     handleEvent,
     workspace.restoreRuntime,
     workspace.savedPreview,
+    projectInvalidator,
     patchCompacting,
     sessionId,
     connectionRevision,
@@ -7411,6 +7431,7 @@ export default function App() {
         <ProjectDialog
           language={language}
           root={projectsRoot}
+          canOpenFolder={workspace.openFolder}
           onClose={() => setProjectDialog(false)}
           onCreated={async (selected) => {
             const navigation = navigationRevision.current;
@@ -7833,7 +7854,7 @@ export default function App() {
               canManage={actions.has("session_organization")}
               canManageProjects={workspace.projectManagement}
               canClone={actions.has("clone")}
-              canCreate={actions.has("create_project")}
+              canCreate={workspace.createProject}
               onSelectProject={selectProject}
               onSelectSession={selectSidebarSession}
               onNewSession={

@@ -541,6 +541,8 @@ Launching the installed extension through WorkrPi Browser Access connects this f
 
 **Allow Workspace Management** additionally enables opening dormant sessions, creating or deleting sessions, uploading attachments, using models and running tools. Only grant it to trusted users. Sign in again after changing permissions. Older hosts or extensions retain the observer path. Running `rpi --webserver` independently still uses its own service.
 
+Managed workspaces negotiate session tags, saved previews, child events and WebSocket push independently. The browser resumes through SSE when sockets are unavailable. Older nodes retain their existing contract. Project management and read-only resource catalogs require separate owner grants. Projects can only be created in the default directory. Archiving affects the Web sidebar only.
+
 ## First conversation
 
 1. Select a project in the sidebar and click its **New session** action.

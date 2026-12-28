@@ -22,6 +22,16 @@ import type { WebExtensionDescriptor } from "./webExtensions";
 export interface Capabilities {
   desktopAttached?: boolean;
   workspaceAccessV1?: "preview" | "manage";
+  /** Optional additions to the original attached workspace contract. */
+  workspaceFeaturesV1?: {
+    eventFrames?: boolean;
+    sessionPush?: boolean;
+    savedPreview?: boolean;
+    sessionTags?: boolean;
+    projectManagement?: boolean;
+    resourceCatalog?: boolean;
+    toolStreams?: boolean;
+  };
   desktopLivePrompt?: boolean;
   /** Installed build reported by the host; absent on older services. */
   version?: string;
@@ -875,12 +885,12 @@ export const api = {
       redirect: "error",
       body: JSON.stringify({ message }),
     }),
-  projects: () =>
+  projects: (signal?: AbortSignal) =>
     request<{
       projects: Project[];
       defaultProjectId: string;
       projectsRoot?: string;
-    }>("/projects"),
+    }>("/projects", { signal }),
   projectFolders: (path = "") =>
     request<{
       root: string;

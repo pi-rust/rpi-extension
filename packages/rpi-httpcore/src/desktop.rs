@@ -90,6 +90,8 @@ impl DesktopUpstream {
 
 #[derive(Clone)]
 struct Attachment {
+    features: backend::Features,
+    sockets: crate::transport::ConnectionRegistry,
     access: Access,
     upstream: DesktopUpstream,
     security: Arc<Security>,
@@ -128,8 +130,11 @@ pub async fn serve_until(
     }
     let security = Arc::new(Security::desktop(hosts, password_digest));
     let (shutdown, receiver) = watch::channel(false);
+    let (access, features) = upstream.negotiate().await?;
     let state = Attachment {
-        access: upstream.negotiate().await?,
+        access,
+        features,
+        sockets: crate::server::events::socket_registry(&security),
         upstream,
         security: security.clone(),
         shutdown: receiver.clone(),
@@ -268,7 +273,12 @@ fn supports_live_prompt(caps: &Map<String, Value>) -> bool {
             })
 }
 
-async fn capabilities(body: Body, allow_prompts: bool, access: Access) -> Response {
+async fn capabilities(
+    body: Body,
+    allow_prompts: bool,
+    access: Access,
+    features: backend::Features,
+) -> Response {
     let Some(mut caps) = read_capabilities(body).await else {
         return upstream_error();
     };
@@ -299,6 +309,9 @@ async fn capabilities(body: Body, allow_prompts: bool, access: Access) -> Respon
     }
     if access == Access::Manage {
         caps.remove(LIVE_PROMPT);
+        if features.project_management {
+            actions.push("create_project");
+        }
         actions.extend([
             "session_organization",
             "session_metadata",
@@ -325,6 +338,16 @@ async fn capabilities(body: Body, allow_prompts: bool, access: Access) -> Respon
     caps.remove("sessionIdleTimeoutSeconds");
     caps.remove("sessionPush");
     caps.remove("sessionWebSocket");
+    caps.remove(backend::FEATURES);
+    if access == Access::Manage {
+        caps.insert(backend::FEATURES.into(), json!(features));
+        if features.event_frames {
+            caps.insert("sessionWebSocket".into(), json!(true));
+        }
+        if features.session_push {
+            caps.insert("sessionPush".into(), json!(true));
+        }
+    }
     ([(header::CACHE_CONTROL, "private, no-store")], Json(caps)).into_response()
 }
 
@@ -508,7 +531,13 @@ mod tests {
                 })
                 .to_string(),
             );
-            let response = capabilities(body, opted_in, Access::Observe).await;
+            let response = capabilities(
+                body,
+                opted_in,
+                Access::Observe,
+                backend::Features::default(),
+            )
+            .await;
             let result = read_capabilities(response.into_body()).await.unwrap();
             assert_eq!(
                 result.get(LIVE_PROMPT),

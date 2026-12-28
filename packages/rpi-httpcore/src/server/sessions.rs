@@ -252,13 +252,8 @@ pub(super) async fn snapshot(
 // never turn into a successful creation with silently discarded parameters.
 
 pub(super) fn routes() -> axum::Router<AppState> {
-    axum::Router::new()
-        .route(
-            "/api/v1/sessions/metadata/batch",
-            axum::routing::post(bulk_session_metadata),
-        )
-        .route(
-            "/api/v1/sessions/{id}/preview",
-            axum::routing::get(session_preview),
-        )
+    axum::Router::new().route(
+        "/api/v1/sessions/metadata/batch",
+        axum::routing::post(bulk_session_metadata),
+    )
 }

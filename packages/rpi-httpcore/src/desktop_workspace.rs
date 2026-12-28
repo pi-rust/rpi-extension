@@ -4,6 +4,24 @@ use super::*;
 use crate::server::workspace::{self, Access, Operation, WorkspaceBackend};
 use axum::{extract::FromRequest, http::HeaderValue};
 
+use crate::server::events::{self, SessionEventFrame};
+use axum::extract::{ws::WebSocketUpgrade, Extension, FromRequestParts};
+
+pub(super) const FEATURES: &str = "workspaceFeaturesV1";
+const FRAME_TYPE: &str = "application/x-ndjson";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Features {
+    pub(super) event_frames: bool,
+    pub(super) session_push: bool,
+    pub(super) project_management: bool,
+    resource_catalog: bool,
+    session_tags: bool,
+    saved_preview: bool,
+    tool_streams: bool,
+}
+
 impl DesktopUpstream {
     /// Request the v1 workspace contract. Only the private node can grant it.
     pub fn with_workspace(mut self, requested: bool) -> Self {
@@ -11,9 +29,9 @@ impl DesktopUpstream {
         self
     }
 
-    pub(super) async fn negotiate(&self) -> Result<Access, ServerError> {
+    pub(super) async fn negotiate(&self) -> Result<(Access, Features), ServerError> {
         if !self.workspace {
-            return Ok(Access::Observe);
+            return Ok((Access::Observe, Features::default()));
         }
         let response = self
             .request(
@@ -27,20 +45,44 @@ impl DesktopUpstream {
         let caps = read_capabilities(Body::from_stream(upstream_stream(response)))
             .await
             .ok_or("invalid workspace capabilities")?;
-        Ok(match caps.get(WORKSPACE_ACCESS).and_then(Value::as_str) {
+        let access = match caps.get(WORKSPACE_ACCESS).and_then(Value::as_str) {
             Some("preview") => Access::Preview,
             Some("manage") => Access::Manage,
             _ => Access::Observe,
-        })
+        };
+        let features = if access == Access::Manage {
+            caps.get(FEATURES)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default()
+        } else {
+            Features::default()
+        };
+        Ok((access, features))
     }
 }
 
 impl WorkspaceBackend for Attachment {
-    fn allows(&self, scope: Access) -> bool {
+    fn allows(&self, scope: Access, operation: Operation) -> bool {
         match scope {
             Access::Observe => true,
             Access::Preview => self.access != Access::Observe,
-            Access::Manage => self.access == Access::Manage,
+            Access::Manage => {
+                self.access == Access::Manage
+                    && match operation {
+                        Operation::SessionSocket => self.features.event_frames,
+                        Operation::InventorySocket => {
+                            self.features.event_frames && self.features.session_push
+                        }
+                        Operation::Inventory => self.features.session_push,
+                        Operation::SavedPreview => self.features.saved_preview,
+                        Operation::ChildEvents => self.features.tool_streams,
+                        Operation::CreateProject
+                        | Operation::RenameProject
+                        | Operation::ProjectMetadata => self.features.project_management,
+                        Operation::ResourceCatalog => self.features.resource_catalog,
+                        _ => true,
+                    }
+            }
         }
     }
 
@@ -54,6 +96,12 @@ impl WorkspaceBackend for Attachment {
             && segments.next().is_some_and(|id| !valid_session_id(id))
         {
             return StatusCode::NOT_FOUND.into_response();
+        }
+        if matches!(
+            operation,
+            Operation::SessionSocket | Operation::InventorySocket
+        ) {
+            return self.socket(request).await;
         }
         self.forward(operation, request)
             .await
@@ -79,7 +127,10 @@ impl Attachment {
         request: Request,
     ) -> Result<Response, Box<Response>> {
         let (parts, body) = request.into_parts();
-        let events = operation == Operation::Events;
+        let events = matches!(
+            operation,
+            Operation::Events | Operation::Inventory | Operation::ChildEvents
+        );
         let mut path = parts.uri.path().to_owned();
         if matches!(
             operation,
@@ -187,7 +238,13 @@ impl Attachment {
             None => Body::from_stream(body),
         };
         if operation == Operation::Capabilities && status.is_success() {
-            return Ok(capabilities(body, self.upstream.allow_prompts, self.access).await);
+            return Ok(capabilities(
+                body,
+                self.upstream.allow_prompts,
+                self.access,
+                self.features,
+            )
+            .await);
         }
         let content_type = if status.is_success() {
             response_type(operation, mime)?
@@ -241,9 +298,90 @@ fn response_type(op: Operation, mime: HeaderValue) -> Result<HeaderValue, Box<Re
             Ok(HeaderValue::from_static("application/octet-stream"))
         }
         Operation::Speech if kind == "audio/mpeg" => Ok(mime),
-        Operation::Events if kind.eq_ignore_ascii_case("text/event-stream") => Ok(mime),
-        Operation::Image | Operation::Speech | Operation::Events => Err(Box::new(upstream_error())),
+        Operation::Events | Operation::Inventory | Operation::ChildEvents
+            if kind.eq_ignore_ascii_case("text/event-stream") =>
+        {
+            Ok(mime)
+        }
+        Operation::Image
+        | Operation::Speech
+        | Operation::Events
+        | Operation::Inventory
+        | Operation::ChildEvents => Err(Box::new(upstream_error())),
         _ => Ok(HeaderValue::from_static("application/json")),
+    }
+}
+
+impl Attachment {
+    async fn socket(self, request: Request) -> Response {
+        let (mut parts, _) = request.into_parts();
+        let lease = parts
+            .extensions
+            .get::<crate::access::AuthLease>()
+            .cloned()
+            .map(Extension);
+        let lease = match events::socket_lease(&parts.headers, lease) {
+            Ok(lease) => lease,
+            Err(status) => return status.into_response(),
+        };
+        let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+            Ok(upgrade) => upgrade,
+            Err(e) => return e.into_response(),
+        };
+        let Some(prefix) = parts.uri.path().strip_suffix("/socket") else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let mut target = format!("http://{}{prefix}/events", self.upstream.address);
+        if let Some(query) = parts.uri.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+        let response = match send(
+            &self,
+            self.upstream
+                .request(Method::GET, target)
+                .header(header::ACCEPT, FRAME_TYPE),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => return error.into_response(),
+        };
+        if !response.status().is_success() {
+            return response.status().into_response();
+        }
+        if !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value == FRAME_TYPE)
+        {
+            return upstream_error();
+        }
+        // One bounded JSON record per frame. Ending this stream closes the socket;
+        // the browser resumes through SSE from its last delivered sequence.
+        let frames = stream::unfold(
+            (response, Vec::new(), axum::body::Bytes::new()),
+            |(mut response, mut record, mut chunk)| async move {
+                loop {
+                    if chunk.is_empty() {
+                        chunk = response.chunk().await.ok()??;
+                    }
+                    let end = chunk.iter().position(|byte| *byte == b'\n');
+                    let count = end.unwrap_or(chunk.len());
+                    if count > events::MAX_FRAME_BYTES - record.len() {
+                        return None;
+                    }
+                    record.extend_from_slice(&chunk.split_to(count));
+                    if end.is_some() {
+                        let _ = chunk.split_to(1);
+                        let frame: SessionEventFrame = serde_json::from_slice(&record).ok()?;
+                        record.clear();
+                        return Some((frame, (response, record, chunk)));
+                    }
+                }
+            },
+        );
+        events::socket_response(self.sockets, self.shutdown, lease, upgrade, frames).await
     }
 }
 
@@ -272,15 +410,18 @@ mod tests {
         });
         let owner = tokio::spawn(async { axum::serve(listener, fixture).await.unwrap() });
         let upstream = DesktopUpstream::new(&origin, &"f".repeat(64)).unwrap();
-        assert_eq!(upstream.negotiate().await.unwrap(), Access::Observe);
+        assert_eq!(upstream.negotiate().await.unwrap().0, Access::Observe);
         let upstream = upstream.with_workspace(true);
-        let access = upstream.negotiate().await.unwrap();
+        let (access, features) = upstream.negotiate().await.unwrap();
         assert_eq!(access, Access::Preview);
         let (_stop, shutdown) = watch::channel(false);
+        let security = Arc::new(Security::desktop(Vec::new(), None));
         let state = Attachment {
+            features,
+            sockets: events::socket_registry(&security),
             upstream,
             access,
-            security: Arc::new(Security::desktop(Vec::new(), None)),
+            security,
             shutdown,
         };
         let router = state.router().with_state(state);
@@ -332,6 +473,117 @@ mod tests {
             &[1, 2, 3]
         );
         assert!(response_type(Operation::Image, HeaderValue::from_static("text/html")).is_err());
+        owner.abort();
+    }
+    #[tokio::test]
+    async fn authenticated_workspace_socket_preserves_cursors_and_closes_on_logout() {
+        use sha2::{Digest, Sha256};
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = DesktopUpstream::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            &"b".repeat(64),
+        )
+        .unwrap()
+        .with_workspace(true);
+        let owner=Router::new().route("/api/v1/capabilities", get(|| async {Json(json!({
+            WORKSPACE_ACCESS:"manage",FEATURES:{"eventFrames":true,"sessionPush":true},"supportedCommands":["prompt"]
+        }))})).route("/api/v1/sessions/s/events",get(|req:Request|async move {
+            assert_eq!(req.uri().query(),Some("after=5&push=1"));
+            assert_eq!(req.headers()[header::ACCEPT],FRAME_TYPE);
+            assert!(!req.headers().contains_key(header::COOKIE));
+            let chunks=stream::iter(["{\"event\":\"ready\",\"id\":null,", "\"data\":{}}\n{\"event\":\"message_end\",\"id\":6,\"data\":{}}\n"]).map(Ok::<_,std::convert::Infallible>).chain(stream::pending());
+            ([(header::CONTENT_TYPE,FRAME_TYPE)],Body::from_stream(chunks))
+        }));
+        let owner = tokio::spawn(async { axum::serve(listener, owner).await.unwrap() });
+        let credential = uuid::Uuid::new_v4().to_string();
+        let (ready, addr) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(serve_until(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Some(Sha256::digest(credential.as_bytes()).into()),
+            upstream,
+            Router::new(),
+            move |a| {
+                ready.send(a).unwrap();
+                Ok(())
+            },
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let address = addr.await.unwrap();
+        let origin = format!("http://{address}");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let auth = format!("{origin}/api/v1/auth");
+        let logged = http
+            .post(&auth)
+            .header(header::ORIGIN, &origin)
+            .header("x-rpi-web", "1")
+            .json(&json!({"password":credential}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let cookie = logged.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let caps = http
+            .get(format!("{origin}/api/v1/capabilities"))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(caps["sessionWebSocket"], true);
+        assert_eq!(caps["sessionPush"], true);
+        let url = format!("ws://{address}/api/v1/sessions/s/socket?after=5&push=1");
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        assert!(connect_async(request.clone()).await.is_err());
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        for expected in [
+            json!({"event":"ready","data":{}}),
+            json!({"event":"message_end","id":6,"data":{}}),
+        ] {
+            let frame = timeout(Duration::from_secs(3), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+                expected
+            );
+        }
+        http.delete(auth)
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, cookie)
+            .header("x-rpi-web", "1")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let result = timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap();
+        assert!(!matches!(result,Some(Ok(frame)) if frame.is_text()));
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
         owner.abort();
     }
 }
