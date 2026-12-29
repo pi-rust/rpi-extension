@@ -3,6 +3,7 @@
 ## 0.2.19-preview
 
 - Render the composer extension dock as the first row inside the composer card instead of a separate tab protruding above it: no dock border/fill/negative margin, so the card border wraps it 1:1 and it no longer covers the scrolling transcript.
+- Fold each extension's settings group in the Extensions dialog by default, with the title on the left and a single disclosure chevron on the right.
 - Remove the redundant composer dock settings slot (slot 6); use the sidebar Extensions entry instead.
 - Replace footer text symbols with selected grayscale Lucide icons (cache hit Database, context Gauge, session work Timer kept; TTFT Hourglass avoids timer overlap).
 - *(web)* show the matching footer readout icon before each readout name in **Settings → Footer readouts**
