@@ -1025,24 +1025,26 @@ export default function App() {
   const extensionStore = useExtensionStore();
   const extensionDock = resolveComposerDock(extensionStore);
   const hasExtensionDock = extensionDock.hasDock;
-  const textareaGrow = useCallback(
-    (node: HTMLTextAreaElement | null) => {
-      autoGrowTextarea(node);
-      if (!node) return;
-      if (
-        typeof ResizeObserver === "undefined" ||
-        (node as HTMLTextAreaElement & { __rpiGrow?: ResizeObserver })
-          .__rpiGrow
-      )
-        return;
-      const observer = new ResizeObserver(() => autoGrowTextarea(node));
-      observer.observe(node);
-      (
-        node as HTMLTextAreaElement & { __rpiGrow?: ResizeObserver }
-      ).__rpiGrow = observer;
-    },
-    [],
-  );
+  const textareaGrowCleanup = useRef<(() => void) | null>(null);
+  const textareaGrow = useCallback((node: HTMLTextAreaElement | null) => {
+    // Callback refs receive null on unmount/replacement; release the observers
+    // and window listener from the previous node instead of leaking them.
+    textareaGrowCleanup.current?.();
+    textareaGrowCleanup.current = null;
+    autoGrowTextarea(node);
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const resize = () => autoGrowTextarea(node);
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
+    // Mobile browsers resize the layout viewport (and therefore the CSS
+    // `max-height` of the textarea) when a soft keyboard opens without
+    // changing the textarea box itself, so re-measure on window resize too.
+    window.addEventListener("resize", resize);
+    textareaGrowCleanup.current = () => {
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+    };
+  }, []);
 
   const [toolMessageDisplay, setToolMessageDisplay] =
     useState<ToolMessageDisplay>(readToolMessageDisplay);
