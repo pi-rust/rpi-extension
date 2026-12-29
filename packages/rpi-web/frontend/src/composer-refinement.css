@@ -312,33 +312,22 @@
 }
 
 
-/* === E1: host-owned composer dock (top-left tab attached to the card frame) ===
+/* === E1: host-owned composer dock (inside the composer frame) ===
    Only used slots are rendered; cell size / gap tighten with the used count.
-   The dock is outside the card's top-left corner, shares the card outline and
-   has no outer gap on both phone and desktop. */
-.workspace .composer-area.has-dock {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
+   The dock is the first row inside the composer card: it has no border, radius
+   or fill of its own, so it never protrudes above the card outline or covers
+   the scrolling transcript, and the card border wraps it 1:1. */
+.workspace .composer.has-dock {
+  /* The fold popover (slot 5) must escape the dock row inside the card. */
+  overflow: visible;
 }
-.workspace .composer-area.has-dock > .composer-dock {
+.workspace .composer > .composer-dock {
   align-self: flex-start;
-}
-.workspace .composer-area.has-dock > .composer {
-  flex: 0 0 auto;
-}
-.workspace .composer-area.has-dock > .composer,
-.workspace .composer-area.has-dock > .slash-menu,
-.workspace .composer-area.has-dock > .composer-queue-panel,
-.workspace .composer-area.has-dock > .composer-attachments {
-  width: 100%;
 }
 .composer-dock {
   --e-cell: 34px;
   --e-gap: 4px;
   --e-cols: 3;
-  position: relative;
-  z-index: 3;
   flex: none;
   display: grid;
   grid-template-columns: repeat(var(--e-cols, 1), var(--e-cell));
@@ -346,12 +335,11 @@
   gap: var(--e-gap);
   width: max-content;
   max-width: 100%;
-  margin: 0 0 -1px 0;
-  padding: 3px;
-  border: 1px solid var(--line);
-  border-bottom: 0;
-  border-radius: 11px 11px 0 0;
-  background: var(--surface);
+  margin: 0;
+  padding: 2px 6px 0 7px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   box-shadow: none;
 }
 .composer-dock .composer-dock-button,
@@ -428,14 +416,6 @@
 }
 .composer-dock .composer-dock-menu .composer-dock-button {
   border: 1px solid var(--line);
-}
-/* With a dock attached, the card's top-left corner squares off so the dock and
-   card read as one continuous outline. */
-.workspace .composer-area.has-dock > .composer {
-  border-top-left-radius: 0;
-}
-.workspace .composer-area.has-dock > .composer-dock:not(:empty) {
-  margin-bottom: -1px;
 }
 /* Reserved-slot debug overlay: 18px dashed placeholders never enlarge the dock. */
 .composer-dock.is-reserved .composer-dock-reserved,
