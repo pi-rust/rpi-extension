@@ -7,6 +7,13 @@
 - Backend STT/polish/config API moved to the extension-owned `web-voice-backend` crate, mounted through the generic `rpi_httpcore::WebExtensionBackend` contract only while the `web-voice` manifest is installed (issue #639). Routes, config path and `RPI_VOICE_INPUT_*` environment compatibility are unchanged.
 
 
+## [0.1.0-voice.4] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.3...web-voice-v0.1.0-voice.4) - 2026-12-29
+
+### Changed
+
+- 麦克风按钮改为点按切换：点击开始录音，再次点击停止并自动发起语音转文字请求。桌面端长按空格 300ms 仍为按住说话；首次点按按住时上滑取消手势保留。
+- 录音时显示随麦克风音量实时波动的声波条（麦克风按钮图标切换为声波、顶部录音提示旁同步显示声波），同时保留 0.1 秒计时读数。
+
 ## [0.1.0-voice.3] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/rpi-voice-input-v0.1.0-voice.2...web-voice-v0.1.0-voice.3) - 2026-12-28
 
 ### Changed
