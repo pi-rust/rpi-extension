@@ -1562,6 +1562,8 @@ export default function App() {
   const [failedRun, setFailedRun] = useState(false);
   const [recoveryNoticeDismissed, setRecoveryNoticeDismissed] = useState(false);
   const [firstId, setFirstId] = useState("");
+  const firstIdRef = useRef(firstId);
+  firstIdRef.current = firstId;
   const [hasMore, setHasMore] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const earlierRequest = useRef<{
@@ -1573,10 +1575,6 @@ export default function App() {
   const failedEarlierCursor = useRef<string | null>(null);
   const autoEarlierRetries = useRef(new Map<string, number>());
   const retryEarlierTimer = useRef<number | null>(null);
-  const earlierGlide = useRef<{
-    navigation: number;
-    firstId: string;
-  } | null>(null);
   const continueEarlier = useRef<number | null>(null);
   const viewportFill = useRef({ navigation: -1, pages: 0 });
   const streamBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
@@ -1863,6 +1861,12 @@ export default function App() {
     setMessageSearchQuery("");
     setMessageSearchHistory([]);
   }, [sessionId]);
+  const [flashRowId, setFlashRowId] = useState<string>("");
+  useEffect(() => {
+    if (!flashRowId) return;
+    const timer = window.setTimeout(() => setFlashRowId(""), 1200);
+    return () => window.clearTimeout(timer);
+  }, [flashRowId]);
   const selectMessageSearch = useCallback(
     (index: number) => {
       const result = messageSearchResults[index];
@@ -1875,8 +1879,6 @@ export default function App() {
         : null;
       const transcript = transcriptRef.current;
       if (target && transcript) {
-        followingRef.current = false;
-        setFollowing(false);
         let destination = target;
         const notice = target.querySelector<HTMLDetailsElement>(
           "details.goal-wait-notice",
@@ -1893,14 +1895,19 @@ export default function App() {
               item.textContent?.toLocaleLowerCase().includes(needle),
             ) ?? target;
         }
+        followingRef.current = false;
+        setFollowing(false);
         transcript.scrollTop +=
           destination.getBoundingClientRect().top -
           transcript.getBoundingClientRect().top -
           12;
+        setFlashRowId(target.dataset.transcriptRow ?? "");
         return;
       }
-      if (result.leafId)
+      if (result.leafId) {
+        continueEarlier.current = null;
         historical.open({ entryId: result.entryId, leafId: result.leafId });
+      }
     },
     [historical, messageSearchQuery, messageSearchResults],
   );
@@ -1953,7 +1960,7 @@ export default function App() {
       ),
     };
   }, [todoGroups, sessionId]);
-  const [rememberTranscriptPosition, releaseTranscriptAnchor] =
+  const [rememberTranscriptPosition, pinTranscriptAnchor] =
     useTranscriptViewport(
     transcriptRef,
     followingRef,
@@ -1961,6 +1968,25 @@ export default function App() {
     Boolean(capabilities),
     displayedRows,
     status,
+  );
+  const alignTranscriptRow = useCallback(
+    (target: HTMLElement, destination: HTMLElement = target, highlight = true) => {
+      const node = transcriptRef.current;
+      if (!node || !node.contains(target)) return false;
+      followingRef.current = false;
+      setFollowing(false);
+      node.scrollTop +=
+        destination.getBoundingClientRect().top -
+        node.getBoundingClientRect().top -
+        12;
+      const rowId = target.dataset.transcriptRow ?? "";
+      const offset =
+        target.getBoundingClientRect().top - node.getBoundingClientRect().top;
+      pinTranscriptAnchor(rowId, offset);
+      if (highlight) setFlashRowId(rowId);
+      return true;
+    },
+    [pinTranscriptAnchor],
   );
   useLayoutEffect(() => {
     const node = transcriptRef.current;
@@ -1982,64 +2008,57 @@ export default function App() {
     node.addEventListener("toggle", followCollapsedTail, true);
     return () => node.removeEventListener("toggle", followCollapsedTail, true);
   }, [capabilities, historical.active, rememberTranscriptPosition]);
+  // Inline history paging only positions once per anchor target. Prepend/append
+  // pages keep the reader's current visible row via remember/restore instead of
+  // re-anchoring to beforeId/afterId or jumping to 0/scrollHeight.
+  const historyPositionedRevision = useRef(-1);
+  const pendingRowReveal = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const rowId = pendingRowReveal.current;
+    const node = transcriptRef.current;
+    if (!rowId || !node) return;
+    const target = Array.from(
+      node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
+    ).find((element) => element.dataset.transcriptRow === rowId);
+    if (!target) return;
+    pendingRowReveal.current = null;
+    alignTranscriptRow(target);
+  }, [displayedRows, releasedBlocks, alignTranscriptRow]);
   useLayoutEffect(() => {
     const node = transcriptRef.current;
     if (!node || !historical.page) return;
+    if (historyPositionedRevision.current === historical.revision) return;
     const cursor = historical.cursor;
-    const anchorId = cursor && "anchorId" in cursor ? cursor.anchorId : null;
-    const row = historical.rows.find((row) => row.entryId === anchorId);
-    const target =
-      row &&
-      Array.from(
-        node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
-      ).find((element) => element.dataset.transcriptRow === row.id);
-    followingRef.current = false;
-    setFollowing(false);
-    if (target) {
-      node.scrollTop +=
-        target.getBoundingClientRect().top -
-        node.getBoundingClientRect().top -
-        12;
-    } else if (cursor && "beforeId" in cursor) {
-      const previous = historical.rows.find(
-        (candidate) => candidate.entryId === cursor.beforeId,
-      );
-      const previousTarget =
-        previous &&
-        Array.from(
-          node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
-        ).find((element) => element.dataset.transcriptRow === previous.id);
-      if (previousTarget) {
-        node.scrollTop +=
-          previousTarget.getBoundingClientRect().top -
-          node.getBoundingClientRect().top -
-          12;
-      } else {
-        node.scrollTop = 0;
+    if (cursor && "anchorId" in cursor) {
+      const row = historical.rows.find((item) => item.entryId === cursor.anchorId);
+      const target =
+        (row &&
+          Array.from(
+            node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
+          ).find((element) => element.dataset.transcriptRow === row.id)) ||
+        node.querySelector<HTMLElement>(
+          `[data-transcript-row^="${CSS.escape(cursor.anchorId)}:"]`,
+        );
+      if (target) {
+        historyPositionedRevision.current = historical.revision;
+        alignTranscriptRow(target);
+        return;
       }
-    } else if (cursor && "afterId" in cursor) {
-      const next = historical.rows.find(
-        (candidate) => candidate.entryId === cursor.afterId,
-      );
-      const nextTarget =
-        next &&
-        Array.from(
-          node.querySelectorAll<HTMLElement>("[data-transcript-row]"),
-        ).find((element) => element.dataset.transcriptRow === next.id);
-      if (nextTarget) {
-        node.scrollTop =
-          nextTarget.getBoundingClientRect().top -
-          node.getBoundingClientRect().top -
-          12 +
-          node.scrollTop;
-      } else {
-        node.scrollTop = node.scrollHeight;
-      }
-    } else {
-      node.scrollTop = 0;
     }
-    rememberTranscriptPosition();
-  }, [historical.page, historical.rows, historical.cursor, rememberTranscriptPosition]);
+    // A paging response committed after the anchor is already visible. Keep
+    // the visible anchor stable via the viewport hook, never jump to 0/bottom.
+    if (historical.rows.length > 0) {
+      historyPositionedRevision.current = historical.revision;
+      rememberTranscriptPosition(true);
+    }
+  }, [
+    historical.page,
+    historical.rows,
+    historical.cursor,
+    historical.revision,
+    alignTranscriptRow,
+    rememberTranscriptPosition,
+  ]);
   const [mutationPending, setMutationPending] = useState(false);
   const [forkPending, setForkPending] = useState(false);
   const forkInFlight = useRef(false);
@@ -4323,7 +4342,6 @@ export default function App() {
     earlierRequest.current = null;
     autoEarlierCursor.current = null;
     continueEarlier.current = null;
-    earlierGlide.current = null;
     if (retryEarlierTimer.current !== null) {
       window.clearTimeout(retryEarlierTimer.current);
       retryEarlierTimer.current = null;
@@ -6028,12 +6046,14 @@ export default function App() {
     async (
       automatic = false,
       source: "transcript" | "timeline" = "transcript",
+      requestedBeforeId?: string,
     ) => {
+      const effectiveFirstId = requestedBeforeId ?? firstId;
       const navigation = navigationRevision.current;
-      const cursor = `${navigation}:${sessionId}:${firstId}`;
+      const cursor = `${navigation}:${sessionId}:${effectiveFirstId}`;
       if (
         !sessionId ||
-        !firstId ||
+        !effectiveFirstId ||
         !hasMore ||
         historical.active ||
         loadingSession ||
@@ -6043,7 +6063,7 @@ export default function App() {
       )
         return;
       const controller = new AbortController();
-      const request = { navigation, beforeId: firstId, controller };
+      const request = { navigation, beforeId: effectiveFirstId, controller };
       earlierRequest.current = request;
       continueEarlier.current = null;
       if (retryEarlierTimer.current !== null) {
@@ -6052,6 +6072,10 @@ export default function App() {
       }
       // A no-progress cursor is still suppressed until the reader leaves the top.
       autoEarlierCursor.current = cursor;
+      if (automatic)
+        // An explicit upward paging gesture takes over history reads; cold-start
+        // viewport filling must not race anchor restoration and chain pages.
+        viewportFill.current = { navigation, pages: 3 };
       failedEarlierCursor.current = null;
       setLoadingEarlier(true);
       // Abort stalled reads so the progress ring never spins forever on a hung host.
@@ -6062,7 +6086,7 @@ export default function App() {
       }, 20_000);
       try {
         const query = {
-          beforeId: historical.nextBeforeId || firstId,
+          beforeId: historical.nextBeforeId || effectiveFirstId,
           limit: 48,
         };
         const signal = controller.signal;
@@ -6089,10 +6113,12 @@ export default function App() {
           nextId &&
           nextId !== request.beforeId,
         );
-        // Capture at response time: the reader may have moved while the request ran.
-        const nodeAtResponse = transcriptRef.current;
-        const atTop = nodeAtResponse ? nodeAtResponse.scrollTop <= 160 : true;
-        rememberTranscriptPosition();
+        // Keep the current visible row fixed before prepending older rows.
+        // Prepending explicitly means reading history, not following the tail
+        // (short windows can be both near-top and near-bottom at once).
+        followingRef.current = false;
+        setFollowing(false);
+        rememberTranscriptPosition(true);
         earlierPage.current = {
           messages: [...page.messages, ...(earlierPage.current?.messages ?? [])],
           rows: prependRows(older, earlierPage.current?.rows ?? []),
@@ -6108,11 +6134,10 @@ export default function App() {
           // An anchor restoration after a rail page must not start the
           // transcript's automatic continuation on the newly advanced cursor.
           autoEarlierCursor.current = `${navigation}:${sessionId}:${nextId}`;
-        } else if (atTop && !followingRef.current && older.length > 0) {
-          // Cold loading at the top glides the reader into the newly loaded
-          // history once it lands. Never pull a tail-following / viewport-filling
-          // layout away from the bottom, or override someone who scrolled down.
-          earlierGlide.current = { navigation, firstId: nextId };
+        } else if (!followingRef.current && older.length > 0) {
+          // Consume the new cursor so a top-of-viewport anchor restoration
+          // neither re-triggers nor jumps to the top of the newly loaded page.
+          autoEarlierCursor.current = `${navigation}:${sessionId}:${nextId}`;
         }
         if (automatic && more && older.length === 0)
           continueEarlier.current = navigation;
@@ -6174,22 +6199,6 @@ export default function App() {
       rememberTranscriptPosition,
     ],
   );
-
-  useLayoutEffect(() => {
-    const glide = earlierGlide.current;
-    if (!glide || loadingEarlier) return;
-    earlierGlide.current = null;
-    if (glide.navigation !== navigationRevision.current) return;
-    if (firstId !== glide.firstId) return;
-    const node = transcriptRef.current;
-    if (!node || followingRef.current) return;
-    // The anchor restoration and the glide can both produce scroll events.
-    // Consume the new cursor before paint. Leaving the top or pressing the
-    // button explicitly re-arms it, even when there are many pages left.
-    autoEarlierCursor.current = `${glide.navigation}:${sessionId}:${firstId}`;
-    releaseTranscriptAnchor();
-    node.scrollTop = 0;
-  }, [firstId, loadingEarlier, rows, releaseTranscriptAnchor, sessionId]);
 
   useEffect(() => {
     if (loadingEarlier || continueEarlier.current === null) return;
@@ -8463,11 +8472,13 @@ export default function App() {
                   } else if (
                     !nearBottom &&
                     !loadingSession &&
-                    !connectionFailed
+                    !connectionFailed &&
+                    !loadingEarlier
                   ) {
-                    const cursor = `${navigationRevision.current}:${sessionId}:${firstId}`;
+                    const latestFirstId = firstIdRef.current;
+                    const cursor = `${navigationRevision.current}:${sessionId}:${latestFirstId}`;
                     if (autoEarlierCursor.current !== cursor)
-                      void loadEarlier(true);
+                      void loadEarlier(true, "transcript", latestFirstId);
                   }
                 }}
               >
@@ -8672,7 +8683,7 @@ export default function App() {
                         const foldedTool = toolGroups.folded.has(row.id);
                         return (
                           <div
-                            className="transcript-row"
+                            className={`transcript-row${flashRowId === row.id ? " transcript-row-flash" : ""}`}
                             data-transcript-row={row.id}
                             data-block-top={
                               index === 0 ? block.cursor : undefined
@@ -8795,7 +8806,8 @@ export default function App() {
                     followingRef.current = false;
                     setFollowing(false);
                     continueEarlier.current = null;
-                    historical.open(target, true);
+                    historyPositionedRevision.current = -1;
+                    historical.open(target);
                   }}
                   rows={displayedRows}
                   transcript={transcriptRef}
@@ -8811,21 +8823,30 @@ export default function App() {
                   }
                   onLoadEarlier={() => loadEarlier(false, "timeline")}
                   onNavigate={(target) => {
-                    const node = transcriptRef.current;
-                    if (!node || !node.contains(target)) return;
                     if (historical.active && historical.loading)
                       historical.cancelPending();
-                    followingRef.current = false;
-                    setFollowing(false);
                     // Scrubbing to the first tick is navigation, not a transcript
                     // paging gesture. The timeline owns its bounded edge load.
                     autoEarlierCursor.current = `${navigationRevision.current}:${sessionId}:${firstId}`;
                     continueEarlier.current = null;
-                    node.scrollTop +=
-                      target.getBoundingClientRect().top -
-                      node.getBoundingClientRect().top -
-                      12;
-                    rememberTranscriptPosition();
+                    alignTranscriptRow(target);
+                  }}
+                  onNavigateLoaded={(rowId) => {
+                    autoEarlierCursor.current = `${navigationRevision.current}:${sessionId}:${firstId}`;
+                    continueEarlier.current = null;
+                    const block = blocks.find((candidate) =>
+                      candidate.rows.some((row) => row.id === rowId),
+                    );
+                    if (block && releasedBlocks.has(block.cursor))
+                      expandBlock(block.cursor);
+                    pendingRowReveal.current = rowId;
+                    const existing = Array.from(
+                      transcriptRef.current?.querySelectorAll<HTMLElement>("[data-transcript-row]") ?? [],
+                    ).find((element) => element.dataset.transcriptRow === rowId);
+                    if (existing) {
+                      pendingRowReveal.current = null;
+                      alignTranscriptRow(existing);
+                    }
                   }}
                 />
               )}
