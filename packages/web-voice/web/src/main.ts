@@ -11,7 +11,8 @@
  *   discards the recording without sending any STT request. A plain tap release
  *   keeps recording until the next tap stops it.
  * - Recording replaces the mic icon with a waveform driven in real time by
- *   microphone peak volume, while the top toast shows only the 0.1s timer.
+ *   microphone loudness (dB envelope), while the top toast shows only the 0.1s
+ *   timer; falls back to a static wave if AudioContext stays suspended.
  *   0.1s phase timer. Composer toolbar controls stay icon-only and frameless
  *   (12px icons matching the 12px host Paperclip icon) with zero hover / active
  *   / focus / tap feedback on any pointer.
@@ -34,16 +35,23 @@ const REQUEST_TIMEOUT_MS = 0; // 0 = no client-side timeout on long recordings' 
 // Upward swipe-to-cancel gesture while the tap-to-start press is still held.
 const CANCEL_TRACE_START_PX = 8;
 const CANCEL_SWIPE_PX = 64;
-// Waveform indicator bars; the mic button replaces its icon with the same
-// bars while recording, and the recording toast shows them beside the timer.
-// Heights follow live microphone RMS level.
+// Live waveform bars shown in place of the mic icon while recording.
+// Levels are computed from float time-domain samples in dBFS (-48..-14 dB)
+// with an asymmetric envelope (fast attack, gentle release) per bar slice.
 const WAVE_BAR_COUNT = 5;
-const WAVE_BAR_WEIGHTS = [0.52, 0.84, 1, 0.84, 0.52];
-const WAVE_MIN_PX = 2;
+const WAVE_BAR_WEIGHTS = [0.62, 0.88, 1, 0.88, 0.62];
+const WAVE_MIN_PX = 3;
 const WAVE_MAX_PX = 20;
-// Peak amplitude below this is treated as ambient silence; boost real speech.
-const WAVE_NOISE_FLOOR = 0.012;
-const WAVE_GAIN = 3.5;
+const WAVE_DB_FLOOR = -52;
+const WAVE_DB_CEIL = -18;
+// Time constants in ms: ~30ms attack, ~160ms release (no perceivable lag,
+// no sudden jumps to full scale on consonant transients).
+const WAVE_ATTACK_MS = 28;
+const WAVE_RELEASE_MS = 150;
+// If AudioContext cannot leave "suspended" (mobile webview gesture lock), fall
+// back to a clean static waveform instead of fake or frozen bars.
+const WAVE_SUSPEND_FALLBACK_MS = 1200;
+const STATIC_WAVE_HEIGHTS_PX = [9, 15, 20, 14, 9];
 // Speech-to-text services (e.g. DeepSeek ASR) require 16-bit PCM WAV or Ogg
 // Opus; browsers record WebM/MP4, so recordings are converted to 16 kHz mono
 // WAV client-side before upload. The generic OpenAI/DashScope endpoints accept
@@ -390,7 +398,7 @@ function createStyles() {
 .vi-mic{touch-action:none;position:relative;overflow:visible}
 .vi-mic > svg{transition:opacity .12s}
 .vi-mic-wave{display:none;align-items:center;justify-content:center;gap:1.5px;width:16px;height:20px;pointer-events:none}
-.vi-mic-wave i{display:block;width:2px;height:2px;border-radius:1px;background:currentColor}
+.vi-mic-wave i{display:block;width:2px;height:3px;border-radius:1px;background:currentColor}
 .vi-mic.is-recording > svg{display:none}
 .vi-mic.is-recording .vi-mic-wave{display:inline-flex}
 .vi-mic.is-recording,.composer-dock .composer-dock-button.vi-mic.is-recording{color:#e5484d}
@@ -462,8 +470,11 @@ class VoiceInputPlugin {
   private waveCtx: AudioContext | null = null;
   private waveSource: MediaStreamAudioSourceNode | null = null;
   private waveAnalyser: AnalyserNode | null = null;
-  private waveSamples: Uint8Array<ArrayBuffer> | null = null;
-  private waveLevel = 0;
+  private waveSamples: Float32Array<ArrayBuffer> | null = null;
+  private waveBarLevels: number[] = new Array(WAVE_BAR_COUNT).fill(0);
+  private waveLastTickAt = 0;
+  private waveStartedAt = 0;
+  private waveState: "idle" | "starting" | "live" | "static" = "idle";
   private pointerId: number | null = null;
   private pointerStartY: number | null = null;
   private cancelArmed = false;
@@ -653,6 +664,7 @@ class VoiceInputPlugin {
       token();
       polishToken();
       settingsToken();
+      this.disposeWave();
       if (this.host === host) this.host = null;
     };
   }
@@ -736,6 +748,7 @@ class VoiceInputPlugin {
         else this.finishRecordingAttempt(true);
         return;
       }
+      this.ensureWaveAudioContext();
       this.pointerHeld = true;
       this.pointerId = e.pointerId;
       this.pointerStartY = e.clientY;
@@ -800,6 +813,7 @@ class VoiceInputPlugin {
     }
     this.host = host;
     return () => {
+      this.disposeWave();
       if (this.host === host) this.host = null;
     };
   }
@@ -945,6 +959,7 @@ class VoiceInputPlugin {
       return;
     }
 
+    this.ensureWaveAudioContext();
     this.spaceHeld = true;
     this.holdTriggered = false;
     this.holdTarget = e.target;
@@ -1103,9 +1118,13 @@ class VoiceInputPlugin {
     this.holdTarget = null;
     this.resetSpaceTracking();
     if (this.holdTimer !== null) {
-      // Short press (<= HOLD_MS): leave native space input intact.
+      // Short press (<= HOLD_MS): leave native space input intact and release
+      // the prewarmed AudioContext if recording never started.
       window.clearTimeout(this.holdTimer);
       this.holdTimer = null;
+      if (this.phase !== "recording" && this.waveCtx?.state === "running") {
+        void Promise.resolve(this.waveCtx.suspend?.()).catch(() => {});
+      }
       return;
     }
     if (wasHeld && wasTriggered) {
@@ -1166,67 +1185,162 @@ class VoiceInputPlugin {
     }
   };
 
-  private startWave(stream: MediaStream) {
-    this.stopWave();
+  /**
+   * Create/resume AudioContext synchronously inside a user gesture (pointerdown
+   * or keydown) so mobile WebViews / Safari do not leave it in "suspended"
+   * state after the async getUserMedia() prompt resolves.
+   */
+  private ensureWaveAudioContext(): AudioContext | null {
     const AudioCtx =
       window.AudioContext ??
       (window as unknown as { webkitAudioContext?: typeof AudioContext })
         .webkitAudioContext;
-    if (!AudioCtx) return;
+    if (!AudioCtx) return null;
     try {
-      const ctx = new AudioCtx();
+      if (!this.waveCtx || this.waveCtx.state === "closed") {
+        this.waveCtx = new AudioCtx();
+      }
+      if (this.waveCtx.state !== "running" && this.waveCtx.resume) {
+        void this.waveCtx.resume().catch(() => {});
+      }
+      return this.waveCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  private startWave(stream: MediaStream) {
+    this.stopWaveSource();
+    const ctx = this.ensureWaveAudioContext();
+    if (!ctx) {
+      this.useStaticWave();
+      return;
+    }
+    try {
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      // Short window (~4ms at 48kHz with fftSize 256 -> still 5ms); small fft
-      // plus peak sampling avoids averaging a whole syllable into a flat line.
-      analyser.fftSize = 256;
+      // 1024 samples @48kHz ≈ 21ms window: covers a full vocal period so RMS
+      // is steady within a syllable yet tracks speech amplitude in real time.
+      analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0;
       source.connect(analyser);
-      this.waveCtx = ctx;
       this.waveSource = source;
       this.waveAnalyser = analyser;
-      this.waveSamples = new Uint8Array(analyser.fftSize);
+      this.waveSamples = new Float32Array(analyser.fftSize);
+      this.waveBarLevels.fill(0);
+      this.waveLastTickAt = performance.now();
+      this.waveStartedAt = Date.now();
+      this.waveState = "starting";
+      this.micBtn?.setAttribute("data-wave-state", "starting");
       void ctx.resume?.().catch(() => {});
-      const tick = () => {
-        if (!this.waveAnalyser || !this.waveSamples) return;
-        this.waveAnalyser.getByteTimeDomainData(this.waveSamples);
-        let peak = 0;
-        for (const value of this.waveSamples) {
-          const amplitude = Math.abs(value - 128) / 128;
-          if (amplitude > peak) peak = amplitude;
-        }
-        const target = Math.min(
-          1,
-          Math.max(0, peak - WAVE_NOISE_FLOOR) * WAVE_GAIN,
+
+      const levelToUnit = (rms: number) => {
+        const db = 20 * Math.log10(Math.max(rms, 1e-6));
+        return Math.max(
+          0,
+          Math.min(1, (db - WAVE_DB_FLOOR) / (WAVE_DB_CEIL - WAVE_DB_FLOOR)),
         );
-        // No smoothing filter on the live level: attack and release are
-        // immediate on every animation frame.
-        this.waveLevel = target;
-        this.paintWave();
+      };
+      const smooth = (current: number, target: number, dtMs: number) => {
+        const tau = target > current ? WAVE_ATTACK_MS : WAVE_RELEASE_MS;
+        const alpha = 1 - Math.exp(-dtMs / tau);
+        return current + (target - current) * alpha;
+      };
+
+      const tick = (now: number) => {
+        const analyserNow = this.waveAnalyser;
+        const samples = this.waveSamples;
+        if (!analyserNow || !samples || !this.waveCtx) return;
+        const dtMs = Math.min(80, Math.max(1, now - this.waveLastTickAt));
+        this.waveLastTickAt = now;
+
+        // Context suspended by browser policy: keep trying to resume inside
+        // active gestures; fall back to a static wave if never unlocked.
+        if (this.waveCtx.state === "suspended") {
+          if (Date.now() - this.waveStartedAt >= WAVE_SUSPEND_FALLBACK_MS) {
+            this.useStaticWave();
+            return;
+          }
+          this.waveRaf = window.requestAnimationFrame(tick);
+          return;
+        }
+
+        analyserNow.getFloatTimeDomainData(samples);
+        const sliceLen = Math.floor(samples.length / WAVE_BAR_COUNT);
+        let totalSq = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const v = samples[i] ?? 0;
+          totalSq += v * v;
+        }
+        const overallLevel = levelToUnit(Math.sqrt(totalSq / samples.length));
+        for (let b = 0; b < WAVE_BAR_COUNT; b++) {
+          let sliceSq = 0;
+          const base = b * sliceLen;
+          for (let j = 0; j < sliceLen; j++) {
+            const v = samples[base + j] ?? 0;
+            sliceSq += v * v;
+          }
+          const sliceLevel = levelToUnit(Math.sqrt(sliceSq / sliceLen));
+          // Blend overall loudness (cohesive volume response) with the slice
+          // envelope (organic per-bar movement) and fixed contour weights.
+          const target =
+            (0.65 * overallLevel + 0.35 * sliceLevel) *
+            (WAVE_BAR_WEIGHTS[b] ?? 0.8);
+          this.waveBarLevels[b] = smooth(
+            this.waveBarLevels[b] ?? 0,
+            target,
+            dtMs,
+          );
+        }
+        this.waveState = "live";
+        this.paintWave(overallLevel);
         this.waveRaf = window.requestAnimationFrame(tick);
       };
       this.waveRaf = window.requestAnimationFrame(tick);
     } catch {
-      this.stopWave();
+      this.useStaticWave();
     }
-    this.paintWave();
+    this.paintWave(0);
   }
 
-  private paintWave() {
-    const level = Math.max(0, Math.min(1, this.waveLevel));
+  private useStaticWave() {
+    if (this.waveRaf !== null) {
+      window.cancelAnimationFrame(this.waveRaf);
+      this.waveRaf = null;
+    }
+    this.waveState = "static";
+    this.micBtn?.setAttribute("data-wave-state", "static");
+    const bars = this.micBtn?.querySelectorAll<HTMLElement>(".vi-mic-wave i");
+    bars?.forEach((bar, i) => {
+      bar.style.height = `${STATIC_WAVE_HEIGHTS_PX[i] ?? 10}px`;
+    });
+    this.micBtn?.setAttribute("data-wave-level", "0.000");
+  }
+
+  private paintWave(overallLevel: number) {
     const bars = this.micBtn?.querySelectorAll<HTMLElement>(".vi-mic-wave i");
     if (bars?.length) {
       bars.forEach((bar, index) => {
-        // Every bar reacts on the same frame (zero history lag); fixed envelope
-        // weights keep a microphone-shaped wave (taller center, shorter sides).
-        const weight = WAVE_BAR_WEIGHTS[index] ?? 0.84;
-        const height =
-          WAVE_MIN_PX +
-          (WAVE_MAX_PX - WAVE_MIN_PX) * Math.pow(level, 0.75) * weight;
-        bar.style.height = `${Math.max(WAVE_MIN_PX, height).toFixed(1)}px`;
+        const lvl = this.waveBarLevels[index] ?? overallLevel;
+        const height = WAVE_MIN_PX + (WAVE_MAX_PX - WAVE_MIN_PX) * lvl;
+        bar.style.height = `${Math.max(WAVE_MIN_PX, height).toFixed(2)}px`;
       });
     }
-    this.micBtn?.setAttribute("data-wave-level", level.toFixed(3));
+    this.micBtn?.setAttribute("data-wave-level", overallLevel.toFixed(3));
+    if (this.waveState !== "idle") {
+      this.micBtn?.setAttribute("data-wave-state", this.waveState);
+    }
+  }
+
+  private stopWaveSource() {
+    try {
+      this.waveSource?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.waveSource = null;
+    this.waveAnalyser = null;
+    this.waveSamples = null;
   }
 
   private stopWave() {
@@ -1234,22 +1348,29 @@ class VoiceInputPlugin {
       window.cancelAnimationFrame(this.waveRaf);
       this.waveRaf = null;
     }
-    try {
-      this.waveSource?.disconnect();
-    } catch {
-      /* ignore */
-    }
-    try {
-      void this.waveCtx?.close?.();
-    } catch {
-      /* ignore */
-    }
-    this.waveSource = null;
-    this.waveAnalyser = null;
-    this.waveSamples = null;
+    this.stopWaveSource();
+    this.waveBarLevels.fill(0);
+    this.waveState = "idle";
+    this.micBtn?.removeAttribute("data-wave-state");
+    this.micBtn?.setAttribute("data-wave-level", "0.000");
+    const bars = this.micBtn?.querySelectorAll<HTMLElement>(".vi-mic-wave i");
+    bars?.forEach((bar) => {
+      bar.style.height = `${WAVE_MIN_PX}px`;
+    });
+  }
+
+  /** Close the pooled AudioContext only when the plugin unregisters. */
+  private disposeWave() {
+    this.stopWave();
+    const ctx = this.waveCtx;
     this.waveCtx = null;
-    this.waveLevel = 0;
-    this.paintWave();
+    if (ctx && ctx.state !== "closed") {
+      try {
+        void Promise.resolve(ctx.close?.()).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   private releaseRecording(source: HoldSource) {

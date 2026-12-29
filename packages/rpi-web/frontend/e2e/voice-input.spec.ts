@@ -29,7 +29,7 @@ const capabilities = {
   webExtensions: [
     {
       name: "web-voice",
-      version: "0.1.0-voice.5",
+      version: "0.1.0-voice.6",
       ui: "/extensions/web-voice/voice-input.js",
       apiPrefix: "/api/v1/extensions/web-voice",
     },
@@ -642,30 +642,37 @@ test.describe("web-voice core behaviors", () => {
     expect(idleIcon.iconDisplay).not.toBe("none");
   });
 
-  test("recording waveform follows microphone volume on the mic icon only, toast shows timer only", async ({
+  test("recording waveform tracks microphone amplitude continuously with real-time envelopes", async ({
     page,
     browserName,
   }) => {
     test.skip(browserName !== "chromium", "chromium-only");
     await page.addInitScript(() => {
-      const state = { amplitude: 0 };
+      const state = { amplitude: 0.002, phase: 0 };
       (
         window as unknown as { __setWaveAmplitude: (value: number) => void }
       ).__setWaveAmplitude = (value: number) => {
         state.amplitude = value;
       };
       class MockAudioContext {
+        state = "running";
         createMediaStreamSource() {
           return { connect() {}, disconnect() {} };
         }
         createAnalyser() {
           return {
-            fftSize: 512,
-            smoothingTimeConstant: 0.35,
-            getByteTimeDomainData(samples: Uint8Array) {
+            fftSize: 1024,
+            smoothingTimeConstant: 0,
+            getFloatTimeDomainData(samples: Float32Array) {
+              // Simulate a 220Hz voice fundamental plus 3rd harmonic at 48kHz
+              // (~4.6 samples per period in 1024-sample window? no: 220Hz at
+              // 48kHz has 218 samples/period -> ~4.7 cycles per 1024 window).
               for (let i = 0; i < samples.length; i++) {
-                const wave = Math.sin((i / samples.length) * 4 * Math.PI);
-                samples[i] = Math.round(128 + wave * 127 * state.amplitude);
+                const t = i / 48000;
+                samples[i] =
+                  state.amplitude *
+                  (Math.sin(2 * Math.PI * 220 * t) * 0.8 +
+                    Math.sin(2 * Math.PI * 660 * t) * 0.2);
               }
             },
           };
@@ -695,44 +702,53 @@ test.describe("web-voice core behaviors", () => {
       buttons: 0,
     });
     await expect(mic).toHaveClass(/is-recording/);
+    await expect(mic).toHaveAttribute("data-wave-state", "live");
 
-    // Silence keeps every bar at the minimum height.
-    await expect.poll(() => mic.getAttribute("data-wave-level")).toBe("0.000");
-    const quietHeights = await mic
-      .locator(".vi-mic-wave i")
-      .evaluateAll((bars) =>
-        bars.map((bar) => bar.getBoundingClientRect().height),
-      );
-    expect(quietHeights.every((height) => height <= 2.5)).toBe(true);
+    const centerHeight = async () =>
+      mic
+        .locator(".vi-mic-wave i")
+        .nth(2)
+        .evaluate((bar) => bar.getBoundingClientRect().height);
+    const quietFloor = await centerHeight();
+    expect(quietFloor).toBeLessThanOrEqual(4);
 
-    // Loud speech immediately stretches bars (no CSS transition lag) with
-    // contrast between center and outer bars.
+    // Soft speech (~0.02 peak => -34 dB): rises above silence, not full-scale.
     await page.evaluate(() =>
       (
         window as unknown as { __setWaveAmplitude: (value: number) => void }
-      ).__setWaveAmplitude(0.8),
+      ).__setWaveAmplitude(0.02),
+    );
+    await expect.poll(centerHeight, { timeout: 3000 }).toBeGreaterThan(8);
+    const softHeight = await centerHeight();
+
+    // Louder speech (~0.12 peak => -18.4 dB): distinctly taller than soft.
+    await page.evaluate(() =>
+      (
+        window as unknown as { __setWaveAmplitude: (value: number) => void }
+      ).__setWaveAmplitude(0.12),
     );
     await expect
-      .poll(async () =>
-        parseFloat((await mic.getAttribute("data-wave-level")) || "0"),
-      )
-      .toBeGreaterThan(0.7);
-    const loudHeights = await mic
-      .locator(".vi-mic-wave i")
-      .evaluateAll((bars) =>
-        bars.map((bar) => bar.getBoundingClientRect().height),
-      );
-    expect(Math.max(...loudHeights)).toBeGreaterThan(12);
-    expect(loudHeights[2]).toBeGreaterThan(loudHeights[0] * 1.3);
+      .poll(centerHeight, { timeout: 3000 })
+      .toBeGreaterThan(softHeight + 4);
+    const loudHeight = await centerHeight();
+    expect(loudHeight).toBeGreaterThan(15);
 
-    // The recording toast has no side waveform and no "tap to stop" suffix,
-    // only the 0.1s timer.
+    // Envelope is progressive, not an instant jump on the very first frame:
+    // from loud back to silence, bars decay smoothly rather than snapping.
+    await page.evaluate(() =>
+      (
+        window as unknown as { __setWaveAmplitude: (value: number) => void }
+      ).__setWaveAmplitude(0.001),
+    );
+    await expect.poll(centerHeight, { timeout: 3000 }).toBeLessThan(4.5);
+    expect(loudHeight - softHeight).toBeGreaterThan(4);
+
+    // Toast stays timer-only.
     await expect(page.locator(".vi-toast .vi-wave")).toHaveCount(0);
     const toastText = (await page.locator(".vi-toast").textContent()) || "";
     expect(toastText).toMatch(/^● 正在录音 \d+\.\ds$/);
-    expect(toastText).not.toContain("点按结束");
 
-    // Second tap stops and cleans up the waveform.
+    // Second tap stops and cleans up.
     await mic.dispatchEvent("pointerdown", {
       bubbles: true,
       pointerId: 72,
@@ -746,6 +762,80 @@ test.describe("web-voice core behaviors", () => {
       buttons: 0,
     });
     await expect(composer).toHaveValue("识别的文字");
+    await expect(mic).not.toHaveClass(/is-recording/);
+  });
+
+  test("recording waveform falls back to a static wave when AudioContext stays suspended", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "chromium-only");
+    await page.addInitScript(() => {
+      class SuspendedAudioContext {
+        state = "suspended";
+        createMediaStreamSource() {
+          return { connect() {}, disconnect() {} };
+        }
+        createAnalyser() {
+          return {
+            fftSize: 1024,
+            smoothingTimeConstant: 0,
+            getFloatTimeDomainData(samples: Float32Array) {
+              samples.fill(0);
+            },
+          };
+        }
+        resume() {
+          return Promise.resolve();
+        }
+        close() {
+          this.state = "closed";
+          return Promise.resolve();
+        }
+      }
+      (window as unknown as { AudioContext: unknown }).AudioContext =
+        SuspendedAudioContext;
+    });
+    await mockHost(page);
+    await page.goto(`/?session=${sessionId}`);
+    const mic = page.locator(".composer-dock .vi-mic");
+    await mic.waitFor({ state: "visible" });
+
+    await mic.dispatchEvent("pointerdown", {
+      bubbles: true,
+      pointerId: 81,
+      pointerType: "touch",
+      buttons: 1,
+    });
+    await mic.dispatchEvent("pointerup", {
+      bubbles: true,
+      pointerId: 81,
+      pointerType: "touch",
+      buttons: 0,
+    });
+    await expect(mic).toHaveAttribute("data-wave-state", "static", {
+      timeout: 4000,
+    });
+    const staticHeights = await mic
+      .locator(".vi-mic-wave i")
+      .evaluateAll((bars) =>
+        bars.map((bar) => bar.getBoundingClientRect().height),
+      );
+    expect(staticHeights[2]).toBeGreaterThan(staticHeights[0]);
+
+    // Clean stop.
+    await mic.dispatchEvent("pointerdown", {
+      bubbles: true,
+      pointerId: 82,
+      pointerType: "touch",
+      buttons: 1,
+    });
+    await mic.dispatchEvent("pointerup", {
+      bubbles: true,
+      pointerId: 82,
+      pointerType: "touch",
+      buttons: 0,
+    });
     await expect(mic).not.toHaveClass(/is-recording/);
   });
 

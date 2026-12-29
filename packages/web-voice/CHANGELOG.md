@@ -7,6 +7,14 @@
 - Backend STT/polish/config API moved to the extension-owned `web-voice-backend` crate, mounted through the generic `rpi_httpcore::WebExtensionBackend` contract only while the `web-voice` manifest is installed (issue #639). Routes, config path and `RPI_VOICE_INPUT_*` environment compatibility are unchanged.
 
 
+## [0.1.0-voice.6] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.5...web-voice-v0.1.0-voice.6) - 2026-12-29
+
+### Fixed
+
+- 修复麦克风声波不随音量变化、偶发突然跳满的问题：在用户手势同步阶段预先创建并 `resume()` `AudioContext`（避免 `await getUserMedia` 后创建导致移动端 WebView/Safari 处于 `suspended` 挂起态而读数恒 0）。
+- 采样改为 `getFloatTimeDomainData`（无 8-bit 量化台阶）+ dBFS 分贝映射（-48dB ~ -14dB），并采用快起慢落非对称包络平滑单帧毛刺；每根柱按相邻频段能量与总响度混合，既能跟随说话幅度连续变化又不突跳。
+- 若浏览器策略持续挂起 `AudioContext`（1.2s 内未能进入 `running`），自动降级为干净的静态波形图标，不展示无响应的假动画。
+
 ## [0.1.0-voice.5] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.4...web-voice-v0.1.0-voice.5) - 2026-12-29
 
 ### Changed
