@@ -8846,12 +8846,11 @@ export default function App() {
             )}
 
             {desktopComposerReady && (
-              <form
-                className={`composer-area${hasExtensionDock ? " has-dock" : ""}`}
-                onSubmit={submitDesktopPrompt}
-              >
-                <ComposerDock />
-                <div className="composer">
+              <form className="composer-area" onSubmit={submitDesktopPrompt}>
+                <div
+                  className={`composer${hasExtensionDock ? " has-dock" : ""}`}
+                >
+                  <ComposerDock />
                   <textarea
                     ref={textareaGrow}
                     rows={1}
@@ -8889,10 +8888,9 @@ export default function App() {
               </form>
             )}
             {workspace.composer && <form
-              className={`composer-area${dialog ? " composer-area-answering" : ""}${hasExtensionDock ? " has-dock" : ""}`}
+              className={`composer-area${dialog ? " composer-area-answering" : ""}`}
               onSubmit={submit}
             >
-              {!dialog && <ComposerDock />}
               {/* The pending question covers the composer's own box instead of
                   stacking above it: the column keeps its height, the answer box
                   appears where the user already types, and nothing has to be
@@ -8979,12 +8977,13 @@ export default function App() {
                 </div>
               )}
               <div
-                className={`composer${dropping ? " composer-dropping" : ""}`}
+                className={`composer${dropping ? " composer-dropping" : ""}${hasExtensionDock && !dialog ? " has-dock" : ""}`}
                 onDragEnter={onComposerDragEnter}
                 onDragOver={onComposerDragOver}
                 onDragLeave={onComposerDragLeave}
                 onDrop={onComposerDrop}
               >
+                {!dialog && <ComposerDock />}
                 <input
                   ref={fileInputRef}
                   type="file"

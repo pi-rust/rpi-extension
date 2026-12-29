@@ -2,6 +2,7 @@
 
 ## 0.2.19-preview
 
+- Render the composer extension dock as the first row inside the composer card instead of a separate tab protruding above it: no dock border/fill/negative margin, so the card border wraps it 1:1 and it no longer covers the scrolling transcript.
 - Remove the redundant composer dock settings slot (slot 6); use the sidebar Extensions entry instead.
 - Replace footer text symbols with selected grayscale Lucide icons (cache hit Database, context Gauge, session work Timer kept; TTFT Hourglass avoids timer overlap).
 - *(web)* extension backends mount through the generic `WebExtensionBackend` contract; `web-voice`'s STT/polish/config backend now lives in the extension-owned `web-voice-backend` crate instead of hardcoded `rpi-httpcore` routes ([#639](https://github.com/pi-rust/rpi-extension/issues/639))
