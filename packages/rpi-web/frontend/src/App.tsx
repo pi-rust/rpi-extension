@@ -6049,6 +6049,7 @@ export default function App() {
       automatic = false,
       source: "transcript" | "timeline" = "transcript",
       requestedBeforeId?: string,
+      keepFollowing = false,
     ) => {
       const effectiveFirstId = requestedBeforeId ?? firstId;
       const navigation = navigationRevision.current;
@@ -6116,10 +6117,14 @@ export default function App() {
           nextId !== request.beforeId,
         );
         // Keep the current visible row fixed before prepending older rows.
-        // Prepending explicitly means reading history, not following the tail
-        // (short windows can be both near-top and near-bottom at once).
-        followingRef.current = false;
-        setFollowing(false);
+        // A user paging gesture means reading history, not following the tail
+        // (short windows can be both near-top and near-bottom at once). The
+        // initial viewport fill still follows the tail so cold-start filling
+        // can release off-screen pages instead of pinning them open.
+        if (!keepFollowing) {
+          followingRef.current = false;
+          setFollowing(false);
+        }
         rememberTranscriptPosition(true);
         earlierPage.current = {
           messages: [...page.messages, ...(earlierPage.current?.messages ?? [])],
@@ -6258,7 +6263,7 @@ export default function App() {
       // Keep using the normal cursor and request lock. If several pages
       // collapse into a few rows, stop after three automatic reads.
       viewportFill.current.pages++;
-      void loadEarlier();
+      void loadEarlier(false, "transcript", undefined, true);
     };
     const observer = new ResizeObserver(fill);
     observer.observe(node);
