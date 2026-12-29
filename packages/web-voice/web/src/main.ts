@@ -10,7 +10,8 @@
  *   cancel trace and a top "取消语音" prompt; releasing past the threshold
  *   discards the recording without sending any STT request. A plain tap release
  *   keeps recording until the next tap stops it.
- * - Recording shows a live waveform that follows microphone volume, plus the
+ * - Recording replaces the mic icon with a waveform driven in real time by
+ *   microphone peak volume, while the top toast shows only the 0.1s timer.
  *   0.1s phase timer. Composer toolbar controls stay icon-only and frameless
  *   (12px icons matching the 12px host Paperclip icon) with zero hover / active
  *   / focus / tap feedback on any pointer.
@@ -37,9 +38,12 @@ const CANCEL_SWIPE_PX = 64;
 // bars while recording, and the recording toast shows them beside the timer.
 // Heights follow live microphone RMS level.
 const WAVE_BAR_COUNT = 5;
-const WAVE_BAR_WEIGHTS = [0.58, 0.84, 1, 0.84, 0.58];
+const WAVE_BAR_WEIGHTS = [0.52, 0.84, 1, 0.84, 0.52];
 const WAVE_MIN_PX = 2;
-const WAVE_MAX_PX = 12;
+const WAVE_MAX_PX = 20;
+// Peak amplitude below this is treated as ambient silence; boost real speech.
+const WAVE_NOISE_FLOOR = 0.012;
+const WAVE_GAIN = 3.5;
 // Speech-to-text services (e.g. DeepSeek ASR) require 16-bit PCM WAV or Ogg
 // Opus; browsers record WebM/MP4, so recordings are converted to 16 kHz mono
 // WAV client-side before upload. The generic OpenAI/DashScope endpoints accept
@@ -383,18 +387,13 @@ function createStyles() {
   style.textContent = `
 .vi-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:28px;height:28px;padding:0 10px;border:1px solid var(--line,#d9d9e0);border-radius:7px;background:var(--bg,#fff);color:var(--text,#333);font-size:12px;cursor:pointer;user-select:none;-webkit-user-select:none;outline:none}
 .vi-btn:focus,.vi-btn:focus-visible{outline:none;box-shadow:none}
-.vi-mic{touch-action:none;position:relative}
+.vi-mic{touch-action:none;position:relative;overflow:visible}
 .vi-mic > svg{transition:opacity .12s}
-.vi-mic-wave{display:none;align-items:center;justify-content:center;gap:2px;width:12px;height:12px;pointer-events:none}
-.vi-mic-wave i{display:block;width:2px;height:2px;border-radius:1px;background:currentColor;transition:height .06s linear}
+.vi-mic-wave{display:none;align-items:center;justify-content:center;gap:1.5px;width:16px;height:20px;pointer-events:none}
+.vi-mic-wave i{display:block;width:2px;height:2px;border-radius:1px;background:currentColor}
 .vi-mic.is-recording > svg{display:none}
 .vi-mic.is-recording .vi-mic-wave{display:inline-flex}
 .vi-mic.is-recording,.composer-dock .composer-dock-button.vi-mic.is-recording{color:#e5484d}
-.vi-toast{display:flex;align-items:center;justify-content:center;gap:8px}
-.vi-toast-text{display:inline-block}
-.vi-wave{display:none;align-items:center;justify-content:center;gap:2px;height:12px;flex:none}
-.vi-wave.is-visible{display:inline-flex}
-.vi-wave i{display:block;width:2px;height:2px;border-radius:1px;background:currentColor;transition:height .06s linear}
 .vi-cancel-trace{position:fixed;z-index:100001;display:none;flex-direction:column;align-items:center;gap:6px;width:72px;margin-left:-36px;pointer-events:none}
 .vi-cancel-trace.is-visible{display:flex}
 .vi-cancel-trace-label{padding:3px 10px;border-radius:999px;background:rgba(24,24,28,.88);color:#fff;font-size:11px;font-weight:600;line-height:1.3;white-space:nowrap;box-shadow:0 2px 10px rgba(0,0,0,.24)}
@@ -413,7 +412,7 @@ function createStyles() {
 .vi-toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:100000;max-width:min(92vw,520px);padding:10px 16px;border-radius:10px;background:rgba(24,24,28,.94);color:#fff;font-size:13px;line-height:1.45;box-shadow:0 8px 28px rgba(0,0,0,.28);text-align:center;pointer-events:none;opacity:0;transition:opacity .16s;white-space:pre-wrap;word-break:break-word}
 .vi-toast.is-visible{opacity:1}
 .vi-toast.vi-error{background:rgba(185,28,28,.96)}
-.vi-toast.vi-recording{background:rgba(185,28,28,.94)}
+.vi-toast.vi-recording{background:rgba(185,28,28,.94);white-space:nowrap}
 .vi-toast.vi-ok{background:rgba(24,120,68,.95)}
 .vi-settings-form{display:flex;flex-direction:column;gap:8px}
 .vi-settings-section{border:1px solid var(--line,#e3e3e8);border-radius:10px;padding:12px;margin-bottom:4px}
@@ -508,10 +507,7 @@ class VoiceInputPlugin {
               `● 正在录音 ${secs}s（松开结束）`,
               `● Recording ${secs}s (release to finish)`,
             )
-          : tr(
-              `● 正在录音 ${secs}s（点按结束）`,
-              `● Recording ${secs}s (tap to stop)`,
-            );
+          : tr(`● 正在录音 ${secs}s`, `● Recording ${secs}s`);
       case "transcribing":
         return tr(`● 正在识别语音 ${secs}s`, `● Transcribing ${secs}s`);
       case "polishing":
@@ -522,23 +518,7 @@ class VoiceInputPlugin {
   private refreshStageToast() {
     if (!this.toastStage || !this.toastEl) return;
     const text = this.stageToastText(this.toastStage);
-    const textEl = this.toastEl.querySelector<HTMLElement>(".vi-toast-text");
-    if (textEl) {
-      if (textEl.textContent !== text) textEl.textContent = text;
-    } else if (this.toastEl.textContent !== text) {
-      this.toastEl.textContent = text;
-    }
-    this.updateToastWaveVisibility();
-  }
-
-  private updateToastWaveVisibility() {
-    const visible =
-      this.toastStage === "recording" &&
-      !this.cancelArmed &&
-      !this.cancelTraceVisible;
-    this.toastEl
-      ?.querySelector(".vi-wave")
-      ?.classList.toggle("is-visible", visible);
+    if (this.toastEl.textContent !== text) this.toastEl.textContent = text;
   }
 
   private ensureToast(): HTMLDivElement {
@@ -547,7 +527,6 @@ class VoiceInputPlugin {
       el.className = "vi-toast";
       el.setAttribute("role", "status");
       el.setAttribute("aria-live", "polite");
-      el.innerHTML = `<span class="vi-wave" aria-hidden="true">${waveBarsMarkup()}</span><span class="vi-toast-text"></span>`;
       document.body.appendChild(el);
       this.toastEl = el;
     }
@@ -586,14 +565,11 @@ class VoiceInputPlugin {
     keepTimer = false,
   ) {
     const el = this.ensureToast();
-    const textEl = el.querySelector<HTMLElement>(".vi-toast-text");
-    if (textEl) textEl.textContent = text;
-    else el.textContent = text;
+    el.textContent = text;
     el.className = `vi-toast is-visible vi-${kind}`;
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.toastTimer = null;
     if (!keepTimer) this.toastStage = null;
-    this.updateToastWaveVisibility();
     if (durationMs > 0) {
       this.toastTimer = window.setTimeout(() => {
         el.classList.remove("is-visible");
@@ -716,7 +692,7 @@ class VoiceInputPlugin {
     this.cancelArmed = false;
     this.cancelTraceEl?.classList.remove("is-visible", "is-armed");
     this.micBtn?.classList.remove("is-cancelling");
-    this.updateToastWaveVisibility();
+    this.refreshStageToast();
   }
 
   private cancelRecording() {
@@ -1201,8 +1177,10 @@ class VoiceInputPlugin {
       const ctx = new AudioCtx();
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.35;
+      // Short window (~4ms at 48kHz with fftSize 256 -> still 5ms); small fft
+      // plus peak sampling avoids averaging a whole syllable into a flat line.
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0;
       source.connect(analyser);
       this.waveCtx = ctx;
       this.waveSource = source;
@@ -1212,16 +1190,18 @@ class VoiceInputPlugin {
       const tick = () => {
         if (!this.waveAnalyser || !this.waveSamples) return;
         this.waveAnalyser.getByteTimeDomainData(this.waveSamples);
-        let sum = 0;
+        let peak = 0;
         for (const value of this.waveSamples) {
-          const centered = (value - 128) / 128;
-          sum += centered * centered;
+          const amplitude = Math.abs(value - 128) / 128;
+          if (amplitude > peak) peak = amplitude;
         }
-        const rms = Math.sqrt(sum / this.waveSamples.length);
-        // Slightly boost quiet speech so the bars remain visibly responsive.
-        const target = Math.min(1, Math.max(0, rms * 3.2));
-        this.waveLevel = this.waveLevel + (target - this.waveLevel) * 0.3;
-        if (this.waveLevel < 0.002) this.waveLevel = 0;
+        const target = Math.min(
+          1,
+          Math.max(0, peak - WAVE_NOISE_FLOOR) * WAVE_GAIN,
+        );
+        // No smoothing filter on the live level: attack and release are
+        // immediate on every animation frame.
+        this.waveLevel = target;
         this.paintWave();
         this.waveRaf = window.requestAnimationFrame(tick);
       };
@@ -1234,23 +1214,19 @@ class VoiceInputPlugin {
 
   private paintWave() {
     const level = Math.max(0, Math.min(1, this.waveLevel));
-    const paint = (root: ParentNode | null, selector: string) => {
-      const bars = root?.querySelectorAll<HTMLElement>(selector);
-      if (!bars?.length) return;
+    const bars = this.micBtn?.querySelectorAll<HTMLElement>(".vi-mic-wave i");
+    if (bars?.length) {
       bars.forEach((bar, index) => {
-        const weight = WAVE_BAR_WEIGHTS[index] ?? 0.7;
+        // Every bar reacts on the same frame (zero history lag); fixed envelope
+        // weights keep a microphone-shaped wave (taller center, shorter sides).
+        const weight = WAVE_BAR_WEIGHTS[index] ?? 0.84;
         const height =
-          WAVE_MIN_PX + (WAVE_MAX_PX - WAVE_MIN_PX) * weight * level;
-        bar.style.height = `${Math.max(WAVE_MIN_PX, Math.round(height))}px`;
+          WAVE_MIN_PX +
+          (WAVE_MAX_PX - WAVE_MIN_PX) * Math.pow(level, 0.75) * weight;
+        bar.style.height = `${Math.max(WAVE_MIN_PX, height).toFixed(1)}px`;
       });
-    };
-    paint(this.micBtn, ".vi-mic-wave i");
-    paint(this.toastEl, ".vi-wave i");
-    const levelText = level.toFixed(3);
-    this.micBtn?.setAttribute("data-wave-level", levelText);
-    this.toastEl
-      ?.querySelector(".vi-wave")
-      ?.setAttribute("data-wave-level", levelText);
+    }
+    this.micBtn?.setAttribute("data-wave-level", level.toFixed(3));
   }
 
   private stopWave() {

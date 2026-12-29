@@ -29,7 +29,7 @@ const capabilities = {
   webExtensions: [
     {
       name: "web-voice",
-      version: "0.1.0-voice.4",
+      version: "0.1.0-voice.5",
       ui: "/extensions/web-voice/voice-input.js",
       apiPrefix: "/api/v1/extensions/web-voice",
     },
@@ -642,7 +642,7 @@ test.describe("web-voice core behaviors", () => {
     expect(idleIcon.iconDisplay).not.toBe("none");
   });
 
-  test("recording waveform follows microphone volume in the mic button and toast", async ({
+  test("recording waveform follows microphone volume on the mic icon only, toast shows timer only", async ({
     page,
     browserName,
   }) => {
@@ -705,46 +705,32 @@ test.describe("web-voice core behaviors", () => {
       );
     expect(quietHeights.every((height) => height <= 2.5)).toBe(true);
 
-    // Louder input raises the level and stretches the outer/inner bars unevenly.
+    // Loud speech immediately stretches bars (no CSS transition lag) with
+    // contrast between center and outer bars.
     await page.evaluate(() =>
       (
         window as unknown as { __setWaveAmplitude: (value: number) => void }
-      ).__setWaveAmplitude(0.5),
+      ).__setWaveAmplitude(0.8),
     );
     await expect
       .poll(async () =>
         parseFloat((await mic.getAttribute("data-wave-level")) || "0"),
       )
-      .toBeGreaterThan(0.45);
-    // Let the CSS height transition (.06s) settle before measuring bars.
-    await page.waitForTimeout(150);
+      .toBeGreaterThan(0.7);
     const loudHeights = await mic
       .locator(".vi-mic-wave i")
       .evaluateAll((bars) =>
         bars.map((bar) => bar.getBoundingClientRect().height),
       );
-    expect(Math.max(...loudHeights)).toBeGreaterThan(4);
-    expect(loudHeights[2]).toBeGreaterThan(loudHeights[0]);
+    expect(Math.max(...loudHeights)).toBeGreaterThan(12);
+    expect(loudHeights[2]).toBeGreaterThan(loudHeights[0] * 1.3);
 
-    // The recording toast also shows the waveform beside the 0.1s timer.
-    const toastWave = page.locator(".vi-toast .vi-wave");
-    await expect(toastWave).toHaveClass(/is-visible/);
-    await expect(toastWave.locator("i")).toHaveCount(5);
-    await expect(page.locator(".vi-toast")).toContainText(
-      /● 正在录音 \d+\.\ds（点按结束）/,
-    );
-
-    // Dropping the volume returns the bars toward silence.
-    await page.evaluate(() =>
-      (
-        window as unknown as { __setWaveAmplitude: (value: number) => void }
-      ).__setWaveAmplitude(0),
-    );
-    await expect
-      .poll(async () =>
-        parseFloat((await mic.getAttribute("data-wave-level")) || "1"),
-      )
-      .toBeLessThan(0.05);
+    // The recording toast has no side waveform and no "tap to stop" suffix,
+    // only the 0.1s timer.
+    await expect(page.locator(".vi-toast .vi-wave")).toHaveCount(0);
+    const toastText = (await page.locator(".vi-toast").textContent()) || "";
+    expect(toastText).toMatch(/^● 正在录音 \d+\.\ds$/);
+    expect(toastText).not.toContain("点按结束");
 
     // Second tap stops and cleans up the waveform.
     await mic.dispatchEvent("pointerdown", {
@@ -760,7 +746,7 @@ test.describe("web-voice core behaviors", () => {
       buttons: 0,
     });
     await expect(composer).toHaveValue("识别的文字");
-    await expect(toastWave).not.toHaveClass(/is-visible/);
+    await expect(mic).not.toHaveClass(/is-recording/);
   });
 
   test("Space long-press removes only the inserted space, never adjacent spaces or selected text", async ({

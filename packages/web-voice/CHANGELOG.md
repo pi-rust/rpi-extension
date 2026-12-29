@@ -7,6 +7,14 @@
 - Backend STT/polish/config API moved to the extension-owned `web-voice-backend` crate, mounted through the generic `rpi_httpcore::WebExtensionBackend` contract only while the `web-voice` manifest is installed (issue #639). Routes, config path and `RPI_VOICE_INPUT_*` environment compatibility are unchanged.
 
 
+## [0.1.0-voice.5] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.4...web-voice-v0.1.0-voice.5) - 2026-12-29
+
+### Changed
+
+- 录音声波只保留在麦克风按钮位置（替换原麦克风图标），移除顶部录音提示框左侧的波形动画。
+- 顶部录音提示改为纯 `正在录音 N.Ns`（0.1 秒精度），删除「点按结束」文案并禁止换行。
+- 音量响应改为每帧实时峰值采样（去掉平滑延迟与 CSS transition 延迟，放大高度行程至 2–20px，并保留非对称声波轮廓）。
+
 ## [0.1.0-voice.4] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.3...web-voice-v0.1.0-voice.4) - 2026-12-29
 
 ### Changed

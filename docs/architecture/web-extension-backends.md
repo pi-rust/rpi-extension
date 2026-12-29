@@ -31,7 +31,7 @@ A manifest keeps its existing shape:
 ```json
 {
   "name": "web-voice",
-  "version": "0.1.0-voice.4",
+  "version": "0.1.0-voice.5",
   "ui": "/extensions/web-voice/voice-input.js",
   "assetsPrefix": "/extensions/web-voice",
   "apiPrefix": "/api/v1/extensions/web-voice"
