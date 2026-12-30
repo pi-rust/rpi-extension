@@ -165,6 +165,7 @@ time.sleep(60)
     rpc = Rpc(command, env, repo)
     try:
         parent = rpc.call("get_state")["sessionId"]
+        assert "intercom_check" in rpc.call("get_available_tools")["effectiveActiveTools"]
         rpc.tool("spawn", role="writer", writePaths=["../escape"], expect_error=True)
         rpc.tool("spawn", role="writer", writePaths=[".git/config"], expect_error=True)
         created = rpc.tool("spawn", role="writer", writePaths=paths, persist=True)
@@ -714,7 +715,10 @@ def smoke(rpi, extension, mess, rounds=0, herdr=None):
                        "--no-context-files", "--no-prompt-templates", "--approve"]
             rpc = Rpc(command, env, root)
             try:
-                assert rpc.tool("list")["workers"] == []
+                assert "intercom_check" not in rpc.call("get_available_tools")["effectiveActiveTools"]
+                listing = rpc.tool("list")
+                assert listing["workers"] == []
+                assert listing["checks"]["available"] == [] and listing["checks"]["reason"]
                 panel = rpc.call("execute_command", command="/intercom", args="panel on")
                 assert "enabled" in panel["text"], panel
                 rpc.tool("spawn", role="forbidden", read=True, expect_error=True)
