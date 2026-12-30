@@ -135,6 +135,7 @@ impl Provider for WorkBuddy {
     ) -> AssistantMessageEventStream {
         // Only the adapter chooses the destination and auth headers. The host
         // owns the tool loop and replays tool results through the native API.
+        let context = crate::transport::replay_context(&self.model, context);
         let mut opts = options.clone();
         let request = uuid::Uuid::new_v4().simple().to_string();
         let conversation = opts
@@ -165,10 +166,10 @@ impl Provider for WorkBuddy {
                 self.client.clone(),
                 vec![self.model.clone()],
             )
-            .stream_simple(&self.model, context, &opts)
+            .stream_simple(&self.model, &context, &opts)
             .await
         } else {
-            crate::transport::stream(Some(&self.client), &self.model, context, &opts, false).await
+            crate::transport::stream(Some(&self.client), &self.model, &context, &opts, false).await
         };
         tokio::spawn(async move {
             while let Some(mut event) = source.next().await {

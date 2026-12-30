@@ -95,3 +95,31 @@ fn authorization_binds_the_account_only_after_both_checks_and_refreshes_it() {
     assert!(requests[6].0.contains("x-refresh-token: test-refresh"));
     assert!(!requests[6].0.contains("test-access"));
 }
+
+#[test]
+fn token_metadata_cannot_switch_accounts_or_disable_expiry_on_parse_error() {
+    let account = Account {
+        access: "fixture".into(),
+        uid: "u1".into(),
+        enterprise: Some("team".into()),
+    };
+    for bad in [
+        json!({"uid":"other"}),
+        json!({"enterpriseId":"other"}),
+        json!({"refreshToken":false}),
+        json!({"expiresAt":-1}),
+        json!({"expiresIn":"invalid"}),
+        json!({"expiresIn":u64::MAX}),
+        json!({"expiresAt":1}),
+    ] {
+        assert!(tokens(&account, &bad, "prior").is_err());
+    }
+    let kept = tokens(
+        &account,
+        &json!({"uid":"u1","enterpriseId":"team","expiresIn":3600}),
+        "prior",
+    )
+    .unwrap();
+    assert_eq!(kept["payload"]["refresh"], "prior");
+    assert!(kept["payload"]["expires_at"].as_i64().unwrap() > 0);
+}

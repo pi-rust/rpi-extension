@@ -155,10 +155,21 @@ fn access_token(data: &Value) -> Result<&str, String> {
 }
 
 fn tokens(account: &Account, data: &Value, previous: &str) -> Result<Value, String> {
-    let refresh = data["refreshToken"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(previous);
+    // A token may omit account metadata, but it cannot change the identity
+    // established by the account exchange or the host's saved binding.
+    if (!data["uid"].is_null() && data["uid"].as_str() != Some(&account.uid))
+        || (!data["enterpriseId"].is_null()
+            && data["enterpriseId"].as_str()
+                != Some(account.enterprise.as_deref().unwrap_or_default()))
+    {
+        return Err(INVALID.into());
+    }
+    let refresh = match &data["refreshToken"] {
+        Value::Null => previous,
+        Value::String(token) if token.is_empty() => previous,
+        Value::String(token) => token,
+        _ => return Err(INVALID.into()),
+    };
     if !refresh.is_empty() && !valid_token(refresh) {
         return Err(INVALID.into());
     }
@@ -166,10 +177,16 @@ fn tokens(account: &Account, data: &Value, previous: &str) -> Result<Value, Stri
         .duration_since(UNIX_EPOCH)
         .map_err(|_| INVALID)?
         .as_secs();
-    let expires = match data["expiresAt"].as_u64().filter(|n| *n > 0) {
+    // Missing expiry is allowed by the host. Malformed and negative values
+    // must not silently become credentials without an expiry.
+    let time_field = |key: &str| match &data[key] {
+        Value::Null => Ok(None),
+        value => value.as_u64().map(Some).ok_or(INVALID),
+    };
+    let expires = match time_field("expiresAt")?.filter(|n| *n > 0) {
         Some(ms) if ms >= 1_000_000_000_000 => ms / 1000,
         Some(seconds) => seconds,
-        None => match data["expiresIn"].as_u64() {
+        None => match time_field("expiresIn")? {
             Some(seconds) => now.checked_add(seconds).ok_or(INVALID)?,
             None => 0,
         },

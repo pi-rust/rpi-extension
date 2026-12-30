@@ -111,6 +111,36 @@ fn done(text: &str, input: u64, output: u64) -> String {
     )
 }
 
+fn mixed_history(model: &Model) -> Context {
+    let mut other =
+        rpi_ai::AssistantMessage::empty(model.api.clone(), "other-provider", &model.id, 1);
+    other.content = vec![
+        Content::thinking("private-previous-reasoning"),
+        Content::text("visible-answer"),
+    ];
+    let mut different = other.clone();
+    different.provider = model.provider.clone();
+    different.model = "other-model".into();
+    different.content = vec![
+        Content::thinking("other-model-reasoning"),
+        Content::text("second-answer"),
+    ];
+    Context::new(vec![
+        Message::User(UserMessage::new("first", 0)),
+        other.into(),
+        Message::User(UserMessage::new("second", 2)),
+        different.into(),
+        Message::User(UserMessage::new("Weather?", 3)),
+    ])
+}
+
+fn check_history(request: &Value) {
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("visible-answer") && messages.contains("second-answer"));
+    assert!(!messages.contains("private-previous-reasoning"));
+    assert!(!messages.contains("other-model-reasoning"));
+}
+
 #[tokio::test]
 async fn chat_stream_uses_host_tools_history_and_cancellation() {
     let thinking = chunk(json!({"reasoning_content":"planning"}), Value::Null);
@@ -135,7 +165,7 @@ async fn chat_stream_uses_host_tools_history_and_cancellation() {
     ]);
     let provider = local(&origin, "fixture-model");
     let model = &provider.model;
-    let mut ctx = Context::new(vec![Message::User(UserMessage::new("Weather?", 1))]);
+    let mut ctx = mixed_history(model);
     ctx.tools.push(Tool {
         name: "weather".into(),
         description: "Weather".into(),
@@ -301,7 +331,9 @@ async fn chat_stream_uses_host_tools_history_and_cancellation() {
         assert_eq!(body["stream"], true);
     }
     assert_eq!(requests[0].1["tools"][0]["function"]["name"], "weather");
+    check_history(&requests[0].1);
     let history = requests[1].1["messages"].as_array().unwrap();
+    assert!(history.iter().any(|m| m["reasoning_content"] == "planning"));
     assert!(history.iter().any(|m| m["role"] == "tool"
         && m["content"] == "sunny"
         && m["tool_call_id"] == "weather-1"));
@@ -320,7 +352,7 @@ async fn claude_uses_messages_with_the_same_account() {
     ].iter().map(|item| format!("event: {}\ndata: {item}\n\n",item["type"].as_str().unwrap())).collect();
     let (origin, worker) = server(vec![("POST /v1/messages", events)]);
     let provider = local(&origin, "claude-test");
-    let context = Context::new(vec![Message::User(UserMessage::new("example", 1))]);
+    let context = mixed_history(&provider.model);
     let reply = provider
         .stream_simple(&provider.model, &context, &SimpleStreamOptions::default())
         .await
@@ -334,4 +366,5 @@ async fn claude_uses_messages_with_the_same_account() {
         .0
         .contains("authorization: bearer fixture-private-token"));
     assert_eq!(requests[0].1["stream"], true);
+    check_history(&requests[0].1);
 }
