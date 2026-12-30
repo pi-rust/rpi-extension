@@ -117,7 +117,8 @@ def smoke(rpi, libraries):
             rpc = Rpc([rpi, "--mode", "rpc", "--offline", "--approve", "--no-session"], env, root)
             try:
                 assert "ask_user" in {x["name"] for x in rpc.call("get_commands")["commands"]}
-                parent = set(rpc.call("get_available_tools")["effectiveActiveTools"])
+                inventory = rpc.call("get_available_tools")
+                parent = set(inventory.get("effectiveActiveTools", inventory["activeTools"]))
                 assert COORDINATOR | SHARED | {"intercom_list"} <= parent
                 for mode in ["ask", "cancel", "delegate", "spawn", "ask"]:
                     verify_turn(rpc, mode, requests, parent)
