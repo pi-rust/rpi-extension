@@ -963,6 +963,22 @@ def check_tidy(host, frontend, server):
                 terminal.wait_screen("ready-tidy", timeout=10)
                 terminal.send(b"\x1b[<0;8;14m")
                 terminal.wait_screen("▸ 2 calls · read ×2")
+                # Start a drag only after an unrelated Bash clock has changed.
+                # A full-viewport equality check would discard this gesture.
+                y, row = next((i, row) for i, row in enumerate(rows(), 1) if "tidy fixture" in row)
+                x = row.index("tidy fixture") + 1
+                offset = len(terminal.output)
+                terminal.send(f"\x1b[<0;{x};{y}M".encode())
+                times = set()
+                deadline = time.monotonic() + 6
+                while len(times) < 2:
+                    terminal.receive(.1)
+                    times.update(r.strip() for r in rows() if re.fullmatch(r"● \d+\.\ds", r.strip()))
+                    assert time.monotonic() < deadline, (times, rows())
+                assert rows()[y-1] == row
+                terminal.send(f"\x1b[<32;{x+11};{y}M\x1b[<0;{x+11};{y}m".encode())
+                copied("tidy fixture", offset)
+                terminal.send(b"\x1b[F")  # Resume follow-end after selection.
                 # Keep the same query while the matching Bash output moves
                 # from a running card to a group. Enter must still find it.
                 terminal.send(b"/find ready-tidy\r")
@@ -1950,14 +1966,15 @@ def compare_widgets(host, frontend, server, fixture):
                     terminal.wait_screen("Tidy mode is on.")
                     terminal.send(b"inspect fixture\r")
                     terminal.wait_screen("2 tool calls")
-                    terminal.send(b"/rpc_ui_fixture side\r")
-                    terminal.wait_screen("Enter ask")
+                    lines, _, _ = capture_frame(terminal, "tidy open side", b"/rpc_ui_fixture side\r", "Enter ask")
                     for before, after in [("▸ 2 calls", "▾ 2 calls"), ("▾ 2 calls", "▸ 2 calls")]:
-                        lines, _ = screen(terminal.output, *terminal.size)
                         y = next(i for i, row in enumerate(lines, 1) if before in row)
-                        terminal.send(f"\x1b[<0;6;{y}M\x1b[<0;6;{y}m".encode())
-                        terminal.wait_screen(after)
-                        assert any("Enter ask" in row for row in screen(terminal.output, *terminal.size)[0])
+                        click = f"\x1b[<0;6;{y}M\x1b[<0;6;{y}m".encode()
+                        # The group header and side hint can arrive in separate
+                        # PTY reads. Require both in the same completed frame.
+                        lines, _, _ = capture_frame(terminal, "tidy split click", click, after)
+                        assert any(after in row for row in lines), lines
+                        assert any("Enter ask" in row for row in lines), lines
                     # A cross-pane release cancels the main drag. Ctrl+X must
                     # copy the last answer, never the abandoned selection.
                     offset = len(terminal.output)

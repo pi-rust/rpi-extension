@@ -267,15 +267,20 @@ struct MousePress {
     last_event: std::time::Instant,
 }
 
-// A live fold can replace the text under a stationary pointer without
-// changing the scroll offset. Compare only the visible window, not history.
-fn same_viewport(
+// The main transcript starts at screen row zero. Check every row touched by
+// the gesture, in either direction, but ignore unrelated live output (e.g.
+// Bash clocks). A drag into the dock stops at the last transcript row.
+fn same_selection_rows(
     old: &RenderedDocument,
     current: &RenderedDocument,
     top: usize,
     height: usize,
+    anchor: u16,
+    focus: u16,
 ) -> bool {
-    (top..top.saturating_add(height)).all(|row| old.line(row) == current.line(row))
+    let start = usize::from(anchor.min(focus));
+    let end = (usize::from(anchor.max(focus)) + 1).min(height);
+    (start..end).all(|row| old.line(top + row) == current.line(top + row))
 }
 
 pub struct Screen {
@@ -2324,7 +2329,7 @@ impl Screen {
 
     // Terminals can coalesce a short drag into Down and Up. Replay the
     // original press only once movement is known, including on that path.
-    fn start_drag(&self, press: &mut MousePress) -> bool {
+    fn start_drag(&self, press: &mut MousePress, focus: u16) -> bool {
         if matches!(press.phase, PressPhase::Dragging(..)) {
             return true;
         }
@@ -2338,7 +2343,14 @@ impl Screen {
                 return None;
             }
             let rows = view.rendered_document()?;
-            if !same_viewport(press.rows.as_deref()?, &rows, press.top, press.height) {
+            if !same_selection_rows(
+                press.rows.as_deref()?,
+                &rows,
+                press.top,
+                press.height,
+                press.down.row,
+                focus,
+            ) {
                 return None;
             }
             self.document.hold_selection(Some(rows));
@@ -2396,7 +2408,7 @@ impl Screen {
                 let Some(press) = pending.as_mut() else {
                     return;
                 };
-                if !self.start_drag(press) {
+                if !self.start_drag(press, mouse.row) {
                     *pending = None;
                     return;
                 }
@@ -2427,7 +2439,7 @@ impl Screen {
                     }
                     _ => {}
                 }
-                if !self.start_drag(&mut press) {
+                if !self.start_drag(&mut press, mouse.row) {
                     return;
                 }
                 self.terminal.handle_selection_mouse_event(&mouse);
@@ -3238,21 +3250,25 @@ mod editor_tests {
     use super::*;
 
     #[test]
-    fn resumed_selection_requires_the_same_visible_rows() {
+    fn resumed_selection_validates_only_the_rows_between_its_endpoints() {
         let page = |rows: &[&str]| {
             RenderedDocument::from_lines(rows.iter().map(|s| s.to_string()).collect())
         };
-        let original = page(&["above", "tool output", "reply", "below"]);
-        let unchanged = page(&["older", "tool output", "reply", "next"]);
-        let folded = page(&["above", "summary", "other output", "reply"]);
-        assert!(same_viewport(&original, &unchanged, 1, 2));
-        assert!(!same_viewport(&original, &folded, 1, 2));
-        assert!(!same_viewport(
-            &original,
-            &page(&["above", "tool output"]),
-            1,
-            2
-        ));
+        let original = page(&["above", "tool output", "reply", "below", "● 1.0s"]);
+        let tick = page(&["older", "tool output", "reply", "below", "● 1.2s"]);
+        let folded = page(&["above", "tool output", "summary", "below", "● 1.0s"]);
+        let same = |other: &RenderedDocument, start, end| {
+            same_selection_rows(&original, other, 1, 4, start, end)
+        };
+        assert!(same(&tick, 0, 0));
+        assert!(same(&tick, 0, 2));
+        assert!(same(&tick, 2, 0));
+        assert!(!same(&tick, 0, 3));
+        assert!(!same(&tick, 3, 0));
+        assert!(!same(&folded, 0, 2));
+        assert!(!same(&folded, 1, 1));
+        assert!(!same(&page(&["above", "tool output"]), 0, 1));
+        assert!(same_selection_rows(&original, &tick, 1, 3, 0, 8));
     }
 
     #[test]
