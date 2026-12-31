@@ -383,10 +383,11 @@ without adding summaries or changing the saved messages or model context.
 
 - In fullscreen, click a group to list its calls. Click a call to inspect its
   arguments and output. Click again to close it. Drag to select text as usual.
-  Transcript updates wait until the button is released. If the terminal
-  loses focus, resizes or stops sending drag events for 15 seconds, the
-  pending selection is cancelled. Ctrl+X can copy the original selection
-  again after a group expands or folds.
+  A simple press leaves live output running. During a drag the transcript
+  stays stable until release or one second without movement. A late release
+  at the same cell can still copy the original text for up to 15 seconds.
+  Ctrl+X can repeat a copy across folding. A new selection or submitted
+  prompt clears the previous mouse selection.
 - In both regular and fullscreen mode, Ctrl+O expands all tool output. Press
   it again to return to groups. A session saved with all outputs expanded
   starts expanded. Ctrl+T continues to control thinking visibility.

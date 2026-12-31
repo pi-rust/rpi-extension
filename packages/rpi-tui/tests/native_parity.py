@@ -919,10 +919,11 @@ def check_tidy(host, frontend, server):
             terminal.resize(58, 116)
             terminal.wait_screen("(fixture) parity-model")
             original = prefs.read_bytes()
-            terminal.send(b"/tid")
+            # A lost release must not freeze output, even with Tidy off.
+            terminal.send(b"\x1b[<0;8;14M/tid")
             terminal.wait_screen("→ /tidy Show Tidy mode")
             terminal.send(b"y\r")
-            terminal.wait_screen("Tidy mode is off.")
+            terminal.wait_screen("Tidy mode is off.", timeout=5)
             assert prefs.read_bytes() == original
             terminal.send(b"/tidy on off\r")
             terminal.wait_screen("Usage: /tidy on|off")
@@ -958,15 +959,24 @@ def check_tidy(host, frontend, server):
                 while not (project / "started-write").exists():
                     assert time.monotonic() < deadline, rows()
                     terminal.receive(.05)
-                terminal.send(release)
-                copied("release-tidy", offset)
-                terminal.wait_screen("ready-write")
+                # The next tool must become visible even if Up never arrives.
+                # Thawing the view must refresh the search and must not write
+                # to the clipboard until the matching release arrives.
+                terminal.wait_screen("ready-write", timeout=6)
                 terminal.wait_screen("▾ 3 calls · read ×2 · bash ×1")
                 terminal.wait_screen("+ 1│ after-write")
+                assert any(re.search(r"Search: ready-tidy +1/1$", row) for row in rows()), rows()
+                assert b"\x1b]52;" not in terminal.output[offset:]
+                terminal.send(release)
+                copied("release-tidy", offset)
                 capture_frame(terminal, "tidy live search", b"\r", re.compile(r"Search: ready-tidy +1/1$"))
                 capture_frame(terminal, "tidy live close", b"\x1b", folded)
+                # A press without movement must not park arriving output,
+                # even when no other keyboard input follows.
+                terminal.send(b"\x1b[<0;8;14M")
                 (project / "release-write").touch()
-                terminal.wait_screen("8 tool calls · bash ×3 · read ×3 · edit ×1 · write ×1")
+                terminal.wait_screen("8 tool calls · bash ×3 · read ×3 · edit ×1 · write ×1", timeout=10)
+                terminal.send(b"\x1b[<0;8;14m")
             finally:
                 (project / "release-tidy").touch()
                 (project / "release-write").touch()
@@ -982,9 +992,14 @@ def check_tidy(host, frontend, server):
             assert len(results) == len(calls) and "needle-098" in str(results[1])
             assert folded not in str(server.last_context)
             assert not any("needle-098" in row for row in rows())
-            terminal.send(b"/find needle-098\r")
+            # Keyboard search supersedes an unfinished press. A late release
+            # must not reopen a group or leave the previous counter on screen.
+            y = next(i for i, row in enumerate(rows(), 1) if folded in row)
+            terminal.send(f"\x1b[<0;5;{y}M/find needle-098\r".encode())
+            terminal.wait_screen("Search: needle-098")
+            capture_frame(terminal, "tidy release during search", f"\x1b[<0;5;{y}m".encode(),
+                          re.compile(r"Search: needle-098 +1/1$"))
             terminal.wait_screen("│ needle-098")
-            terminal.wait_screen("1/1")
             capture_frame(terminal, "tidy close search", b"\x1b", folded)
             assert not any("needle-098" in row for row in rows()), rows()
             for term, label in [("2 lines", "read other.md → 2 lines"), ("exit 0", "→ exit 0")]:
@@ -1026,6 +1041,13 @@ def check_tidy(host, frontend, server):
             offset = len(terminal.output)
             terminal.send(b"\x18")
             copied("Finished tool", offset)
+            # A new Shift+Left selection wins over the retained mouse text.
+            # Editor copies go to the kill ring, not to the OSC 52 clipboard.
+            offset = len(terminal.output)
+            terminal.send(b"typed draft" + b"\x1b[1;2D" * 3 + b"\x18\x05\x19")
+            terminal.wait_screen("typed draftaft")
+            assert b"\x1b]52;" not in terminal.output[offset:]
+            terminal.send(b"\x15")
             for term, count in [("2 lines", 1), ("exit 0", 2), ("other.md", 2), ("+1/-1", 2)]:
                 capture_frame(terminal, "tidy expanded search", f"/find {term}\r".encode(),
                               re.compile(rf"Search: {re.escape(term)} +1/{count}$"))

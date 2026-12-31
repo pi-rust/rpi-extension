@@ -247,7 +247,14 @@ impl GhostHandle {
 }
 
 struct MousePress {
-    cell: (u16, u16),
+    down: MouseEvent,
+    // Retain the press frame without pausing output or follow-end. Only a
+    // confirmed drag needs a stable document for native selection geometry.
+    rows: Option<Arc<rpi_tui::component::RenderedDocument>>,
+    top: usize,
+    dragging: bool,
+    following: bool,
+    last_drag: Option<(u16, u16)>,
     region: Option<String>,
     last_event: std::time::Instant,
 }
@@ -939,17 +946,7 @@ impl Screen {
     }
 
     pub(crate) fn tick_working(&self, retrying: bool) {
-        // A terminal can lose the release event when focus changes.
-        if self
-            .mouse_press
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|p| p.last_event.elapsed() >= Duration::from_secs(15))
-        {
-            self.clear_mouse_selection();
-            self.terminal.request_render(false);
-        }
+        self.expire_mouse_press();
         self.panels
             .lock()
             .unwrap()
@@ -1211,6 +1208,7 @@ impl Screen {
     }
 
     pub(crate) fn remember_prompt(&self, text: &str) {
+        self.clear_mouse_selection();
         self.prompt_recall
             .lock()
             .expect("prompt history")
@@ -2251,10 +2249,73 @@ impl Screen {
     }
 
     fn clear_mouse_selection(&self) {
-        self.mouse_press.lock().unwrap().take();
+        let press = self.mouse_press.lock().unwrap().take();
         self.selected_text.lock().unwrap().take();
+        self.release_document(press.as_ref());
+    }
+
+    fn release_document(&self, press: Option<&MousePress>) {
         self.document.hold_selection(None);
         self.terminal.clear_selection();
+        if let Some(press) = press.filter(|p| p.dragging && p.following) {
+            if let Some(view) = self.terminal.get_primary_scroll_view() {
+                if view.scroll_top() == press.top {
+                    view.scroll_to_end();
+                }
+            }
+        }
+    }
+
+    fn expire_mouse_press(&self) {
+        let mut pending = self.mouse_press.lock().unwrap();
+        let Some(press) = pending.as_mut() else {
+            return;
+        };
+        let idle = press.last_event.elapsed();
+        if idle >= Duration::from_secs(15) {
+            drop(pending);
+            self.cancel_mouse_press();
+        } else if press.dragging && idle >= Duration::from_secs(1) {
+            // A stationary pointer may be a lost release. Resume painting
+            // without copying anything. A late Up at the same cell still
+            // owns the original text, even if a tool has folded by then.
+            *self.selected_text.lock().unwrap() = self.terminal.selection_text();
+            self.release_document(Some(press));
+            press.dragging = false;
+            drop(pending);
+            self.refresh_tidy_search();
+            self.terminal.request_render(false);
+        }
+    }
+
+    fn cancel_mouse_press(&self) {
+        if self.mouse_press.lock().unwrap().is_some() {
+            self.clear_mouse_selection();
+            self.refresh_tidy_search();
+            self.terminal.request_render(false);
+        }
+    }
+
+    // Terminals can coalesce a short drag into Down and Up. Replay the
+    // original press only once movement is known, including on that path.
+    fn start_drag(&self, press: &mut MousePress) -> bool {
+        if press.dragging {
+            return true;
+        }
+        if let Some(view) = self.terminal.get_primary_scroll_view() {
+            if view.scroll_top() != press.top {
+                // The pressed cell is no longer at this viewport position.
+                self.selected_text.lock().unwrap().take();
+                return false;
+            }
+        }
+        press.dragging = true;
+        press.region = None;
+        self.selected_text.lock().unwrap().take();
+        self.document.hold_selection(press.rows.clone());
+        self.terminal.render_now(false);
+        self.terminal.handle_selection_mouse_event(&press.down);
+        true
     }
 
     fn mouse(&self, mouse: MouseEvent) {
@@ -2283,31 +2344,50 @@ impl Screen {
             MouseEventKind::ScrollDown => self.terminal.scroll_by(3),
             MouseEventKind::Down(MouseButton::Left) if self.fullscreen => {
                 self.terminal.update_components(|| {
-                    let rows = self
-                        .terminal
-                        .get_primary_scroll_view()
-                        .and_then(|view| view.rendered_document());
-                    self.document.hold_selection(rows);
-                    let region = self.terminal.thinking_region_hit(&mouse);
+                    let view = self.terminal.get_primary_scroll_view();
                     *self.mouse_press.lock().unwrap() = Some(MousePress {
-                        cell: (mouse.column, mouse.row),
-                        region,
+                        down: mouse,
+                        rows: view.as_ref().and_then(|view| view.rendered_document()),
+                        top: view.as_ref().map_or(0, |view| view.scroll_top()),
+                        following: view.is_some_and(|view| view.is_following_end()),
+                        dragging: false,
+                        last_drag: None,
+                        region: self.terminal.thinking_region_hit(&mouse),
                         last_event: std::time::Instant::now(),
                     });
                 });
-                self.terminal.handle_selection_mouse_event(&mouse);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(press) = self.mouse_press.lock().unwrap().as_mut() {
-                    press.region = None;
-                    press.last_event = std::time::Instant::now();
+                let mut pending = self.mouse_press.lock().unwrap();
+                let Some(press) = pending.as_mut() else {
+                    return;
+                };
+                if !self.start_drag(press) {
+                    *pending = None;
+                    return;
                 }
+                press.last_event = std::time::Instant::now();
+                press.last_drag = Some((mouse.column, mouse.row));
                 self.terminal.handle_selection_mouse_event(&mouse);
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let Some(press) = self.mouse_press.lock().unwrap().take() else {
+                let Some(mut press) = self.mouse_press.lock().unwrap().take() else {
                     return;
                 };
+                if !press.dragging && press.last_drag == Some((mouse.column, mouse.row)) {
+                    if self.auto_copy.load(Ordering::Relaxed) {
+                        self.copy_mouse_selection(true);
+                    }
+                    return;
+                }
+                let moved = press.down.column != mouse.column || press.down.row != mouse.row;
+                if !press.dragging && !moved {
+                    self.click_group(&press);
+                    return;
+                }
+                if !self.start_drag(&mut press) {
+                    return;
+                }
                 self.terminal.handle_selection_mouse_event(&mouse);
                 let dragged = self.terminal.selection_dragged();
                 if dragged {
@@ -2326,31 +2406,31 @@ impl Screen {
                     if self.auto_copy.load(Ordering::Relaxed) {
                         self.copy_mouse_selection(true);
                     }
-                } else if press.cell == (mouse.column, mouse.row)
-                    && !self.search.is_active()
-                    && !self.dialog_open()
-                {
-                    if let Some(id) = press.region {
-                        let hit = self.terminal.thinking_region_hit(&MouseEvent {
-                            kind: MouseEventKind::Down(MouseButton::Left),
-                            ..mouse
-                        });
-                        if hit.as_ref() == Some(&id) && self.transcript.toggle(&id) {
-                            // Keep the clicked heading reachable on expansion.
-                            if let Some(scroll) = self.terminal.get_primary_scroll_view() {
-                                let top = scroll.scroll_top();
-                                self.terminal.render_now(false);
-                                if scroll.scroll_top() > top {
-                                    scroll.scroll_to(top);
-                                }
-                            }
-                            self.terminal.request_render(true);
-                        }
-                    }
                 }
+                self.refresh_tidy_search();
             }
             _ => {}
         }
+    }
+
+    fn click_group(&self, press: &MousePress) {
+        let Some(id) = &press.region else { return };
+        if self.search.is_active()
+            || self.dialog_open()
+            || self.terminal.thinking_region_hit(&press.down).as_ref() != Some(id)
+            || !self.transcript.toggle(id)
+        {
+            return;
+        }
+        // Keep the clicked heading reachable on expansion.
+        if let Some(scroll) = self.terminal.get_primary_scroll_view() {
+            let top = scroll.scroll_top();
+            self.terminal.render_now(false);
+            if scroll.scroll_top() > top {
+                scroll.scroll_to(top);
+            }
+        }
+        self.terminal.request_render(true);
     }
 
     pub(crate) fn show_completion(&self, draft: (String, usize), reply: &Value) {
@@ -2645,6 +2725,24 @@ impl Screen {
         event: Event,
         replay: bool,
     ) -> Result<Option<Input>, String> {
+        // A new keyboard interaction supersedes a missing mouse release.
+        // Keep a real drag intact for copy and for Ctrl+O during selection.
+        match &event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let keep_drag = self
+                    .mouse_press
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| p.last_drag.is_some())
+                    && (self.bound(key, keys::MESSAGE_COPY) || self.bound(key, keys::TOOLS_EXPAND));
+                if !keep_drag {
+                    self.cancel_mouse_press();
+                }
+            }
+            Event::Paste(_) | Event::FocusLost => self.cancel_mouse_press(),
+            _ => {}
+        }
         if !picker {
             if let Some(action) = self.side.lock().unwrap().input(self, &event) {
                 return Ok(action);
@@ -2825,6 +2923,9 @@ impl Screen {
                     }));
                 } else if !self.navigate_key(&key) {
                     self.editor.handle_key(key);
+                    if self.editor.has_selection() {
+                        self.clear_mouse_selection();
+                    }
                 }
             }
             Event::Paste(text) => {
@@ -2840,9 +2941,6 @@ impl Screen {
                 }
             }
 
-            Event::FocusLost if self.mouse_press.lock().unwrap().is_some() => {
-                self.clear_mouse_selection()
-            }
             Event::Resize(..) => {
                 self.clear_mouse_selection();
                 self.terminal.note_resize();
