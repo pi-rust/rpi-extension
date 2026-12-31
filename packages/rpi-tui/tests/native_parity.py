@@ -950,6 +950,39 @@ def check_tidy(host, frontend, server):
             assert json.loads(prefs.read_text())["tuiTidyMode"] is True
             terminal.quit()
 
+        # The timer and the selected filename share one row. Hold the
+        # preview until both the timer tick and clipboard write are observed.
+        with Terminal([*frontend, "--no-session"], project, env) as terminal:
+            terminal.resize(48, 116)
+            terminal.wait_screen("(fixture) parity-model")
+            gate = threading.Event()
+            server.before_execution = [gate]
+            server.cancelled = False
+            server.tool_calls = [ToolModel.calls[0]]
+            try:
+                terminal.send(b"read file\r")
+                terminal.wait_screen("● read demo.md")
+                y, line = next((i, row) for i, row in enumerate(rows(), 1) if "● read demo.md" in row)
+                x = line.index("demo.md") + 1
+                offset = len(terminal.output)
+                terminal.send(f"\x1b[<0;{x};{y}M".encode())
+                times = set()
+                deadline = time.monotonic() + 6
+                while len(times) < 2:
+                    terminal.receive(.1)
+                    tick = re.search(r"● read demo\.md (\d+\.\ds)", rows()[y-1])
+                    if tick:
+                        times.add(tick[1])
+                    assert time.monotonic() < deadline, (times, rows())
+                terminal.send(f"\x1b[<32;{x+6};{y}M\x1b[<0;{x+6};{y}m".encode())
+                copied("demo.md", offset)
+                gate.set()
+                terminal.wait_screen("Finished tool example.")
+                terminal.quit()
+            finally:
+                gate.set()
+                del server.before_execution, server.tool_calls
+
         # Reopen with the setting saved by the command. Keep command notices
         # out of the live drag fixture, which deliberately pauses scrolling.
         with Terminal(command, project, env) as terminal:
@@ -1966,6 +1999,26 @@ def compare_widgets(host, frontend, server, fixture):
                     terminal.wait_screen("Tidy mode is on.")
                     terminal.send(b"inspect fixture\r")
                     terminal.wait_screen("2 tool calls")
+                    def rail_click(lines, text):
+                        y, line = next((i, row) for i, row in enumerate(lines, 1) if text in row)
+                        x = line.index(text) + 1
+                        return f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode()
+
+                    for name, marker in [("panels", "Native passive panel contents"),
+                                         ("rails", "Right monitor"), ("move", "Left monitor")]:
+                        lines, _, _ = capture_frame(terminal, f"tidy {name}",
+                                                    f"/rpc_ui_fixture {name}\r".encode(), marker)
+                    y, line = next((i, row) for i, row in enumerate(lines, 1) if "▸ 2 calls" in row)
+                    assert line.index("▸ 2 calls") > 6, lines
+                    # The left rail must not claim the transcript's old hit area.
+                    blank = f"\x1b[<0;6;{y}M\x1b[<0;6;{y}m".encode()
+                    lines, _, _ = capture_frame(terminal, "tidy rail blank", blank, "▸ 2 calls")
+                    for before, after in [("▸ 2 calls", "▾ 2 calls"),
+                                          ("▸ ✓ read example.txt", "args: path=example.txt"),
+                                          ("▾ 2 calls", "▸ 2 calls")]:
+                        lines, _, _ = capture_frame(terminal, "tidy rail click", rail_click(lines, before), after)
+                        assert any("Left monitor" in row for row in lines), lines
+                    capture_frame(terminal, "tidy clear rails", b"/rpc_ui_fixture clear\r", "Removed panels")
                     lines, _, _ = capture_frame(terminal, "tidy open side", b"/rpc_ui_fixture side\r", "Enter ask")
                     for before, after in [("▸ 2 calls", "▾ 2 calls"), ("▾ 2 calls", "▸ 2 calls")]:
                         y = next(i for i, row in enumerate(lines, 1) if before in row)

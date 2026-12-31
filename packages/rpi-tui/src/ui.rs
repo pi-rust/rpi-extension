@@ -14,6 +14,7 @@ mod keybindings;
 mod layout;
 mod markdown;
 mod panels;
+mod pointer;
 mod provider;
 mod side;
 mod tidy;
@@ -52,6 +53,7 @@ use crate::options_picker::PickerView;
 use crate::session_menu::SessionMenu;
 use assistant::AssistantRow;
 use images::{ImageBudget, StagedImages};
+use pointer::TranscriptOrigin;
 use tools::{safe_excerpt, ToolRow};
 
 pub enum Input {
@@ -256,6 +258,7 @@ enum PressPhase {
 
 struct MousePress {
     down: MouseEvent,
+    origin: TranscriptOrigin,
     // Retain the press frame without pausing output or follow-end. Only a
     // confirmed drag needs a stable document for native selection geometry.
     rows: Option<Arc<RenderedDocument>>,
@@ -265,22 +268,6 @@ struct MousePress {
     phase: PressPhase,
     region: Option<String>,
     last_event: std::time::Instant,
-}
-
-// The main transcript starts at screen row zero. Check every row touched by
-// the gesture, in either direction, but ignore unrelated live output (e.g.
-// Bash clocks). A drag into the dock stops at the last transcript row.
-fn same_selection_rows(
-    old: &RenderedDocument,
-    current: &RenderedDocument,
-    top: usize,
-    height: usize,
-    anchor: u16,
-    focus: u16,
-) -> bool {
-    let start = usize::from(anchor.min(focus));
-    let end = (usize::from(anchor.max(focus)) + 1).min(height);
-    (start..end).all(|row| old.line(top + row) == current.line(top + row))
 }
 
 pub struct Screen {
@@ -2329,11 +2316,14 @@ impl Screen {
 
     // Terminals can coalesce a short drag into Down and Up. Replay the
     // original press only once movement is known, including on that path.
-    fn start_drag(&self, press: &mut MousePress, focus: u16) -> bool {
+    fn start_drag(&self, press: &mut MousePress, focus: MouseEvent) -> bool {
         if matches!(press.phase, PressPhase::Dragging(..)) {
             return true;
         }
         self.selected_text.lock().unwrap().take();
+        if self.transcript_origin() != press.origin {
+            return false;
+        }
         // Validate and acquire the *current* document between render passes.
         // Never replay movement against a superseded frame, even if the
         // viewport stayed at the same offset while a tool was folding.
@@ -2343,12 +2333,12 @@ impl Screen {
                 return None;
             }
             let rows = view.rendered_document()?;
-            if !same_selection_rows(
+            if !press.origin.unchanged(
                 press.rows.as_deref()?,
                 &rows,
                 press.top,
                 press.height,
-                press.down.row,
+                press.down,
                 focus,
             ) {
                 return None;
@@ -2364,6 +2354,14 @@ impl Screen {
         true
     }
 
+    fn transcript_origin(&self) -> TranscriptOrigin {
+        TranscriptOrigin::from_stack(&self.panels.lock().unwrap().transcript)
+    }
+
+    fn transcript_hit(&self, origin: TranscriptOrigin, mouse: MouseEvent) -> Option<String> {
+        self.terminal.thinking_region_hit(&origin.local(mouse)?)
+    }
+
     fn mouse(&self, mouse: MouseEvent) {
         if self
             .terminal
@@ -2371,9 +2369,10 @@ impl Screen {
         {
             return;
         }
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) && self.fullscreen {
             self.clear_mouse_selection();
-            let id = self.terminal.thinking_region_hit(&mouse);
+            let origin = self.transcript_origin();
+            let id = self.transcript_hit(origin, mouse);
             if let Some(row) = id
                 .as_deref()
                 .and_then(|id| id.strip_prefix("assistant-"))
@@ -2384,31 +2383,31 @@ impl Screen {
                 self.terminal.request_render(false);
                 return;
             }
+            self.terminal.update_components(|| {
+                let view = self.terminal.get_primary_scroll_view();
+                *self.mouse_press.lock().unwrap() = Some(MousePress {
+                    down: mouse,
+                    origin,
+                    rows: view.as_ref().and_then(|view| view.rendered_document()),
+                    top: view.as_ref().map_or(0, |view| view.scroll_top()),
+                    height: view.as_ref().map_or(0, |view| view.viewport_height()),
+                    following: view.is_some_and(|view| view.is_following_end()),
+                    phase: PressPhase::Down,
+                    region: id,
+                    last_event: std::time::Instant::now(),
+                });
+            });
+            return;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.terminal.scroll_by(-3),
             MouseEventKind::ScrollDown => self.terminal.scroll_by(3),
-            MouseEventKind::Down(MouseButton::Left) if self.fullscreen => {
-                self.terminal.update_components(|| {
-                    let view = self.terminal.get_primary_scroll_view();
-                    *self.mouse_press.lock().unwrap() = Some(MousePress {
-                        down: mouse,
-                        rows: view.as_ref().and_then(|view| view.rendered_document()),
-                        top: view.as_ref().map_or(0, |view| view.scroll_top()),
-                        height: view.as_ref().map_or(0, |view| view.viewport_height()),
-                        following: view.is_some_and(|view| view.is_following_end()),
-                        phase: PressPhase::Down,
-                        region: self.terminal.thinking_region_hit(&mouse),
-                        last_event: std::time::Instant::now(),
-                    });
-                });
-            }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let mut pending = self.mouse_press.lock().unwrap();
                 let Some(press) = pending.as_mut() else {
                     return;
                 };
-                if !self.start_drag(press, mouse.row) {
+                if !self.start_drag(press, mouse) {
                     *pending = None;
                     return;
                 }
@@ -2439,7 +2438,7 @@ impl Screen {
                     }
                     _ => {}
                 }
-                if !self.start_drag(&mut press, mouse.row) {
+                if !self.start_drag(&mut press, mouse) {
                     return;
                 }
                 self.terminal.handle_selection_mouse_event(&mouse);
@@ -2471,7 +2470,8 @@ impl Screen {
         let Some(id) = &press.region else { return };
         if self.search.is_active()
             || self.dialog_open()
-            || self.terminal.thinking_region_hit(&press.down).as_ref() != Some(id)
+            || self.transcript_origin() != press.origin
+            || self.transcript_hit(press.origin, press.down).as_ref() != Some(id)
             || !self.transcript.toggle(id)
         {
             return;
@@ -3248,28 +3248,6 @@ fn safe_text(value: &str) -> String {
 #[cfg(test)]
 mod editor_tests {
     use super::*;
-
-    #[test]
-    fn resumed_selection_validates_only_the_rows_between_its_endpoints() {
-        let page = |rows: &[&str]| {
-            RenderedDocument::from_lines(rows.iter().map(|s| s.to_string()).collect())
-        };
-        let original = page(&["above", "tool output", "reply", "below", "● 1.0s"]);
-        let tick = page(&["older", "tool output", "reply", "below", "● 1.2s"]);
-        let folded = page(&["above", "tool output", "summary", "below", "● 1.0s"]);
-        let same = |other: &RenderedDocument, start, end| {
-            same_selection_rows(&original, other, 1, 4, start, end)
-        };
-        assert!(same(&tick, 0, 0));
-        assert!(same(&tick, 0, 2));
-        assert!(same(&tick, 2, 0));
-        assert!(!same(&tick, 0, 3));
-        assert!(!same(&tick, 3, 0));
-        assert!(!same(&folded, 0, 2));
-        assert!(!same(&folded, 1, 1));
-        assert!(!same(&page(&["above", "tool output"]), 0, 1));
-        assert!(same_selection_rows(&original, &tick, 1, 3, 0, 8));
-    }
 
     #[test]
     fn assistant_diagnostics_use_native_error_rows_and_stop_reason_fallbacks() {
