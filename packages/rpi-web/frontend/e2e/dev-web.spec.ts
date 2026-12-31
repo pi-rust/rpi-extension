@@ -10,6 +10,7 @@ import {
 import { writeFile } from "node:fs/promises";
 import { test, expect, devices, type Page, type Route } from "@playwright/test";
 import { FOOTER_METRICS } from "../src/footerMetrics";
+import { footerTimingStorageKey } from "../src/footerTiming";
 import { SESSION_AUTO_ARCHIVE_STORAGE_KEY } from "../src/sessionAutoArchive";
 
 const timelineToggle = (page: Page) =>
@@ -21708,6 +21709,24 @@ test("footer TTFT and tokens/s stay per session and clear for a session without 
   );
   await expect(metrics.nth(0)).toHaveAttribute("aria-label", ttft!);
   await expect(metrics.nth(1)).toHaveAttribute("aria-label", tbt!);
+
+  // A newly created session has no measurement: opening it clears both
+  // readouts instead of keeping the previous session's values.
+  await page
+    .getByRole("button", { name: "New session", exact: false })
+    .first()
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "New session", exact: true }),
+  ).toBeVisible();
+  await expect(metrics.nth(0)).toHaveAttribute(
+    "aria-label",
+    "Time to first token (TTFT): —",
+  );
+  await expect(metrics.nth(1)).toHaveAttribute(
+    "aria-label",
+    "Generation speed (tokens/s): —",
+  );
 });
 
 // Separate browser context: a stored per-session measurement hydrates that
@@ -21730,11 +21749,13 @@ test("footer TTFT and tokens/s persist per session to a fresh page", async ({
     page.getByRole("heading", { name: "Mock session" }),
   ).toBeVisible();
   // Write session-1's own stored measurement, as a previous page would.
-  await page.evaluate(() =>
-    localStorage.setItem(
-      "rpi-web-footer-timing:v2:session-1",
-      JSON.stringify({ ttftMs: 420, tokensPerSecond: 53.2 }),
-    ),
+  await page.evaluate(
+    (key) =>
+      localStorage.setItem(
+        key,
+        JSON.stringify({ ttftMs: 420, tokensPerSecond: 53.2 }),
+      ),
+    footerTimingStorageKey("session-1"),
   );
   await page.reload();
   await expect(
