@@ -7,6 +7,8 @@ and it keeps working after every settled run — until the work is complete, the
 goal is blocked, it is waiting for an external event, or a budget/safety limit
 stops it.
 
+Use `/goal start "Review the changes" --turns 5` to apply a positive total limit before the first turn. A missing, zero, duplicate or invalid `--turns` value rejects the start and preserves the current goal. Omit the option for no turn budget. Quote literal flags in objectives or notes. The registered command advertises the `--turns <N>` option to clients.
+
 Use `/goal status` to inspect the active objective and its budget. Set `/goal turns <N>`, `/goal time <duration>` or `/goal tokens <N>` when the work needs a finite budget.
 
 ```text
@@ -58,7 +60,7 @@ default limits exist because of that; they are not a dollar-cost cap.
 
 ```text
 /goal <objective>          start goal mode
-/goal start <objective>    explicit start (--notes "...", --tokens 100k)
+/goal start <objective>    explicit start (--notes "...", --tokens 100k, --turns 5)
 /goal                       show status
 /goal status                show status
 /goal pause                 pause continuation and abort the active run on supported hosts
