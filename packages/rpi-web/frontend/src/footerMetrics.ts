@@ -38,9 +38,10 @@ const STORAGE_KEY_PREFIX = `${LEGACY_STORAGE_KEY}:v2:`;
 // Cache hit and context are cheap reads the page already has. Session work is
 // the readout the footer shipped with and users read as "how long did this
 // session take": keep it in the default row, but let a stored preference hide
-// it or any other readout. The timing readouts stay opt-in: they are only
-// meaningful once a model has streamed in this page, so they would otherwise
-// show a dash in every fresh session.
+// it or any other readout. The timing readouts are opt-in: they are only
+// meaningful once a model has streamed. Their last value stays in browser
+// storage so leaving a session or ending a run does not drop the readouts;
+// a later streamed run replaces that value.
 export const DEFAULT_FOOTER_METRICS = ["cache", "context", "work"] as const;
 export const LEGACY_FOOTER_METRICS_STORAGE_KEY = LEGACY_STORAGE_KEY;
 

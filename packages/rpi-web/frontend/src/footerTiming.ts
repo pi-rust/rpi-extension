@@ -18,7 +18,13 @@
  *
  * A run may contain several provider requests (tool calls); the rate matches
  * the native Run Stats panel, which also reports the latest request.
+ *
+ * The last completed measurement is kept in browser storage, so navigating
+ * away, ending a session or reopening the page keeps the readouts alongside
+ * context and session work until another streamed run replaces them.
  */
+
+const STORAGE_KEY = "rpi-web-footer-timing";
 
 export interface FooterTiming {
   /** Milliseconds from run start to the run's first assistant chunk, or null. */
@@ -46,17 +52,71 @@ export type FooterTimingClock = FooterTiming & {
   runStartedAt: number | null;
   /** First assistant chunk of the current request, once seen. */
   firstChunkAt: number | null;
+  /** The previous run settled, so the next first chunk starts a new TTFT. */
+  runWasSettled: boolean;
+};
+
+export const EMPTY_FOOTER_TIMING: FooterTiming = {
+  ttftMs: null,
+  tokensPerSecond: null,
 };
 
 export const EMPTY_FOOTER_TIMING_CLOCK: FooterTimingClock = {
-  ttftMs: null,
-  tokensPerSecond: null,
+  ...EMPTY_FOOTER_TIMING,
   runStartedAt: null,
   firstChunkAt: null,
+  runWasSettled: false,
 };
 
 function isAssistant(role: string | undefined) {
   return role === "assistant";
+}
+
+function validMeasurement(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Read the last completed measurement, dropping any malformed stored value. */
+export function readFooterTiming(): FooterTiming {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return EMPTY_FOOTER_TIMING;
+    const value = JSON.parse(raw) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      return EMPTY_FOOTER_TIMING;
+    const record = value as Record<string, unknown>;
+    const ttftMs = validMeasurement(record.ttftMs) ? record.ttftMs : null;
+    const tokensPerSecond = validMeasurement(record.tokensPerSecond)
+      ? record.tokensPerSecond
+      : null;
+    if (ttftMs === null && tokensPerSecond === null) return EMPTY_FOOTER_TIMING;
+    return { ttftMs, tokensPerSecond };
+  } catch {
+    return EMPTY_FOOTER_TIMING;
+  }
+}
+
+/** Store only the displayable results, never in-flight run anchors. */
+export function writeFooterTiming(timing: FooterTiming) {
+  if (timing.ttftMs === null && timing.tokensPerSecond === null) {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      /* Optional persistence. */
+    }
+    return;
+  }
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        ttftMs: timing.ttftMs,
+        tokensPerSecond: timing.tokensPerSecond,
+      }),
+    );
+  } catch {
+    /* Optional persistence: the current page still shows the measurement. */
+  }
 }
 
 /**
@@ -69,24 +129,29 @@ export function reduceFooterTiming(
 ): FooterTimingClock {
   switch (event.type) {
     case "agent_start":
-    case "operation_accepted":
+    case "operation_accepted": {
       if (previous.runStartedAt !== null) return previous;
       // Compaction is a host-side model call that is not the user's prompt.
       if (event.type === "operation_accepted" && event.command === "compact")
         return previous;
-      // Tool rounds keep the run open; only a genuinely new run starts the
-      // TTFT clock. A settled run always clears it, so this is a fresh start.
+      // Tool rounds keep the run open; a settled run cleared the anchor, so
+      // this is a fresh run. Keep the last readouts until this run actually
+      // streams, so a stop, abort or provider failure does not erase them.
       return {
         ...previous,
-        ttftMs: null,
-        tokensPerSecond: null,
         runStartedAt: event.at,
         firstChunkAt: null,
       };
+    }
     case "agent_end":
     case "agent_settled":
       if (previous.runStartedAt === null) return previous;
-      return { ...previous, runStartedAt: null, firstChunkAt: null };
+      return {
+        ...previous,
+        runStartedAt: null,
+        firstChunkAt: null,
+        runWasSettled: true,
+      };
     case "message_start": {
       if (!isAssistant(event.role) || previous.runStartedAt === null)
         return previous;
@@ -94,12 +159,18 @@ export function reduceFooterTiming(
       // TTFT is the run's first-token wait only. A later request in the same
       // run has no visible dispatch frame (the web stream carries no
       // before_provider_request), so its first chunk cannot be told apart from
-      // the tool round before it; that chunk only re-anchors the rate.
+      // the tool round before it; that chunk only re-anchors the rate. A fresh
+      // run (after settlement) latches a new TTFT on its first chunk.
       const ttftMs =
-        previous.ttftMs === null
+        previous.ttftMs === null || previous.runWasSettled
           ? Math.max(0, event.at - previous.runStartedAt)
           : previous.ttftMs;
-      return { ...previous, firstChunkAt: event.at, ttftMs };
+      return {
+        ...previous,
+        firstChunkAt: event.at,
+        ttftMs,
+        runWasSettled: false,
+      };
     }
     case "message_end": {
       if (!isAssistant(event.role) || previous.firstChunkAt === null)

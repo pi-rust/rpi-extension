@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep the last measured TTFT and generation speed (tokens/s) footer readouts across session navigation, steering messages, run endings and page reloads; a later streamed run replaces the stored values instead of clearing them.
+
 ## 0.2.22
 
 - Make the mobile voice-input release regression wait for the transcription round-trip under slow CI instead of failing on the five-second default.

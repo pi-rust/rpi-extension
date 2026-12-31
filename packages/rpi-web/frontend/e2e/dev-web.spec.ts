@@ -21590,6 +21590,166 @@ test("footer TTFT and tokens/s measure the live stream from agent_start to the l
   await expect(metrics.nth(1).locator("svg")).toHaveCount(1);
 });
 
+test("footer TTFT and tokens/s stay visible after leaving a session, steering and ending the run", async ({
+  page,
+}) => {
+  // The readouts are measured from live frames of one run, then kept like the
+  // adjacent context and session work readouts. Navigating away, sending a
+  // steering message or ending the run must not erase them.
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "rpi-web-footer-metrics:v2:%2F",
+      '["ttft","tbt"]',
+    );
+    localStorage.setItem("rpi-web-language", "en");
+    class TimingEventSource extends EventSource {
+      constructor(url: string | URL, init?: EventSourceInit) {
+        super(url, init);
+        const emit = (name: string, data: unknown, lastEventId: string) =>
+          this.dispatchEvent(
+            new MessageEvent(name, {
+              data: JSON.stringify(data),
+              lastEventId,
+            }),
+          );
+        document.addEventListener("test-timing-frames", () => {
+          emit("agent_start", { type: "agent_start" }, "5");
+          setTimeout(
+            () =>
+              emit(
+                "message_start",
+                {
+                  type: "message_start",
+                  message: { role: "assistant", content: [] },
+                },
+                "6",
+              ),
+            300,
+          );
+          setTimeout(
+            () =>
+              emit(
+                "message_end",
+                {
+                  type: "message_end",
+                  message: {
+                    role: "assistant",
+                    content: [{ type: "text", text: "timed reply" }],
+                    usage: { input: 20, output: 120, totalTokens: 140 },
+                  },
+                },
+                "7",
+              ),
+            900,
+          );
+        });
+        document.addEventListener("test-timing-steer", () => {
+          emit("agent_start", { type: "agent_start" }, "8");
+          emit(
+            "agent_settled",
+            { type: "agent_settled", outcome: "aborted" },
+            "9",
+          );
+        });
+      }
+    }
+    globalThis.EventSource = TimingEventSource;
+  });
+  await mockHost(page, { additionalSessions: 1 });
+  await page.goto("/?session=session-1");
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  const metrics = page.locator(".slim-metrics .composer-metric");
+  await expect(metrics).toHaveCount(2);
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("test-timing-frames")),
+  );
+  await expect(metrics.nth(0)).toHaveAttribute(
+    "aria-label",
+    /^Time to first token \(TTFT\): [2-5]\d\dms$/,
+  );
+  await expect(metrics.nth(1)).toHaveAttribute(
+    "aria-label",
+    /^Generation speed \(tokens\/s\): (1[5-9]\d|2\d\d)t\/s$/,
+  );
+  const ttft = await metrics.nth(0).getAttribute("aria-label");
+  const tbt = await metrics.nth(1).getAttribute("aria-label");
+
+  // Leaving the session and returning keeps the last computed readouts.
+  await page
+    .locator(".project-session-link")
+    .filter({ hasText: "Recent session 1" })
+    .click();
+  await expect(page.locator(".toolbar h1")).toHaveText("Recent session 1");
+  await expect(metrics.nth(0)).toHaveAttribute("aria-label", ttft!);
+  await expect(metrics.nth(1)).toHaveAttribute("aria-label", tbt!);
+  await page
+    .locator(".project-session-link")
+    .filter({ hasText: "Mock session" })
+    .click();
+  await expect(page.locator(".toolbar h1")).toHaveText("Mock session");
+  await expect(metrics.nth(0)).toHaveAttribute("aria-label", ttft!);
+  await expect(metrics.nth(1)).toHaveAttribute("aria-label", tbt!);
+
+  // A steering run that ends without tokens does not erase the readouts.
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("test-timing-steer")),
+  );
+  await expect(metrics.nth(0)).toHaveAttribute("aria-label", ttft!);
+  await expect(metrics.nth(1)).toHaveAttribute("aria-label", tbt!);
+});
+
+// Separate browser context: the last measurement is stored per browser profile
+// and hydrates a freshly opened page alongside context and session work.
+test("footer TTFT and tokens/s persist to a fresh page", async ({ browser }) => {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "rpi-web-footer-metrics:v2:%2F",
+      '["ttft","tbt"]',
+    );
+    localStorage.setItem("rpi-web-language", "en");
+  });
+  await mockHost(page);
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  await page.evaluate(() =>
+    localStorage.setItem(
+      "rpi-web-footer-timing",
+      JSON.stringify({ ttftMs: 420, tokensPerSecond: 53.2 }),
+    ),
+  );
+  await page.waitForFunction(() =>
+    localStorage.getItem("rpi-web-footer-timing")?.includes('"ttftMs":420'),
+  );
+  const stored = await page.evaluate(() =>
+    localStorage.getItem("rpi-web-footer-timing"),
+  );
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Mock session" }),
+  ).toBeVisible();
+  await expect.poll(() =>
+    page.evaluate(() => ({
+      stored: localStorage.getItem("rpi-web-footer-timing"),
+      readouts: [...document.querySelectorAll(".composer-metric")].map((el) =>
+        el.getAttribute("aria-label"),
+      ),
+    })),
+  ).toEqual({
+    stored,
+    readouts: [
+      "Time to first token (TTFT): 420ms",
+      "Generation speed (tokens/s): 53t/s",
+    ],
+  });
+  await context.close();
+});
+
 test("optional footer readouts use existing session data and fit on mobile", async ({
   page,
 }) => {
