@@ -901,6 +901,23 @@ def check_tidy(host, frontend, server):
             terminal.send(f"\x1b[<0;{x};{y}M{drag}".encode())
             return f"\x1b[<0;{end};{y}m".encode(), offset
 
+        def paused_drag(label, text):
+            y, row = next((i, row) for i, row in enumerate(rows(), 1) if label in row)
+            x = row.index(text) + 1
+            _, offset = select(label, text)
+            # Observe both the highlight and its removal by the idle timer.
+            # Do not infer the gesture state from a fixed sleep.
+            for expected in (True, False):
+                deadline = time.monotonic() + 6
+                while True:
+                    terminal.receive(.06)
+                    styles = screen(terminal.output, *terminal.size, styles=True)
+                    if bool(dict(styles[y-1][x-1]).get(7)) == expected:
+                        break
+                    assert time.monotonic() < deadline, (expected, rows())
+            assert b"\x1b]52;" not in terminal.output[offset:]
+            return x, y, offset
+
         def copied(text, offset):
             payload = b"\x1b]52;c;" + base64.b64encode(text.encode()) + b"\x07"
             terminal.wait_for(payload, offset=offset, visible=False)
@@ -942,8 +959,9 @@ def check_tidy(host, frontend, server):
             toggle(True)
             server.tool_calls = calls
             try:
-                terminal.send(b"tidy fixture\r")
-                terminal.wait_screen("ready-tidy")
+                terminal.send(b"tidy fixture\r\x1b[<0;8;14M")
+                terminal.wait_screen("ready-tidy", timeout=10)
+                terminal.send(b"\x1b[<0;8;14m")
                 terminal.wait_screen("▸ 2 calls · read ×2")
                 # Keep the same query while the matching Bash output moves
                 # from a running card to a group. Enter must still find it.
@@ -971,12 +989,15 @@ def check_tidy(host, frontend, server):
                 copied("release-tidy", offset)
                 capture_frame(terminal, "tidy live search", b"\r", re.compile(r"Search: ready-tidy +1/1$"))
                 capture_frame(terminal, "tidy live close", b"\x1b", folded)
-                # A press without movement must not park arriving output,
-                # even when no other keyboard input follows.
-                terminal.send(b"\x1b[<0;8;14M")
+                # Once the live Bash row folds, moving a paused endpoint
+                # must not extend the old selection into undisplayed text.
+                x, y, offset = paused_drag("release-write", "release-write")
                 (project / "release-write").touch()
                 terminal.wait_screen("8 tool calls · bash ×3 · read ×3 · edit ×1 · write ×1", timeout=10)
-                terminal.send(b"\x1b[<0;8;14m")
+                assert "release-write" not in rows()[y-1]
+                terminal.send(f"\x1b[<0;{x+16};{y}m\x18".encode())
+                terminal.wait_screen("Copied last reply to the clipboard.")
+                assert terminal.output[offset:].count(b"\x1b]52;") == 1
             finally:
                 (project / "release-tidy").touch()
                 (project / "release-write").touch()
@@ -1015,6 +1036,20 @@ def check_tidy(host, frontend, server):
             capture_frame(terminal, "tidy reflow", b"", re.compile(r"Search: REFLOWKEYWORD +1/1$"))
             terminal.wait_screen("│ ▾ ✓ read other.md")
             capture_frame(terminal, "tidy close reflow", b"\x1b", folded)
+            # A coalesced release at the origin cancels a paused drag. The
+            # next copy must fall back to the answer, not the abandoned text.
+            x, y, offset = paused_drag(folded, "read")
+            terminal.send(f"\x1b[<0;{x};{y}m\x18".encode())
+            terminal.wait_for(b"\x1b]52;c;", offset=offset, visible=False)
+            start = terminal.output.index(b"\x1b]52;c;", offset) + len(b"\x1b]52;c;")
+            terminal.wait_for(b"\x07", offset=start, visible=False)
+            assert b"Finished tool example." in base64.b64decode(terminal.output[start:terminal.output.index(7, start)])
+            # Ctrl+X emits OSC 52 before the notice changes the scroll position.
+            capture_frame(terminal, "tidy after cancelled drag", b"", "Copied last reply to the clipboard.")
+            # A stable frame still permits extension after the idle interval.
+            x, y, offset = paused_drag("Finished tool example.", "Finished")
+            terminal.send(f"\x1b[<0;{x+12};{y}m".encode())
+            copied("Finished tool", offset)
             # A drag on a clickable header must still copy the selected text.
             for motion in (True, False):
                 release, offset = select(folded, "read", motion)
@@ -1893,6 +1928,51 @@ def compare_widgets(host, frontend, server, fixture):
                 terminal.send(b"\x1b")
                 terminal.wait_screen("Esc abort · /help")
                 terminal.quit()
+
+        # Tidy is frontend-only. Use a real side thread plus a fresh loopback
+        # provider to check that both panes still own their respective clicks.
+        with ThreadingHTTPServer(("127.0.0.1", 0), ToolModel) as tools:
+            worker = threading.Thread(target=tools.serve_forever, daemon=True)
+            worker.start()
+            try:
+                tools.tool_calls = [("read", {"path": "example.txt"})] * 2
+                side_root = root / "tidy-side"
+                side_env = configure(side_root, tools.server_port, version)
+                side_env["PI_CLIPBOARD_OSC52"] = "1"
+                (side_root / "agent/.setup_done").touch()
+                (side_root / "agent/extensions").mkdir()
+                shutil.copyfile(fixture, side_root / "agent/extensions" / fixture.name)
+                (side_root / "project/example.txt").write_text("split fixture\n")
+                with Terminal(frontend, side_root / "project", side_env) as terminal:
+                    terminal.resize(60, 116)
+                    terminal.wait_screen("(fixture) parity-model")
+                    terminal.send(b"/tidy on\r")
+                    terminal.wait_screen("Tidy mode is on.")
+                    terminal.send(b"inspect fixture\r")
+                    terminal.wait_screen("2 tool calls")
+                    terminal.send(b"/rpc_ui_fixture side\r")
+                    terminal.wait_screen("Enter ask")
+                    for before, after in [("▸ 2 calls", "▾ 2 calls"), ("▾ 2 calls", "▸ 2 calls")]:
+                        lines, _ = screen(terminal.output, *terminal.size)
+                        y = next(i for i, row in enumerate(lines, 1) if before in row)
+                        terminal.send(f"\x1b[<0;6;{y}M\x1b[<0;6;{y}m".encode())
+                        terminal.wait_screen(after)
+                        assert any("Enter ask" in row for row in screen(terminal.output, *terminal.size)[0])
+                    # A cross-pane release cancels the main drag. Ctrl+X must
+                    # copy the last answer, never the abandoned selection.
+                    offset = len(terminal.output)
+                    terminal.send(f"\x1b[<0;5;{y}M\x1b[<32;9;{y}M\x1b[<0;92;{y}m\x18".encode())
+                    terminal.wait_screen("Copied last reply to the clipboard.")
+                    assert terminal.output[offset:].count(b"\x1b]52;") == 1
+                    terminal.send(b"\x1b[<0;92;35M\x1b[<0;92;35mside draft")
+                    terminal.wait_screen("side draft")
+                    terminal.send(b"\x1b")
+                    terminal.wait_screen("Esc abort · /help")
+                    terminal.quit()
+                print("PASS Tidy group clicks and side question focus")
+            finally:
+                tools.shutdown()
+                worker.join()
 
 
 def compare_selection(host, frontend, port):

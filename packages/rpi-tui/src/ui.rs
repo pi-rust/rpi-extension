@@ -38,6 +38,7 @@ use crossterm::event::{
 };
 use rpi_tui::{
     bash_execution::BashExecutionComponent,
+    component::RenderedDocument,
     keybindings::keys,
     program_status::{ProgramState, ProgramStatus, ReplyFilter},
     theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, Component, Container,
@@ -246,17 +247,35 @@ impl GhostHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PressPhase {
+    Down,
+    Dragging(u16, u16),
+    Paused(u16, u16),
+}
+
 struct MousePress {
     down: MouseEvent,
     // Retain the press frame without pausing output or follow-end. Only a
     // confirmed drag needs a stable document for native selection geometry.
-    rows: Option<Arc<rpi_tui::component::RenderedDocument>>,
+    rows: Option<Arc<RenderedDocument>>,
     top: usize,
-    dragging: bool,
+    height: usize,
     following: bool,
-    last_drag: Option<(u16, u16)>,
+    phase: PressPhase,
     region: Option<String>,
     last_event: std::time::Instant,
+}
+
+// A live fold can replace the text under a stationary pointer without
+// changing the scroll offset. Compare only the visible window, not history.
+fn same_viewport(
+    old: &RenderedDocument,
+    current: &RenderedDocument,
+    top: usize,
+    height: usize,
+) -> bool {
+    (top..top.saturating_add(height)).all(|row| old.line(row) == current.line(row))
 }
 
 pub struct Screen {
@@ -2257,7 +2276,9 @@ impl Screen {
     fn release_document(&self, press: Option<&MousePress>) {
         self.document.hold_selection(None);
         self.terminal.clear_selection();
-        if let Some(press) = press.filter(|p| p.dragging && p.following) {
+        if let Some(press) =
+            press.filter(|p| matches!(p.phase, PressPhase::Dragging(..)) && p.following)
+        {
             if let Some(view) = self.terminal.get_primary_scroll_view() {
                 if view.scroll_top() == press.top {
                     view.scroll_to_end();
@@ -2275,13 +2296,18 @@ impl Screen {
         if idle >= Duration::from_secs(15) {
             drop(pending);
             self.cancel_mouse_press();
-        } else if press.dragging && idle >= Duration::from_secs(1) {
+            return;
+        }
+        if let PressPhase::Dragging(column, row) = press.phase {
+            if idle < Duration::from_secs(1) {
+                return;
+            }
             // A stationary pointer may be a lost release. Resume painting
             // without copying anything. A late Up at the same cell still
             // owns the original text, even if a tool has folded by then.
             *self.selected_text.lock().unwrap() = self.terminal.selection_text();
             self.release_document(Some(press));
-            press.dragging = false;
+            press.phase = PressPhase::Paused(column, row);
             drop(pending);
             self.refresh_tidy_search();
             self.terminal.request_render(false);
@@ -2299,20 +2325,28 @@ impl Screen {
     // Terminals can coalesce a short drag into Down and Up. Replay the
     // original press only once movement is known, including on that path.
     fn start_drag(&self, press: &mut MousePress) -> bool {
-        if press.dragging {
+        if matches!(press.phase, PressPhase::Dragging(..)) {
             return true;
         }
-        if let Some(view) = self.terminal.get_primary_scroll_view() {
-            if view.scroll_top() != press.top {
-                // The pressed cell is no longer at this viewport position.
-                self.selected_text.lock().unwrap().take();
-                return false;
-            }
-        }
-        press.dragging = true;
-        press.region = None;
         self.selected_text.lock().unwrap().take();
-        self.document.hold_selection(press.rows.clone());
+        // Validate and acquire the *current* document between render passes.
+        // Never replay movement against a superseded frame, even if the
+        // viewport stayed at the same offset while a tool was folding.
+        let held = self.terminal.update_components(|| {
+            let view = self.terminal.get_primary_scroll_view()?;
+            if view.scroll_top() != press.top || view.viewport_height() != press.height {
+                return None;
+            }
+            let rows = view.rendered_document()?;
+            if !same_viewport(press.rows.as_deref()?, &rows, press.top, press.height) {
+                return None;
+            }
+            self.document.hold_selection(Some(rows));
+            Some(())
+        });
+        if held.is_none() {
+            return false;
+        }
         self.terminal.render_now(false);
         self.terminal.handle_selection_mouse_event(&press.down);
         true
@@ -2349,9 +2383,9 @@ impl Screen {
                         down: mouse,
                         rows: view.as_ref().and_then(|view| view.rendered_document()),
                         top: view.as_ref().map_or(0, |view| view.scroll_top()),
+                        height: view.as_ref().map_or(0, |view| view.viewport_height()),
                         following: view.is_some_and(|view| view.is_following_end()),
-                        dragging: false,
-                        last_drag: None,
+                        phase: PressPhase::Down,
                         region: self.terminal.thinking_region_hit(&mouse),
                         last_event: std::time::Instant::now(),
                     });
@@ -2367,23 +2401,31 @@ impl Screen {
                     return;
                 }
                 press.last_event = std::time::Instant::now();
-                press.last_drag = Some((mouse.column, mouse.row));
+                press.phase = PressPhase::Dragging(mouse.column, mouse.row);
                 self.terminal.handle_selection_mouse_event(&mouse);
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let Some(mut press) = self.mouse_press.lock().unwrap().take() else {
                     return;
                 };
-                if !press.dragging && press.last_drag == Some((mouse.column, mouse.row)) {
-                    if self.auto_copy.load(Ordering::Relaxed) {
-                        self.copy_mouse_selection(true);
+                let at_origin = (mouse.column, mouse.row) == (press.down.column, press.down.row);
+                match press.phase {
+                    PressPhase::Down if at_origin => {
+                        self.click_group(&press);
+                        return;
                     }
-                    return;
-                }
-                let moved = press.down.column != mouse.column || press.down.row != mouse.row;
-                if !press.dragging && !moved {
-                    self.click_group(&press);
-                    return;
+                    PressPhase::Paused(..) if at_origin => {
+                        // A coalesced return to the anchor cancels the drag.
+                        self.selected_text.lock().unwrap().take();
+                        return;
+                    }
+                    PressPhase::Paused(x, y) if (x, y) == (mouse.column, mouse.row) => {
+                        if self.auto_copy.load(Ordering::Relaxed) {
+                            self.copy_mouse_selection(true);
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
                 if !self.start_drag(&mut press) {
                     return;
@@ -2734,7 +2776,7 @@ impl Screen {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .is_some_and(|p| p.last_drag.is_some())
+                    .is_some_and(|p| p.phase != PressPhase::Down)
                     && (self.bound(key, keys::MESSAGE_COPY) || self.bound(key, keys::TOOLS_EXPAND));
                 if !keep_drag {
                     self.cancel_mouse_press();
@@ -2744,7 +2786,20 @@ impl Screen {
             _ => {}
         }
         if !picker {
-            if let Some(action) = self.side.lock().unwrap().input(self, &event) {
+            let side_action = self.side.lock().unwrap().input(self, &event);
+            if let Some(action) = side_action {
+                // A drag that crosses into the side thread no longer has a
+                // valid endpoint in the main transcript. Retire it now.
+                if let Event::Mouse(mouse) = &event {
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    ) {
+                        self.cancel_mouse_press();
+                    }
+                }
                 return Ok(action);
             }
         }
@@ -3181,6 +3236,24 @@ fn safe_text(value: &str) -> String {
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    fn resumed_selection_requires_the_same_visible_rows() {
+        let page = |rows: &[&str]| {
+            RenderedDocument::from_lines(rows.iter().map(|s| s.to_string()).collect())
+        };
+        let original = page(&["above", "tool output", "reply", "below"]);
+        let unchanged = page(&["older", "tool output", "reply", "next"]);
+        let folded = page(&["above", "summary", "other output", "reply"]);
+        assert!(same_viewport(&original, &unchanged, 1, 2));
+        assert!(!same_viewport(&original, &folded, 1, 2));
+        assert!(!same_viewport(
+            &original,
+            &page(&["above", "tool output"]),
+            1,
+            2
+        ));
+    }
 
     #[test]
     fn assistant_diagnostics_use_native_error_rows_and_stop_reason_fallbacks() {

@@ -386,6 +386,9 @@ without adding summaries or changing the saved messages or model context.
   A simple press leaves live output running. During a drag the transcript
   stays stable until release or one second without movement. A late release
   at the same cell can still copy the original text for up to 15 seconds.
+  Returning to the starting cell cancels the selection. Extending a paused
+  selection requires an unchanged viewport. In split view you can expand
+  groups directly in the main pane while the side question stays open.
   Ctrl+X can repeat a copy across folding. A new selection or submitted
   prompt clears the previous mouse selection.
 - In both regular and fullscreen mode, Ctrl+O expands all tool output. Press
