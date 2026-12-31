@@ -80,7 +80,8 @@ pub fn list_text(goals: &Goals) -> String {
 
 /// `/goal settings`: read-only view of the continuation limits.
 pub fn settings_text() -> String {
-    let settings = settings::load();
+    let turns = state::read().ok().and_then(|goals| goals.active?.max_turns);
+    let settings = settings::load_for_goal(turns);
     let path = settings::path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "(no home directory)".to_string());

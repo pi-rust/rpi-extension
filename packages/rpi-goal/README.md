@@ -178,9 +178,13 @@ continuation worker — nothing here reworks the state machine.
 - `noProgressTurns` counts repeated tool-free automatic output. Output is compared
   through a fixed-size fingerprint; the raw text is never stored. `null` disables
   the guard.
-- A missing file uses these defaults without creating it. An invalid file also
-  uses the defaults and reports itself as read-only in `/goal settings`, so a typo
-  cannot silently disable a safety limit.
+- When `automaticTurns` is omitted, an explicit turn budget replaces the built-in
+  25-turn fallback. For example, `/goal turns 100` allows work past turn 25.
+  The total still includes turns before a pause. Clearing the budget restores
+  the fallback. An explicit `automaticTurns` in the file remains a separate guard,
+  even if set to 25. `/goal settings` shows the current effective limits.
+- Missing files are never created. Invalid or unreadable settings keep the
+  conservative defaults and appear as read-only in `/goal settings`.
 - Manual edits apply at the next session start or `/reload`. Writing the file from
   the TUI is not implemented.
 

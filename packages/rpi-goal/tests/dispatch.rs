@@ -394,3 +394,36 @@ fn a_host_without_abort_still_pauses_cleanly() {
     support::release_sends();
     support::sleep(80);
 }
+
+#[test]
+fn a_hundred_turn_goal_crosses_the_default_guard_and_stops_at_its_budget() {
+    let _guard = support::serial();
+    let _settings = support::SettingsDir::new(None);
+    support::install();
+    let mut state = support::active_goal_state("1111222233334444", "Long objective");
+    state["active"]["maxTurns"] = json!(100);
+    state["active"]["turnsUsed"] = json!(24);
+    state["active"]["automaticTurns"] = json!(24);
+    support::set_goal(state);
+    support::block_sends(true);
+    support::fire_settled();
+    support::wait_for("SendMessage", 1, TIMEOUT);
+    rpi_goal::events::account_turn_end("progress", true);
+    support::release_sends();
+    support::settle_pause();
+    assert_eq!(support::status(), "active");
+    assert_eq!(support::active_goal().unwrap()["automaticTurns"], 25);
+    support::block_sends(true);
+    support::fire_settled();
+    support::wait_for("SendMessage", 2, TIMEOUT);
+    for _ in 26..=100 {
+        rpi_goal::events::account_turn_end("progress", true);
+    }
+    support::release_sends();
+    support::fire_settled();
+    support::settle_pause();
+    let goal = support::active_goal().unwrap();
+    assert_eq!(goal["turnsUsed"], 100);
+    assert_eq!(goal["status"], "budget_limited");
+    assert_eq!(support::calls_named("SendMessage").len(), 2);
+}

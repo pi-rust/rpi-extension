@@ -82,3 +82,35 @@ fn the_agent_dir_override_must_be_absolute() {
         assert!(path.is_absolute());
     }
 }
+
+#[test]
+fn goal_budget_replaces_only_the_implicit_automatic_limit() {
+    let _guard = support::serial();
+    support::install();
+    let _dir = support::SettingsDir::new(Some(json!({
+        "continuationLimits": {"noProgressTurns": 4}
+    })));
+    support::fire(rpi_plugin_sdk::EventTag::AgentStart);
+    support::command("start Long objective --turns 100");
+    let view = || {
+        support::command("settings")["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(view().contains("automatic turns: 100"));
+    assert!(view().contains("no-progress turns: 4"));
+    support::command("turns 60");
+    assert!(view().contains("automatic turns: 60"));
+    {
+        let _configured = support::SettingsDir::with_limits(Some(25), Some(3));
+        assert!(view().contains("automatic turns: 25"));
+    }
+    {
+        let _invalid =
+            support::SettingsDir::new(Some(json!({"continuationLimits":{"automaticTurns":0}})));
+        assert!(view().contains("automatic turns: 25"));
+    }
+    support::command("turns 0");
+    assert!(view().contains("automatic turns: 25"));
+}

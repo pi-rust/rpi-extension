@@ -173,8 +173,8 @@ pub fn exhausted_budget(goal: &Goal, now: i64) -> Option<String> {
     None
 }
 
-/// Safety circuit breakers. Independent of the user-facing budgets: these bound
-/// automatic work even when no budget was configured.
+/// Safety circuit breakers using the effective settings for this goal.
+/// The cumulative budget is checked separately before these guards.
 pub fn safety_pause(goal: &Goal, settings: &Settings) -> Option<String> {
     if let Some(max) = settings.automatic_turns {
         if goal.automatic_turns >= max {

@@ -222,7 +222,7 @@ fn step() -> Option<Instant> {
     if before != after {
         return None;
     }
-    let settings = settings::load();
+    let settings = settings::load_for_goal(goals.active.as_ref().and_then(|goal| goal.max_turns));
     let tools_available = required_tools_available();
     let plan = {
         let session = crate::runtime::state();

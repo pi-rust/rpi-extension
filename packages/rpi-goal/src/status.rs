@@ -26,7 +26,7 @@ pub fn clear() {
 /// the shape: `<state>[ · <detail>][ · automatic <n>/<limit>]`.
 pub fn label(goal: &Goal) -> String {
     let now = state::now_ms();
-    let settings = settings::load();
+    let settings = settings::load_for_goal(goal.max_turns);
     let automatic = format!(
         "automatic {}/{}",
         goal.automatic_turns,

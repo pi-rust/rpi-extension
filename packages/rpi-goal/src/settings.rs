@@ -76,15 +76,32 @@ pub fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Settings {
+    load_for_goal(None)
+}
+
+/// Use the goal's budget in place of the built-in automatic-turn fallback.
+/// The cumulative budget is still checked first, even after a resume resets
+/// the automatic counter. Explicit file settings remain independent guards.
+pub(crate) fn load_for_goal(turn_budget: Option<u32>) -> Settings {
+    let mut defaults = Settings::default();
+    if let Some(turns) = turn_budget.filter(|n| *n > 0) {
+        defaults.automatic_turns = Some(turns);
+    }
     let Some(path) = path() else {
         return Settings::default();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        // Missing, unreadable, or a directory: defaults, and no write.
-        return Settings::default();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return defaults,
+        Err(_) => {
+            return Settings {
+                problem: Some(format!("{} cannot be read; using defaults", path.display())),
+                ..Settings::default()
+            }
+        }
     };
     match serde_json::from_str::<Value>(&text) {
-        Ok(value) => match normalize(&value) {
+        Ok(value) => match normalize(&value, defaults) {
             Some(settings) => settings,
             None => Settings {
                 problem: Some(format!("{} is invalid; using defaults", path.display())),
@@ -104,9 +121,8 @@ pub fn load() -> Settings {
 /// `continuationLimits.automaticTurns` / `.noProgressTurns`: a positive integer,
 /// or `null` for explicitly unlimited. Anything else is invalid — a typo must
 /// not silently disable a safety limit.
-fn normalize(value: &Value) -> Option<Settings> {
+fn normalize(value: &Value, mut settings: Settings) -> Option<Settings> {
     let object = value.as_object()?;
-    let mut settings = Settings::default();
     if let Some(limits) = object.get("continuationLimits") {
         let limits = limits.as_object()?;
         if let Some(value) = limits.get("automaticTurns") {
@@ -134,6 +150,10 @@ fn limit(value: &Value) -> Option<Option<u32>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn normalize(value: &Value) -> Option<Settings> {
+        super::normalize(value, Settings::default())
+    }
 
     #[test]
     fn defaults_are_the_documented_limits() {

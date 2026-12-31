@@ -72,7 +72,7 @@ pub fn account_turn_end(output: &str, used_tool: bool) {
         dispatch::stop_current(&goal.id, Status::BudgetLimited, &reason, None);
         return;
     }
-    let settings = crate::settings::load();
+    let settings = crate::settings::load_for_goal(goal.max_turns);
     if let Some(reason) = policy::safety_pause(&goal, &settings) {
         let cause = if reason.starts_with("no progress") {
             "no_progress"
