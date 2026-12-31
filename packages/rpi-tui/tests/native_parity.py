@@ -1036,8 +1036,13 @@ def check_tidy(host, frontend, server):
                 assert b"\x1b]52;" not in terminal.output[offset:]
                 terminal.send(release)
                 copied("release-tidy", offset)
-                capture_frame(terminal, "tidy live search", b"\r", re.compile(r"Search: ready-tidy +1/1$"))
-                capture_frame(terminal, "tidy live close", b"\x1b", folded)
+                # The second Bash call is still running. Compare completed
+                # live frames so the timer and spinner cannot prevent readiness.
+                lines, _, _ = capture_frame(terminal, "tidy live search", b"\r",
+                                            re.compile(r"Search: ready-tidy +1/1$"), live=True)
+                assert any(row.strip() == "ready-tidy" for row in lines), lines
+                lines, _, _ = capture_frame(terminal, "tidy live close", b"\x1b", folded, live=True)
+                assert not any("Search: ready-tidy" in row for row in lines), lines
                 # Once the live Bash row folds, moving a paused endpoint
                 # must not extend the old selection into undisplayed text.
                 x, y, offset = paused_drag("release-write", "release-write")
