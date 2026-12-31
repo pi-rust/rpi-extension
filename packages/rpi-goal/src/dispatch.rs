@@ -521,7 +521,15 @@ pub fn wait_current(expected_id: &str, waiting: crate::state::Waiting) {
         let Some(mut goal) = goals.active.clone() else {
             return;
         };
-        if goal.id != expected_id {
+        // A failed post-tool response must not overwrite an explicit
+        // goal_wait, its wake deadline, or a concurrent pause.
+        if goal.id != expected_id
+            || !goal.status.is_active()
+            || goal
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.kind != state::WaitKind::Provider)
+        {
             return;
         }
         let now = state::now_ms();

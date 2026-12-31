@@ -56,6 +56,8 @@ rpi install rpi-goal
 Goal mode can start repeated paid model turns and edit the current workspace. The
 default limits exist because of that; they are not a dollar-cost cap.
 
+A successful native provider retry clears the temporary provider wait. The next settled boundary checks budgets and safety limits before continuing. An unresolved provider failure keeps the goal waiting with its active clock stopped. Explicit external waits still require a wake or a deadline.
+
 ## Commands
 
 ```text

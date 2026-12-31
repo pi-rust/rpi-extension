@@ -73,6 +73,16 @@ pub fn error_message(value: &serde_json::Value) -> &str {
         .trim()
 }
 
+/// Only a finished assistant response proves a native retry recovered.
+/// Missing, aborted, deferred and pending responses leave the wait intact.
+pub(crate) fn provider_recovered(value: &serde_json::Value) -> bool {
+    error_message(value).is_empty()
+        && matches!(
+            field(value, "stopReason", "stop_reason").and_then(|v| v.as_str()),
+            Some("stop" | "length" | "tooluse" | "toolUse" | "tool_use")
+        )
+}
+
 /// Classify an `AfterProviderResponse` payload (a serialized `AssistantMessage`).
 pub fn classify_response(value: &serde_json::Value) -> ResponseClass {
     let stop = field(value, "stopReason", "stop_reason")

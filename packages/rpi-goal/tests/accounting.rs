@@ -293,3 +293,54 @@ fn identical_tool_free_output_pauses_an_automatic_loop() {
     assert_eq!(goal["safetyPauseCause"], json!("no_progress"));
     support::release_sends();
 }
+
+#[test]
+fn successful_native_retry_releases_only_the_provider_wait_at_settlement() {
+    use rpi_goal::events::{account_response, account_turn_end};
+    let _guard = support::serial();
+    seed_active("Retry objective", json!({"maxTurns": 5}));
+    support::fire(rpi_plugin_sdk::EventTag::AgentStart);
+    account_response(&json!({"stopReason":"error", "errorMessage":"temporary failure"}));
+    account_turn_end("", false);
+    let waiting = support::active_goal().unwrap();
+    assert_eq!(waiting["waiting"]["kind"], "provider");
+    account_response(&json!({"stopReason":"aborted"}));
+    assert_eq!(
+        support::active_goal().unwrap()["waiting"]["kind"],
+        "provider"
+    );
+    account_response(&json!({"stopReason":"stop", "usage":{"totalTokens":21}}));
+    let recovered = support::active_goal().unwrap();
+    assert!(
+        recovered["waiting"].is_null(),
+        "the successful retry left a stale provider wait"
+    );
+    assert!(waiting["activeSince"].is_null());
+    assert!(recovered["activeSince"].is_number());
+    assert_eq!(recovered["tokensUsed"], 21);
+    assert_eq!(recovered["id"], waiting["id"]);
+    account_turn_end("recovered", false);
+    assert!(support::calls_named("SendMessage").is_empty());
+    support::fire_settled();
+    support::wait_for("SendMessage", 1, std::time::Duration::from_secs(3));
+    assert_eq!(support::calls_named("SendMessage").len(), 1);
+}
+
+#[test]
+fn a_post_tool_failure_and_retry_must_not_replace_an_external_wait() {
+    let _guard = support::serial();
+    let wait = json!({"kind":"external", "reason":"review pending"});
+    seed_active(
+        "Wait objective",
+        json!({"waiting":wait, "activeSince":null}),
+    );
+    rpi_goal::events::account_response(
+        &json!({"stopReason":"error", "errorMessage":"temporary failure"}),
+    );
+    rpi_goal::events::account_response(&json!({"stop_reason":"stop"}));
+    rpi_goal::events::account_turn_end("", false);
+    let goal = support::active_goal().unwrap();
+    assert_eq!(goal["waiting"]["kind"], "external");
+    assert_eq!(goal["waiting"]["reason"], "review pending");
+    assert!(goal["activeSince"].is_null());
+}
