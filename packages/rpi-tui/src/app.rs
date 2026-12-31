@@ -1221,6 +1221,7 @@ struct ViewState {
     resource_echo: Option<ResourceEcho>,
     before: Option<String>,
     history_leaf: Option<String>,
+    leading_tool_args: HashMap<String, String>,
     // Only exclusive page starts, newest first. A return fetches a fresh
     // bounded page instead of retaining old message bodies and image data.
     history_starts: Vec<String>,
@@ -1592,7 +1593,7 @@ impl ViewState {
                 }
             }
         }
-        self.install_latest(screen, &mut snapshot);
+        self.install_latest(session, screen, &mut snapshot).await;
         if let (Some(id), Session::Local { host, .. }) = (&self.user_shell, session) {
             // A snapshot advances the replay cursor past pending display events.
             let tail = host.history(None).await;
@@ -1615,7 +1616,12 @@ impl ViewState {
         Ok(())
     }
 
-    fn install_latest(&mut self, screen: &mut Screen, snapshot: &mut Value) {
+    async fn install_latest(
+        &mut self,
+        session: &Session,
+        screen: &mut Screen,
+        snapshot: &mut Value,
+    ) {
         self.before = page_cursor(snapshot);
         self.history_leaf = snapshot["leafId"].as_str().map(str::to_owned);
         self.history_starts.clear();
@@ -1629,6 +1635,13 @@ impl ViewState {
             .and_then(Value::as_array_mut)
             .map(std::mem::take)
             .unwrap_or_default();
+        self.leading_tool_args = session
+            .leading_tool_args(
+                &self.messages,
+                self.before.as_deref(),
+                self.history_leaf.as_deref(),
+            )
+            .await;
         // A wholesale history replacement invalidates any suggestion built
         // from the previous window.
         self.invalidate_suggestions();
@@ -1685,7 +1698,7 @@ impl ViewState {
         {
             return Err("invalid native transcript page".to_owned());
         }
-        self.install_latest(screen, &mut page);
+        self.install_latest(session, screen, &mut page).await;
         Ok(())
     }
 
@@ -1747,7 +1760,7 @@ impl ViewState {
     }
 
     fn repaint(&self, screen: &mut Screen) {
-        screen.snapshot(&self.messages);
+        screen.snapshot(&self.messages, &self.leading_tool_args);
         if let Some(assistant) = &self.live_assistant {
             screen.message(assistant, false);
         }
@@ -2359,8 +2372,11 @@ impl ViewState {
         } else {
             self.history_starts.pop();
         }
+        let args = session
+            .leading_tool_args(&messages, next.as_deref(), self.history_leaf.as_deref())
+            .await;
         self.before = next;
-        screen.snapshot(&messages);
+        screen.snapshot(&messages, &args);
         screen.position_history(step);
         Ok(())
     }

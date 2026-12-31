@@ -80,6 +80,7 @@ pub(super) struct Slot {
     id: usize,
     call: Mutex<Option<Arc<Call>>>,
     diff: Mutex<Option<DiffPreview>>,
+    mutation_note: Mutex<Option<String>>,
     group_open: AtomicBool,
     detail_open: AtomicBool,
 }
@@ -102,34 +103,54 @@ struct SearchText {
     layout: (usize, u64),
     text: String,
     last_query: String,
-    found: bool,
+    found: Hit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    None,
+    Label,
+    Body,
+    Both,
 }
 
 impl Call {
-    fn matches(&self, slot: &Slot, query: &str, width: usize) -> bool {
+    fn locate(&self, text: &str, query: &str) -> Hit {
+        match (
+            self.label.to_lowercase().contains(query),
+            text.contains(query),
+        ) {
+            (true, true) => Hit::Both,
+            (true, false) => Hit::Label,
+            (false, true) => Hit::Body,
+            (false, false) => Hit::None,
+        }
+    }
+
+    fn matches(&self, slot: &Slot, query: &str, width: usize) -> Hit {
         if query.is_empty() {
-            return false;
+            return Hit::None;
         }
         let layout = (width, rpi_tui::theme::theme_revision());
         let mut cache = self.search.lock().unwrap();
         if let Some(index) = cache.as_mut().filter(|index| index.layout == layout) {
             // Spinner frames must not rescan long unchanged outputs.
             if index.last_query != query {
-                index.found = index.text.contains(query);
+                index.found = self.locate(&index.text, query);
                 query.clone_into(&mut index.last_query);
             }
             return index.found;
         }
-        // Stat labels (line counts, exit codes) are absent from the full
-        // card. Include them alongside the actual wrapped output rows.
-        let mut text = self.label.to_lowercase();
+        // Keep label and body separate: the same path or command can occur
+        // in both, but only the native card should contribute those hits.
+        let mut text = String::new();
         slot.expand(true);
         let doc = slot.render_document(width);
         for line in (0..doc.len()).filter_map(|i| doc.line(i)) {
             text.push('\n');
             text.push_str(&rpi_tui::strip_ansi(line).trim_end().to_lowercase());
         }
-        let found = text.contains(query);
+        let found = self.locate(&text, query);
         *cache = Some(SearchText {
             layout,
             text,
@@ -148,6 +169,7 @@ impl Slot {
             id: NEXT.fetch_add(1, Relaxed),
             call: Mutex::default(),
             diff: Default::default(),
+            mutation_note: Mutex::default(),
             group_open: AtomicBool::new(false),
             detail_open: AtomicBool::new(false),
         }
@@ -191,6 +213,9 @@ impl Slot {
             || matches!(name, "edit" | "write" | "apply_patch")
             || super::tools::is_ask_user_tool(name)
             || details["diff"].is_string();
+        if matches!(name, "edit" | "write") {
+            *self.mutation_note.lock().unwrap() = note.filter(|_| !error).map(|s| clean(s, 64));
+        }
         let mut call = self.call.lock().unwrap();
         if pinned {
             *call = None;
@@ -324,7 +349,7 @@ impl Transcript {
     /// Match during layout so live completions, page replacements and
     /// viewport changes use the same width and content as the visible rows.
     pub fn search(&self, query: &str) -> bool {
-        if !self.enabled() || self.expanded.load(Relaxed) {
+        if !self.enabled() {
             return false;
         }
         *self.query.lock().unwrap() = query.to_lowercase();
@@ -332,7 +357,7 @@ impl Transcript {
     }
 }
 
-type Group<'a> = Vec<(&'a Slot, Arc<Call>, bool)>;
+type Group<'a> = Vec<(&'a Slot, Arc<Call>, Hit)>;
 
 fn heading(kind: &str, id: usize, text: &str, width: usize) -> RenderedDocument {
     let text = truncate_to_width(text, width, "…");
@@ -340,11 +365,13 @@ fn heading(kind: &str, id: usize, text: &str, width: usize) -> RenderedDocument 
     RenderedDocument::from_lines(vec![format!("{region}{}", theme().colors.muted.fg(&text))])
 }
 
-fn flush(doc: &mut RenderedDocument, group: &mut Group<'_>, width: usize) {
+fn flush(doc: &mut RenderedDocument, group: &mut Group<'_>, width: usize, expanded: bool) {
     let Some((first, _, _)) = group.first() else {
         return;
     };
-    let open = first.group_open.load(Relaxed) || group.iter().any(|(_, _, matched)| *matched);
+    let open = expanded
+        || first.group_open.load(Relaxed)
+        || group.iter().any(|(_, _, hit)| *hit != Hit::None);
     let arrow = if open { '▾' } else { '▸' };
     let count = group.len();
     let mut title = format!(
@@ -358,17 +385,20 @@ fn flush(doc: &mut RenderedDocument, group: &mut Group<'_>, width: usize) {
     title.push_str(&kinds.breakdown());
     doc.append(heading("group", first.id, &title, width));
     if open {
-        for (slot, call, matched) in group.iter() {
-            let detail = slot.detail_open.load(Relaxed) || *matched;
-            let arrow = if detail { '▾' } else { '▸' };
-            let label = format!("  │ {arrow} ✓ {}", call.label);
-            if *matched && rpi_tui::visible_width(&label) > width {
-                // Keep a matching trailing statistic visible on narrow screens.
-                for line in rpi_tui::utils::wrap_text_with_ansi(&label, width.max(1)) {
-                    doc.append(heading("call", slot.id, &line, width));
+        for (slot, call, hit) in group.iter() {
+            let detail = expanded || slot.detail_open.load(Relaxed) || *hit != Hit::None;
+            // During search expose missing metadata even with Ctrl+O. Skip
+            // the extra heading when it would repeat a native card match.
+            if *hit == Hit::Label || (!expanded && *hit != Hit::Both) {
+                let arrow = if detail { '▾' } else { '▸' };
+                let label = format!("  │ {arrow} ✓ {}", call.label);
+                if *hit == Hit::Label && rpi_tui::visible_width(&label) > width {
+                    for line in rpi_tui::utils::wrap_text_with_ansi(&label, width.max(1)) {
+                        doc.append(heading("call", slot.id, &line, width));
+                    }
+                } else {
+                    doc.append(heading("call", slot.id, &label, width));
                 }
-            } else {
-                doc.append(heading("call", slot.id, &label, width));
             }
             if detail {
                 slot.expand(true);
@@ -388,13 +418,14 @@ impl Component for Transcript {
             return self.rows.render_document(width);
         }
         let query = self.query.lock().unwrap().clone();
+        let expanded = self.expanded.load(Relaxed);
         let rows = self.rows.get_children();
         let mut doc = RenderedDocument::default();
         let mut group = Vec::new();
         for row in &rows {
             if let Some(slot) = row.as_any().downcast_ref::<Slot>() {
                 slot.diff_width(Some(width));
-                if !self.expanded.load(Relaxed) {
+                if !expanded || !query.is_empty() {
                     if let Some(call) = slot.call.lock().unwrap().clone() {
                         let matched = call.matches(slot, &query, width);
                         group.push((slot, call, matched));
@@ -407,10 +438,29 @@ impl Component for Transcript {
             if body.is_empty() && row.as_any().is::<AssistantRow>() {
                 continue;
             }
-            flush(&mut doc, &mut group, width);
+            flush(&mut doc, &mut group, width, expanded);
+            // Edits stay outside groups. Ctrl+O hides their native change
+            // counts, so restore a matching statistic while searching.
+            if expanded && !query.is_empty() {
+                if let Some(slot) = row.as_any().downcast_ref::<Slot>() {
+                    if let Some(note) = slot
+                        .mutation_note
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .filter(|s| s.contains(&query))
+                    {
+                        let text = truncate_to_width(&format!("  {note}"), width, "…");
+                        doc.append(RenderedDocument::from_lines(vec![theme()
+                            .colors
+                            .muted
+                            .fg(&text)]));
+                    }
+                }
+            }
             doc.append(body);
         }
-        flush(&mut doc, &mut group, width);
+        flush(&mut doc, &mut group, width, expanded);
         doc
     }
     fn invalidate(&self) {
@@ -547,6 +597,28 @@ mod tests {
         view.rows.clear();
         call(&view, "bash", "found 120 lines after reload");
         assert!(plain(&view).contains("found 120 lines after reload"));
+    }
+
+    #[test]
+    fn tool_metadata_is_searchable_without_counting_the_same_heading_twice() {
+        let view = Transcript::default();
+        let slot = call(&view, "bash", "unique output");
+        slot.finish(
+            "bash",
+            r#"{"command":"unique output"}"#,
+            None,
+            &json!({"exitCode":0}),
+            false,
+        );
+        for expanded in [false, true] {
+            view.configure(true, expanded);
+            view.search("exit 0");
+            assert_eq!(plain(&view).matches("exit 0").count(), 1);
+            view.search("unique output");
+            assert_eq!(plain(&view).matches("unique output").count(), 1);
+            view.search("");
+            assert_eq!(plain(&view).contains("unique output"), expanded);
+        }
     }
 
     #[test]

@@ -246,6 +246,12 @@ impl GhostHandle {
     }
 }
 
+struct MousePress {
+    cell: (u16, u16),
+    region: Option<String>,
+    last_event: std::time::Instant,
+}
+
 pub struct Screen {
     fullscreen: bool,
     active_theme: Mutex<file_theme::Active>,
@@ -276,7 +282,8 @@ pub struct Screen {
     update_hint: Arc<Container>,
     rows: Arc<Container>,
     transcript: Arc<tidy::Transcript>,
-    tidy_press: Mutex<Option<String>>,
+    mouse_press: Mutex<Option<MousePress>>,
+    selected_text: Mutex<Option<String>>,
     durable_notice: Arc<Container>,
     has_notices: AtomicBool,
     search: AltScreenSearch,
@@ -797,7 +804,8 @@ impl Screen {
             update_hint,
             rows,
             transcript,
-            tidy_press: Mutex::default(),
+            mouse_press: Mutex::default(),
+            selected_text: Mutex::default(),
             durable_notice,
             has_notices: AtomicBool::new(false),
             search: AltScreenSearch::new(),
@@ -931,6 +939,17 @@ impl Screen {
     }
 
     pub(crate) fn tick_working(&self, retrying: bool) {
+        // A terminal can lose the release event when focus changes.
+        if self
+            .mouse_press
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.last_event.elapsed() >= Duration::from_secs(15))
+        {
+            self.clear_mouse_selection();
+            self.terminal.request_render(false);
+        }
         self.panels
             .lock()
             .unwrap()
@@ -1385,7 +1404,7 @@ impl Screen {
 
     pub(crate) fn set_tidy_mode(&self, enabled: bool) {
         if self.transcript.enabled() != enabled {
-            self.terminal.clear_selection();
+            self.clear_mouse_selection();
             self.transcript
                 .configure(enabled, self.tool_outputs_expanded);
             self.terminal.request_render(true);
@@ -1393,6 +1412,10 @@ impl Screen {
     }
 
     pub(crate) fn set_tool_outputs_expanded(&mut self, expanded: bool) {
+        // The original selection text is still available for repeat copies.
+        if self.terminal.selection_dragged() && self.mouse_press.lock().unwrap().is_none() {
+            self.terminal.clear_selection();
+        }
         self.transcript
             .configure(self.transcript.enabled(), expanded);
         self.tool_outputs_expanded = expanded;
@@ -1464,13 +1487,14 @@ impl Screen {
     }
 
     pub(crate) fn reset_header(&self) {
+        self.clear_mouse_selection();
         self.durable_notice.clear();
         self.header.clear();
         self.setup.clear();
     }
 
     pub(crate) fn position_history(&self, step: HistoryStep) {
-        self.terminal.clear_selection();
+        self.clear_mouse_selection();
         self.search.activate();
         self.close_search();
         if let Some(scroll) = self.terminal.get_primary_scroll_view() {
@@ -1606,15 +1630,15 @@ impl Screen {
         }
     }
 
-    pub fn snapshot(&mut self, messages: &[Value]) {
+    pub fn snapshot(&mut self, messages: &[Value], leading_args: &HashMap<String, String>) {
         let terminal = self.terminal.clone();
-        terminal.update_components(|| self.replace_messages(messages));
+        terminal.update_components(|| self.replace_messages(messages, leading_args));
         // A forced render acquires the same lock as update_components.
         terminal.request_render(true);
         self.refresh_tidy_search();
     }
 
-    fn replace_messages(&mut self, messages: &[Value]) {
+    fn replace_messages(&mut self, messages: &[Value], leading_args: &HashMap<String, String>) {
         self.rows.clear();
         self.has_notices.store(false, Ordering::Relaxed);
         self.assistant = None;
@@ -1623,6 +1647,14 @@ impl Screen {
         self.state_cards.clear();
         self.tool_args.clear();
         for message in messages {
+            if let (Some(id), Some(args)) = (
+                message["toolCallId"].as_str(),
+                message["entryId"]
+                    .as_str()
+                    .and_then(|key| leading_args.get(key)),
+            ) {
+                self.tool_args.insert(id.to_owned(), args.clone());
+            }
             self.message(message, true);
         }
         if let Some(panel) = &self.user_shell {
@@ -1708,7 +1740,7 @@ impl Screen {
                         "image" => images.decode(block).map(AssistantBlock::Image),
                         "toolCall" => {
                             let id = block["id"].as_str().filter(|id| !id.is_empty())?;
-                            let args = safe_excerpt(&block["arguments"].to_string(), 4096);
+                            let args = tool_arguments(block);
                             // Live assistant snapshots precede tool_execution_start. Keep
                             // the same slot through execution, but never mount a running
                             // card from a finished message during history replay.
@@ -2038,12 +2070,21 @@ impl Screen {
     }
 
     fn copy_mouse_selection(&self, automatic: bool) -> bool {
-        let Some(text) = self.terminal.selection_text() else {
+        // Never resolve a completed drag against a later frame. Folding can
+        // leave unrelated output at exactly the same content coordinates.
+        let active = self
+            .mouse_press
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|_| self.terminal.selection_text());
+        let saved = self.selected_text.lock().unwrap();
+        let Some(text) = active.as_deref().or(saved.as_deref()) else {
             return false;
         };
         // Keep the highlight for repeat copies. A failed selection write also
         // consumes Ctrl+X so it cannot copy a different source instead.
-        if self.copy_text(&text).is_err() {
+        if self.copy_text(text).is_err() {
             self.notice("Clipboard unavailable. Selection kept; press Ctrl+X to retry.");
         } else if !automatic {
             self.notice("Copied selection to the clipboard.");
@@ -2205,6 +2246,13 @@ impl Screen {
         }
     }
 
+    fn clear_mouse_selection(&self) {
+        self.mouse_press.lock().unwrap().take();
+        self.selected_text.lock().unwrap().take();
+        self.document.hold_selection(None);
+        self.terminal.clear_selection();
+    }
+
     fn mouse(&self, mouse: MouseEvent) {
         if self
             .terminal
@@ -2212,45 +2260,8 @@ impl Screen {
         {
             return;
         }
-        if self.transcript.enabled() && !self.search.is_active() && !self.dialog_open() {
-            // Commit only a matching press/release. A drag remains a selection.
-            let down = MouseEventKind::Down(MouseButton::Left);
-            let mut press = self.tidy_press.lock().unwrap();
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    *press = self
-                        .terminal
-                        .thinking_region_hit(&mouse)
-                        .filter(|id| id.starts_with("group-") || id.starts_with("call-"));
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    if let Some(id) = press.take() {
-                        let hit = self.terminal.thinking_region_hit(&MouseEvent {
-                            kind: down,
-                            ..mouse
-                        });
-                        if hit.as_ref() == Some(&id) && self.transcript.toggle(&id) {
-                            self.terminal.handle_selection_mouse_event(&mouse);
-                            self.terminal.clear_selection();
-                            // Keep the clicked heading reachable when opening
-                            // more rows than fit in a following viewport.
-                            if let Some(scroll) = self.terminal.get_primary_scroll_view() {
-                                let top = scroll.scroll_top();
-                                self.terminal.render_now(false);
-                                if scroll.scroll_top() > top {
-                                    scroll.scroll_to(top);
-                                }
-                            }
-                            self.terminal.request_render(true);
-                            return;
-                        }
-                    }
-                }
-                MouseEventKind::Moved => {}
-                _ => *press = None,
-            }
-        }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.clear_mouse_selection();
             let id = self.terminal.thinking_region_hit(&mouse);
             if let Some(row) = id
                 .as_deref()
@@ -2266,16 +2277,75 @@ impl Screen {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.terminal.scroll_by(-3),
             MouseEventKind::ScrollDown => self.terminal.scroll_by(3),
-            _ => {
+            MouseEventKind::Down(MouseButton::Left) if self.fullscreen => {
+                self.terminal.update_components(|| {
+                    let rows = self
+                        .terminal
+                        .get_primary_scroll_view()
+                        .and_then(|view| view.rendered_document());
+                    self.document.hold_selection(rows);
+                    let region = self.terminal.thinking_region_hit(&mouse);
+                    *self.mouse_press.lock().unwrap() = Some(MousePress {
+                        cell: (mouse.column, mouse.row),
+                        region,
+                        last_event: std::time::Instant::now(),
+                    });
+                });
                 self.terminal.handle_selection_mouse_event(&mouse);
-                if self.fullscreen
-                    && mouse.kind == MouseEventKind::Up(MouseButton::Left)
-                    && self.auto_copy.load(Ordering::Relaxed)
-                    && self.terminal.selection_dragged()
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(press) = self.mouse_press.lock().unwrap().as_mut() {
+                    press.region = None;
+                    press.last_event = std::time::Instant::now();
+                }
+                self.terminal.handle_selection_mouse_event(&mouse);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(press) = self.mouse_press.lock().unwrap().take() else {
+                    return;
+                };
+                self.terminal.handle_selection_mouse_event(&mouse);
+                let dragged = self.terminal.selection_dragged();
+                if dragged {
+                    *self.selected_text.lock().unwrap() = self.terminal.selection_text();
+                }
+                self.document.hold_selection(None);
+                if dragged {
+                    // Publish updates deferred during the drag. Retire a
+                    // highlight that would now mark unrelated text.
+                    self.terminal.render_now(false);
+                    if self.terminal.selection_text().as_deref()
+                        != self.selected_text.lock().unwrap().as_deref()
+                    {
+                        self.terminal.clear_selection();
+                    }
+                    if self.auto_copy.load(Ordering::Relaxed) {
+                        self.copy_mouse_selection(true);
+                    }
+                } else if press.cell == (mouse.column, mouse.row)
+                    && !self.search.is_active()
+                    && !self.dialog_open()
                 {
-                    self.copy_mouse_selection(true);
+                    if let Some(id) = press.region {
+                        let hit = self.terminal.thinking_region_hit(&MouseEvent {
+                            kind: MouseEventKind::Down(MouseButton::Left),
+                            ..mouse
+                        });
+                        if hit.as_ref() == Some(&id) && self.transcript.toggle(&id) {
+                            // Keep the clicked heading reachable on expansion.
+                            if let Some(scroll) = self.terminal.get_primary_scroll_view() {
+                                let top = scroll.scroll_top();
+                                self.terminal.render_now(false);
+                                if scroll.scroll_top() > top {
+                                    scroll.scroll_to(top);
+                                }
+                            }
+                            self.terminal.request_render(true);
+                        }
+                    }
                 }
             }
+            _ => {}
         }
     }
 
@@ -2766,7 +2836,11 @@ impl Screen {
                 }
             }
 
+            Event::FocusLost if self.mouse_press.lock().unwrap().is_some() => {
+                self.clear_mouse_selection()
+            }
             Event::Resize(..) => {
+                self.clear_mouse_selection();
                 self.terminal.note_resize();
                 self.terminal.ensure_size();
                 self.panels
@@ -2968,6 +3042,10 @@ fn osc52_sequence(text: &str, configured: Option<&str>) -> Option<String> {
     STANDARD.encode_string(text, &mut sequence);
     sequence.push('\x07');
     Some(sequence)
+}
+
+pub(crate) fn tool_arguments(block: &Value) -> String {
+    safe_excerpt(&block["arguments"].to_string(), 4096)
 }
 
 fn task_role(name: Option<&str>) -> Option<&'static str> {

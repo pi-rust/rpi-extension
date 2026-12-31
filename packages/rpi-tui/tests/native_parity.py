@@ -875,7 +875,7 @@ def check_tidy(host, frontend, server):
         (project / "target.md").write_text("before-write\n")
 
         def pause(label):
-            return ("bash", {"command": f"printf 'ready-%s\\n' {label}; i=0; "
+            return ("bash", {"command": f"touch started-{label}; printf 'ready-%s\\n' {label}; i=0; "
                              f"while [ ! -f release-{label} ] && [ $i -lt 300 ]; "
                              "do sleep .1; i=$((i+1)); done"})
 
@@ -891,6 +891,20 @@ def check_tidy(host, frontend, server):
         def click(text):
             line = next(i for i, row in enumerate(rows(), 1) if text in row)
             terminal.send(f"\x1b[<0;6;{line}M\x1b[<0;6;{line}m".encode())
+
+        def select(label, text, motion=True):
+            y, row = next((i, row) for i, row in enumerate(rows(), 1) if label in row)
+            x = row.index(text) + 1
+            end = x + len(text) - 1
+            offset = len(terminal.output)
+            drag = f"\x1b[<32;{end};{y}M" if motion else ""
+            terminal.send(f"\x1b[<0;{x};{y}M{drag}".encode())
+            return f"\x1b[<0;{end};{y}m".encode(), offset
+
+        def copied(text, offset):
+            payload = b"\x1b]52;c;" + base64.b64encode(text.encode()) + b"\x07"
+            terminal.wait_for(payload, offset=offset, visible=False)
+            assert terminal.output[offset:].count(b"\x1b]52;") == 1
 
         def toggle(enabled):
             terminal.send(b"/settings\r\x1b[A")
@@ -915,7 +929,17 @@ def check_tidy(host, frontend, server):
                 terminal.send(b"/find ready-tidy\r")
                 terminal.wait_screen("Search: ready-tidy")
                 terminal.wait_screen("1/1")
+                # This call will fold while the mouse is down. Use the next
+                # process as a barrier, independent of the held screen rows.
+                release, offset = select("release-tidy", "release-tidy")
+                terminal.wait_for(b"\x1b[7m", offset=offset, visible=False)
                 (project / "release-tidy").touch()
+                deadline = time.monotonic() + 10
+                while not (project / "started-write").exists():
+                    assert time.monotonic() < deadline, rows()
+                    terminal.receive(.05)
+                terminal.send(release)
+                copied("release-tidy", offset)
                 terminal.wait_screen("ready-write")
                 terminal.wait_screen("▾ 3 calls · read ×2 · bash ×1")
                 terminal.wait_screen("+ 1│ after-write")
@@ -957,11 +981,11 @@ def check_tidy(host, frontend, server):
             terminal.wait_screen("│ ▾ ✓ read other.md")
             capture_frame(terminal, "tidy close reflow", b"\x1b", folded)
             # A drag on a clickable header must still copy the selected text.
-            y, row = next((i, row) for i, row in enumerate(rows(), 1) if folded in row)
-            x = row.index("read") + 1
-            offset = len(terminal.output)
-            terminal.send(f"\x1b[<0;{x};{y}M\x1b[<32;{x+3};{y}M\x1b[<0;{x+3};{y}m".encode())
-            terminal.wait_for(b"\x1b]52;c;" + base64.b64encode(b"read") + b"\x07", offset=offset, visible=False)
+            for motion in (True, False):
+                release, offset = select(folded, "read", motion)
+                terminal.send(release)
+                copied("read", offset)
+                assert any(folded in row for row in rows())
             click(folded)
             terminal.wait_screen("│ ▸ ✓ read other.md")
             click("│ ▸ ✓ read other.md")
@@ -972,8 +996,20 @@ def check_tidy(host, frontend, server):
             terminal.wait_screen("│ ▸ ✓ read other.md")
             click("▾ 3 calls")
             terminal.wait_screen(folded)
+            capture_frame(terminal, "tidy path matches", b"/find other.md\r", re.compile(r"Search: other.md +1/2$"))
+            capture_frame(terminal, "tidy path close", b"\x1b", folded)
+            release, offset = select("Finished tool example.", "Finished tool")
+            terminal.send(release)
+            copied("Finished tool", offset)
             terminal.send(b"\x0f")
             terminal.wait_screen("args: path=demo.md")
+            offset = len(terminal.output)
+            terminal.send(b"\x18")
+            copied("Finished tool", offset)
+            for term, count in [("2 lines", 1), ("exit 0", 2), ("other.md", 2), ("+1/-1", 2)]:
+                capture_frame(terminal, "tidy expanded search", f"/find {term}\r".encode(),
+                              re.compile(rf"Search: {re.escape(term)} +1/{count}$"))
+                capture_frame(terminal, "tidy expanded close", b"\x1b", "args: path=demo.md")
             terminal.send(b"\x0f")
             terminal.wait_screen(folded)
             terminal.resize(42, 42)
