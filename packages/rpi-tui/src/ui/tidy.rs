@@ -79,21 +79,65 @@ pub(super) struct Slot {
     pub body: Container,
     id: usize,
     call: Mutex<Option<Arc<Call>>>,
-    diff: std::sync::OnceLock<HistoryDiff>,
+    diff: Mutex<Option<DiffPreview>>,
     group_open: AtomicBool,
     detail_open: AtomicBool,
-    matched: AtomicBool,
 }
 
-struct HistoryDiff {
+struct DiffPreview {
     card: Arc<ToolExecutionComponent>,
     text: String,
-    layout: Mutex<Option<(usize, u64)>>,
+    layout: Option<(usize, u64)>,
 }
 
 struct Call {
     name: String,
     label: String,
+    search: Mutex<Option<SearchText>>,
+}
+
+/// Keep only the current layout of a completed call. Replacing the live
+/// call with a journal card drops this index along with the old Call.
+struct SearchText {
+    layout: (usize, u64),
+    text: String,
+    last_query: String,
+    found: bool,
+}
+
+impl Call {
+    fn matches(&self, slot: &Slot, query: &str, width: usize) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let layout = (width, rpi_tui::theme::theme_revision());
+        let mut cache = self.search.lock().unwrap();
+        if let Some(index) = cache.as_mut().filter(|index| index.layout == layout) {
+            // Spinner frames must not rescan long unchanged outputs.
+            if index.last_query != query {
+                index.found = index.text.contains(query);
+                query.clone_into(&mut index.last_query);
+            }
+            return index.found;
+        }
+        // Stat labels (line counts, exit codes) are absent from the full
+        // card. Include them alongside the actual wrapped output rows.
+        let mut text = self.label.to_lowercase();
+        slot.expand(true);
+        let doc = slot.render_document(width);
+        for line in (0..doc.len()).filter_map(|i| doc.line(i)) {
+            text.push('\n');
+            text.push_str(&rpi_tui::strip_ansi(line).trim_end().to_lowercase());
+        }
+        let found = text.contains(query);
+        *cache = Some(SearchText {
+            layout,
+            text,
+            last_query: query.to_owned(),
+            found,
+        });
+        found
+    }
 }
 
 impl Slot {
@@ -106,29 +150,33 @@ impl Slot {
             diff: Default::default(),
             group_open: AtomicBool::new(false),
             detail_open: AtomicBool::new(false),
-            matched: AtomicBool::new(false),
         }
     }
 
-    pub fn set_history_diff(&self, card: Arc<ToolExecutionComponent>, diff: &str) {
-        let _ = self.diff.set(HistoryDiff {
-            card,
-            text: super::tools::safe_excerpt(diff, 64 * 1024),
-            layout: Mutex::default(),
-        });
+    /// A settled card can replace the live one in this slot. Bind the
+    /// preview to the new card even if the terminal width did not change.
+    pub fn set_diff_preview(&self, card: &Arc<ToolExecutionComponent>, details: &Value) {
+        *self.diff.lock().unwrap() =
+            details["diff"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|diff| DiffPreview {
+                    card: card.clone(),
+                    text: super::tools::safe_excerpt(diff, 64 * 1024),
+                    layout: None,
+                });
     }
 
     fn diff_width(&self, width: Option<usize>) {
-        if let Some(diff) = self.diff.get() {
+        if let Some(diff) = self.diff.lock().unwrap().as_mut() {
             let layout = width.map(|w| (w, rpi_tui::theme::theme_revision()));
-            let mut previous = diff.layout.lock().unwrap();
-            if *previous != layout {
+            if diff.layout != layout {
                 diff.card.set_diff(
                     width
                         .map(|w| rpi_tui::diff::render_diff(&diff.text, w))
                         .unwrap_or_default(),
                 );
-                *previous = layout;
+                diff.layout = layout;
             }
         }
     }
@@ -165,7 +213,11 @@ impl Slot {
         } else if let Some(code) = code {
             label.push_str(&format!(" → exit {code}"));
         }
-        *call = Some(Arc::new(Call { name, label }));
+        *call = Some(Arc::new(Call {
+            name,
+            label,
+            search: Mutex::default(),
+        }));
     }
 
     fn expand(&self, value: bool) {
@@ -230,7 +282,6 @@ impl Transcript {
             if let Some(slot) = row.as_any().downcast_ref::<Slot>() {
                 slot.group_open.store(false, Relaxed);
                 slot.detail_open.store(false, Relaxed);
-                slot.matched.store(false, Relaxed);
                 slot.expand(expanded);
                 if !enabled {
                     slot.diff_width(None);
@@ -270,40 +321,18 @@ impl Transcript {
         false
     }
 
-    /// Search the full cards once per query, not on every spinner tick. Keep
-    /// temporary matches independent from an explicit click or Ctrl+O.
-    pub fn search(&self, query: &str, width: usize) -> bool {
+    /// Match during layout so live completions, page replacements and
+    /// viewport changes use the same width and content as the visible rows.
+    pub fn search(&self, query: &str) -> bool {
         if !self.enabled() || self.expanded.load(Relaxed) {
             return false;
         }
-        let query = query.to_lowercase();
-        let mut previous = self.query.lock().unwrap();
-        if *previous == query {
-            return false;
-        }
-        for row in self.rows.get_children() {
-            let Some(slot) = row.as_any().downcast_ref::<Slot>() else {
-                continue;
-            };
-            if slot.call.lock().unwrap().is_none() {
-                continue;
-            }
-            let found = !query.is_empty() && {
-                slot.expand(true);
-                let doc = slot.render_document(width);
-                (0..doc.len())
-                    .filter_map(|i| doc.line(i))
-                    .any(|line| rpi_tui::strip_ansi(line).to_lowercase().contains(&query))
-            };
-            slot.matched.store(found, Relaxed);
-            slot.expand(found || slot.detail_open.load(Relaxed));
-        }
-        *previous = query;
+        *self.query.lock().unwrap() = query.to_lowercase();
         true
     }
 }
 
-type Group<'a> = Vec<(&'a Slot, Arc<Call>)>;
+type Group<'a> = Vec<(&'a Slot, Arc<Call>, bool)>;
 
 fn heading(kind: &str, id: usize, text: &str, width: usize) -> RenderedDocument {
     let text = truncate_to_width(text, width, "…");
@@ -312,11 +341,10 @@ fn heading(kind: &str, id: usize, text: &str, width: usize) -> RenderedDocument 
 }
 
 fn flush(doc: &mut RenderedDocument, group: &mut Group<'_>, width: usize) {
-    let Some((first, _)) = group.first() else {
+    let Some((first, _, _)) = group.first() else {
         return;
     };
-    let open =
-        first.group_open.load(Relaxed) || group.iter().any(|(slot, _)| slot.matched.load(Relaxed));
+    let open = first.group_open.load(Relaxed) || group.iter().any(|(_, _, matched)| *matched);
     let arrow = if open { '▾' } else { '▸' };
     let count = group.len();
     let mut title = format!(
@@ -324,21 +352,24 @@ fn flush(doc: &mut RenderedDocument, group: &mut Group<'_>, width: usize) {
         if count == 1 { "" } else { "s" }
     );
     let mut kinds = Counts::default();
-    for (_, call) in group.iter() {
+    for (_, call, _) in group.iter() {
         kinds.record(&call.name);
     }
     title.push_str(&kinds.breakdown());
     doc.append(heading("group", first.id, &title, width));
     if open {
-        for (slot, call) in group.iter() {
-            let detail = slot.detail_open.load(Relaxed) || slot.matched.load(Relaxed);
+        for (slot, call, matched) in group.iter() {
+            let detail = slot.detail_open.load(Relaxed) || *matched;
             let arrow = if detail { '▾' } else { '▸' };
-            doc.append(heading(
-                "call",
-                slot.id,
-                &format!("  │ {arrow} ✓ {}", call.label),
-                width,
-            ));
+            let label = format!("  │ {arrow} ✓ {}", call.label);
+            if *matched && rpi_tui::visible_width(&label) > width {
+                // Keep a matching trailing statistic visible on narrow screens.
+                for line in rpi_tui::utils::wrap_text_with_ansi(&label, width.max(1)) {
+                    doc.append(heading("call", slot.id, &line, width));
+                }
+            } else {
+                doc.append(heading("call", slot.id, &label, width));
+            }
             if detail {
                 slot.expand(true);
                 doc.append(slot.render_document(width));
@@ -356,6 +387,7 @@ impl Component for Transcript {
         if !self.enabled() {
             return self.rows.render_document(width);
         }
+        let query = self.query.lock().unwrap().clone();
         let rows = self.rows.get_children();
         let mut doc = RenderedDocument::default();
         let mut group = Vec::new();
@@ -364,7 +396,8 @@ impl Component for Transcript {
                 slot.diff_width(Some(width));
                 if !self.expanded.load(Relaxed) {
                     if let Some(call) = slot.call.lock().unwrap().clone() {
-                        group.push((slot, call));
+                        let matched = call.matches(slot, &query, width);
+                        group.push((slot, call, matched));
                         continue;
                     }
                 }
@@ -468,14 +501,68 @@ mod tests {
         assert!(view.toggle(&format!("call-{}", a.id)));
         let before = plain(&view);
         assert!(before.contains("opened") && !before.contains("hidden result"));
-        assert!(view.search("HIDDEN", 80));
+        assert!(view.search("HIDDEN"));
         assert!(plain(&view).contains("hidden result"));
-        view.search("", 80);
+        view.search("");
         assert_eq!(plain(&view), before);
         view.rows.clear();
         call(&view, "read", "another page");
         assert!(!view.toggle(&id));
         assert!(!plain(&view).contains("another page"));
+    }
+
+    #[test]
+    fn repeated_searches_reuse_the_card_until_layout_or_content_changes() {
+        struct Probe(AtomicUsize);
+        impl Component for Probe {
+            fn render(&self, _: usize) -> Vec<String> {
+                self.0.fetch_add(1, Relaxed);
+                vec!["probe output".to_owned()]
+            }
+            fn invalidate(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let view = Transcript::default();
+        view.configure(true, false);
+        let slot = Arc::new(Slot::new());
+        let probe = Arc::new(Probe(AtomicUsize::new(0)));
+        slot.body.add_child(probe.clone());
+        slot.finish("read", "{}", Some("→ 120 lines"), &Value::Null, false);
+        view.rows.add_child(slot.clone());
+        for query in ["missing", "missing1", "missing12", "missing12"] {
+            view.search(query);
+            assert!(plain(&view).contains("▸ 1 call"));
+        }
+        assert_eq!(probe.0.load(Relaxed), 1);
+        view.render(42);
+        assert_eq!(probe.0.load(Relaxed), 2);
+        view.search("120 LINES");
+        assert!(plain(&view).contains("→ 120 lines"));
+        // A committed result replaces the live result in the same slot.
+        slot.finish("read", "{}", Some("→ 3 lines"), &Value::Null, false);
+        assert!(plain(&view).contains("▸ 1 call"));
+        view.rows.clear();
+        call(&view, "bash", "found 120 lines after reload");
+        assert!(plain(&view).contains("found 120 lines after reload"));
+    }
+
+    #[test]
+    fn a_live_write_preview_follows_card_replacement_and_the_mode_toggle() {
+        let view = Transcript::default();
+        let details = json!({"diff":"-1 old\n+1 new"});
+        let mut row = super::super::tools::ToolRow::new(&view.rows, "write", "{}", false);
+        row.result(&json!("saved"), true, &details, 80, false, false);
+        assert!(!plain(&view).contains("new"));
+        view.configure(true, false);
+        assert!(plain(&view).contains("new"));
+        let message = json!({"toolName":"write", "content":"saved", "details":details});
+        super::super::tools::ToolRow::history(&view.rows, Some(row), &message, "{}", false, false);
+        assert_eq!(plain(&view).matches("new").count(), 1);
+        view.configure(false, false);
+        assert!(!plain(&view).contains("new"));
     }
 
     #[test]

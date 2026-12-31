@@ -280,6 +280,7 @@ pub struct Screen {
     durable_notice: Arc<Container>,
     has_notices: AtomicBool,
     search: AltScreenSearch,
+    search_pending: AtomicBool,
     completion: completion::Completion,
     panels: Mutex<panels::Panels>,
     document: Arc<document::Document>,
@@ -800,6 +801,7 @@ impl Screen {
             durable_notice,
             has_notices: AtomicBool::new(false),
             search: AltScreenSearch::new(),
+            search_pending: AtomicBool::new(false),
             completion,
             panels: Mutex::new(panels),
             document,
@@ -1483,18 +1485,21 @@ impl Screen {
     }
 
     pub(crate) fn open_search(&self, query: &str) {
-        // A completed turn can publish OSC 7501 before its coalesced frame.
-        // Prime the scroll document once on entry, without a full redraw.
-        self.terminal.render_now(false);
+        // A completion event can precede its coalesced terminal frame.
+        if !self.transcript.enabled() {
+            self.terminal.render_now(false);
+        }
         self.search.activate();
         self.set_search_query(query);
+        self.flush_search();
     }
 
     pub(crate) fn close_search(&self) {
         if !self.search.is_active() {
             return;
         }
-        self.transcript.search("", self.terminal.width());
+        self.search_pending.store(false, Ordering::Relaxed);
+        self.transcript.search("");
         self.search.deactivate();
         self.search_bar.set_visible(false);
         self.terminal.request_render(false);
@@ -1508,14 +1513,39 @@ impl Screen {
             end -= 1;
         }
         let query = &query[..end];
-        if self.transcript.search(query, self.terminal.width()) {
-            self.terminal.render_now(false);
-        }
         self.search.set_query(query);
-        self.refresh_search(None);
+        // Coalesce typed characters in one input burst. Enter/Shift+Enter
+        // flush immediately so navigation always uses the latest query.
+        if self.transcript.enabled() {
+            self.search_pending.store(true, Ordering::Relaxed);
+        } else {
+            self.refresh_search(None);
+        }
+    }
+
+    fn flush_search(&self) {
+        if self.search_pending.load(Ordering::Relaxed) {
+            self.refresh_search(None);
+        }
+    }
+
+    fn refresh_tidy_search(&self) {
+        if self.transcript.enabled()
+            && self.search.is_active()
+            && !self.search.get_query().is_empty()
+        {
+            self.refresh_search(None);
+        }
     }
 
     fn refresh_search(&self, backwards: Option<bool>) {
+        if self.search_pending.swap(false, Ordering::Relaxed) {
+            self.transcript.search(&self.search.get_query());
+        }
+        if self.transcript.enabled() {
+            // Search positions must refer to the new folds and latest output.
+            self.terminal.render_now(false);
+        }
         if let Some(scroll) = self.terminal.get_primary_scroll_view() {
             if let Some(document) = scroll.rendered_document() {
                 self.search
@@ -1581,6 +1611,7 @@ impl Screen {
         terminal.update_components(|| self.replace_messages(messages));
         // A forced render acquires the same lock as update_components.
         terminal.request_render(true);
+        self.refresh_tidy_search();
     }
 
     fn replace_messages(&mut self, messages: &[Value]) {
@@ -1828,6 +1859,7 @@ impl Screen {
             row.remove_from(&self.rows);
         }
         self.tool_args.clear();
+        self.refresh_tidy_search();
         self.terminal.request_render(false);
     }
 
@@ -1947,6 +1979,9 @@ impl Screen {
                 event["isError"] == true,
                 show_images,
             );
+        }
+        if finished {
+            self.refresh_tidy_search();
         }
         self.terminal.request_render(false);
     }
@@ -2456,7 +2491,13 @@ impl Screen {
     pub fn poll_picker(&self, menu: &mut SessionMenu) -> Result<Option<Input>, String> {
         self.poll_input(Some(menu))
     }
-    fn poll_input(&self, mut picker: Option<&mut SessionMenu>) -> Result<Option<Input>, String> {
+    fn poll_input(&self, picker: Option<&mut SessionMenu>) -> Result<Option<Input>, String> {
+        let input = self.drain_input(picker)?;
+        self.flush_search();
+        Ok(input)
+    }
+
+    fn drain_input(&self, mut picker: Option<&mut SessionMenu>) -> Result<Option<Input>, String> {
         self.terminal.ensure_size();
         // Do not let subsequent typing overtake a pending confirmation.
         // The caller still advances discovery by one bounded page per tick.
@@ -2732,6 +2773,7 @@ impl Screen {
                     .lock()
                     .unwrap()
                     .reflow(&self.terminal, self.fullscreen);
+                self.refresh_tidy_search();
             }
             Event::Mouse(mouse) => self.mouse(mouse),
             _ => return Ok(None),

@@ -871,10 +871,17 @@ def check_tidy(host, frontend, server):
         prefs = root / "agent/settings.json"
         project = root / "project"
         (project / "demo.md").write_text("violet value\n")
-        (project / "other.md").write_text("needle-098\n")
-        calls = [ToolModel.calls[0], ("read", {"path": "other.md"}),
-                 ("bash", {"command": "printf 'ready-%s\\n' tidy; i=0; while [ ! -f release ] && [ $i -lt 300 ]; do sleep .1; i=$((i+1)); done"}),
-                 ToolModel.calls[1], ("bash", {"command": "printf failed-tidy; exit 9"}), ToolModel.calls[0]]
+        (project / "other.md").write_text("needle-098\n" + "a" * 33 + "REFLOWKEYWORD" + "b" * 35 + "\n")
+        (project / "target.md").write_text("before-write\n")
+
+        def pause(label):
+            return ("bash", {"command": f"printf 'ready-%s\\n' {label}; i=0; "
+                             f"while [ ! -f release-{label} ] && [ $i -lt 300 ]; "
+                             "do sleep .1; i=$((i+1)); done"})
+
+        calls = [ToolModel.calls[0], ("read", {"path": "other.md"}), pause("tidy"),
+                 ToolModel.calls[1], ("write", {"path": "target.md", "content": "after-write\n"}),
+                 pause("write"), ("bash", {"command": "printf failed-tidy; exit 9"}), ToolModel.calls[0]]
         command = [*frontend, "--session-dir", root / "sessions"]
         folded = "▸ 3 calls · read ×2 · bash ×1"
 
@@ -903,14 +910,27 @@ def check_tidy(host, frontend, server):
                 terminal.send(b"tidy fixture\r")
                 terminal.wait_screen("ready-tidy")
                 terminal.wait_screen("▸ 2 calls · read ×2")
-                (project / "release").touch()
-                terminal.wait_screen("6 tool calls · read ×3 · bash ×2 · edit ×1")
+                # Keep the same query while the matching Bash output moves
+                # from a running card to a group. Enter must still find it.
+                terminal.send(b"/find ready-tidy\r")
+                terminal.wait_screen("Search: ready-tidy")
+                terminal.wait_screen("1/1")
+                (project / "release-tidy").touch()
+                terminal.wait_screen("ready-write")
+                terminal.wait_screen("▾ 3 calls · read ×2 · bash ×1")
+                terminal.wait_screen("+ 1│ after-write")
+                capture_frame(terminal, "tidy live search", b"\r", re.compile(r"Search: ready-tidy +1/1$"))
+                capture_frame(terminal, "tidy live close", b"\x1b", folded)
+                (project / "release-write").touch()
+                terminal.wait_screen("8 tool calls · bash ×3 · read ×3 · edit ×1 · write ×1")
             finally:
-                (project / "release").touch()
+                (project / "release-tidy").touch()
+                (project / "release-write").touch()
                 del server.tool_calls
             terminal.wait_screen(folded)
             terminal.wait_screen("✓ edit demo.md")
             terminal.wait_screen("+ 1│ green value")
+            terminal.wait_screen("+ 1│ after-write")
             terminal.wait_screen("✗ bash")
             terminal.wait_screen("▸ 1 call · read ×1")
             terminal.wait_screen("Finished tool example.")
@@ -923,6 +943,19 @@ def check_tidy(host, frontend, server):
             terminal.wait_screen("1/1")
             capture_frame(terminal, "tidy close search", b"\x1b", folded)
             assert not any("needle-098" in row for row in rows()), rows()
+            for term, label in [("2 lines", "read other.md → 2 lines"), ("exit 0", "→ exit 0")]:
+                terminal.send(f"/find {term}\r".encode())
+                terminal.wait_screen(label)
+                terminal.wait_screen("1/1" if term == "2 lines" else "1/2")
+                capture_frame(terminal, "tidy close label search", b"\x1b", folded)
+            # A soft wrap splits this term at 42 columns. Resizing alone must
+            # reveal it and update the counter without changing the query.
+            terminal.resize(58, 42)
+            capture_frame(terminal, "tidy wrapped search", b"/find REFLOWKEYWORD\r", "No matches")
+            terminal.resize(58, 116)
+            capture_frame(terminal, "tidy reflow", b"", re.compile(r"Search: REFLOWKEYWORD +1/1$"))
+            terminal.wait_screen("│ ▾ ✓ read other.md")
+            capture_frame(terminal, "tidy close reflow", b"\x1b", folded)
             # A drag on a clickable header must still copy the selected text.
             y, row = next((i, row) for i, row in enumerate(rows(), 1) if folded in row)
             x = row.index("read") + 1
@@ -954,7 +987,9 @@ def check_tidy(host, frontend, server):
         regular = ["regular" if v == "fullscreen" else "--tui-screen=regular"
                    if v == "--tui-screen=fullscreen" else v for v in command]
         with Terminal([*regular, "--continue"], project, env) as terminal:
-            terminal.resize(58, 116)
+            # Keep all eight expanded cards and the settings menu in the
+            # main-screen fixture's viewport (it has no scrollback buffer).
+            terminal.resize(104, 116)
             terminal.wait_screen(folded)
             terminal.wait_screen("Finished tool example.")
             terminal.send(b"\x0f")
@@ -962,7 +997,7 @@ def check_tidy(host, frontend, server):
             terminal.send(b"\x0f")
             terminal.wait_screen(folded)
             toggle(False)
-            terminal.wait_screen("✓ read other.md → 1 line ▸")
+            terminal.wait_screen("✓ read other.md → 2 lines ▸")
             assert not any(folded in row for row in rows())
             toggle(True)
             terminal.wait_screen(folded)

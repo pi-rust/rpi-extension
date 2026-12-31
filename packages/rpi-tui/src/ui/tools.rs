@@ -138,12 +138,7 @@ impl ToolRow {
         slot.body.replace_children(output);
         slot.finish(name, &args, note.as_deref(), &message["details"], error);
         if matches!(name, "edit" | "write") {
-            if let Some(diff) = message["details"]["diff"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-            {
-                slot.set_history_diff(card.clone(), diff);
-            }
+            slot.set_diff_preview(&card, &message["details"]);
         }
         card
     }
@@ -276,10 +271,6 @@ impl ToolRow {
         let note = finished
             .then(|| header_note(&self.name, error, &text, details))
             .flatten();
-        if finished {
-            self.slot
-                .finish(&self.name, &self.args, note.as_deref(), details, error);
-        }
         match &self.card {
             Card::Bash(card) => {
                 if let Some(command) = details["command"].as_str() {
@@ -316,12 +307,15 @@ impl ToolRow {
                     card.set_result_markdown(!question && details["markdown"] == true);
                     card.set_result(&text, error);
                     if finished {
-                        if let Some(note) = note {
+                        if let Some(note) = &note {
                             card.set_header_note(note);
                         }
                     } else if !question {
                         card.set_running()
                     }
+                }
+                if self.name == "write" && finished {
+                    self.slot.set_diff_preview(card, details);
                 }
                 if self.name == "edit" {
                     if let Some(diff) = details["diff"].as_str().filter(|s| !s.is_empty()) {
@@ -337,6 +331,11 @@ impl ToolRow {
         }
         self.finished = finished;
         self.output.replace_children(rows);
+        // Publish a searchable call only once the result and extra rows exist.
+        if finished {
+            self.slot
+                .finish(&self.name, &self.args, note.as_deref(), details, error);
+        }
     }
 }
 

@@ -371,7 +371,8 @@ the same preference. No additional package is required.
 Consecutive successful calls fold together as they finish. User messages,
 visible assistant content and other transcript rows separate groups. Running
 calls, errors, interactive questions, file edits and writes stay visible.
-The TUI shows a diff preview when the tool provides one. The live run summary
+When an edit or write returns a diff, the preview appears as soon as the
+call finishes, even while other tools are running. The live run summary
 counts top-level calls by tool. Restored pages group the calls on that page
 without adding summaries or changing the saved messages or model context.
 
@@ -381,8 +382,9 @@ without adding summaries or changing the saved messages or model context.
   it again to return to groups. A session saved with all outputs expanded
   starts expanded. Ctrl+T continues to control thinking visibility.
 - `/find` and Ctrl+Shift+F temporarily reveal matching calls on the loaded
-  page. Esc restores the previous folds. Turning off Tidy mode restores the
-  ordinary cards.
+  page. Search includes output and summary labels such as `120 lines` and
+  `exit 0`. Matches refresh as calls finish and the terminal resizes. Esc
+  restores the previous folds. Turning off Tidy mode restores the ordinary cards.
 
 ### Extension interactions
 
