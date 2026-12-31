@@ -21590,12 +21590,12 @@ test("footer TTFT and tokens/s measure the live stream from agent_start to the l
   await expect(metrics.nth(1).locator("svg")).toHaveCount(1);
 });
 
-test("footer TTFT and tokens/s stay visible after leaving a session, steering and ending the run", async ({
+test("footer TTFT and tokens/s stay per session and clear for a session without one", async ({
   page,
 }) => {
-  // The readouts are measured from live frames of one run, then kept like the
-  // adjacent context and session work readouts. Navigating away, sending a
-  // steering message or ending the run must not erase them.
+  // The readouts are measured from live frames of one run and kept per
+  // session: another session starts empty, and returning to this session
+  // restores its own values. Steering or ending the run must not erase them.
   await page.addInitScript(() => {
     localStorage.setItem(
       "rpi-web-footer-metrics:v2:%2F",
@@ -21676,14 +21676,24 @@ test("footer TTFT and tokens/s stay visible after leaving a session, steering an
   const ttft = await metrics.nth(0).getAttribute("aria-label");
   const tbt = await metrics.nth(1).getAttribute("aria-label");
 
-  // Leaving the session and returning keeps the last computed readouts.
+  // Another session starts empty: the previous session's readouts are never
+  // carried across the switch.
   await page
     .locator(".project-session-link")
     .filter({ hasText: "Recent session 1" })
     .click();
   await expect(page.locator(".toolbar h1")).toHaveText("Recent session 1");
-  await expect(metrics.nth(0)).toHaveAttribute("aria-label", ttft!);
-  await expect(metrics.nth(1)).toHaveAttribute("aria-label", tbt!);
+  await expect(metrics.nth(0)).toHaveAttribute(
+    "aria-label",
+    "Time to first token (TTFT): —",
+  );
+  await expect(metrics.nth(1)).toHaveAttribute(
+    "aria-label",
+    "Generation speed (tokens/s): —",
+  );
+
+  // Each session keeps its own measurement: returning to the session that
+  // streamed restores its readouts without touching the other session's.
   await page
     .locator(".project-session-link")
     .filter({ hasText: "Mock session" })
@@ -21700,9 +21710,11 @@ test("footer TTFT and tokens/s stay visible after leaving a session, steering an
   await expect(metrics.nth(1)).toHaveAttribute("aria-label", tbt!);
 });
 
-// Separate browser context: the last measurement is stored per browser profile
-// and hydrates a freshly opened page alongside context and session work.
-test("footer TTFT and tokens/s persist to a fresh page", async ({ browser }) => {
+// Separate browser context: a stored per-session measurement hydrates that
+// session's page after a reload, while a session without one stays empty.
+test("footer TTFT and tokens/s persist per session to a fresh page", async ({
+  browser,
+}) => {
   const context = await browser.newContext();
   const page = await context.newPage();
   await page.addInitScript(() => {
@@ -21712,41 +21724,44 @@ test("footer TTFT and tokens/s persist to a fresh page", async ({ browser }) => 
     );
     localStorage.setItem("rpi-web-language", "en");
   });
-  await mockHost(page);
-  await page.goto("/");
+  await mockHost(page, { additionalSessions: 1 });
+  await page.goto("/?session=session-1");
   await expect(
     page.getByRole("heading", { name: "Mock session" }),
   ).toBeVisible();
+  // Write session-1's own stored measurement, as a previous page would.
   await page.evaluate(() =>
     localStorage.setItem(
-      "rpi-web-footer-timing",
+      "rpi-web-footer-timing:v2:session-1",
       JSON.stringify({ ttftMs: 420, tokensPerSecond: 53.2 }),
     ),
-  );
-  await page.waitForFunction(() =>
-    localStorage.getItem("rpi-web-footer-timing")?.includes('"ttftMs":420'),
-  );
-  const stored = await page.evaluate(() =>
-    localStorage.getItem("rpi-web-footer-timing"),
   );
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "Mock session" }),
   ).toBeVisible();
   await expect.poll(() =>
-    page.evaluate(() => ({
-      stored: localStorage.getItem("rpi-web-footer-timing"),
-      readouts: [...document.querySelectorAll(".composer-metric")].map((el) =>
+    page.evaluate(() =>
+      [...document.querySelectorAll(".composer-metric")].map((el) =>
         el.getAttribute("aria-label"),
       ),
-    })),
-  ).toEqual({
-    stored,
-    readouts: [
-      "Time to first token (TTFT): 420ms",
-      "Generation speed (tokens/s): 53t/s",
-    ],
-  });
+    ),
+  ).toEqual([
+    "Time to first token (TTFT): 420ms",
+    "Generation speed (tokens/s): 53t/s",
+  ]);
+  // Another session keeps its own empty readouts: ids do not leak values.
+  await page
+    .locator(".project-session-link")
+    .filter({ hasText: "Recent session 1" })
+    .click();
+  await expect(page.locator(".toolbar h1")).toHaveText("Recent session 1");
+  await expect(
+    page.locator(".slim-metrics .composer-metric").nth(0),
+  ).toHaveAttribute("aria-label", "Time to first token (TTFT): —");
+  await expect(
+    page.locator(".slim-metrics .composer-metric").nth(1),
+  ).toHaveAttribute("aria-label", "Generation speed (tokens/s): —");
   await context.close();
 });
 

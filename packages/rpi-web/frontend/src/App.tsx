@@ -1066,33 +1066,32 @@ export default function App() {
     readFooterMetricPreference,
   );
   // TTFT and tokens/s are measured from the native event stream's arrival on
-  // this page. Keep the last measurement in the browser so leaving a session
-  // or ending it does not take the readouts away; only a later streamed run
-  // replaces them.
+  // this page. Each session keeps its own last measurement in browser storage,
+  // so sessions are isolated and switching to a session without one clears the
+  // readouts; only a later streamed run replaces that session's value.
   const [footerTiming, setFooterTiming] = useState<FooterTimingClock>(
     EMPTY_FOOTER_TIMING_CLOCK,
   );
   const footerTimingRef = useRef(footerTiming);
-  useEffect(() => {
-    // Hydrate the last completed measurement once on mount. Leaving a
-    // session, ending a run or reloading the page then keeps the readouts
-    // alongside context and session work until a later streamed run replaces
-    // them.
-    const stored = readFooterTiming();
-    if (stored.ttftMs === null && stored.tokensPerSecond === null) return;
+  // Reload the target session's own measurement whenever the session changes,
+  // before paint, so a session without a stored value shows the empty dashes
+  // instead of carrying the previous session's readouts.
+  useLayoutEffect(() => {
+    const stored = readFooterTiming(sessionId);
     const restored: FooterTimingClock = {
       ...EMPTY_FOOTER_TIMING_CLOCK,
       ...stored,
     };
     footerTimingRef.current = restored;
     setFooterTiming(restored);
-  }, []);
+  }, [sessionId]);
   const feedFooterTiming = useCallback(
     (event: Parameters<typeof reduceFooterTiming>[1]) => {
       const next = reduceFooterTiming(footerTimingRef.current, event);
       if (next === footerTimingRef.current) return;
       footerTimingRef.current = next;
-      if (next.ttftMs !== null) writeFooterTiming(next);
+      if (next.ttftMs !== null)
+        writeFooterTiming(activeSessionRef.current, next);
       setFooterTiming(next);
     },
     [],

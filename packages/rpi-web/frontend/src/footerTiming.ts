@@ -19,12 +19,17 @@
  * A run may contain several provider requests (tool calls); the rate matches
  * the native Run Stats panel, which also reports the latest request.
  *
- * The last completed measurement is kept in browser storage, so navigating
- * away, ending a session or reopening the page keeps the readouts alongside
- * context and session work until another streamed run replaces them.
+ * The last completed measurement is kept per session in browser storage, so
+ * each session keeps its own readouts (sessions never share or overwrite each
+ * other's values) and switching to a session with no measurement shows the
+ * empty dashes. A later streamed run in that session replaces its value.
  */
 
-const STORAGE_KEY = "rpi-web-footer-timing";
+const STORAGE_KEY_PREFIX = "rpi-web-footer-timing:v2:";
+
+export function footerTimingStorageKey(sessionId: string): string {
+  return `${STORAGE_KEY_PREFIX}${encodeURIComponent(sessionId)}`;
+}
 
 export interface FooterTiming {
   /** Milliseconds from run start to the run's first assistant chunk, or null. */
@@ -76,10 +81,11 @@ function validMeasurement(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-/** Read the last completed measurement, dropping any malformed stored value. */
-export function readFooterTiming(): FooterTiming {
+/** Read this session's last completed measurement, dropping malformed values. */
+export function readFooterTiming(sessionId: string): FooterTiming {
+  if (!sessionId) return EMPTY_FOOTER_TIMING;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(footerTimingStorageKey(sessionId));
     if (!raw) return EMPTY_FOOTER_TIMING;
     const value = JSON.parse(raw) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -97,10 +103,12 @@ export function readFooterTiming(): FooterTiming {
 }
 
 /** Store only the displayable results, never in-flight run anchors. */
-export function writeFooterTiming(timing: FooterTiming) {
+export function writeFooterTiming(sessionId: string, timing: FooterTiming) {
+  if (!sessionId) return;
+  const key = footerTimingStorageKey(sessionId);
   if (timing.ttftMs === null && timing.tokensPerSecond === null) {
     try {
-      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(key);
     } catch {
       /* Optional persistence. */
     }
@@ -108,7 +116,7 @@ export function writeFooterTiming(timing: FooterTiming) {
   }
   try {
     localStorage.setItem(
-      STORAGE_KEY,
+      key,
       JSON.stringify({
         ttftMs: timing.ttftMs,
         tokensPerSecond: timing.tokensPerSecond,

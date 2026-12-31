@@ -40,8 +40,8 @@ const STORAGE_KEY_PREFIX = `${LEGACY_STORAGE_KEY}:v2:`;
 // session take": keep it in the default row, but let a stored preference hide
 // it or any other readout. The timing readouts are opt-in: they are only
 // meaningful once a model has streamed. Their last value stays in browser
-// storage so leaving a session or ending a run does not drop the readouts;
-// a later streamed run replaces that value.
+// storage per session, so each session keeps its own record and a session
+// without one shows empty dashes; a later streamed run replaces it.
 export const DEFAULT_FOOTER_METRICS = ["cache", "context", "work"] as const;
 export const LEGACY_FOOTER_METRICS_STORAGE_KEY = LEGACY_STORAGE_KEY;
 

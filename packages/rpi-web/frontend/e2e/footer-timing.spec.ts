@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import {
   EMPTY_FOOTER_TIMING,
   EMPTY_FOOTER_TIMING_CLOCK,
+  footerTimingStorageKey,
   formatFooterTokensPerSecond,
   formatFooterTtft,
   readFooterTiming,
@@ -158,7 +159,7 @@ function withStorage<T>(fn: () => T): T {
   }
 }
 
-test("the last measurement survives navigation, settlement and reload", () => {
+test("each session keeps its own measurement and a new session starts empty", () => {
   withStorage(() => {
     let clock = reduceFooterTiming(EMPTY_FOOTER_TIMING_CLOCK, {
       type: "agent_start",
@@ -177,15 +178,21 @@ test("the last measurement survives navigation, settlement and reload", () => {
     });
     expect(clock.ttftMs).toBe(420);
     expect(clock.tokensPerSecond).toBe(100);
-    writeFooterTiming(clock);
-    // Leaving the session, settling the run, or reloading keeps the readouts.
-    const restored = reduceFooterTiming(readFooterTiming(), {
+    writeFooterTiming("session-a", clock);
+    // The same session keeps its readouts after settlement and reload.
+    const restored = reduceFooterTiming(readFooterTiming("session-a"), {
       type: "agent_settled",
       at: 2_500,
     });
     expect(restored.ttftMs).toBe(420);
     expect(restored.tokensPerSecond).toBe(100);
-    expect(readFooterTiming()).toEqual({ ttftMs: 420, tokensPerSecond: 100 });
+    expect(readFooterTiming("session-a")).toEqual({
+      ttftMs: 420,
+      tokensPerSecond: 100,
+    });
+    // Another session never reads session-a's value: switching to a session
+    // without a measurement clears the readouts.
+    expect(readFooterTiming("session-b")).toEqual(EMPTY_FOOTER_TIMING);
 
     // A new run that produces no tokens (stop, abort, or failure) leaves the
     // last computed result intact.
@@ -196,7 +203,10 @@ test("the last measurement survives navigation, settlement and reload", () => {
     silent = reduceFooterTiming(silent, { type: "agent_settled", at: 3_500 });
     expect(silent.ttftMs).toBe(420);
     expect(silent.tokensPerSecond).toBe(100);
-    expect(readFooterTiming()).toEqual({ ttftMs: 420, tokensPerSecond: 100 });
+    expect(readFooterTiming("session-a")).toEqual({
+      ttftMs: 420,
+      tokensPerSecond: 100,
+    });
 
     // A later streamed run replaces the stored value with its own result.
     let next = reduceFooterTiming(silent, {
@@ -214,16 +224,32 @@ test("the last measurement survives navigation, settlement and reload", () => {
       role: "assistant",
       outputTokens: 200,
     });
-    writeFooterTiming(next);
-    expect(readFooterTiming()).toEqual({ ttftMs: 300, tokensPerSecond: 200 });
+    writeFooterTiming("session-a", next);
+    expect(readFooterTiming("session-a")).toEqual({
+      ttftMs: 300,
+      tokensPerSecond: 200,
+    });
+    // Sessions stay isolated in both directions.
+    writeFooterTiming("session-b", {
+      ttftMs: 900,
+      tokensPerSecond: 40,
+    });
+    expect(readFooterTiming("session-a")).toEqual({
+      ttftMs: 300,
+      tokensPerSecond: 200,
+    });
+    expect(readFooterTiming("session-b")).toEqual({
+      ttftMs: 900,
+      tokensPerSecond: 40,
+    });
   });
 });
 
 test("stored timing rejects malformed values and stores no run anchors", () => {
   withStorage(() => {
-    expect(readFooterTiming()).toEqual(EMPTY_FOOTER_TIMING);
+    expect(readFooterTiming("session-a")).toEqual(EMPTY_FOOTER_TIMING);
     localStorage.setItem(
-      "rpi-web-footer-timing",
+      footerTimingStorageKey("session-a"),
       JSON.stringify({
         ttftMs: 420,
         tokensPerSecond: 100,
@@ -231,9 +257,12 @@ test("stored timing rejects malformed values and stores no run anchors", () => {
         firstChunkAt: 1_420,
       }),
     );
-    expect(readFooterTiming()).toEqual({ ttftMs: 420, tokensPerSecond: 100 });
-    writeFooterTiming(readFooterTiming());
-    expect(localStorage.getItem("rpi-web-footer-timing")).toBe(
+    expect(readFooterTiming("session-a")).toEqual({
+      ttftMs: 420,
+      tokensPerSecond: 100,
+    });
+    writeFooterTiming("session-a", readFooterTiming("session-a"));
+    expect(localStorage.getItem(footerTimingStorageKey("session-a"))).toBe(
       '{"ttftMs":420,"tokensPerSecond":100}',
     );
     for (const raw of [
@@ -244,11 +273,16 @@ test("stored timing rejects malformed values and stores no run anchors", () => {
       '{"ttftMs":1e309,"tokensPerSecond":null}',
       "not json",
     ]) {
-      localStorage.setItem("rpi-web-footer-timing", raw);
-      expect(readFooterTiming()).toEqual(EMPTY_FOOTER_TIMING);
+      localStorage.setItem(footerTimingStorageKey("session-a"), raw);
+      expect(readFooterTiming("session-a")).toEqual(EMPTY_FOOTER_TIMING);
     }
-    writeFooterTiming(EMPTY_FOOTER_TIMING);
-    expect(localStorage.getItem("rpi-web-footer-timing")).toBeNull();
+    writeFooterTiming("session-a", EMPTY_FOOTER_TIMING);
+    expect(
+      localStorage.getItem(footerTimingStorageKey("session-a")),
+    ).toBeNull();
+    // Without a session id nothing is stored or read.
+    writeFooterTiming("", { ttftMs: 1, tokensPerSecond: 1 });
+    expect(readFooterTiming("")).toEqual(EMPTY_FOOTER_TIMING);
   });
 });
 
@@ -269,8 +303,11 @@ test("a single token result keeps TTFT and stores no rate", () => {
       role: "assistant",
       outputTokens: 1,
     });
-    writeFooterTiming(clock);
-    expect(readFooterTiming()).toEqual({ ttftMs: 700, tokensPerSecond: null });
+    writeFooterTiming("session-a", clock);
+    expect(readFooterTiming("session-a")).toEqual({
+      ttftMs: 700,
+      tokensPerSecond: null,
+    });
   });
 });
 

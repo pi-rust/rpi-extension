@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Keep the last measured TTFT and generation speed (tokens/s) footer readouts across session navigation, steering messages, run endings and page reloads; a later streamed run replaces the stored values instead of clearing them.
+- Keep the last measured TTFT and generation speed (tokens/s) footer readouts per session in browser storage: each session keeps its own record (sessions never share or overwrite each other's values), switching to a session without one clears the readouts, and ending a run or steering does not erase them until a later streamed run replaces that session's value.
 
 ## 0.2.22
 
