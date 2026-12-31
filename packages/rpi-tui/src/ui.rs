@@ -1402,6 +1402,10 @@ impl Screen {
         self.tool_outputs_expanded
     }
 
+    pub(crate) fn tidy_mode(&self) -> bool {
+        self.transcript.enabled()
+    }
+
     pub(crate) fn set_tidy_mode(&self, enabled: bool) {
         if self.transcript.enabled() != enabled {
             self.clear_mouse_selection();

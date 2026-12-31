@@ -39,6 +39,10 @@ const FRONTEND_COMMANDS: &[(&str, &str)] = &[
     ("/prompts", "Browse prompt templates"),
     ("/queue", "List pending messages"),
     ("/resume-pending", "Continue an interrupted run"),
+    (
+        "/tidy",
+        "Show Tidy mode or set it with /tidy on or /tidy off",
+    ),
 ];
 
 const TICK: Duration = Duration::from_millis(16);
@@ -1129,6 +1133,12 @@ fn apply_theme(screen: &Screen, choice: &ThemeChoice, spec: &str) {
         ThemeChoice::File(label, _) => label.clone(),
     };
     screen.save_theme(&label);
+}
+
+fn save_tidy_mode(screen: &Screen, enabled: bool) -> Result<(), String> {
+    Preferences::update(|p| p.tui_tidy_mode = enabled)?;
+    screen.set_tidy_mode(enabled);
+    Ok(())
 }
 
 fn apply_images(screen: &Screen, visible: bool) {
@@ -2965,6 +2975,16 @@ impl ViewState {
                 screen.markdown(&markdown);
             }
             "/hotkeys" => screen.hotkeys(args == "extended"),
+            "/tidy" => {
+                match args.to_ascii_lowercase().as_str() {
+                    "on" => save_tidy_mode(screen, true)?,
+                    "off" => save_tidy_mode(screen, false)?,
+                    "" => (),
+                    _ => return Err("Usage: /tidy on|off".into()),
+                }
+                let mode = if screen.tidy_mode() { "on" } else { "off" };
+                screen.notice(&format!("Tidy mode is {mode}."));
+            }
             "/find" => screen.open_search(args),
             "/older" | "/history" => match args {
                 "" | "older" => {
@@ -4373,8 +4393,7 @@ impl ViewState {
                 self.options = None;
             }
             Some(Pick::TidyMode(enabled)) => {
-                Preferences::update(|p| p.tui_tidy_mode = enabled)?;
-                screen.set_tidy_mode(enabled);
+                save_tidy_mode(screen, enabled)?;
                 self.options = None;
             }
             Some(Pick::CacheMissNotices(show)) => {

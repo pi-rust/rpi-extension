@@ -918,6 +918,26 @@ def check_tidy(host, frontend, server):
         with Terminal(command, project, env) as terminal:
             terminal.resize(58, 116)
             terminal.wait_screen("(fixture) parity-model")
+            original = prefs.read_bytes()
+            terminal.send(b"/tid")
+            terminal.wait_screen("→ /tidy Show Tidy mode")
+            terminal.send(b"y\r")
+            terminal.wait_screen("Tidy mode is off.")
+            assert prefs.read_bytes() == original
+            terminal.send(b"/tidy on off\r")
+            terminal.wait_screen("Usage: /tidy on|off")
+            assert prefs.read_bytes() == original
+            terminal.send(b"/tidy on\r")
+            terminal.wait_screen("Tidy mode is on.")
+            assert json.loads(prefs.read_text())["tuiTidyMode"] is True
+            terminal.quit()
+
+        # Reopen with the setting saved by the command. Keep command notices
+        # out of the live drag fixture, which deliberately pauses scrolling.
+        with Terminal(command, project, env) as terminal:
+            terminal.resize(58, 116)
+            terminal.wait_screen("(fixture) parity-model")
+            toggle(False)
             toggle(True)
             server.tool_calls = calls
             try:
@@ -1035,8 +1055,20 @@ def check_tidy(host, frontend, server):
             toggle(False)
             terminal.wait_screen("✓ read other.md → 2 lines ▸")
             assert not any(folded in row for row in rows())
-            toggle(True)
+            terminal.send(b"/tidy on\r")
+            terminal.wait_screen("Tidy mode is on.")
             terminal.wait_screen(folded)
+            terminal.send(b"/tidy off\r")
+            terminal.wait_screen("Tidy mode is off.")
+            terminal.wait_screen("✓ read other.md → 2 lines ▸")
+            assert not any(folded in row for row in rows())
+            assert json.loads(prefs.read_text())["tuiTidyMode"] is False
+            terminal.quit()
+        with Terminal([*command, "--continue"], project, env) as terminal:
+            terminal.resize(104, 116)
+            terminal.wait_screen("✓ read other.md → 2 lines ▸")
+            terminal.send(b"/tidy\r")
+            terminal.wait_screen("Tidy mode is off.")
             terminal.quit()
         print("PASS Tidy toggle, live grouping, diffs, errors, search, copy and restored history")
 

@@ -359,8 +359,10 @@ restores the tool headers without adding run summaries to the transcript.
 
 ### Tidy mode
 
-Open `/settings`, press ↑ from the first item to reach **Tidy mode**, then
-press Space or Enter. The change takes effect immediately in the current
+Use `/tidy on` to enable folding or `/tidy off` to disable it. `/tidy` shows
+the current state. You can also open `/settings`, press ↑ from the first
+item to reach **Tidy mode**, then press Space or Enter. Both controls update
+the same setting. The change takes effect immediately in the current
 transcript and persists as `"tuiTidyMode": true` in the agent's `settings.json`.
 The default is off. The standalone frontend and the installed extension use
 the same preference. No additional package is required.
