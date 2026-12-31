@@ -31,8 +31,11 @@ class ToolModel(Model):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if count < len(self.calls):
-            name, args = self.calls[count]
+        calls = getattr(self.server, "tool_calls", self.calls)
+        if hasattr(self.server, "tool_calls"):
+            self.server.last_context = payload["messages"]
+        if count < len(calls):
+            name, args = calls[count]
             if not count:
                 self.delta({"content": "I'll check **demo.md**."})
             function = {"name": name, "arguments": json.dumps(args)}
@@ -407,6 +410,7 @@ def compare(host, frontend, size, port):
             print("PASS", size, "startup with native migration notice")
         for name, (expected, cursor, native_styles) in native.items():
             actual, position, extension_styles = extension[name]
+            expected, native_styles = settings_with_tidy(expected, native_styles)
             assert actual == expected, (name, expected, actual)
             assert position == cursor, (name, cursor, position)
             differences = [(row, col, native_styles[row][col], extension_styles[row][col])
@@ -437,6 +441,31 @@ def seeded_session(host, root, env):
         terminal.quit()
     [path] = [p for p in shared.rglob("*_*.jsonl") if not p.name.endswith(".progress.jsonl")]
     return shared, path.relative_to(shared)
+
+
+def settings_with_tidy(lines, styles):
+    """Project the additional last setting into the native ten-row viewport."""
+    if not any("Default think" in line or "Terminal prog" in line for line in lines):
+        return lines, styles
+    for i, line in enumerate(lines):
+        count = re.fullmatch(r"  \((\d+)/(1[2-5])\)", line)
+        if not count:
+            continue
+        selected, total = map(int, count.groups())
+        lines, styles = lines.copy(), styles.copy()
+        lines[i] = f"  ({selected}/{total + 1})"
+        if selected > total - 4:
+            # The added row scrolls the first item out at the end. Reuse the
+            # native styling of another unselected boolean, including padding.
+            sample = next(j for j in range(i - 10, i) if re.match(r"  .{25} (true|false) ", lines[j]))
+            row = styles[sample]
+            end = lines[sample].index(" ", 28)
+            tidy = "  Tidy mode                 false Group finished tool calls (Ctrl+O expands all)"
+            colors = row[:28] + [row[28]] * 5 + [row[end]] + [row[end+1]] * (len(tidy) - 34)
+            lines[i-10:i] = lines[i-9:i] + [tidy]
+            styles[i-10:i] = styles[i-9:i] + [colors + [()] * (len(row) - len(colors))]
+        return lines, styles
+    return lines, styles
 
 
 def compare_tool_extras(name, expected, colors, lines, styles):
@@ -498,6 +527,7 @@ def check_frame(reference, label, terminal, name, keys, marker, *, live=False, l
         reference[name] = lines, cursor, styles
         return
     expected, position, colors = reference[name]
+    expected, colors = settings_with_tidy(expected, colors)
     expected, colors = compare_tool_extras(name, expected, colors, lines, styles)
     delta = [(row, left, right) for row, (left, right) in enumerate(zip(expected, lines))
              if left != right]
@@ -828,6 +858,116 @@ def compare_tools(host, frontend, port):
                         check_frame(reference, label, terminal, "excluded shell command",
                                     b"!!printf private\r", '"output":"private"')
                     terminal.quit()
+
+
+def check_tidy(host, frontend, server):
+    """The same cards must survive folding, search, reload and disabling Tidy."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        version = subprocess.check_output([host, "--version"], text=True).split()[-1]
+        env = configure(root, server.server_port, version)
+        env["PI_CLIPBOARD_OSC52"] = "1"
+        (root / "agent/.setup_done").touch()
+        prefs = root / "agent/settings.json"
+        project = root / "project"
+        (project / "demo.md").write_text("violet value\n")
+        (project / "other.md").write_text("needle-098\n")
+        calls = [ToolModel.calls[0], ("read", {"path": "other.md"}),
+                 ("bash", {"command": "printf 'ready-%s\\n' tidy; i=0; while [ ! -f release ] && [ $i -lt 300 ]; do sleep .1; i=$((i+1)); done"}),
+                 ToolModel.calls[1], ("bash", {"command": "printf failed-tidy; exit 9"}), ToolModel.calls[0]]
+        command = [*frontend, "--session-dir", root / "sessions"]
+        folded = "▸ 3 calls · read ×2 · bash ×1"
+
+        def rows():
+            return screen(terminal.output, *terminal.size)[0]
+
+        def click(text):
+            line = next(i for i, row in enumerate(rows(), 1) if text in row)
+            terminal.send(f"\x1b[<0;6;{line}M\x1b[<0;6;{line}m".encode())
+
+        def toggle(enabled):
+            terminal.send(b"/settings\r\x1b[A")
+            terminal.wait_screen("→ Tidy mode")
+            terminal.send(b" ")
+            value = str(enabled).lower()
+            terminal.wait_screen(f"→ Tidy mode                 {value} Group finished tool calls")
+            assert json.loads(prefs.read_text())["tuiTidyMode"] is enabled
+            terminal.send(b"\x03")
+
+        with Terminal(command, project, env) as terminal:
+            terminal.resize(58, 116)
+            terminal.wait_screen("(fixture) parity-model")
+            toggle(True)
+            server.tool_calls = calls
+            try:
+                terminal.send(b"tidy fixture\r")
+                terminal.wait_screen("ready-tidy")
+                terminal.wait_screen("▸ 2 calls · read ×2")
+                (project / "release").touch()
+                terminal.wait_screen("6 tool calls · read ×3 · bash ×2 · edit ×1")
+            finally:
+                (project / "release").touch()
+                del server.tool_calls
+            terminal.wait_screen(folded)
+            terminal.wait_screen("✓ edit demo.md")
+            terminal.wait_screen("+ 1│ green value")
+            terminal.wait_screen("✗ bash")
+            terminal.wait_screen("▸ 1 call · read ×1")
+            terminal.wait_screen("Finished tool example.")
+            results = [m["content"] for m in server.last_context if m["role"] == "tool"]
+            assert len(results) == len(calls) and "needle-098" in str(results[1])
+            assert folded not in str(server.last_context)
+            assert not any("needle-098" in row for row in rows())
+            terminal.send(b"/find needle-098\r")
+            terminal.wait_screen("│ needle-098")
+            terminal.wait_screen("1/1")
+            capture_frame(terminal, "tidy close search", b"\x1b", folded)
+            assert not any("needle-098" in row for row in rows()), rows()
+            # A drag on a clickable header must still copy the selected text.
+            y, row = next((i, row) for i, row in enumerate(rows(), 1) if folded in row)
+            x = row.index("read") + 1
+            offset = len(terminal.output)
+            terminal.send(f"\x1b[<0;{x};{y}M\x1b[<32;{x+3};{y}M\x1b[<0;{x+3};{y}m".encode())
+            terminal.wait_for(b"\x1b]52;c;" + base64.b64encode(b"read") + b"\x07", offset=offset, visible=False)
+            click(folded)
+            terminal.wait_screen("│ ▸ ✓ read other.md")
+            click("│ ▸ ✓ read other.md")
+            terminal.wait_screen("args: path=other.md")
+            terminal.wait_screen("│ needle-098")
+            assert not any("args: path=demo.md" in row for row in rows())
+            click("│ ▾ ✓ read other.md")
+            terminal.wait_screen("│ ▸ ✓ read other.md")
+            click("▾ 3 calls")
+            terminal.wait_screen(folded)
+            terminal.send(b"\x0f")
+            terminal.wait_screen("args: path=demo.md")
+            terminal.send(b"\x0f")
+            terminal.wait_screen(folded)
+            terminal.resize(42, 42)
+            terminal.wait_screen(folded)
+            assert b"\x1b_pi:z" not in terminal.output
+            terminal.quit()
+
+        journals = [p for p in (root / "sessions").rglob("*.jsonl") if not p.name.endswith(".progress.jsonl")]
+        journal, = [p.read_text() for p in journals if "needle-098" in p.read_text()]
+        assert folded not in journal and "tuiTidyMode" not in journal
+        regular = ["regular" if v == "fullscreen" else "--tui-screen=regular"
+                   if v == "--tui-screen=fullscreen" else v for v in command]
+        with Terminal([*regular, "--continue"], project, env) as terminal:
+            terminal.resize(58, 116)
+            terminal.wait_screen(folded)
+            terminal.wait_screen("Finished tool example.")
+            terminal.send(b"\x0f")
+            terminal.wait_screen("args: path=other.md")
+            terminal.send(b"\x0f")
+            terminal.wait_screen(folded)
+            toggle(False)
+            terminal.wait_screen("✓ read other.md → 1 line ▸")
+            assert not any(folded in row for row in rows())
+            toggle(True)
+            terminal.wait_screen(folded)
+            terminal.quit()
+        print("PASS Tidy toggle, live grouping, diffs, errors, search, copy and restored history")
 
 
 def compare_session_filter(host, frontend, server, *, matching_host=False):
@@ -1493,7 +1633,7 @@ def compare_settings(host, frontend, port):
                 check_frame(reference, label, terminal, "new editor spacing", b"hello", "hello")
                 check_frame(reference, label, terminal, "more suggestions", b"\x15/", "/version Show version information")
                 check_frame(reference, label, terminal, "reopen settings", b"settings\r", "Cycle scope")
-                check_frame(reference, label, terminal, "saved timeout", b"\x1b[A", "Idle gap allowed")
+                check_frame(reference, label, terminal, "saved timeout", b"\x1b[A" * (1 if label == "native" else 2), re.compile(r"^→ HTTP idle timeout +300s +Idle gap allowed"))
                 terminal.send(b"\x03")
                 terminal.quit()
 
@@ -2990,6 +3130,7 @@ def run_suite(host, frontend, suite, ask_user):
                 compare_live(host, frontend, server, suite == "retry")
             elif suite == "tools":
                 compare_tools(host, frontend, server.server_port)
+                check_tidy(host, frontend, server)
             elif suite in ("sessions", "controls"):
                 compare_interactions(host, frontend, server.server_port, suite == "sessions")
             else:

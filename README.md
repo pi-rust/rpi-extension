@@ -70,6 +70,10 @@ rpi install rpi-tui
 rpi
 ```
 
+In `/settings`, turn on [Tidy mode](packages/rpi-tui/README.md#tidy-mode) to
+fold consecutive successful tool calls into one line. Errors, running tools
+and file edits stay visible. Press Ctrl+O to expand all tool output.
+
 ## Packages
 
 | Package | Tools and capabilities |

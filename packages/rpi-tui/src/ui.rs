@@ -16,6 +16,8 @@ mod markdown;
 mod panels;
 mod provider;
 mod side;
+mod tidy;
+pub(crate) use tidy::Counts as ToolCounts;
 mod tool_blocks;
 mod tools;
 mod welcome;
@@ -273,6 +275,8 @@ pub struct Screen {
     updates: Arc<Container>,
     update_hint: Arc<Container>,
     rows: Arc<Container>,
+    transcript: Arc<tidy::Transcript>,
+    tidy_press: Mutex<Option<String>>,
     durable_notice: Arc<Container>,
     has_notices: AtomicBool,
     search: AltScreenSearch,
@@ -299,7 +303,6 @@ pub struct Screen {
     assistant: Option<usize>,
     assistants: Vec<Arc<AssistantRow>>,
     tools: HashMap<String, ToolRow>,
-    history_tools: Vec<Arc<rpi_tui::ToolExecutionComponent>>,
     state_cards: HashMap<&'static str, Arc<rpi_tui::ToolExecutionComponent>>,
     tool_args: HashMap<String, String>,
 }
@@ -630,6 +633,7 @@ impl Screen {
         }
         self.completion.set_visible(prefs.autocomplete_items);
         self.terminal_progress = prefs.terminal_progress;
+        self.set_tidy_mode(prefs.tui_tidy_mode);
         self.set_image_visibility(prefs.show_images);
         if self.discover_themes {
             self.theme_choices = themes(true, directory.as_deref());
@@ -658,7 +662,8 @@ impl Screen {
             return Err("rpi-tui requires a terminal on stdin and stdout".into());
         }
         layout::set_preset(theme::ThemePreset::Dark);
-        let rows = Arc::new(Container::new());
+        let transcript = Arc::new(tidy::Transcript::default());
+        let rows = transcript.rows.clone();
         let pending = Arc::new(Container::new());
         let status = Arc::new(Container::new());
         let footer = Arc::new(crate::footer::Footer::new(launch.footer));
@@ -689,7 +694,7 @@ impl Screen {
         let updates = Arc::new(Container::new());
         let update_hint = Arc::new(Container::new());
         document.add_child(updates.clone());
-        document.add_child(rows.clone());
+        document.add_child(transcript.clone());
         document.add_child(update_hint.clone());
         let durable_notice = Arc::new(Container::new());
         document.add_child(durable_notice.clone());
@@ -790,6 +795,8 @@ impl Screen {
             updates,
             update_hint,
             rows,
+            transcript,
+            tidy_press: Mutex::default(),
             durable_notice,
             has_notices: AtomicBool::new(false),
             search: AltScreenSearch::new(),
@@ -816,7 +823,6 @@ impl Screen {
             assistant: None,
             assistants: Vec::new(),
             tools: HashMap::new(),
-            history_tools: Vec::new(),
             state_cards: HashMap::new(),
             tool_args: HashMap::new(),
         };
@@ -1326,7 +1332,8 @@ impl Screen {
     /// Collapsed one-line summary appended after a settled run that used tools.
     /// Presentation only: never written into the session, so restored history
     /// keeps its original rows.
-    pub fn run_summary(&self, elapsed: Duration, tools: usize) {
+    pub fn run_summary(&self, elapsed: Duration, counts: ToolCounts) {
+        let tools = counts.total;
         if tools == 0 {
             return;
         }
@@ -1342,7 +1349,7 @@ impl Screen {
             c.muted
                 .fg(&format!("Worked for {}", format_run_elapsed(elapsed))),
         );
-        self.rows.add_child(Arc::new(Text::new(line, 1, 0)));
+        self.transcript.add_summary(line, &counts);
         self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
@@ -1374,14 +1381,19 @@ impl Screen {
         self.tool_outputs_expanded
     }
 
+    pub(crate) fn set_tidy_mode(&self, enabled: bool) {
+        if self.transcript.enabled() != enabled {
+            self.terminal.clear_selection();
+            self.transcript
+                .configure(enabled, self.tool_outputs_expanded);
+            self.terminal.request_render(true);
+        }
+    }
+
     pub(crate) fn set_tool_outputs_expanded(&mut self, expanded: bool) {
+        self.transcript
+            .configure(self.transcript.enabled(), expanded);
         self.tool_outputs_expanded = expanded;
-        for card in &self.history_tools {
-            card.set_expanded(expanded);
-        }
-        for row in self.tools.values() {
-            row.set_expanded(expanded);
-        }
         for card in self.state_cards.values() {
             card.set_expanded(expanded);
         }
@@ -1415,6 +1427,9 @@ impl Screen {
         while let Some(child) = pending.pop() {
             if let Some(container) = child.as_any().downcast_ref::<Container>() {
                 pending.extend(container.get_children());
+            }
+            if let Some(slot) = child.as_any().downcast_ref::<tidy::Slot>() {
+                pending.extend(slot.body.get_children());
             }
             if let Some(image) = child.as_any().downcast_ref::<rpi_tui::Image>() {
                 image.set_inline_visible(visible);
@@ -1479,6 +1494,7 @@ impl Screen {
         if !self.search.is_active() {
             return;
         }
+        self.transcript.search("", self.terminal.width());
         self.search.deactivate();
         self.search_bar.set_visible(false);
         self.terminal.request_render(false);
@@ -1492,6 +1508,9 @@ impl Screen {
             end -= 1;
         }
         let query = &query[..end];
+        if self.transcript.search(query, self.terminal.width()) {
+            self.terminal.render_now(false);
+        }
         self.search.set_query(query);
         self.refresh_search(None);
     }
@@ -1502,7 +1521,7 @@ impl Screen {
                 self.search
                     .update_matches((0..document.len()).filter_map(|row| document.line(row)));
             } else {
-                let rows = self.rows.render(self.terminal.width());
+                let rows = self.transcript.render(self.terminal.width());
                 self.search.update_matches(rows.iter().map(String::as_str));
             }
             if let Some(backwards) = backwards {
@@ -1570,7 +1589,6 @@ impl Screen {
         self.assistant = None;
         self.assistants.clear();
         self.tools.clear();
-        self.history_tools.clear();
         self.state_cards.clear();
         self.tool_args.clear();
         for message in messages {
@@ -1663,7 +1681,7 @@ impl Screen {
                             // Live assistant snapshots precede tool_execution_start. Keep
                             // the same slot through execution, but never mount a running
                             // card from a finished message during history replay.
-                            if let Some(tool) = self.tools.get(id) {
+                            if let Some(tool) = self.tools.get_mut(id) {
                                 if !tool.finished && args != "{}" && args != "null" {
                                     tool.set_args(&args);
                                 }
@@ -1774,7 +1792,7 @@ impl Screen {
 
     fn history_tool(&mut self, id: &str, message: &Value, live: Option<ToolRow>) {
         let args = self.tool_args.remove(id).unwrap_or_default();
-        let card = ToolRow::history(
+        ToolRow::history(
             &self.rows,
             live,
             message,
@@ -1782,7 +1800,6 @@ impl Screen {
             self.tool_outputs_expanded,
             self.images_visible(),
         );
-        self.history_tools.push(card);
     }
 
     pub fn settle_tools(&mut self, messages: &[Value]) {
@@ -1885,7 +1902,7 @@ impl Screen {
             .filter(|args| args.as_object().is_some_and(|o| !o.is_empty()))
         {
             let args = safe_excerpt(&args.to_string(), 4096);
-            if let Some(tool) = self.tools.get(id) {
+            if let Some(tool) = self.tools.get_mut(id) {
                 tool.set_args(&args)
             }
             self.tool_args.insert(id.to_owned(), args);
@@ -2159,6 +2176,44 @@ impl Screen {
             .handle_scroll_to_end_indicator_mouse_event(&mouse)
         {
             return;
+        }
+        if self.transcript.enabled() && !self.search.is_active() && !self.dialog_open() {
+            // Commit only a matching press/release. A drag remains a selection.
+            let down = MouseEventKind::Down(MouseButton::Left);
+            let mut press = self.tidy_press.lock().unwrap();
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    *press = self
+                        .terminal
+                        .thinking_region_hit(&mouse)
+                        .filter(|id| id.starts_with("group-") || id.starts_with("call-"));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(id) = press.take() {
+                        let hit = self.terminal.thinking_region_hit(&MouseEvent {
+                            kind: down,
+                            ..mouse
+                        });
+                        if hit.as_ref() == Some(&id) && self.transcript.toggle(&id) {
+                            self.terminal.handle_selection_mouse_event(&mouse);
+                            self.terminal.clear_selection();
+                            // Keep the clicked heading reachable when opening
+                            // more rows than fit in a following viewport.
+                            if let Some(scroll) = self.terminal.get_primary_scroll_view() {
+                                let top = scroll.scroll_top();
+                                self.terminal.render_now(false);
+                                if scroll.scroll_top() > top {
+                                    scroll.scroll_to(top);
+                                }
+                            }
+                            self.terminal.request_render(true);
+                            return;
+                        }
+                    }
+                }
+                MouseEventKind::Moved => {}
+                _ => *press = None,
+            }
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             let id = self.terminal.thinking_region_hit(&mouse);

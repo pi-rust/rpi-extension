@@ -1217,7 +1217,7 @@ struct ViewState {
     // Live-run bookkeeping for the collapsed post-run summary line. Never
     // persisted: recovered history keeps its original rows.
     run_started: Option<std::time::Instant>,
-    run_tools: usize,
+    run_tools: crate::ui::ToolCounts,
     resource_echo: Option<ResourceEcho>,
     before: Option<String>,
     history_leaf: Option<String>,
@@ -1986,7 +1986,7 @@ impl ViewState {
             // the bounded history refresh, which can replace all visible rows.
             let run = if event["type"] == "agent_settled" && self.history_starts.is_empty() {
                 self.run_started
-                    .map(|start| (start.elapsed(), self.run_tools))
+                    .map(|start| (start.elapsed(), std::mem::take(&mut self.run_tools)))
             } else {
                 None
             };
@@ -2206,7 +2206,8 @@ impl ViewState {
             }
             Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
                 if event["type"] == "tool_execution_start" {
-                    self.run_tools += 1;
+                    self.run_tools
+                        .record(event["toolName"].as_str().unwrap_or(""));
                 }
                 if self.history_starts.is_empty() {
                     screen.tool_event(event);
@@ -2272,7 +2273,7 @@ impl ViewState {
                 self.running = true;
                 self.navigated_leaf = None;
                 self.run_started = Some(std::time::Instant::now());
-                self.run_tools = 0;
+                self.run_tools = Default::default();
             }
             Some("model_changed") => {
                 if let Some(model) = event["modelId"].as_str() {
@@ -2302,7 +2303,7 @@ impl ViewState {
                 self.retry = None;
                 self.aborting = false;
                 self.run_started = None;
-                self.run_tools = 0;
+                self.run_tools = Default::default();
                 self.settled_status = settled_status(event);
                 self.settled_error = (self.settled_status == ProgramState::Error).then(|| {
                     event["error"]
@@ -4353,6 +4354,11 @@ impl ViewState {
             }
             Some(Pick::CollapseChangelog(collapse)) => {
                 Preferences::update(|preferences| preferences.collapse_changelog = collapse)?;
+                self.options = None;
+            }
+            Some(Pick::TidyMode(enabled)) => {
+                Preferences::update(|p| p.tui_tidy_mode = enabled)?;
+                screen.set_tidy_mode(enabled);
                 self.options = None;
             }
             Some(Pick::CacheMissNotices(show)) => {

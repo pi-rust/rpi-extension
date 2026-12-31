@@ -354,6 +354,38 @@ show the first nonempty line of the error. After a live run that used tools,
 the terminal shows elapsed time and the number of calls. Reopening a session
 restores the tool headers without adding run summaries to the transcript.
 
+### Tidy mode
+
+Open `/settings`, press ↑ from the first item to reach **Tidy mode**, then
+press Space or Enter. The change takes effect immediately in the current
+transcript and persists as `"tuiTidyMode": true` in the agent's `settings.json`.
+The default is off. The standalone frontend and the installed extension use
+the same preference. No additional package is required.
+
+```text
+  ▸ 3 calls · read ×2 · bash ×1
+  ✓ edit src/app.rs → +12/-4 ▸
+  ✗ bash cargo test ✗ test failed ▸
+```
+
+Consecutive successful calls fold together as they finish. User messages,
+visible assistant content and other transcript rows separate groups. Running
+calls, errors, interactive questions, file edits and writes stay visible.
+The TUI shows a diff preview when the tool provides one. The live run summary
+counts top-level calls by tool. Restored pages group the calls on that page
+without adding summaries or changing the saved messages or model context.
+
+- In fullscreen, click a group to list its calls. Click a call to inspect its
+  arguments and output. Click again to close it. Drag to select text as usual.
+- In both regular and fullscreen mode, Ctrl+O expands all tool output. Press
+  it again to return to groups. A session saved with all outputs expanded
+  starts expanded. Ctrl+T continues to control thinking visibility.
+- `/find` and Ctrl+Shift+F temporarily reveal matching calls on the loaded
+  page. Esc restores the previous folds. Turning off Tidy mode restores the
+  ordinary cards.
+
+### Extension interactions
+
 Supporting local RPC sessions expose extension footer text, notifications and
 editor edits through an explicit UI subscription. The main editor publishes its
 draft to that local session. When an extension schedules a draft for automatic
@@ -554,6 +586,8 @@ completion. Use `--shell` for live `!` and `!!` output, expansion, cancellation
 and commands submitted while a shell is running.
 Use `--tools` to run read, edit and bash against a temporary file. It checks
 collapsed and expanded tool cards after a turn and after reopening the journal.
+It also checks Tidy mode during execution, group and call clicks, selection,
+search, a narrow viewport and restoration in regular mode.
 Use `--live-tools` to pause the loopback model before each tool executes and
 compare the preview, cancellation and final cards. `--retry` tests the countdown,
 successful recovery, exhausted attempts and cancellation with a draft in the editor.
