@@ -71,10 +71,10 @@ rpi
 ```
 
 Use `/tidy on` or `/tidy off` to change [Tidy mode](packages/rpi-tui/README.md#tidy-mode),
-also available in `/settings`. It folds consecutive successful tool calls into
-one line. Short commands and reads show a ● on that line while running.
-Longer calls open automatically. Errors and file edits stay visible.
-Press Ctrl+O to expand all tool output.
+also available in `/settings`. Ordinary tools start folded and stay folded
+regardless of duration. A ● marks live activity. Thinking blocks join the
+same group as `thinking ×N`. Errors, questions and file changes stay visible.
+Press Ctrl+O to inspect the details.
 
 ## Packages
 

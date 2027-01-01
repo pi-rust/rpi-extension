@@ -1,15 +1,168 @@
+use super::tidy::Slot;
 use rpi_tui::{component::RenderedDocument, AssistantBlock, AssistantMessageComponent, Component};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Keep the native message intact for normal mode. Tidy projects each
+/// nonempty thinking block into a stable slot, even as the snapshot grows.
+pub(super) struct AssistantRow {
+    body: Arc<Body>,
+    parts: Mutex<Parts>,
+}
+
+struct Parts {
+    index: usize,
+    show_images: bool,
+    hide_thinking: bool,
+    rows: Vec<Part>,
+}
+
+struct Part {
+    body: Arc<Body>,
+    thinking: Option<Arc<Slot>>,
+}
+
+impl AssistantRow {
+    pub fn new(index: usize, show_images: bool, hide_thinking: bool) -> Self {
+        Self {
+            body: Arc::new(Body::new(index, show_images, hide_thinking)),
+            parts: Mutex::new(Parts {
+                index,
+                show_images,
+                hide_thinking,
+                rows: vec![],
+            }),
+        }
+    }
+
+    pub fn update(&self, blocks: &[AssistantBlock], finished: bool) {
+        let mut parts = self.parts.lock().unwrap();
+        self.body.update(blocks, finished);
+        let thought =
+            |b: &AssistantBlock| matches!(b, AssistantBlock::Thinking(t) if !t.trim().is_empty());
+        if !blocks.iter().any(thought) {
+            parts.rows.clear();
+            return;
+        }
+        let mut previous = std::mem::take(&mut parts.rows).into_iter();
+        let mut rest = blocks;
+        while !rest.is_empty() {
+            let thinking = thought(&rest[0]);
+            let len = if thinking {
+                1
+            } else {
+                rest.iter().position(thought).unwrap_or(rest.len())
+            };
+            let (slice, tail) = rest.split_at(len);
+            rest = tail;
+            let old = previous
+                .next()
+                .filter(|part| part.thinking.is_some() == thinking);
+            // The common thinking-only message shares its original renderer.
+            let body = if len == blocks.len() {
+                self.body.clone()
+            } else {
+                let body = old
+                    .as_ref()
+                    .filter(|part| !Arc::ptr_eq(&part.body, &self.body))
+                    .map(|part| part.body.clone())
+                    .unwrap_or_else(|| {
+                        let body = Body::new(parts.index, parts.show_images, parts.hide_thinking);
+                        body.message
+                            .set_expand_thinking(self.body.message.expand_thinking());
+                        Arc::new(body)
+                    });
+                body.update(slice, finished);
+                body
+            };
+            let slot = thinking.then(|| {
+                let slot = old
+                    .and_then(|part| part.thinking)
+                    .unwrap_or_else(|| Arc::new(Slot::thinking()));
+                slot.body.replace_children(vec![body.clone()]);
+                slot.reset_search();
+                slot
+            });
+            parts.rows.push(Part {
+                body,
+                thinking: slot,
+            });
+        }
+    }
+
+    pub fn append_tidy_parts(&self, rows: &mut Vec<Arc<dyn Component>>) -> bool {
+        let parts = self.parts.lock().unwrap();
+        for part in &parts.rows {
+            if let Some(slot) = &part.thinking {
+                rows.push(slot.clone());
+            } else {
+                rows.push(part.body.clone());
+            }
+        }
+        !parts.rows.is_empty()
+    }
+
+    fn apply(&self, parts: &Parts, update: impl Fn(&Body)) {
+        update(&self.body);
+        for part in &parts.rows {
+            if !Arc::ptr_eq(&part.body, &self.body) {
+                update(&part.body);
+            }
+            if let Some(slot) = &part.thinking {
+                slot.reset_search();
+            }
+        }
+    }
+
+    pub fn set_hide_thinking(&self, hide: bool) {
+        let mut parts = self.parts.lock().unwrap();
+        parts.hide_thinking = hide;
+        self.apply(&parts, |body| body.set_hide_thinking(hide));
+    }
+
+    pub fn set_show_images(&self, show: bool) {
+        let mut parts = self.parts.lock().unwrap();
+        parts.show_images = show;
+        self.apply(&parts, |body| body.set_show_images(show));
+    }
+
+    pub fn toggle_thinking(&self, globally_hidden: bool) {
+        let parts = self.parts.lock().unwrap();
+        let expanded = self
+            .body
+            .message
+            .expand_thinking()
+            .unwrap_or(!globally_hidden);
+        self.apply(&parts, |body| {
+            body.message.set_expand_thinking(Some(!expanded));
+            body.reset_layout();
+        });
+    }
+}
+
+impl Component for AssistantRow {
+    fn render(&self, width: usize) -> Vec<String> {
+        self.body.render(width)
+    }
+    fn render_document(&self, width: usize) -> RenderedDocument {
+        self.body.render_document(width)
+    }
+    fn invalidate(&self) {
+        self.apply(&self.parts.lock().unwrap(), |body| body.invalidate());
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 /// Closing inline Markdown can hide a delimiter just after it wrapped. Keep
 /// that last row available for the next delta so the viewport doesn't bounce.
-pub(super) struct AssistantRow {
+struct Body {
     message: AssistantMessageComponent,
     // Width and height of the last live render. Settled history has no reserve.
     live_size: Mutex<Option<(usize, usize)>>,
 }
 
-impl AssistantRow {
+impl Body {
     pub fn new(index: usize, show_images: bool, hide_thinking: bool) -> Self {
         let message = AssistantMessageComponent::default();
         message.set_message_id(&format!("assistant-{index}"));
@@ -43,12 +196,6 @@ impl AssistantRow {
         self.reset_layout();
     }
 
-    pub fn toggle_thinking(&self, globally_hidden: bool) {
-        let expanded = self.message.expand_thinking().unwrap_or(!globally_hidden);
-        self.message.set_expand_thinking(Some(!expanded));
-        self.reset_layout();
-    }
-
     fn reset_layout(&self) {
         if let Some(size) = self.live_size.lock().unwrap().as_mut() {
             *size = (0, 0);
@@ -70,7 +217,7 @@ impl AssistantRow {
     }
 }
 
-impl Component for AssistantRow {
+impl Component for Body {
     fn render(&self, width: usize) -> Vec<String> {
         let mut rows = super::markdown::style_lines(self.message.render(width));
         if self.needs_row(width, rows.len()) {
@@ -135,13 +282,13 @@ mod tests {
             let height = render().len();
             assert_eq!(height, 3);
             row.update(&[thinking("**")], false);
-            assert_eq!(row.message.render(116).len(), 2);
+            assert_eq!(row.body.message.render(116).len(), 2);
             // Repainting the spinner must keep the same reservation.
             assert_eq!(render().len(), height);
             assert_eq!(render().len(), height);
             row.update(&[thinking("** next words")], false);
             assert_eq!(render().len(), height);
-            assert_eq!(render(), row.message.render(116));
+            assert_eq!(render(), row.body.message.render(116));
         }
     }
 

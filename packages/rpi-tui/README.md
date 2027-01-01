@@ -368,26 +368,26 @@ The default is off. The standalone frontend and the installed extension use
 the same preference. No additional package is required.
 
 ```text
-  ▸ 3 calls · read ×2 · bash ×1
+  ▸ 5 calls · read ×2 · thinking ×2 · bash ×1
 
   ✓ edit src/app.rs → +12/-4 ▸
   ✗ bash cargo test ✗ test failed ▸
 ```
 
-Consecutive successful calls fold into a single row followed by a blank line.
-A ● marks a running `bash`, `powershell`, `read`, `grep`, `ls` or `find` call.
-Only completed calls count toward the group total. After 800 ms the full card
-opens automatically and stays visible for at least 600 ms before folding.
-Ctrl+O and search can reveal the card immediately.
+Ordinary calls start folded. A ● marks a group with running calls. Long calls
+stay on the same row until you expand them. Each nonempty thinking block
+counts once, even when streamed in many parts. Thinking between two tools
+joins their group. User messages, visible reply text and images separate
+groups. A blank line follows each group.
 
-User messages and visible assistant content separate groups. The `/tidy`
-status appears below the transcript and clears on the next prompt. Checking
-the setting during a run keeps consecutive calls together.
+The `/tidy` status appears below the transcript and clears on the next
+prompt. Checking the setting during a run keeps consecutive calls together.
 
 Errors, interactive questions, file edits and writes stay visible.
 When an edit or write returns a diff, the preview appears as soon as the
-call finishes, even while other tools are running. The live run summary
-counts top-level calls by tool. Restored pages group the calls on that page
+call finishes, even while other tools are running. For runs that use tools,
+the Tidy summary includes thinking blocks in the count and breakdown. The
+ordinary summary counts only actual tool calls. Restored pages group calls
 without adding summaries or changing the saved messages or model context.
 
 - In fullscreen, click a group to list its calls. Click a call to inspect its
@@ -403,7 +403,8 @@ without adding summaries or changing the saved messages or model context.
   prompt clears the previous mouse selection.
 - In both regular and fullscreen mode, Ctrl+O expands all tool output. Press
   it again to return to groups. A session saved with all outputs expanded
-  starts expanded. Ctrl+T continues to control thinking visibility.
+  starts expanded. Ctrl+T controls whether expanded thinking entries show
+  their text or a placeholder.
 - `/find` and Ctrl+Shift+F temporarily reveal matching calls on the loaded
   page. Search includes output and summary labels such as `120 lines` and
   `exit 0` even when Ctrl+O has expanded the cards. Matches refresh as calls

@@ -12,7 +12,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -20,14 +19,14 @@ pub(super) struct Transcript {
     enabled: Arc<AtomicBool>,
     expanded: AtomicBool,
     query: Mutex<String>,
-    previews: Mutex<Previews>,
 }
 
-/// Count top-level starts only. Keep the live total even if a tool reports
-/// a missing name, and bound the number of separate labels for long runs.
+/// Count actual starts separately from thinking blocks so the original
+/// summary remains accurate when Tidy is switched off after settlement.
 #[derive(Default)]
 pub(crate) struct Counts {
-    pub total: usize,
+    total: usize,
+    thinking: usize,
     kinds: BTreeMap<String, usize>,
 }
 
@@ -38,6 +37,25 @@ impl Counts {
         if !name.is_empty() && (self.kinds.len() < 32 || self.kinds.contains_key(&name)) {
             *self.kinds.entry(name).or_default() += 1;
         }
+    }
+
+    pub fn record_assistant(&mut self, message: &Value) {
+        // Only committed snapshots reach this method, never streamed deltas.
+        for block in message["content"].as_array().into_iter().flatten() {
+            if block["type"] == "thinking"
+                && block["displayText"]
+                    .as_str()
+                    .or_else(|| block["thinking"].as_str())
+                    .is_some_and(|text| !text.trim().is_empty())
+            {
+                self.thinking += 1;
+                self.record("thinking");
+            }
+        }
+    }
+
+    pub fn tool_count(&self) -> usize {
+        self.total - self.thinking
     }
 
     fn breakdown(&self) -> String {
@@ -93,58 +111,8 @@ struct DiffPreview {
     layout: Option<(usize, u64)>,
 }
 
-// Short calls should not open a multi-line panel for a handful of frames.
-// Only ordinary, read-only previews and command tools use this transition.
-const PREVIEW_DELAY: Duration = Duration::from_millis(800);
-const MIN_PREVIEW: Duration = Duration::from_millis(600);
-
-// Keep only the automatic previews used in the last frame. A committed
-// history row can replace the live card before its minimum display time
-// ends. Retain handles to its components so output and width stay current.
-#[derive(Default)]
-struct Previews {
-    next: Option<Instant>,
-    open: BTreeMap<usize, (Instant, Container)>,
-}
-
-impl Previews {
-    fn schedule(&mut self, at: Instant) {
-        self.next = Some(self.next.map_or(at, |next| next.min(at)));
-    }
-
-    fn card(
-        &mut self,
-        previous: &mut Self,
-        slot: &Slot,
-        call: &Call,
-        now: Instant,
-    ) -> Option<Container> {
-        let preview = if let Some(start) = call.pending_since {
-            if now < start + PREVIEW_DELAY {
-                self.schedule(start + PREVIEW_DELAY);
-                return None;
-            }
-            previous.open.remove(&slot.id).unwrap_or_else(|| {
-                let body = Container::new();
-                body.replace_children(slot.body.get_children());
-                (now + MIN_PREVIEW, body)
-            })
-        } else {
-            let preview = previous.open.remove(&slot.id)?;
-            if now >= preview.0 {
-                return None;
-            }
-            self.schedule(preview.0);
-            preview
-        };
-        let body = preview.1.clone();
-        self.open.insert(slot.id, preview);
-        Some(body)
-    }
-}
-
 struct Call {
-    pending_since: Option<Instant>,
+    running: bool,
     name: String,
     label: String,
     search: Mutex<Option<SearchText>>,
@@ -215,24 +183,33 @@ impl Call {
 }
 
 impl Slot {
-    pub fn live(name: &str) -> Self {
-        Self::live_at(name, Instant::now())
+    fn pinned(name: &str) -> bool {
+        matches!(name, "edit" | "write" | "apply_patch") || super::tools::is_ask_user_tool(name)
     }
 
-    fn live_at(name: &str, now: Instant) -> Self {
+    pub fn live(name: &str) -> Self {
         let slot = Self::new();
-        if matches!(
-            name,
-            "bash" | "powershell" | "read" | "grep" | "ls" | "find"
-        ) {
+        if !Self::pinned(name) {
             *slot.call.lock().unwrap() = Some(Arc::new(Call {
-                pending_since: Some(now),
-                name: name.to_owned(),
+                running: true,
+                name: clean(name, 48),
                 label: String::new(),
                 search: Mutex::default(),
             }));
         }
         slot
+    }
+
+    pub fn thinking() -> Self {
+        let slot = Self::new();
+        slot.finish("thinking", "{}", None, &Value::Null, false);
+        slot
+    }
+
+    pub fn reset_search(&self) {
+        if let Some(call) = self.call.lock().unwrap().as_ref() {
+            *call.search.lock().unwrap() = None;
+        }
     }
 
     pub fn new() -> Self {
@@ -283,8 +260,7 @@ impl Slot {
         let pinned = error
             || code.is_some_and(|n| n != 0)
             || details["cancelled"] == true
-            || matches!(name, "edit" | "write" | "apply_patch")
-            || super::tools::is_ask_user_tool(name)
+            || Self::pinned(name)
             || details["diff"].is_string();
         if matches!(name, "edit" | "write") {
             *self.mutation_note.lock().unwrap() = note.filter(|_| !error).map(|s| clean(s, 64));
@@ -312,7 +288,7 @@ impl Slot {
             label.push_str(&format!(" → exit {code}"));
         }
         *call = Some(Arc::new(Call {
-            pending_since: None,
+            running: false,
             name,
             label,
             search: Mutex::default(),
@@ -361,10 +337,20 @@ impl Component for Slot {
 }
 
 impl Transcript {
-    pub fn add_summary(&self, line: String, counts: &Counts) {
+    pub fn add_summary(&self, prefix: String, counts: &Counts) {
+        let line = |total| {
+            format!(
+                "{prefix} · {total} tool call{}",
+                if total == 1 { "" } else { "s" }
+            )
+        };
         self.rows.add_child(Arc::new(RunSummary {
-            compact: format!(" {}{}", rpi_tui::strip_ansi(&line), counts.breakdown()),
-            original: rpi_tui::Text::new(line, 1, 0),
+            compact: format!(
+                " {}{}",
+                rpi_tui::strip_ansi(&line(counts.total)),
+                counts.breakdown()
+            ),
+            original: rpi_tui::Text::new(line(counts.tool_count()), 1, 0),
             enabled: self.enabled.clone(),
         }));
     }
@@ -373,20 +359,26 @@ impl Transcript {
         self.enabled.load(Relaxed)
     }
 
-    pub fn transition_due(&self) -> bool {
-        self.previews
-            .lock()
-            .unwrap()
-            .next
-            .is_some_and(|at| Instant::now() >= at)
+    // Use the same ordered slots for rendering, click targets and reset.
+    fn projected_rows(&self) -> Vec<Arc<dyn Component>> {
+        let rows = self.rows.get_children();
+        let mut projected = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(assistant) = row.as_any().downcast_ref::<AssistantRow>() {
+                if assistant.append_tidy_parts(&mut projected) {
+                    continue;
+                }
+            }
+            projected.push(row);
+        }
+        projected
     }
 
     pub fn configure(&self, enabled: bool, expanded: bool) {
-        *self.previews.lock().unwrap() = Previews::default();
         self.enabled.store(enabled, Relaxed);
         self.expanded.store(expanded, Relaxed);
         self.query.lock().unwrap().clear();
-        for row in self.rows.get_children() {
+        for row in self.projected_rows() {
             if let Some(slot) = row.as_any().downcast_ref::<Slot>() {
                 slot.group_open.store(false, Relaxed);
                 slot.detail_open.store(false, Relaxed);
@@ -408,7 +400,7 @@ impl Transcript {
         if !self.enabled() || self.expanded.load(Relaxed) {
             return false;
         }
-        for row in self.rows.get_children() {
+        for row in self.projected_rows() {
             let Some(slot) = row.as_any().downcast_ref::<Slot>() else {
                 continue;
             };
@@ -456,41 +448,28 @@ fn flush(doc: &mut RenderedDocument, group: &mut Group<'_>, width: usize, expand
         || first.group_open.load(Relaxed)
         || group.iter().any(|(_, _, hit)| *hit != Hit::None);
     let arrow = if open { '▾' } else { '▸' };
-    let mut done = Counts::default();
-    let mut running = 0;
-    let mut active_name = "";
+    let mut counts = Counts::default();
+    let mut running = false;
     for (_, call, _) in group.iter() {
-        if call.pending_since.is_some() {
-            running += 1;
-            active_name = &call.name;
-        } else {
-            done.record(&call.name);
-        }
+        counts.record(&call.name);
+        running |= call.running;
     }
-    let mut title = String::new();
-    if done.total > 0 {
-        let count = done.total;
-        title.push_str(&format!(
-            "  {arrow} {count} call{}{}",
-            if count == 1 { "" } else { "s" },
-            done.breakdown()
-        ));
-    }
-    if running > 0 {
-        let status = match running {
-            1 if done.kinds.len() == 1 && done.kinds.contains_key(active_name) => "  ●".to_owned(),
-            1 => format!("  ● {active_name}"),
-            n => format!("  ● {n} running"),
-        };
-        // Reserve the activity marker before truncating long breakdowns.
-        let available = width.saturating_sub(rpi_tui::visible_width(&status));
+    let count = counts.total;
+    let mut title = format!(
+        "  {arrow} {count} call{}{}",
+        if count == 1 { "" } else { "s" },
+        counts.breakdown()
+    );
+    if running {
+        let status = "  ●";
+        let available = width.saturating_sub(rpi_tui::visible_width(status));
         title = truncate_to_width(&title, available, "…");
-        title.push_str(&status);
+        title.push_str(status);
     }
     doc.append(heading("group", first.id, &title, width));
     if open {
         for (slot, call, hit) in group.iter() {
-            if call.pending_since.is_some() {
+            if call.running {
                 doc.append(slot.render_document(width));
                 continue;
             }
@@ -532,26 +511,12 @@ impl Component for Transcript {
         self.render_document(width).lines(0, usize::MAX)
     }
     fn render_document(&self, width: usize) -> RenderedDocument {
-        self.render_at(width, Instant::now())
-    }
-    fn invalidate(&self) {
-        self.rows.invalidate();
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-impl Transcript {
-    fn render_at(&self, width: usize, now: Instant) -> RenderedDocument {
         if !self.enabled() {
             return self.rows.render_document(width);
         }
         let query = self.query.lock().unwrap().clone();
         let expanded = self.expanded.load(Relaxed);
-        let mut previous = std::mem::take(&mut *self.previews.lock().unwrap());
-        let mut previews = Previews::default();
-        let rows = self.rows.get_children();
+        let rows = self.projected_rows();
         let mut doc = RenderedDocument::default();
         let mut group = Vec::new();
         for row in &rows {
@@ -559,16 +524,9 @@ impl Transcript {
                 slot.diff_width(Some(width));
                 if !expanded || !query.is_empty() {
                     if let Some(call) = slot.call.lock().unwrap().clone() {
-                        if query.is_empty() {
-                            if let Some(card) = previews.card(&mut previous, slot, &call, now) {
-                                flush(&mut doc, &mut group, width, expanded);
-                                doc.append(card.render_document(width));
-                            } else {
-                                group.push((slot, call, Hit::None));
-                            }
-                            continue;
-                        }
-                        if call.pending_since.is_none() {
+                        // Explicit search can inspect live output. Normal rendering
+                        // keeps the same group from first preview through settlement.
+                        if query.is_empty() || !call.running {
                             let hit = call.matches(slot, &query, width);
                             group.push((slot, call, hit));
                             continue;
@@ -578,7 +536,7 @@ impl Transcript {
             }
             let body = row.render_document(width);
             // Assistant messages containing only tool calls are empty carriers.
-            if body.is_empty() && row.as_any().is::<AssistantRow>() {
+            if body.is_empty() {
                 continue;
             }
             flush(&mut doc, &mut group, width, expanded);
@@ -604,8 +562,13 @@ impl Transcript {
             doc.append(body);
         }
         flush(&mut doc, &mut group, width, expanded);
-        *self.previews.lock().unwrap() = previews;
         doc
+    }
+    fn invalidate(&self) {
+        self.rows.invalidate();
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -642,7 +605,7 @@ mod tests {
             .add_child(Arc::new(Text::new("Update: rpi", 0, 0)));
         let before = plain(&view);
         let lines: Vec<_> = before.lines().map(str::trim).collect();
-        assert_eq!(lines, ["▸ 1 call · bash ×1  ●", "", "Update: rpi"]);
+        assert_eq!(lines, ["▸ 2 calls · bash ×2  ●", "", "Update: rpi"]);
         slot.finish("bash", "{}", None, &Value::Null, false);
         let after = plain(&view);
         let lines: Vec<_> = after.lines().map(str::trim).collect();
@@ -650,41 +613,32 @@ mod tests {
     }
 
     #[test]
-    fn automatic_preview_stays_readable_when_a_call_finishes_just_after_opening() {
+    fn a_live_call_keeps_its_group_across_output_and_journal_replacement() {
         let view = Transcript::default();
         view.configure(true, false);
         call(&view, "read", "first");
-        let start = Instant::now();
-        let slot = Arc::new(Slot::live_at("bash", start));
-        slot.body.add_child(Arc::new(Text::new("output", 0, 0)));
-        view.rows.add_child(slot.clone());
-        let render = |width, time| {
-            rpi_tui::strip_ansi(&view.render_at(width, time).lines(0, usize::MAX).join("\n"))
-        };
-        let brief = render(16, start);
-        assert!(brief.contains("● bash") && !brief.contains("output"));
-        assert_eq!(
-            view.previews.lock().unwrap().next,
-            Some(start + PREVIEW_DELAY)
+        let mut tool = super::super::tools::ToolRow::new(
+            &view.rows,
+            "bash",
+            r#"{"command":"printf live"}"#,
+            false,
         );
-        let shown = start + PREVIEW_DELAY + Duration::from_millis(50);
-        assert!(render(80, shown).contains("output"));
-        slot.finish("bash", "{}", None, &Value::Null, false);
-        slot.body
-            .replace_children(vec![Arc::new(Text::new("history", 0, 0))]);
-        slot.finish("bash", "{}", None, &Value::Null, false);
-        let fold = shown + MIN_PREVIEW;
-        assert!(render(80, fold - Duration::from_millis(1)).contains("output"));
-        assert_eq!(view.previews.lock().unwrap().next, Some(fold));
-        assert!(render(80, fold).contains("▸ 2 calls"));
-        assert_eq!(view.previews.lock().unwrap().next, None);
-        assert!(view.previews.lock().unwrap().open.is_empty());
+        for output in ["ready", "more", "last"] {
+            tool.result(&json!(output), false, &Value::Null, 80, false, false);
+            assert_eq!(plain(&view).trim(), "▸ 2 calls · bash ×1 · read ×1  ●");
+            assert!(rpi_tui::strip_ansi(&view.render(16)[0]).contains('●'));
+        }
+        tool.result(&json!("done"), true, &Value::Null, 80, false, false);
+        assert_eq!(plain(&view).trim(), "▸ 2 calls · bash ×1 · read ×1");
+        let message = json!({"toolName":"bash", "content":"history"});
+        super::super::tools::ToolRow::history(&view.rows, Some(tool), &message, "{}", false, false);
+        assert_eq!(plain(&view).trim(), "▸ 2 calls · bash ×1 · read ×1");
         view.configure(true, true);
-        assert!(render(80, fold).contains("history"));
+        assert!(plain(&view).contains("history"));
     }
 
     #[test]
-    fn slow_tools_errors_and_explicit_views_show_the_original_card() {
+    fn errors_and_explicit_views_show_the_original_card() {
         let view = Transcript::default();
         let slot = Arc::new(Slot::live("read"));
         slot.body.add_child(Arc::new(Text::new("detail", 0, 0)));
@@ -698,17 +652,95 @@ mod tests {
         view.search("");
         slot.finish("read", "{}", None, &Value::Null, true);
         assert!(plain(&view).contains("detail"));
-        let long = Arc::new(Slot::live_at("bash", Instant::now() - PREVIEW_DELAY));
-        long.body
+        let custom = Arc::new(Slot::live("custom"));
+        custom
+            .body
             .add_child(Arc::new(Text::new("live output", 0, 0)));
-        view.rows.add_child(long);
+        view.rows.add_child(custom.clone());
+        assert!(plain(&view).contains("▸ 1 call · custom ×1  ●"));
+        assert!(!plain(&view).contains("live output"));
+        assert!(view.toggle(&format!("group-{}", custom.id)));
         assert!(plain(&view).contains("live output"));
-        for name in ["write", "edit", "ask_user", "custom"] {
+        for name in [
+            "write",
+            "edit",
+            "ask_user",
+            "ask_user_question",
+            "apply_patch",
+        ] {
             let slot = Arc::new(Slot::live(name));
             slot.body.add_child(Arc::new(Text::new(name, 0, 0)));
             view.rows.add_child(slot);
             assert!(plain(&view).lines().any(|line| line.trim() == name));
         }
+    }
+
+    #[test]
+    fn thinking_joins_tools_and_mixed_messages_keep_their_visible_boundaries() {
+        let view = Transcript::default();
+        view.configure(true, false);
+        call(&view, "read", "first");
+        let row = Arc::new(AssistantRow::new(0, true, false));
+        view.rows.add_child(row.clone());
+        for delta in ["check", "check titles", "check titles again"] {
+            row.update(&[AssistantBlock::Thinking(delta.into())], false);
+            assert_eq!(plain(&view).trim(), "▸ 2 calls · read ×1 · thinking ×1");
+        }
+        row.update(
+            &[
+                AssistantBlock::Thinking("check titles again".into()),
+                AssistantBlock::Thinking("  ".into()),
+                AssistantBlock::Thinking("inspect count".into()),
+                AssistantBlock::Text("visible reply".into()),
+                AssistantBlock::Thinking("after reply".into()),
+            ],
+            true,
+        );
+        call(&view, "bash", "last");
+        let text = plain(&view);
+        let lines: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "▸ 3 calls · thinking ×2 · read ×1",
+                "visible reply",
+                "▸ 2 calls · bash ×1 · thinking ×1"
+            ]
+        );
+        view.search("inspect count");
+        assert!(plain(&view).contains("inspect count"));
+        row.set_hide_thinking(true);
+        assert!(!plain(&view).contains("inspect count"));
+        row.set_hide_thinking(false);
+        assert!(plain(&view).contains("inspect count"));
+        view.search("");
+        assert_eq!(plain(&view), text);
+        view.configure(false, false);
+        let normal = plain(&view);
+        assert!(normal.contains("check titles again") && normal.contains("after reply"));
+        assert!(!normal.contains("thinking ×"));
+    }
+
+    #[test]
+    fn only_tidy_summary_counts_nonempty_committed_thinking_blocks() {
+        let view = Transcript::default();
+        let mut counts = Counts::default();
+        counts.record("bash");
+        counts.record_assistant(&json!({"content":[
+            {"type":"thinking","thinking":"one"}, {"type":"thinking","thinking":"  "},
+            {"type":"text","text":"normal"}, {"type":"thinking","displayText":"two"}
+        ]}));
+        view.add_summary("Worked".into(), &counts);
+        assert_eq!(plain(&view).trim(), "Worked · 1 tool call");
+        view.configure(true, false);
+        assert_eq!(
+            plain(&view).trim(),
+            "Worked · 3 tool calls · thinking ×2 · bash ×1"
+        );
     }
 
     #[test]

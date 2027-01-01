@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.24.8](https://github.com/pi-rust/rpi-extension/compare/rpi-tui-v0.24.7...rpi-tui-v0.24.8) - 2027-01-01
+
+### Fixed
+
+- Keep ordinary tool calls folded from the first preview through completion in Tidy mode. A ● marks running calls. Use Ctrl+O or click a group in fullscreen to inspect live output.
+- Group thinking blocks with adjacent tools and count each nonempty block once, including in the Tidy run summary. Replies, questions, errors and file changes stay visible.
+
 ## [0.24.7](https://github.com/pi-rust/rpi-extension/compare/rpi-tui-v0.24.6...rpi-tui-v0.24.7) - 2026-12-31
 
 ### Fixed
