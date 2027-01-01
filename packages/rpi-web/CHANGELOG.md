@@ -1,10 +1,16 @@
 # Changelog
 
-## 0.2.25-preview
+## Unreleased
 
 - Add a bounded read-only session bridge (`getSessionId`, `readCommand`, `setToolbarBadge`) and optional toolbar badges so extensions can display live session status without editing host containers; `rpi-todo` and `rpi-goal` ship Web status bundles using it.
 
+## 0.2.25-preview
+
+- Discover extension-registered slash commands through the native `get_commands` catalog on capable hosts: they appear in the palette alongside the browser routes and submitting one executes it server-side via `execute_command` instead of sending it to the model as a prompt; unknown slash words keep falling through to the prompt path.
+- Wait for the first assistant frame carrying non-empty output before latching TTFT, and compute tokens/s as the median of recent credible request rates over the observed output-chunk span so delivery backlogs do not spike the readout.
+
 ## 0.2.24-preview
+
 - Keep the post-compaction message-stats clear inside the attached-session guard, so a late `get_state` cannot clear the newly selected session's per-message stats fallback.
 - Return focus to the message-search toolbar button when the panel closes.
 - Scan loaded rows for message search only while its panel is open; a streaming transcript is no longer re-searched on every token while search is closed.
