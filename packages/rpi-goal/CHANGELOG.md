@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.11](https://github.com/pi-rust/rpi-extension/compare/rpi-goal-v0.2.10...rpi-goal-v0.2.11) - 2027-01-01
+
+### Added
+
+- Set a total turn budget with `/goal start <objective> --turns <N>`. Invalid or duplicate values leave the current goal unchanged ([#698](https://github.com/pi-rust/rpi-extension/pull/698)).
+
+### Fixed
+
+- Honor explicit turn budgets beyond the 25-turn fallback while preserving configured safety limits.
+- Resume after a successful provider retry without clearing an explicit external wait or pause.
+
 ## [0.2.10](https://github.com/pi-rust/rpi-extension/compare/rpi-goal-v0.2.9...rpi-goal-v0.2.10) - 2026-12-29
 
 ### Fixed

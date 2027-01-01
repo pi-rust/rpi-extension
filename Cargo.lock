@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-goal"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "rpi-abi-test-support",
  "rpi-plugin-sdk 0.31.0",
