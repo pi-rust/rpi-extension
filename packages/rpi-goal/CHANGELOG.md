@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add a read-only rpi-web toolbar status extension (`web-assets/rpi_goal`) that reads the current session's `goal-state` branch entry, shows a status badge and opens a Goal overview with notes and budget progress.
+
 ## [0.2.10](https://github.com/pi-rust/rpi-extension/compare/rpi-goal-v0.2.9...rpi-goal-v0.2.10) - 2026-12-29
 
 ### Fixed

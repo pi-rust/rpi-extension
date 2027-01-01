@@ -21,6 +21,14 @@ test("published package exposes the extension host contract", () => {
   ]) {
     assert.ok(declarations.includes(symbol), `missing ${symbol}`);
   }
+  for (const symbol of [
+    "getSessionId?",
+    "readCommand?",
+    "setToolbarBadge?",
+    "badge?",
+  ]) {
+    assert.ok(declarations.includes(symbol), `missing optional bridge member ${symbol}`);
+  }
 });
 
 test("host and SDK agree on apiVersion and composer slots", () => {

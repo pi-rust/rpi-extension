@@ -13,6 +13,10 @@ const capabilities = {
     "get_state",
     "get_messages",
     "get_history",
+    "get_session_branch",
+    "get_stats",
+    "get_queue",
+    "get_commands",
     "prompt",
     "set_model",
     "set_thinking_level",
@@ -59,8 +63,34 @@ export function register(host) {
     input.addEventListener("change", () => localStorage.setItem("demo-endpoint", input.value));
     container.appendChild(input);
   }});
-  host.registerToolbar({ id: "trace", title: "Trace", icon, onPress() { document.body.dataset.trace = "on"; } });
+  host.registerToolbar({ id: "trace", title: "Trace", icon, onPress() { document.body.dataset.trace = "on"; }, badge: "3/5" });
   document.body.dataset.pluginRegistered = "yes";
+  window.__DEMO_REFRESH__ = refresh;
+  document.addEventListener("rpi-web-session-change", () => {
+    void refresh();
+  });
+  async function refresh() {
+    try {
+      const session = host.getSessionId?.() ?? "";
+      document.body.dataset.bridgeSession = session;
+      document.body.dataset.bridgeReadCalls = String(
+        Number(document.body.dataset.bridgeReadCalls ?? "0") + 1,
+      );
+      if (!session || !host.readCommand) return;
+      const data = await host.readCommand("get_session_branch", {
+        customTypes: ["todo-state"],
+        order: "newestFirst",
+        limit: 1,
+      });
+      if ((host.getSessionId?.() ?? "") !== session) return;
+      document.body.dataset.bridgeEntries = JSON.stringify(data?.entries ?? []);
+      document.body.dataset.bridgeTodos = String(data?.entries?.length ?? 0);
+      host.setToolbarBadge?.("trace", "1/1");
+    } catch (error) {
+      document.body.dataset.bridgeError = String(error);
+    }
+  }
+  void refresh();
 }
 `;
 
@@ -114,6 +144,22 @@ async function mockHost(page: Page) {
       if (body.type === "get_history")
         return route.fulfill({
           json: response({ records: [], total: 0, hasMore: false }, body.type),
+        });
+      if (body.type === "get_session_branch")
+        return route.fulfill({
+          json: response(
+            {
+              entries: [
+                {
+                  type: "custom",
+                  customType: "todo-state",
+                  data: { todos: [{ id: 1, text: "demo", done: false }] },
+                },
+              ],
+              filtered: true,
+            },
+            body.type,
+          ),
         });
       if (body.type === "get_queue")
         return route.fulfill({
@@ -192,7 +238,14 @@ test("an extension registers slots without editing host CSS or .composer-options
     "yes",
   );
 
-  // Toolbar plugin button is rendered by the host.
+  // Toolbar plugin button is rendered by the host with its badge, and the
+  // read-only session bridge stays within the active session.
+  await expect.poll(() => page.evaluate(() => document.body.dataset.bridgeReadCalls ?? "0")).not.toBe("0");
+  await expect.poll(() => page.evaluate(() => document.body.dataset.bridgeError ?? "")).toBe("");
+  await page.evaluate(() => window.__DEMO_REFRESH__?.());
+  await expect.poll(() => page.evaluate(() => document.body.dataset.bridgeTodos)).toBe("1");
+  expect(await page.evaluate(() => document.body.dataset.bridgeSession)).toBe(sessionId);
+  await expect(page.locator(".toolbar-extension-badge")).toHaveText("1/1");
   await page.locator(".toolbar-extension").click();
   await expect.poll(() => page.evaluate(() => document.body.dataset.trace)).toBe(
     "on",

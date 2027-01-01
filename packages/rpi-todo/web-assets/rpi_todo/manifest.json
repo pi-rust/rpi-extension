@@ -1,0 +1,11 @@
+{
+  "name": "rpi-todo",
+  "version": "0.3.8",
+  "title": "To Do",
+  "ui": "/extensions/rpi-todo/ui/status.js",
+  "assetsPrefix": "/extensions/rpi-todo",
+  "capabilities": [
+    "todo",
+    "status"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "rpi-goal",
+  "version": "0.2.10",
+  "title": "Goal",
+  "ui": "/extensions/rpi-goal/ui/status.js",
+  "assetsPrefix": "/extensions/rpi-goal",
+  "capabilities": [
+    "goal",
+    "status"
+  ]
+}

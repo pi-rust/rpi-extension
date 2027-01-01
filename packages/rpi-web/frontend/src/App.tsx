@@ -948,6 +948,37 @@ export default function App() {
     );
   }
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  // Native commands an optional Web UI extension may read through the host
+  // bridge. State/branch/message/queue reads only; no transcript mutations.
+  const extensionReadCommands = useMemo(
+    () =>
+      new Set([
+        "get_state",
+        "get_messages",
+        "get_history",
+        "get_session_branch",
+        "get_stats",
+        "get_queue",
+        "get_commands",
+      ]),
+    [],
+  );
+  const extensionReadCommand = useCallback(
+    <T = Record<string, unknown>>(
+      type: string,
+      payload: Record<string, unknown> = {},
+    ): Promise<T> => {
+      const target = activeSessionRef.current;
+      if (!target) return Promise.reject(new Error("no active session"));
+      if (!extensionReadCommands.has(type)) {
+        return Promise.reject(
+          new Error(`command ${type} is not readable by extensions`),
+        );
+      }
+      return commandData<T>(target, type, payload);
+    },
+    [extensionReadCommands],
+  );
   const [sessionSelectionInitialized, setSessionSelectionInitialized] = useState(false);
   const workspace = useMemo(() => workspaceFeatures(capabilities), [capabilities]);
   const {
@@ -978,6 +1009,27 @@ export default function App() {
   // Carry a blocked-link explanation through the first conversation reset.
   const initialSelectionError = useRef("");
   const [sessionId, setSessionId] = useState("");
+  // Notify optional Web UI extensions when the active native session changes.
+  // The bridge stays call-time so a switch never leaves an extension bound to
+  // the previous session's command endpoint. This effect is mounted once for
+  // the lifetime of the workspace, before extensions are loaded.
+  useEffect(() => {
+    let last: string | null = window.__RPI_WEB_EXTENSION_SESSION__ ?? null;
+    const notify = () => {
+      const session = activeSessionRef.current || null;
+      if (session === last) return;
+      last = session;
+      window.__RPI_WEB_EXTENSION_SESSION__ = session;
+      window.dispatchEvent(
+        new CustomEvent("rpi-web-session-change", {
+          detail: { sessionId: session },
+        }),
+      );
+    };
+    notify();
+    const timer = window.setInterval(notify, 100);
+    return () => window.clearInterval(timer);
+  }, [sessionId]);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [immersive, setImmersive] = useState(false);
   // Mobile keeps the whole page visible (including the composer) and only
@@ -4171,6 +4223,8 @@ export default function App() {
           isMobile: () => window.matchMedia("(max-width: 760px)").matches,
           note: (message) =>
             setExtensionNotes((pending) => [...pending, message]),
+          getSessionId: () => activeSessionRef.current || null,
+          readCommand: extensionReadCommand,
         });
         const features = workspaceFeatures(caps);
         if (
