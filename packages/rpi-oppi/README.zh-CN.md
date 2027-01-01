@@ -46,7 +46,7 @@ OPPI_MODE=full rpi --extension "$plugin" --tools read,bash,edit,write -p '修复
 | `OPPI_MAX_OUTPUT_CHARS` | 12000 个 Unicode 字符，上限 120000。格式提示另计。 |
 | `OPPI_OUTPUT_DIR` | 系统临时目录下的 `oppi-output`。自定义路径必须为绝对路径。Unix 上拒绝符号链接目录和其他用户可写的目录。 |
 
-Bash 先读取全局 `settings.json` 的 `shellPath` 和 `shellCommandPrefix`。未指定程序时使用 `RPI_BASH_PATH` 或 `/bin/bash`，Windows 默认使用 `bash.exe`。超限输出单独保存原始快照，可能含敏感信息，用完应清理。完整日志保存失败时显示提示。
+Bash 先读取全局 `settings.json` 的 `shellPath` 和 `shellCommandPrefix`。未指定程序时使用 `RPI_BASH_PATH` 或 `/bin/bash`，Windows 默认使用 `bash.exe`。超限输出单独保存原始快照，可能含敏感信息，用完应清理。命令结束后，扫描预览和复制快照会分块检查取消信号，共用 15 秒处理时限。扫描或快照失败时显示提示。
 
 Unix 上后台输出写入文件，普通返回后服务可以继续运行。超时向进程组发送 SIGINT，通常能保留忽略该信号的后台作业。若 2 秒后前台仍未退出，为防止失控会强制结束整组。取消时直接终止整组。Windows 使用进程作业，不能保证后台存活。启动服务建议显式重定向日志、检查就绪状态，并在使用结束后停止服务。
 

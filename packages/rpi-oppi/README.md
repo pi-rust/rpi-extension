@@ -46,7 +46,7 @@ Full mode reuses `rpi-tools` for file operations and image processing. The SDK n
 | `OPPI_MAX_OUTPUT_CHARS` | 12,000 Unicode characters, capped at 120,000. Notices are extra. |
 | `OPPI_OUTPUT_DIR` | `oppi-output` under the system temp directory. Overrides must be absolute. Unix rejects symlink directories and directories writable by others. |
 
-Bash checks global `settings.json` for `shellPath` and `shellCommandPrefix`. Otherwise it uses `RPI_BASH_PATH` or `/bin/bash`, defaulting to `bash.exe` on Windows. Long outputs leave separate raw snapshots. These may contain sensitive data, so remove them when finished. A failed snapshot produces a notice.
+Bash checks global `settings.json` for `shellPath` and `shellCommandPrefix`. Otherwise it uses `RPI_BASH_PATH` or `/bin/bash`, defaulting to `bash.exe` on Windows. Long outputs leave separate raw snapshots. These may contain sensitive data, so remove them when finished. Preview scanning and snapshot copying check cancellation between chunks and share a 15-second budget after command execution. A failed scan or snapshot produces a notice.
 
 On Unix, file-backed output lets services survive a normal return. A timeout sends SIGINT to the process group. Background jobs ignoring that signal usually survive. If the foreground still runs after two seconds, the extension forcibly stops the group to prevent runaway processes. Explicit cancellation stops the group immediately. Windows uses a job object and cannot guarantee background survival. Redirect service logs, check readiness and stop services when done.
 

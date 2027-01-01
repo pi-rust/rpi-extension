@@ -99,13 +99,37 @@ fn log_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn snapshot(file: &mut fs::File, dir: &Path, len: u64) -> io::Result<PathBuf> {
-    file.rewind()?;
+// One deadline covers preview scanning and the optional second pass. Keeping
+// the cancellation check inside Read also covers io::copy and sparse files.
+struct LogReader<'a, R> {
+    source: R,
+    cancel: &'a CancellationToken,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for LogReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            // io::copy automatically retries ErrorKind::Interrupted.
+            return Err(io::Error::other("Command aborted"));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Log processing timed out",
+            ));
+        }
+        let n = buf.len().min(64 * 1024);
+        self.source.read(&mut buf[..n])
+    }
+}
+
+fn snapshot(mut file: impl Read, dir: &Path, len: u64) -> io::Result<PathBuf> {
     let mut saved = tempfile::Builder::new()
         .prefix("bash-")
         .suffix(".full.log")
         .tempfile_in(dir)?;
-    if io::copy(&mut file.take(len), &mut saved)? != len {
+    if io::copy(&mut file, &mut saved)? != len {
         return Err(io::Error::other("log shortened"));
     }
     saved.into_temp_path().keep().map_err(|e| e.error)
@@ -211,14 +235,41 @@ pub(super) fn execute(
     }
     let elapsed = start.elapsed().as_secs_f64();
     let len = reader.metadata().map_err(|e| e.to_string())?.len();
-    let view =
-        crate::output::capture((&mut reader).take(len), limit()).map_err(|e| e.to_string())?;
-    let path = if view.truncated() {
-        snapshot(&mut reader, dir, len).ok()
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let input = |source| LogReader {
+        source,
+        cancel,
+        deadline,
+    };
+    let view = crate::output::capture(input((&mut reader).take(len)), limit());
+    let path = if view.as_ref().is_ok_and(|p| p.truncated()) {
+        reader
+            .rewind()
+            .and_then(|_| {
+                snapshot(
+                    LogReader {
+                        source: reader.take(len),
+                        cancel,
+                        deadline,
+                    },
+                    dir,
+                    len,
+                )
+            })
+            .ok()
     } else {
         None
     };
-    let mut text = view.render(path.as_deref().and_then(Path::to_str));
+    if cancel.is_cancelled() {
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
+        }
+        return Err("Command aborted".into());
+    }
+    let mut text = match view {
+        Ok(view) => view.render(path.as_deref().and_then(Path::to_str)),
+        Err(error) => format!("[Command output unavailable: {error}]"),
+    };
     text.truncate(text.trim_end_matches('\n').len());
     if text.trim().is_empty() {
         text = "(no output)".into();
@@ -241,4 +292,49 @@ pub(super) fn execute(
     }
     let details = json!({"exit_code":status.code(),"failure_kind":kind,"timed_out":timed_out,"seconds":elapsed,"full_output_path":path});
     Ok(json!({"$rpiToolResult":1,"isError":kind.is_some(),"result":{"content":[{"type":"text","text":text}],"details":details,"terminate":false}}).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancel_during_log_reads_stops_both_passes_and_removes_partial_file() {
+        struct CancelAfterChunk(CancellationToken);
+        impl Read for CancelAfterChunk {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.0.is_cancelled());
+                self.0.cancel();
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let reader = |cancel: &CancellationToken| CancelAfterChunk(cancel.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let input = LogReader {
+            source: reader(&cancel),
+            cancel: &cancel,
+            deadline,
+        };
+        assert!(crate::output::capture(input, 12).is_err());
+        let cancel = CancellationToken::new();
+        let input = LogReader {
+            source: reader(&cancel),
+            cancel: &cancel,
+            deadline,
+        };
+        assert!(snapshot(input, dir.path(), u64::MAX).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        let cancel = CancellationToken::new();
+        let mut expired = LogReader {
+            source: io::repeat(0),
+            cancel: &cancel,
+            deadline: Instant::now(),
+        };
+        assert_eq!(
+            expired.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 }

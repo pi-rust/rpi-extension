@@ -158,6 +158,13 @@ fn schema(name: &str) -> StableToolSchema {
     }
 }
 
+pub(super) const SNIPPETS: [(&str, &str); 4] = [
+    ("read", "Read text or named images"),
+    ("edit", "Batch exact replacements and preview the diff"),
+    ("write", "Create or overwrite a file"),
+    ("bash", "Run Bash commands"),
+];
+
 pub(super) fn register(api: &PluginApi) -> i32 {
     let (Some(register), Some(before)) = (api.register_tool, api.register_before_agent_start)
     else {
@@ -180,16 +187,17 @@ pub(super) fn register(api: &PluginApi) -> i32 {
         return rc;
     }
     macro_rules! add {
-        ($name:literal, $snippet:literal) => {{
+        ($index:literal) => {{
             extern "C" fn execute(
                 id: StbStringRef,
                 params: StbString,
                 free: Option<FreeStringFn>,
             ) -> StepHandle {
-                start($name, id, params, free)
+                start(SNIPPETS[$index].0, id, params, free)
             }
+            let (name, snippet) = SNIPPETS[$index];
             let rc = register(
-                &schema($name),
+                &schema(name),
                 execute,
                 poll,
                 cancel,
@@ -200,14 +208,14 @@ pub(super) fn register(api: &PluginApi) -> i32 {
                 return rc;
             }
             let Some(prompt) = api.register_tool_prompt else {return 1};
-            let info = json!({"promptSnippet":$snippet}).to_string();
-            let rc = prompt(StbStringRef::from_str($name), StbStringRef::from_str(&info));
+            let info = json!({"promptSnippet":snippet}).to_string();
+            let rc = prompt(StbStringRef::from_str(name), StbStringRef::from_str(&info));
             if rc != 0 {return rc;}
         }};
     }
-    add!("read", "Read text or named images");
-    add!("edit", "Batch exact replacements and preview the diff");
-    add!("write", "Create or overwrite a file");
-    add!("bash", "Run Bash commands");
+    add!(0);
+    add!(1);
+    add!(2);
+    add!(3);
     0
 }
