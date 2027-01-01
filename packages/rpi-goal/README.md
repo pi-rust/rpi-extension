@@ -7,6 +7,8 @@ and it keeps working after every settled run — until the work is complete, the
 goal is blocked, it is waiting for an external event, or a budget/safety limit
 stops it.
 
+Use `/goal start "Review the changes" --turns 5` to apply a positive total limit before the first turn. A missing, zero, duplicate or invalid `--turns` value rejects the start and preserves the current goal. Omit the option for no turn budget. Quote literal flags in objectives or notes. The registered command advertises the `--turns <N>` option to clients.
+
 Use `/goal status` to inspect the active objective and its budget. Set `/goal turns <N>`, `/goal time <duration>` or `/goal tokens <N>` when the work needs a finite budget.
 
 ```text
@@ -54,11 +56,13 @@ rpi install rpi-goal
 Goal mode can start repeated paid model turns and edit the current workspace. The
 default limits exist because of that; they are not a dollar-cost cap.
 
+A successful native provider retry clears the temporary provider wait. The next settled boundary checks budgets and safety limits before continuing. An unresolved provider failure keeps the goal waiting with its active clock stopped. Explicit external waits still require a wake or a deadline.
+
 ## Commands
 
 ```text
 /goal <objective>          start goal mode
-/goal start <objective>    explicit start (--notes "...", --tokens 100k)
+/goal start <objective>    explicit start (--notes "...", --tokens 100k, --turns 5)
 /goal                       show status
 /goal status                show status
 /goal pause                 pause continuation and abort the active run on supported hosts
@@ -174,9 +178,13 @@ continuation worker — nothing here reworks the state machine.
 - `noProgressTurns` counts repeated tool-free automatic output. Output is compared
   through a fixed-size fingerprint; the raw text is never stored. `null` disables
   the guard.
-- A missing file uses these defaults without creating it. An invalid file also
-  uses the defaults and reports itself as read-only in `/goal settings`, so a typo
-  cannot silently disable a safety limit.
+- When `automaticTurns` is omitted, an explicit turn budget replaces the built-in
+  25-turn fallback. For example, `/goal turns 100` allows work past turn 25.
+  The total still includes turns before a pause. Clearing the budget restores
+  the fallback. An explicit `automaticTurns` in the file remains a separate guard,
+  even if set to 25. `/goal settings` shows the current effective limits.
+- Missing files are never created. Invalid or unreadable settings keep the
+  conservative defaults and appear as read-only in `/goal settings`.
 - Manual edits apply at the next session start or `/reload`. Writing the file from
   the TUI is not implemented.
 

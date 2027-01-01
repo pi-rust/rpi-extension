@@ -73,6 +73,16 @@ pub fn error_message(value: &serde_json::Value) -> &str {
         .trim()
 }
 
+/// Only a finished assistant response proves a native retry recovered.
+/// Missing, aborted, deferred and pending responses leave the wait intact.
+pub(crate) fn provider_recovered(value: &serde_json::Value) -> bool {
+    error_message(value).is_empty()
+        && matches!(
+            field(value, "stopReason", "stop_reason").and_then(|v| v.as_str()),
+            Some("stop" | "length" | "tooluse" | "toolUse" | "tool_use")
+        )
+}
+
 /// Classify an `AfterProviderResponse` payload (a serialized `AssistantMessage`).
 pub fn classify_response(value: &serde_json::Value) -> ResponseClass {
     let stop = field(value, "stopReason", "stop_reason")
@@ -163,8 +173,8 @@ pub fn exhausted_budget(goal: &Goal, now: i64) -> Option<String> {
     None
 }
 
-/// Safety circuit breakers. Independent of the user-facing budgets: these bound
-/// automatic work even when no budget was configured.
+/// Safety circuit breakers using the effective settings for this goal.
+/// The cumulative budget is checked separately before these guards.
 pub fn safety_pause(goal: &Goal, settings: &Settings) -> Option<String> {
     if let Some(max) = settings.automatic_turns {
         if goal.automatic_turns >= max {

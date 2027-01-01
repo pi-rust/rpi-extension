@@ -222,7 +222,7 @@ fn step() -> Option<Instant> {
     if before != after {
         return None;
     }
-    let settings = settings::load();
+    let settings = settings::load_for_goal(goals.active.as_ref().and_then(|goal| goal.max_turns));
     let tools_available = required_tools_available();
     let plan = {
         let session = crate::runtime::state();
@@ -521,7 +521,15 @@ pub fn wait_current(expected_id: &str, waiting: crate::state::Waiting) {
         let Some(mut goal) = goals.active.clone() else {
             return;
         };
-        if goal.id != expected_id {
+        // A failed post-tool response must not overwrite an explicit
+        // goal_wait, its wake deadline, or a concurrent pause.
+        if goal.id != expected_id
+            || !goal.status.is_active()
+            || goal
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.kind != state::WaitKind::Provider)
+        {
             return;
         }
         let now = state::now_ms();

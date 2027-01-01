@@ -126,7 +126,7 @@ fn register(api: &rpi_plugin_sdk::PluginApi, cleanup: Option<lifecycle::Register
     };
     let rc = register_command(
         StbStringRef::from_str("goal"),
-        StbStringRef::from_str("Show, start, pause, stop, or budget the active goal"),
+        StbStringRef::from_str("Show, pause, stop, or budget the active goal. Start with /goal start <objective> --turns <N>"),
         command::handler() as CommandHandlerFn,
     );
     if rc != 0 {

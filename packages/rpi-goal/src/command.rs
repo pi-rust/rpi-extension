@@ -13,7 +13,7 @@ use crate::state::{self, parse_duration_ms, parse_token_budget, VerdictOutcome};
 const COMMAND_HELP: &str = "\
 /goal                      show status
 /goal <objective>          start goal mode (shorthand for start)
-/goal start <objective>    start goal mode (--notes \"...\", --tokens 100k)
+/goal start <objective>    start goal mode (--notes \"...\", --tokens 100k, --turns 5)
 /goal pause | resume       pause / resume the active goal
 /goal stop                 complete and archive the goal (aliases: done, complete)
 /goal clear                clear the goal and any leftover legacy file
@@ -25,18 +25,20 @@ const COMMAND_HELP: &str = "\
 /goal settings             show the continuation limits (read-only)
 /goal help                 usage";
 
-/// `--notes "..."` and `--tokens 100k` extraction for the start route.
+/// Options are validated before replacing the current goal or dispatching work.
 #[derive(Default)]
 struct StartArgs {
     title: String,
     notes: Option<String>,
     tokens: Option<u64>,
+    turns: Option<u32>,
 }
 
 fn parse_start_args(rest: &str) -> Result<StartArgs, String> {
     let mut title_parts: Vec<String> = Vec::new();
     let mut notes: Option<String> = None;
     let mut tokens: Option<u64> = None;
+    let mut turns = None;
     let mut seen_start = false;
     let mut iter = tokenize(rest).into_iter().peekable();
     while let Some(token) = iter.next() {
@@ -50,6 +52,17 @@ fn parse_start_args(rest: &str) -> Result<StartArgs, String> {
                     collected.push(unquote(&iter.next().unwrap()));
                 }
                 notes = Some(collected.join(" "));
+            }
+            "--turns" => {
+                if turns.is_some() {
+                    return Err("--turns may only be specified once".into());
+                }
+                let count = iter
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or("--turns requires a positive integer")?;
+                turns = Some(count);
             }
             "--tokens" => {
                 let Some(next) = iter.next() else {
@@ -70,6 +83,7 @@ fn parse_start_args(rest: &str) -> Result<StartArgs, String> {
         title: title_parts.join(" "),
         notes,
         tokens,
+        turns,
     })
 }
 
@@ -119,7 +133,7 @@ fn start(args: StartArgs) -> String {
     match ops::start(ops::StartOptions {
         title: args.title,
         notes: args.notes.unwrap_or_default(),
-        max_turns: None,
+        max_turns: args.turns,
         deadline_ms: None,
         token_budget,
     }) {

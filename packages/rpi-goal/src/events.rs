@@ -58,7 +58,7 @@ pub fn account_turn_end(output: &str, used_tool: bool) {
                 policy::record_tool_free_output(&mut goal, output);
             }
         }
-        if goal.active_since.is_none() {
+        if goal.waiting.is_none() && goal.active_since.is_none() {
             goal.start_clock(now);
         }
         goals.active = Some(goal.clone());
@@ -72,7 +72,7 @@ pub fn account_turn_end(output: &str, used_tool: bool) {
         dispatch::stop_current(&goal.id, Status::BudgetLimited, &reason, None);
         return;
     }
-    let settings = crate::settings::load();
+    let settings = crate::settings::load_for_goal(goal.max_turns);
     if let Some(reason) = policy::safety_pause(&goal, &settings) {
         let cause = if reason.starts_with("no progress") {
             "no_progress"
@@ -161,7 +161,21 @@ pub fn account_response(value: &serde_json::Value) {
             goal.usage_seen = goal.usage_seen.saturating_add(1);
             goal.usage_unavailable = false;
         }
-        goal.updated_at = state::now_ms();
+        let now = state::now_ms();
+        // Native retries can succeed inside the same run, without another
+        // external prompt. Only clear the provider failure. AgentSettled
+        // remains responsible for dispatch and the usual budget checks.
+        if goal.status.is_active()
+            && goal
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.kind == state::WaitKind::Provider)
+            && policy::provider_recovered(value)
+        {
+            goal.waiting = None;
+            goal.start_clock(now);
+        }
+        goal.updated_at = now;
         goals.active = Some(goal.clone());
         state::queue(&goals);
         goal

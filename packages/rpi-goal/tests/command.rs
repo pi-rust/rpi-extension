@@ -197,3 +197,35 @@ fn list_shows_active_and_archived_goals() {
     assert!(text.contains("First goal"), "{text}");
     assert!(text.contains("archived: 1"), "{text}");
 }
+
+#[test]
+fn turn_limit_is_present_from_start_and_invalid_limits_do_not_replace_the_goal() {
+    let _guard = support::serial();
+    support::install();
+    support::fire(EventTag::SessionStart);
+    support::settle_pause();
+    let reply = support::command(
+        r#"start "literal --turns 42" --notes "read only" --turns 1 --tokens 10k"#,
+    );
+    assert!(reply["text"].as_str().unwrap().contains("turns 0/1"));
+    let goal = support::active_goal().unwrap();
+    assert_eq!(goal["maxTurns"], 1);
+    assert_eq!(goal["tokenBudget"], 10_000);
+    assert_eq!(goal["title"], "literal --turns 42");
+    assert_eq!(goal["notes"], "read only");
+    for invalid in [
+        "",
+        "0",
+        "-1",
+        "1.5",
+        "4294967296",
+        "1 --turns 2",
+        "--tokens 2",
+    ] {
+        let reply = support::command(&format!("start replacement --turns {invalid}"));
+        assert!(reply["text"].as_str().unwrap().starts_with('⚠'));
+        assert_eq!(support::active_goal().unwrap()["id"], goal["id"]);
+    }
+    support::command("short form --turns 3");
+    assert_eq!(support::active_goal().unwrap()["maxTurns"], 3);
+}
