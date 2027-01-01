@@ -1,0 +1,40 @@
+[package]
+name = "rpi-oppi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Opt-in Oppi tools and compact result previews for local rpi sessions"
+readme = "README.md"
+keywords = ["rpi", "oppi", "tools", "plugin"]
+categories = ["development-tools"]
+
+[package.metadata.rpi.prebuilt]
+supported-targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Owner-scoped argument preparation before validation and approval.
+rpi-plugin-sdk = { version = "=1.5.0", features = ["process"] }
+rpi-tools = "=1.5.0"
+tokio.workspace = true
+tokio-util = "0.7"
+tempfile = "3"
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[lints]
+workspace = true

@@ -240,6 +240,22 @@
     "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-loop-v0.1.0/rpi-extension.json"
   },
   {
+    "name": "rpi-oppi",
+    "nameZh": "rpi-oppi",
+    "nameEn": "rpi-oppi",
+    "descriptionZh": "增强工具结果，可选启用精简提示词、参数别名、长日志首尾预览和后台任务支持。",
+    "descriptionEn": "Preview tool results or enable four local tools with compact prompts, argument aliases and bounded Bash output.",
+    "description": "Preview tool results or enable four local tools with compact prompts, argument aliases and bounded Bash output.",
+    "version": "0.1.0",
+    "type": "extension",
+    "tool": "bash, read, edit, write",
+    "inspiredBy": "Hugging Face Oppi",
+    "sourceDownloadsPerMonth": null,
+    "install": "rpi install rpi-oppi --github pi-rust/rpi-extension",
+    "repository": "https://github.com/pi-rust/rpi-extension",
+    "prebuilt_manifest": "https://github.com/pi-rust/rpi-extension/releases/download/rpi-oppi-v0.1.0/rpi-extension.json"
+  },
+  {
     "name": "rpi-optchat",
     "nameZh": "rpi-optchat",
     "nameEn": "rpi-optchat",

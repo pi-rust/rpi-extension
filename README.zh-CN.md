@@ -76,6 +76,7 @@ rpi
 | [rpi-background-tasks](packages/rpi-background-tasks/README.md) | 用 `background` 运行长命令，用 `jobs` 查看状态 |
 | [rpi-goal](packages/rpi-goal/README.md) | 用 `goal` 维护持久化的项目目标 |
 | [rpi-loop](packages/rpi-loop/README.zh-CN.md) | 用 `/loop` 为当前会话安排定时提示词 |
+| [rpi-oppi](packages/rpi-oppi/README.zh-CN.md) | 增强工具结果，可选启用精简提示词、参数别名、长日志首尾预览和后台任务支持。 |
 | [rpi-optchat](packages/rpi-optchat/README.md) | 用 `zoom`、`search` 和 `/optchat` 回忆本次会话的聊天记忆 |
 | [rpi-plan-mode](packages/rpi-plan-mode/README.md) | 用 `/plan`、`plan_mode_start`、`plan_mode_complete` 规划工作 |
 | [rpi-btw](packages/rpi-btw/README.md) | 用 `/btw` 开启只读的旁支对话；需要 rpi 0.6.0 或更新版本 |
