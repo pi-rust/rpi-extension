@@ -94,6 +94,7 @@ Press Ctrl+O to expand all tool output.
 | [rpi-background-tasks](packages/rpi-background-tasks/README.md) | Run long commands with `background` and inspect them with `jobs` |
 | [rpi-goal](packages/rpi-goal/README.md) | Maintain a persistent project objective with `goal` |
 | [rpi-loop](packages/rpi-loop/README.md) | Schedule recurring prompts in the current session with `/loop` |
+| [rpi-oppi](packages/rpi-oppi/README.md) | Preview tool results or enable four local tools with compact prompts, argument aliases and bounded Bash output. |
 | [rpi-optchat](packages/rpi-optchat/README.md) | Recall this session's chat memory with `zoom`, `search` and `/optchat` |
 | [rpi-plan-mode](packages/rpi-plan-mode/README.md) | Plan work with `/plan`, `plan_mode_start` and `plan_mode_complete` |
 | [rpi-btw](packages/rpi-btw/README.md) | Read-only side conversations with `/btw`; requires rpi 0.6.0 or newer |

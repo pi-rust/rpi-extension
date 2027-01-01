@@ -18,6 +18,7 @@ members = [
     "packages/rpi-background-tasks",
     "packages/rpi-goal",
     "packages/rpi-loop",
+    "packages/rpi-oppi",
     "packages/rpi-optchat",
     "packages/rpi-plan-mode",
     "packages/rpi-codegraph",
