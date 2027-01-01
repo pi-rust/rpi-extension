@@ -45,6 +45,9 @@ export interface ToolbarRegistration {
   title: string;
   /** Inline SVG markup for the button icon. */
   icon: string;
+  /** Optional short label shown next to the icon, e.g. "2/5". */
+  badge?: string;
+  /** Lower order sorts first (defaults to registration order). */
   order?: number;
   onPress: () => void;
 }
@@ -55,7 +58,8 @@ export type ExtensionRegister = (
 
 /**
  * Host bridge passed to `register(host)`. `apiVersion` is the contract version;
- * the host currently provides version 1.
+ * the host currently provides version 1. Optional members are feature-detected
+ * at runtime so extensions stay compatible with older hosts.
  */
 export interface ExtensionHostBridge {
   apiVersion: 1;
@@ -73,11 +77,27 @@ export interface ExtensionHostBridge {
   isMobile: () => boolean;
   /** Show a transient host notification. */
   note: (message: string) => void;
+  /** Active session id, or null before a session is open. */
+  getSessionId?: () => string | null;
+  /**
+   * Read-only native command call for the active session. The host enforces
+   * its replay-safe command allowlist; extensions must not use this to mutate
+   * the transcript or bypass approval flows.
+   */
+  readCommand?: <T = Record<string, unknown>>(
+    type: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<T>;
   registerSlot: (registration: SlotRegistration) => () => void;
   registerSettingsSection: (
     registration: SettingsSectionRegistration,
   ) => () => void;
   registerToolbar: (registration: ToolbarRegistration) => () => void;
+  /**
+   * Replace a toolbar button's short badge on subsequent state updates.
+   * The host owns the badge element and styles; pass an empty string to clear.
+   */
+  setToolbarBadge?: (id: string, badge?: string) => void;
 }
 
 /**

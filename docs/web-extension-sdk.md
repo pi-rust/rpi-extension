@@ -65,6 +65,9 @@ host passes `ExtensionHostBridge`:
 - `getElement()`, `getDraft()`, `setDraft(value)`, `isDisabled()`, `isMobile()`
 - `note(message)` — transient host notification
 - `registerSlot(registration)`, `registerSettingsSection(registration)`, `registerToolbar(registration)`
+- Optional session-aware helpers (feature-detect on older hosts): `getSessionId()`,
+  `readCommand(type, payload)` for a bounded read-only command allowlist, and
+  `setToolbarBadge(id, badge)` for updating a toolbar button's short label.
 
 Every registration method returns a cleanup function. Import the types from
 `@rpi/web-extension-sdk`; see its README for a complete example.
@@ -75,7 +78,7 @@ Every registration method returns a cleanup function. Import the types from
 |---|---|---|
 | `registerSlot` | Composer dock at the top-left of the composer | `composer-1..4` visible, overflow folds into a `⋯` menu. Slots are keyed by `<extension>:<id>`; `order` controls sorting. |
 | `registerSettingsSection` | Extensions settings dialog (sidebar **Extensions** entry) | One section per `<extension>:<id>`; `render(container)` owns its DOM inside the host container. |
-| `registerToolbar` | Top menu bar extension slot, right side of `.toolbar-actions` | Pinned buttons (4 on desktop, 2 on mobile) plus `⋯` overflow; `icon` is inline SVG markup. |
+| `registerToolbar` | Top menu bar extension slot, right side of `.toolbar-actions` | Pinned buttons (4 on desktop, 2 on mobile) plus `⋯` overflow; `icon` is inline SVG markup and optional `badge` shows a short label. |
 
 The composer dock, settings dialog and menu bar are host-owned; the host
 controls layout, density, theme and focus styles.
@@ -101,11 +104,7 @@ the commands in `packages/web-voice/README.md`.
 
 ## Current limitations
 
-- **Backend APIs are not yet generic.** Static UI discovery is generic, but
-  HTTP endpoints with server-side capabilities are currently mounted by the
-  host (for example `voice_input.rs` for `web-voice` when its manifest is
-  present). A new plugin that needs its own backend API still requires host
-  work; see [issue #639](https://github.com/pi-rust/rpi-extension/issues/639).
+- **Backend APIs are not yet generic for every plugin.** Static UI discovery is generic, and `WebExtensionBackend` lets an extension compose its own HTTP backend into `rpi-web`, but a new plugin that needs host-owned RPC routes still requires host work; see [issue #639](https://github.com/pi-rust/rpi-extension/issues/639). Extension UI bundles can also use `readCommand` for bounded session reads without adding a backend.
 - **No version negotiation beyond `apiVersion: 1`.** Hosts with older or newer
   API versions should be handled defensively by the extension.
 - **No config schema service.** Each backend service currently owns its

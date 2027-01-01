@@ -29,6 +29,11 @@ export interface ExtensionBridgeInput {
   isDisabled: () => boolean;
   isMobile: () => boolean;
   note: (message: string) => void;
+  getSessionId?: () => string | null;
+  readCommand?: <T = Record<string, unknown>>(
+    type: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<T>;
 }
 
 interface ExtensionModule {
@@ -37,6 +42,8 @@ interface ExtensionModule {
 
 declare global {
   interface Window {
+    /** Active native session id for optional Web UI extensions. */
+    __RPI_WEB_EXTENSION_SESSION__?: string | null;
     /** Generic per-extension registration published by module bundles. */
     __RPI_WEB_EXTENSIONS__?: Record<string, { register: ExtensionRegister }>;
   }

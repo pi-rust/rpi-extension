@@ -89,10 +89,14 @@ export function register(host: ExtensionHostBridge) {
 |---|---|---|
 | `registerSlot` | Composer dock at the top-left of the composer | `composer-1..4` visible; overflow folds into a `⋯` menu. |
 | `registerSettingsSection` | Extensions settings dialog (sidebar Extensions entry) | One section per extension id. |
-| `registerToolbar` | Top menu bar extension slot (pinned + `⋯` overflow) | `icon` is inline SVG markup. |
+| `registerToolbar` | Top menu bar extension slot (pinned + `⋯` overflow) | `icon` is inline SVG markup; optional `badge` renders a short host-owned label. |
 
 All registration methods return a cleanup function. `apiVersion` is currently
 `1`; `host.apiPrefix` lets the UI call its own API when the host provides one.
+Hosts on `0.2.24-preview` and later also expose `getSessionId()`,
+`readCommand(type, payload)` (read-only native commands such as
+`get_session_branch`) and `setToolbarBadge(id, badge)`; feature-detect them so
+the same bundle still loads on older hosts.
 
 ## Backend APIs
 
