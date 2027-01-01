@@ -148,6 +148,15 @@ function addToolbar(extension: string, registration: ToolbarRegistration) {
   };
 }
 
+export function setToolbarBadge(extension: string, id: string, badge?: string) {
+  const key = `${extension}:${id}`;
+  if (!toolbar.some((item) => item.key === key)) return;
+  toolbar = toolbar.map((item) =>
+    item.key === key ? { ...item, badge: badge || undefined } : item,
+  );
+  publish();
+}
+
 export function createExtensionHost(
   extension: {
     name: string;
@@ -157,7 +166,14 @@ export function createExtensionHost(
   },
   bridge: Pick<
     ExtensionHostBridge,
-    "getElement" | "getDraft" | "setDraft" | "isDisabled" | "isMobile" | "note"
+    | "getElement"
+    | "getDraft"
+    | "setDraft"
+    | "isDisabled"
+    | "isMobile"
+    | "note"
+    | "getSessionId"
+    | "readCommand"
   >,
 ): ExtensionHostBridge {
   return {
@@ -168,6 +184,8 @@ export function createExtensionHost(
     registerSettingsSection: (registration) =>
       addSettingsSection(extension.name, registration),
     registerToolbar: (registration) => addToolbar(extension.name, registration),
+    setToolbarBadge: (id, badge) =>
+      setToolbarBadge(extension.name, id, badge),
   };
 }
 

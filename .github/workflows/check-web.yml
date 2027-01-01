@@ -5,6 +5,10 @@ on:
     paths:
       - 'packages/rpi-web/frontend/**'
       - 'packages/rpi-web-extension-sdk/**'
+      - 'packages/rpi-todo/web/**'
+      - 'packages/rpi-todo/web-assets/**'
+      - 'packages/rpi-goal/web/**'
+      - 'packages/rpi-goal/web-assets/**'
       - 'packages/rpi-web/scripts/validate-web-extension.py'
       - 'packages/rpi-web/scripts/test_validate_web_extension.py'
       - 'docs/web-extension-sdk.md'
@@ -53,6 +57,8 @@ jobs:
           cd ../rpi-web/scripts
           python3 -m unittest discover -s . -p 'test_validate_web_extension.py' -v
           python3 validate-web-extension.py --web-assets-dir ../../web-voice/web-assets
+          python3 validate-web-extension.py --web-assets-dir ../../rpi-todo/web-assets
+          python3 validate-web-extension.py --web-assets-dir ../../rpi-goal/web-assets
       - name: Preserve failed browser diagnostics
         if: failure()
         uses: actions/upload-artifact@v4

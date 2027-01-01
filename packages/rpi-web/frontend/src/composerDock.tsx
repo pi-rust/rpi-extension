@@ -195,12 +195,21 @@ function ToolbarItem({ item }: { item: RegisteredToolbar }) {
   return (
     <button
       type="button"
-      className="icon-button toolbar-extension"
+      className={`icon-button toolbar-extension${item.badge ? " has-badge" : ""}`}
       aria-label={item.title}
       title={item.title}
       onClick={item.onPress}
-      dangerouslySetInnerHTML={{ __html: item.icon }}
-    />
+    >
+      <span
+        className="toolbar-extension-icon"
+        dangerouslySetInnerHTML={{ __html: item.icon }}
+      />
+      {item.badge && (
+        <span className="toolbar-extension-badge" aria-hidden="true">
+          {item.badge}
+        </span>
+      )}
+    </button>
   );
 }
 

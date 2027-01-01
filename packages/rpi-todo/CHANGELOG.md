@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add a read-only rpi-web toolbar status extension (`web-assets/rpi_todo`) that reads the current session's `todo-state` branch entry through the extension bridge, shows a `done/total` badge and opens a checklist overlay.
+
 ## [0.3.8](https://github.com/pi-rust/rpi-extension/compare/rpi-todo-v0.3.7...rpi-todo-v0.3.8) - 2026-12-22
 
 ### Added

@@ -438,9 +438,35 @@
 }
 
 /* Extension toolbar buttons */
+.workspace .toolbar-extension {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+.workspace .toolbar-extension > .toolbar-extension-icon,
+.workspace .toolbar-extension > svg {
+  display: inline-flex;
+  align-items: center;
+}
+.workspace .toolbar-extension > .toolbar-extension-icon > svg,
 .workspace .toolbar-extension > svg {
   width: 17px;
   height: 17px;
+}
+.workspace .toolbar-extension-badge {
+  max-width: 42px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 14px;
+  padding: 0 4px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--blue) 18%, var(--surface));
+  color: var(--blue);
+  font-variant-numeric: tabular-nums;
 }
 .toolbar-extensions {
   position: relative;
