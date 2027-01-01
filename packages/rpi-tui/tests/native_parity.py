@@ -36,6 +36,9 @@ class ToolModel(Model):
             self.server.last_context = payload["messages"]
         if count < len(calls):
             name, args = calls[count]
+            if count in getattr(self.server, "thinking_steps", ()):
+                self.delta({"reasoning_content": "Checking draft "})
+                self.delta({"reasoning_content": f"title count {count}"})
             if not count:
                 self.delta({"content": "I'll check **demo.md**."})
             function = {"name": name, "arguments": json.dumps(args)}
@@ -950,6 +953,63 @@ def check_tidy(host, frontend, server):
             assert json.loads(prefs.read_text())["tuiTidyMode"] is True
             terminal.quit()
 
+        # Each reasoning block counts once regardless of streaming chunks.
+        # A visible reply is a boundary, reasoning between tools is not.
+        thinking_command = [*frontend, "--session-dir", root / "thinking-sessions"]
+        with Terminal(thinking_command, project, env) as terminal:
+            terminal.resize(48, 116)
+            terminal.wait_screen("(fixture) parity-model")
+            server.tool_calls = [ToolModel.calls[0], ToolModel.calls[2], ToolModel.calls[0]]
+            server.thinking_steps = {1, 2}
+            try:
+                start = len(terminal.output)
+                terminal.send(b"count draft titles\r")
+                terminal.wait_screen("Finished tool example.")
+                grouped = "▸ 5 calls · read ×2 · thinking ×2 · bash ×1"
+                terminal.wait_screen(grouped, timeout=6)
+                terminal.wait_screen("5 tool calls · read ×2 · thinking ×2 · bash ×1", timeout=6)
+                assert b"Checking draft" not in terminal.output[start:]
+                assert b"$ printf" not in terminal.output[start:]
+                click(grouped)
+                terminal.wait_screen("│ ▸ ✓ thinking")
+                assert sum("│ ▸ ✓ thinking" in row for row in rows()) == 2, rows()
+                click("│ ▸ ✓ thinking")
+                terminal.wait_screen("Checking draft title count 1")
+                assert not any("title count 2" in row for row in rows()), rows()
+                click("▾ 5 calls")
+                terminal.wait_screen(grouped)
+                terminal.send(b"/find title count 2\r")
+                terminal.wait_screen("Checking draft title count 2")
+                terminal.wait_screen("1/1")
+                terminal.send(b"\x1b")
+                terminal.wait_screen(grouped)
+                terminal.send(b"\x0f")
+                terminal.wait_screen("Checking draft title count 1")
+                terminal.wait_screen("Checking draft title count 2")
+                terminal.quit()
+            finally:
+                del server.thinking_steps, server.tool_calls
+
+        # The session was saved explicitly expanded. Restore that choice,
+        # then fold and verify that the next reload also preserves it.
+        with Terminal([*thinking_command, "--continue"], project, env) as terminal:
+            terminal.resize(58, 116)
+            terminal.wait_screen("Checking draft title count 2")
+            terminal.wait_screen("args: path=demo.md")
+            terminal.send(b"\x0f")
+            terminal.wait_screen(grouped)
+            terminal.quit()
+
+        with Terminal([*thinking_command, "--continue"], project, env) as terminal:
+            terminal.resize(58, 116)
+            terminal.wait_screen(grouped)
+            assert not any("Checking draft" in row for row in rows()), rows()
+            terminal.send(b"/tidy off\r")
+            terminal.wait_screen("Checking draft title count 2")
+            terminal.send(b"/tidy on\r")
+            terminal.wait_screen(grouped)
+            terminal.quit()
+
         # The timer and the selected filename share one row. Hold the
         # preview until both the timer tick and clipboard write are observed.
         with Terminal([*frontend, "--no-session"], project, env) as terminal:
@@ -960,7 +1020,17 @@ def check_tidy(host, frontend, server):
             server.cancelled = False
             server.tool_calls = [ToolModel.calls[0]]
             try:
+                start = len(terminal.output)
                 terminal.send(b"read file\r")
+                terminal.wait_screen("▸ 1 call · read ×1  ●")
+                # Hold beyond the old auto-open threshold and check the output
+                # stream as well as the final frame to catch transient cards.
+                until = time.monotonic() + 1.5
+                while time.monotonic() < until:
+                    terminal.receive(.1)
+                assert b"read demo.md" not in terminal.output[start:], rows()
+                assert any("▸ 1 call · read ×1  ●" in row for row in rows()), rows()
+                terminal.send(b"\x0f")
                 terminal.wait_screen("● read demo.md")
                 y, line = next((i, row) for i, row in enumerate(rows(), 1) if "● read demo.md" in row)
                 x = line.index("demo.md") + 1
@@ -992,10 +1062,21 @@ def check_tidy(host, frontend, server):
             toggle(True)
             server.tool_calls = calls
             try:
+                start = len(terminal.output)
                 terminal.send(b"tidy fixture\r\x1b[<0;8;14M")
-                terminal.wait_screen("ready-tidy", timeout=10)
+                terminal.wait_screen(folded + "  ●", timeout=10)
                 terminal.send(b"\x1b[<0;8;14m")
-                terminal.wait_screen("▸ 2 calls · read ×2")
+                deadline = time.monotonic() + 8
+                while not (project / "started-tidy").exists():
+                    terminal.receive(.05)
+                    assert time.monotonic() < deadline, rows()
+                until = time.monotonic() + 1.5
+                while time.monotonic() < until:
+                    terminal.receive(.1)
+                assert b"ready-tidy" not in terminal.output[start:], rows()
+                assert b"release-tidy" not in terminal.output[start:], rows()
+                click(folded)
+                terminal.wait_screen("ready-tidy", timeout=6)
                 # Start a drag only after an unrelated Bash clock has changed.
                 # A full-viewport equality check would discard this gesture.
                 y, row = next((i, row) for i, row in enumerate(rows(), 1) if "tidy fixture" in row)
@@ -1012,6 +1093,8 @@ def check_tidy(host, frontend, server):
                 terminal.send(f"\x1b[<32;{x+11};{y}M\x1b[<0;{x+11};{y}m".encode())
                 copied("tidy fixture", offset)
                 terminal.send(b"\x1b[F")  # Resume follow-end after selection.
+                click("▾ 3 calls")
+                terminal.wait_screen(folded)
                 # Keep the same query while the matching Bash output moves
                 # from a running card to a group. Enter must still find it.
                 terminal.send(b"/find ready-tidy\r")
@@ -1043,6 +1126,8 @@ def check_tidy(host, frontend, server):
                 assert any(row.strip() == "ready-tidy" for row in lines), lines
                 lines, _, _ = capture_frame(terminal, "tidy live close", b"\x1b", folded, live=True)
                 assert not any("Search: ready-tidy" in row for row in lines), lines
+                click("▸ 1 call · bash ×1")
+                terminal.wait_screen("ready-write")
                 # Once the live Bash row folds, moving a paused endpoint
                 # must not extend the old selection into undisplayed text.
                 x, y, offset = paused_drag("release-write", "release-write")

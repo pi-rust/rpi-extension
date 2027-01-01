@@ -232,7 +232,7 @@ class Terminal:
         output = CONTROL.sub(b"", self.output).decode(errors="replace")
         raise AssertionError(f"missing {marker!r} (exit {self.process.poll()}): {output[-1800:]!r}")
 
-    def wait_screen(self, text, *, timeout=30, after=None):
+    def wait_screen(self, text, *, timeout=30, after=None, exact=False):
         # A diff can reuse almost all of the previous row. Check the actual
         # cells, not a substring of a concatenation of unrelated frames.
         from tui_screen import screen
@@ -244,7 +244,7 @@ class Terminal:
                 # Retain only rows below the last matching notice. A previous
                 # request can have the same completion text still on screen.
                 start = next((i + 1 for i in reversed(range(len(lines))) if after in lines[i]), len(lines))
-            if any(text in line for line in lines[start:]):
+            if any((text == line if exact else text in line) for line in lines[start:]):
                 return
             self.receive(0.1)
         raise AssertionError(f"missing {text!r} on screen: {lines!r}")
@@ -352,7 +352,7 @@ def verify_startup_updates(host, tui, extension, root, server, version):
                 server.tidy_continue = [threading.Event(), threading.Event()]
                 try:
                     terminal.send(b"tidy spacing fixture\r")
-                    terminal.wait_screen("▸ 1 call · bash ×1")
+                    terminal.wait_screen("  ▸ 1 call · bash ×1", exact=True)
                     rows, _ = screen(terminal.output, *terminal.size)
                     group = rows.index("  ▸ 1 call · bash ×1")
                     terminal.wait_screen(hint, after="▸ 1 call")
@@ -361,7 +361,7 @@ def verify_startup_updates(host, tui, extension, root, server, version):
                     terminal.send(b"/tidy\r")
                     terminal.wait_screen(hint, after="Tidy mode is on.")
                     server.tidy_continue[0].set()
-                    terminal.wait_screen("▸ 2 calls · bash ×2")
+                    terminal.wait_screen("  ▸ 2 calls · bash ×2", exact=True)
                     rows, _ = screen(terminal.output, *terminal.size)
                     assert rows[group:group+5] == ["  ▸ 2 calls · bash ×2", "",
                                                    "   ℹ Tidy mode is on.", "", hint], rows

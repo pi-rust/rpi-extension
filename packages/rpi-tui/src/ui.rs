@@ -969,11 +969,7 @@ impl Screen {
             .unwrap()
             .reflow(&self.terminal, self.fullscreen);
         self.sync_side();
-        if retrying
-            || self.editor.working().is_some()
-            || self.side.lock().unwrap().animating()
-            || self.transcript.transition_due()
-        {
+        if retrying || self.editor.working().is_some() || self.side.lock().unwrap().animating() {
             self.terminal.request_render(false);
         }
     }
@@ -1374,23 +1370,17 @@ impl Screen {
     /// Presentation only: never written into the session, so restored history
     /// keeps its original rows.
     pub fn run_summary(&self, elapsed: Duration, counts: ToolCounts) {
-        let tools = counts.total;
-        if tools == 0 {
+        if counts.tool_count() == 0 {
             return;
         }
         let c = theme().colors;
-        let label = if tools == 1 {
-            "tool call"
-        } else {
-            "tool calls"
-        };
-        let line = format!(
-            "  {} {} · {tools} {label}",
+        let prefix = format!(
+            "  {} {}",
             c.muted.fg("↻"),
             c.muted
                 .fg(&format!("Worked for {}", format_run_elapsed(elapsed))),
         );
-        self.transcript.add_summary(line, &counts);
+        self.transcript.add_summary(prefix, &counts);
         self.rows.add_child(Arc::new(rpi_tui::Spacer::new(1)));
         self.terminal.request_render(false);
     }
