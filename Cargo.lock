@@ -3843,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-tui"
-version = "0.24.7"
+version = "0.24.8"
 dependencies = [
  "arboard",
  "base64 0.22.1",
