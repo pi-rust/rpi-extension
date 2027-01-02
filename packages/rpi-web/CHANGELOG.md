@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.26-preview
+
+- Rebuilt the web-voice web-assets bundle on the `web-voice` API prefixes, so the desktop Web UI no longer serves the pre-rename `rpi-voice-input` bundle that answered 404 and degraded to the legacy hold-Space interaction; desktop and mobile share the tap-to-record flow (#736).
+- Voice STT/polish endpoints inherit credentials from the unified model library (`models.json`) by baseUrl host match, so a key rotated in the provider UI takes effect immediately; env keys and explicit voice settings still win (#725).
+- Added the `/probe` voice pre-flight: a silent sample goes through the exact STT request path before the mic opens, so expired web sessions and upstream 401/403 fail at mic-press time with actionable copy, and upstream auth failures on `/stt`/`/polish` are labelled "upstream rejected the API key" (#725).
 - Add a bounded read-only session bridge (`getSessionId`, `readCommand`, `setToolbarBadge`) and optional toolbar badges so extensions can display live session status without editing host containers; `rpi-todo` and `rpi-goal` ship Web status bundles using it.
 - Serve Web UI extension files from the manifest's declared path for both legacy `ui/` bundles and `/extensions/<name>/ui/...` status bundles.
 
