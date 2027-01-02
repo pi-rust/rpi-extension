@@ -200,7 +200,36 @@ async function apiRequest<T>(path: string, body?: unknown): Promise<T> {
         ),
       );
     }
+    // The Web guard sends a bare 401. The voice backend wraps upstream
+    // authentication errors in a gateway response instead.
+    if (response.status === 401 && data.error === "unauthorized") {
+      throw new Error(
+        tr(
+          "网页登录已过期，请刷新页面并重新登录。",
+          "Web session expired. Refresh the page and sign in again.",
+        ),
+      );
+    }
     if (!response.ok || data.ok === false) {
+      if (
+        typeof data.error === "string" &&
+        /InvalidApiKey|invalid_api_key/i.test(data.error)
+      ) {
+        if (path === "/stt")
+          throw new Error(
+            tr(
+              "语音识别 API Key 无效，请检查语音设置。",
+              "Invalid STT API key. Check voice settings.",
+            ),
+          );
+        if (path === "/polish")
+          throw new Error(
+            tr(
+              "润色 API Key 无效，请检查润色设置。",
+              "Invalid polish API key. Check polish settings.",
+            ),
+          );
+      }
       throw new Error(String(data.error || `HTTP ${response.status}`));
     }
     return data as T;
@@ -1691,12 +1720,6 @@ class VoiceInputPlugin {
         "Audio could not be decoded or was too short. Hold and speak for at least 1 second.",
       );
     }
-    if (/InvalidApiKey|401|Unauthorized/i.test(raw)) {
-      return tr(
-        "语音识别 API Key 无效，请点设置图标检查设置",
-        "Invalid STT API key — check the settings icon",
-      );
-    }
     if (/ModelNotFound|model_not_found|Model not exist/i.test(raw)) {
       return tr(
         "语音识别模型名不存在，请点设置图标检查模型名",
@@ -1841,8 +1864,9 @@ class VoiceInputPlugin {
       this.notify(tr("润色完成", "Prompt polished"), "ok", 2200);
     } catch (error) {
       this.resetToIdle();
+      const message = error instanceof Error ? error.message : String(error);
       this.notify(
-        tr(`润色失败：${String(error)}`, `Polish failed: ${String(error)}`),
+        tr(`润色失败：${message}`, `Polish failed: ${message}`),
         "error",
         6000,
         true,

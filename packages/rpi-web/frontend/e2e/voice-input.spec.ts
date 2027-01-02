@@ -564,6 +564,40 @@ test.describe("web-voice core behaviors", () => {
     await expect(composer).toHaveValue("延迟识别");
   });
 
+  for (const action of ["stt", "polish"]) {
+    for (const [status, error, expected] of [
+      [401, "unauthorized", "请刷新页面并重新登录"],
+      [
+        502,
+        "API error (401 Unauthorized): invalid_api_key",
+        action === "stt" ? "语音识别 API Key 无效" : "润色 API Key 无效",
+      ],
+      [502, "API error (401 Unauthorized): access denied", "access denied"],
+    ] as const) {
+      test(`${action} distinguishes ${status} ${error}`, async ({ page }) => {
+        await mockHost(page);
+        await page.route(
+          `**/api/v1/extensions/web-voice/api/${action}`,
+          (route) => route.fulfill({ status, json: { error } }),
+        );
+        await page.goto(`/?session=${sessionId}`);
+        const composer = page.locator(".composer textarea").first();
+        await composer.fill("原稿");
+        if (action === "polish") {
+          await page.locator(".vi-polish").click();
+        } else {
+          const mic = page.locator(".composer-dock .vi-mic");
+          await mic.click();
+          await expect(mic).toHaveClass(/is-recording/);
+          await page.waitForTimeout(520);
+          await mic.click();
+        }
+        await expect(page.locator(".vi-toast")).toContainText(expected);
+        await expect(composer).toHaveValue("原稿");
+      });
+    }
+  }
+
   test("mic click toggles recording: tap starts, tap again stops and transcribes", async ({
     page,
     browserName,

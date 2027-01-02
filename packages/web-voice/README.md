@@ -38,6 +38,10 @@ Web 输入框左上角 composer dock 的固定设置按钮（扩展设置入口�
 
 环境变量：`RPI_VOICE_INPUT_STT_BASE_URL` / `_MODEL` / `_API_KEY`、`RPI_VOICE_INPUT_POLISH_BASE_URL` / `_MODEL` / `_API_KEY`、`RPI_VOICE_INPUT_LANGUAGE`（为兼容已部署的宿主机保留旧环境变量名）。
 
+识别或润色提示网页登录过期时，请刷新页面并重新登录。只有上游明确返回 `InvalidApiKey` 或 `invalid_api_key` 时才提示检查对应密钥。语音凭证仍独立配置。
+
+If transcription or polish reports an expired Web session, refresh the page and sign in again. Only an explicit upstream `InvalidApiKey` or `invalid_api_key` prompts a key check. Voice credentials remain separately configured.
+
 ## 本地构建 Web UI
 
 `web-assets/web_voice/ui/` 是提交到仓库的构建产物（用于打包 sidecar 资源）。修改 `web/src/main.ts` 后：
