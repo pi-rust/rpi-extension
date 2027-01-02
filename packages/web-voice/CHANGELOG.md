@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.0-voice.9] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.8...web-voice-v0.1.0-voice.9) - 2027-01-02
+
+### Fixed
+
+- 桌面端 Web Voice 恢复与移动端一致：重新构建磁盘安装的前端产物。此前安装目录里的 `voice-input.js` 是改名前的老构建（API 前缀仍是 `rpi-voice-input`），所有请求 404，导致桌面端报“语音识别失败：服务器响应异常（HTTP 404）”并退化为长按空格交互。
+- 语音接口凭证改为从统一模型库继承（issue #725）：STT/润色端点按 `baseUrl` 主机匹配 `~/.rpi/agent/models.json` 中的供应商 Key，模型库里轮换 Key 后语音立即跟随，不再需要在语音设置里另存一份；显式配置与 `RPI_VOICE_INPUT_*_API_KEY` 环境变量仍然生效（优先级最高）。
+- 新增 `/probe` 预检：录音前用一段静音样本探测 STT 端点，网页会话过期（401）或上游拒绝 Key 时在点按麦克风瞬间给出明确指引，而不是录完一段话后才失败；`/stt`、`/polish` 的 401/403 上游错误也会明确标注是“上游拒绝 API Key”而非服务器异常。
+
+### Changed
+
+- Backend STT/polish/config API moved to the extension-owned `web-voice-backend` crate, mounted through the generic `rpi_httpcore::WebExtensionBackend` contract only while the `web-voice` manifest is installed (issue #639). Routes, config path and `RPI_VOICE_INPUT_*` environment compatibility are unchanged.
+
+
 ## [0.1.0-voice.8] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.7...web-voice-v0.1.0-voice.8) - 2026-12-31
 
 ### Fixed
@@ -13,13 +26,6 @@
 ### Fixed
 
 - 转录结果填入输入框、润色结果应用后不再主动调用 `focus()`，避免移动端自动弹出软键盘打断用户；仍保留光标定位，用户需要输入时点按输入框即可弹出键盘。
-
-
-## [Unreleased]
-
-### Changed
-
-- Backend STT/polish/config API moved to the extension-owned `web-voice-backend` crate, mounted through the generic `rpi_httpcore::WebExtensionBackend` contract only while the `web-voice` manifest is installed (issue #639). Routes, config path and `RPI_VOICE_INPUT_*` environment compatibility are unchanged.
 
 
 ## [0.1.0-voice.6] (voice-preview)(https://github.com/pi-rust/rpi-extension/compare/web-voice-v0.1.0-voice.5...web-voice-v0.1.0-voice.6) - 2026-12-29
