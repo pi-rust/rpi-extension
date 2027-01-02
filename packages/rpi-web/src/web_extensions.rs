@@ -127,20 +127,17 @@ fn discover_web_extensions_in(extensions_root: Option<PathBuf>) -> WebExtensionR
             // Legacy `ui/` bundles expose UI files directly at `/extensions/<name>/`.
             // Status bundles declare `/extensions/<name>/ui/<file>` with a `ui/`
             // directory; keep both layouts without rewriting the URL.
-            let file = manifest
+            let legacy_ui = manifest
                 .ui
                 .strip_prefix(&format!("/extensions/{name}/"))
-                .unwrap_or_default()
-                .split(['?', '#'])
-                .next()
                 .unwrap_or_default();
-            let ui_dir = assets_dir.join("ui");
-            let resolved = if !file.is_empty()
-                && !assets_dir.join(file).is_file()
-                && ui_dir.is_dir()
-                && ui_dir.join(file).is_file()
+            let resolved = if !legacy_ui.is_empty()
+                && assets_dir
+                    .join("ui")
+                    .join(legacy_ui.split(['?', '#']).next().unwrap_or_default())
+                    .is_file()
             {
-                ui_dir
+                assets_dir.join("ui")
             } else {
                 assets_dir.clone()
             };
