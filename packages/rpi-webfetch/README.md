@@ -38,8 +38,8 @@ then inspect `status` and `skipped` before using `text` as evidence.
   numeric `status`, `contentType`, and either `text`/`truncated` or
   `skipped: "non-text response"`. HTTP 4xx/5xx are not automatically tool errors.
 - Missing content type or one containing `text/`, `json`, `xml` or `html` is
-  treated as text, decoded with lossy UTF-8. HTML is stripped heuristically;
-  this is not browser rendering or reliable article extraction. No PDF
+  treated as text, decoded with lossy UTF-8. HTML is stripped heuristically. Opening and closing names of filtered blocks such as `script` and `style` are matched without regard to ASCII case.
+  This is not browser rendering or reliable article extraction. No PDF
   extraction is provided.
 - Text is clipped from the beginning to `maxChars`; `truncated` reports whether
   extracted text was longer. No continuation token, pagination or full-page
