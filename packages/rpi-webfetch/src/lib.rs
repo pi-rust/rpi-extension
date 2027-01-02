@@ -145,13 +145,30 @@ fn strip_html(s: &str) -> String {
     for tag in [
         "script", "style", "nav", "footer", "header", "aside", "noscript",
     ] {
-        let re_start = format!("<{}", tag);
-        while let Some(a) = out.to_ascii_lowercase().find(&re_start) {
-            if let Some(b) = out[a..].find(&format!("</{}>", tag)) {
-                out.replace_range(a..a + b + tag.len() + 3, " ");
-            } else {
-                break;
+        // ASCII folding preserves byte offsets in UTF-8. Match both ends on
+        // the same snapshot and copy visible text from the original once.
+        let lower = out.to_ascii_lowercase();
+        let start = format!("<{tag}");
+        let end = format!("</{tag}>");
+        let mut visible = String::new();
+        let mut cursor = 0;
+        for (at, _) in lower.match_indices(&start) {
+            if at < cursor
+                || !lower[at + start.len()..]
+                    .starts_with(|c: char| c == '>' || c.is_ascii_whitespace())
+            {
+                continue;
             }
+            let Some(close) = lower[at..].find(&end) else {
+                break;
+            };
+            visible.push_str(&out[cursor..at]);
+            visible.push(' ');
+            cursor = at + close + end.len();
+        }
+        if cursor > 0 {
+            visible.push_str(&out[cursor..]);
+            out = visible;
         }
     }
     out = out.replace("><", ">\n<");
@@ -264,6 +281,32 @@ rpi_plugin_sdk::export_shared_plugin!(|api| {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_case_blocks_preserve_intervening_text() {
+        for tag in [
+            "script", "style", "nav", "footer", "header", "aside", "noscript",
+        ] {
+            let upper = tag.to_ascii_uppercase();
+            let html = format!(
+                "前<{upper} class='ad'>hidden</{upper}><p>Keep Me</p><{tag}>also hidden</{tag}>后"
+            );
+            assert_eq!(strip_html(&html), "前 Keep Me 后", "{tag}");
+            assert_eq!(
+                strip_html(&format!("<p>visible</p><{tag}>hidden</{upper}>")),
+                "visible"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_prefixes_and_unclosed_blocks_do_not_swallow_following_text() {
+        assert_eq!(
+            strip_html("<scripture>Keep</scripture><ScRiPt>skip</sCRipt>尾"),
+            "Keep 尾"
+        );
+        assert_eq!(strip_html("<p>Keep</p><style>unclosed"), "Keep unclosed");
+    }
+
     #[test]
     fn rejects_private() {
         assert!(validate("http://127.0.0.1").is_err());
