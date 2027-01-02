@@ -27,9 +27,9 @@ with tempfile.TemporaryDirectory(prefix='rpi-web-startup-') as directory:
     agent = root / 'agent'
     extensions = agent / 'extensions'
     missing = extensions / 'web-assets' / 'missing_ui'
-    (missing / 'ui').mkdir(parents=True)
+    (missing / 'ui' / 'ui').mkdir(parents=True)
     (missing / 'manifest.json').write_text(json.dumps({
-        'name': 'missing-ui', 'ui': '/extensions/missing-ui/main.js'}), encoding='utf-8')
+        'name': 'missing-ui', 'ui': '/extensions/missing-ui/ui/main.js'}), encoding='utf-8')
     healthy = extensions / 'healthy'
     healthy.mkdir()
     (healthy / 'manifest.json').write_text(json.dumps({
@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix='rpi-web-startup-') as directory:
                         raise AssertionError('No startup page: ' + text)
                     warning = '[rpi-web] warning: plugin missing-ui '
                     assert text.count(warning) == 1 and 'warning: plugin healthy ' not in text, text
-                    expected = str(missing / 'ui' / 'main.js')
+                    expected = str(missing / 'ui' / 'ui' / 'main.js')
                     assert expected in text.replace('\\\\', '\\'), text
                     url = match[1]
                     port = urlsplit(url).port
