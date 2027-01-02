@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix='rpi-web-startup-') as directory:
                         raise AssertionError('No startup page: ' + text)
                     warning = '[rpi-web] warning: plugin missing-ui '
                     assert text.count(warning) == 1 and 'warning: plugin healthy ' not in text, text
-                    expected = str(missing / 'ui' / 'ui' / 'main.js')
+                    expected = str(missing / 'main.js')
                     assert expected in text.replace('\\\\', '\\'), text
                     url = match[1]
                     port = urlsplit(url).port
