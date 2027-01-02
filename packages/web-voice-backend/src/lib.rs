@@ -25,8 +25,243 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 pub const EXTENSION_NAME: &str = "web-voice";
+
+/// Resolved credential from the unified model library (`~/.rpi/agent/models.json`).
+#[derive(Clone, Debug)]
+struct InheritedKey {
+    provider_id: String,
+    api_key: String,
+    /// Lowercase host of the provider's `baseUrl` — the join key between a
+    /// voice endpoint and a library provider.
+    base_host: String,
+}
+
+fn models_json_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("RPI_AGENT_DIR") {
+        return PathBuf::from(dir).join("models.json");
+    }
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    home.map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".rpi")
+        .join("agent")
+        .join("models.json")
+}
+
+fn models_json_stamp() -> (String, u64, u64) {
+    // The fingerprint includes a content hash, not just mtime + length: tests
+    // rewrite the file within the same mtime tick, and some filesystems only
+    // guarantee second-level mtime precision — a same-length rewrite would
+    // otherwise keep serving the previous parse.
+    let path = models_json_path();
+    let fingerprint = match std::fs::read(&path) {
+        Ok(bytes) => {
+            let mut hash: u64 = 0xcbf29ce484222325; // FNV-1a
+            for byte in &bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash
+        }
+        Err(_) => 0,
+    };
+    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    (path.to_string_lossy().into_owned(), fingerprint, len)
+}
+
+/// Parsed key map plus the file stamp it was read from.
+struct ModelsKeyCache {
+    stamp: (String, u64, u64),
+    keys: Arc<HashMap<String, InheritedKey>>,
+}
+
+fn read_models_json_keys() -> HashMap<String, InheritedKey> {
+    let Ok(text) = std::fs::read_to_string(models_json_path()) else {
+        return HashMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return HashMap::new();
+    };
+    let Some(providers) = value.get("providers").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    let mut keys = HashMap::new();
+    for (id, provider) in providers {
+        let Some(api_key) = provider.get("apiKey").and_then(Value::as_str) else {
+            continue;
+        };
+        let api_key = api_key.trim();
+        if api_key.is_empty() {
+            continue;
+        }
+        let resolved = match api_key.strip_prefix('$') {
+            Some(env_name) if !env_name.is_empty() => {
+                let from_env = std::env::var(env_name).unwrap_or_default();
+                let from_env = from_env.trim().to_owned();
+                if from_env.is_empty() {
+                    continue;
+                }
+                from_env
+            }
+            _ => api_key.to_owned(),
+        };
+        if resolved.is_empty() {
+            continue;
+        }
+        let base_host = provider
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .and_then(|base| {
+                reqwest::Url::parse(base.trim())
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            })
+            .unwrap_or_default();
+        if base_host.is_empty() {
+            continue;
+        }
+        keys.insert(
+            id.trim().to_ascii_lowercase(),
+            InheritedKey {
+                provider_id: id.trim().to_owned(),
+                api_key: resolved,
+                base_host,
+            },
+        );
+    }
+    keys
+}
+
+/// Process-wide cache of the parsed `models.json` key map, keyed by a
+/// content fingerprint (path, FNV-1a hash, length). STT and polish calls hit
+/// this on every request; re-reading and re-parsing JSON each time is wasted
+/// work because the model library only changes when a user edits it in the
+/// provider UI.
+fn cached_models_keys() -> Arc<HashMap<String, InheritedKey>> {
+    static CACHE: std::sync::OnceLock<RwLock<ModelsKeyCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        RwLock::new(ModelsKeyCache {
+            stamp: (String::new(), 0, 0),
+            keys: Arc::new(HashMap::new()),
+        })
+    });
+    let stamp = models_json_stamp();
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if guard.stamp == stamp {
+            return Arc::clone(&guard.keys);
+        }
+    }
+    let fresh = Arc::new(read_models_json_keys());
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have refreshed while we parsed; either way the
+    // fingerprint is content-derived, so "differs" — not "sorts lower" — is
+    // the right trigger (a path tuple compares lexicographically and has no
+    // time semantics; a same-content refresh is harmless).
+    if guard.stamp != stamp {
+        *guard = ModelsKeyCache {
+            stamp,
+            keys: Arc::clone(&fresh),
+        };
+    }
+    Arc::clone(&guard.keys)
+}
+
+/// Endpoint credential resolution (issue #725): the voice endpoints used to
+/// keep a private copy of each provider key in `voice-input.json`, so
+/// rotating a key in the unified model library silently broke dictation
+/// until the user also edited the voice settings — perceived as "the voice
+/// API key keeps going stale". Resolution order (first non-empty wins):
+///
+/// 1. `RPI_VOICE_INPUT_STT_API_KEY` / `RPI_VOICE_INPUT_POLISH_API_KEY`;
+/// 2. the `models.json` provider whose `baseUrl` host matches the endpoint's
+///    baseUrl host (e.g. `dashscope.aliyuncs.com` → the `bailian` entry),
+///    so a key rotated in the provider UI is picked up immediately;
+/// 3. the explicit `voice-input.json` apiKey (kept last: a stale copy of a
+///    rotated library key must not shadow the library);
+/// 4. empty (caller reports a configuration error).
+///
+/// Keys are compared case-sensitively; the map is keyed by lowercase provider
+/// id and looked up by baseUrl host (also lowercased).
+fn resolve_endpoint_credential(
+    endpoint_base_url: &str,
+    configured_key: &str,
+    env_key: &str,
+) -> ResolvedCredential {
+    let from_env = std::env::var(env_key).unwrap_or_default();
+    let from_env = from_env.trim();
+    if !from_env.is_empty() {
+        return ResolvedCredential {
+            key: from_env.to_owned(),
+            source: CredentialSource::Environment,
+        };
+    }
+    let normalized = endpoint_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_lowercase();
+    let host = reqwest::Url::parse(&normalized)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    if let Some(host) = host {
+        let inherited = cached_models_keys()
+            .values()
+            .find(|candidate| candidate.base_host == host)
+            .cloned();
+        if let Some(inherited) = inherited {
+            return ResolvedCredential {
+                key: inherited.api_key,
+                source: CredentialSource::ModelsJson(inherited.provider_id),
+            };
+        }
+    }
+    let configured = configured_key.trim();
+    if !configured.is_empty() {
+        return ResolvedCredential {
+            key: configured.to_owned(),
+            source: CredentialSource::ExplicitConfig,
+        };
+    }
+    ResolvedCredential {
+        key: String::new(),
+        source: CredentialSource::Missing,
+    }
+}
+
+/// The endpoint credential together with where it came from — `/probe`
+/// reports this so users can see whether a key is inherited from the unified
+/// model library or set explicitly in voice settings.
+struct ResolvedCredential {
+    key: String,
+    source: CredentialSource,
+}
+
+/// Where the effective endpoint credential came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CredentialSource {
+    Environment,
+    ModelsJson(String),
+    ExplicitConfig,
+    Missing,
+}
+
+impl CredentialSource {
+    fn as_label(&self) -> String {
+        match self {
+            Self::Environment => "environment".to_owned(),
+            Self::ModelsJson(provider) => format!("models.json:{provider}"),
+            Self::ExplicitConfig => "voice settings".to_owned(),
+            Self::Missing => "missing".to_owned(),
+        }
+    }
+}
 
 // Self-hosted dictation has no recording duration cap. Base64 inflates payload
 // size by 4/3 (~10 MB/min for 16 kHz mono Opus/WebM is far smaller, but raw WAV
@@ -39,6 +274,9 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 // No client or proxy request timeout is imposed for STT / polish: long
 // recordings can take the self-hosted ASR backend several minutes.
 // `reqwest::Client` without `.timeout(...)` has no total request deadline.
+// The /probe health check is the exception — it must never stall the mic
+// button, so it gets a short bounded timeout.
+const PROBE_UPSTREAM_TIMEOUT_SECS: u64 = 8;
 const DEFAULT_DASHSCOPE_BASE: &str = "https://dashscope.aliyuncs.com/api/v1";
 const DASHSCOPE_MULTIMODAL_SUFFIX: &str = "/services/aigc/multimodal-generation/generation";
 
@@ -261,10 +499,18 @@ impl EndpointConfig {
             }
             default.to_owned()
         };
+        // Credential resolution (issue #725): prefer the unified model library
+        // over the private copy in voice-input.json. A library provider whose
+        // baseUrl host matches this endpoint's host wins, so a key rotated in
+        // the provider UI takes effect immediately; the private copy is only
+        // used when no library provider matches (truly custom endpoints).
+        // RPI_VOICE_INPUT_*_API_KEY remains the strongest override.
+        let base_url = pick(&self.base_url, env_base, default_base);
+        let resolved = resolve_endpoint_credential(&base_url, &self.api_key, env_key);
         EffectiveEndpoint {
-            base_url: pick(&self.base_url, env_base, default_base),
+            base_url,
             model: pick(&self.model, env_model, default_model),
-            api_key: pick(&self.api_key, env_key, ""),
+            api_key: resolved.key,
             headers: self.headers.clone(),
         }
     }
@@ -399,6 +645,10 @@ impl WebExtensionBackend for VoiceBackend {
                     ExtensionApiMethod::Post => set_config(&request.body),
                     _ => method_not_allowed(),
                 },
+                "/probe" => match request.method {
+                    ExtensionApiMethod::Post => probe().await,
+                    _ => method_not_allowed(),
+                },
                 "/stt" => match request.method {
                     ExtensionApiMethod::Post => stt(&request.body).await,
                     _ => method_not_allowed(),
@@ -448,6 +698,154 @@ fn set_config(body: &[u8]) -> ExtensionApiResponse {
     ExtensionApiResponse::json(
         200,
         &json!({"ok": true, "status": 200, "config": config.public()}),
+    )
+}
+
+/// A one-sample 16 kHz mono 16-bit PCM WAV (silent). Enough for the server
+/// to authenticate and forward the request upstream so auth failures surface
+/// before any real dictation is attempted, while carrying no speech content.
+const PROBE_WAV_B64: &str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==";
+
+/// Pre-flight credential/connectivity probe (issue #725): forward a minimal
+/// silent WAV to the configured STT endpoint so an expired web session (401),
+/// an invalid upstream key, or a dead host is detected at mic-press time —
+/// before the user dictates a paragraph that would then fail to send.
+///
+/// Any HTTP response from the upstream counts as "reachable and
+/// authenticated" except 401/403: providers answer 400 to a malformed/empty
+/// audio payload only after accepting the Bearer key, so a 400 is a PASS for
+/// connectivity purposes and the real recording never sees it.
+async fn probe() -> ExtensionApiResponse {
+    let config = Config::load();
+    let endpoint = config.effective_stt();
+    let resolved = resolve_endpoint_credential(
+        &endpoint.base_url,
+        &config.stt.api_key,
+        "RPI_VOICE_INPUT_STT_API_KEY",
+    );
+    if resolved.key.is_empty() {
+        return ExtensionApiResponse::json(
+            200,
+            &json!({
+                "ok": false,
+                "status": 200,
+                "probe": "missing-key",
+                "source": resolved.source.as_label(),
+                "error": "no STT API key configured (neither the unified model library nor voice settings has one for this baseUrl)",
+            }),
+        );
+    }
+    let client = match reqwest::Client::builder().build() {
+        Ok(client) => client,
+        Err(error) => return error_response(500, &format!("HTTP client error: {error}")),
+    };
+    let audio = match base64::engine::general_purpose::STANDARD.decode(PROBE_WAV_B64) {
+        Ok(bytes) => bytes,
+        Err(error) => return error_response(500, &format!("probe audio error: {error}")),
+    };
+    // Reuse the exact request shape the real STT call builds, so "probe OK"
+    // implies "the next recording will authenticate".
+    let deepseek_asr = uses_deepseek_asr(&endpoint.base_url, &endpoint.model);
+    let dashscope_native = uses_dashscope_native_asr(&endpoint.base_url, &endpoint.model);
+    let builder = if dashscope_native {
+        let url = match dashscope_native_url(&endpoint.base_url) {
+            Ok(url) => url,
+            Err(error) => return bad_request(&error),
+        };
+        let payload =
+            build_dashscope_asr_payload(&endpoint.model, PROBE_WAV_B64, "audio/wav", None);
+        client
+            .post(&url)
+            .bearer_auth(&resolved.key)
+            .header("X-DashScope-SSE", "disable")
+            .json(&payload)
+    } else {
+        let url = if deepseek_asr {
+            match deepseek_asr_url(&endpoint.base_url) {
+                Ok(url) => url,
+                Err(error) => return bad_request(&error),
+            }
+        } else {
+            match endpoint.url("/audio/transcriptions") {
+                Ok(url) => url,
+                Err(error) => return bad_request(&error),
+            }
+        };
+        let part = match reqwest::multipart::Part::bytes(audio)
+            .file_name("probe.wav")
+            .mime_str("audio/wav")
+        {
+            Ok(part) => part,
+            Err(error) => return bad_request(&format!("invalid audio part: {error}")),
+        };
+        let mut form = reqwest::multipart::Form::new();
+        if !deepseek_asr {
+            form = form.text("model", endpoint.model.clone());
+        }
+        form = form.part("file", part);
+        let mut builder = client.post(&url).multipart(form);
+        if !resolved.key.is_empty() {
+            builder = builder.bearer_auth(&resolved.key);
+        }
+        builder
+    };
+    let builder = apply_headers(builder, &endpoint.headers);
+    // Bound the probe so a wedged upstream cannot stall the mic button: this
+    // is a health check, not a transcription.
+    let response = match tokio::time::timeout(
+        std::time::Duration::from_secs(PROBE_UPSTREAM_TIMEOUT_SECS),
+        builder.send(),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            return ExtensionApiResponse::json(
+                200,
+                &json!({
+                    "ok": false,
+                    "status": 200,
+                    "probe": "unreachable",
+                    "source": resolved.source.as_label(),
+                    "error": format!("STT endpoint unreachable: {error}"),
+                }),
+            );
+        }
+        Err(_) => {
+            return ExtensionApiResponse::json(
+                200,
+                &json!({
+                    "ok": false,
+                    "status": 200,
+                    "probe": "unreachable",
+                    "source": resolved.source.as_label(),
+                    "error": "STT endpoint did not answer within the probe timeout",
+                }),
+            );
+        }
+    };
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    if status == 401 || status == 403 {
+        return ExtensionApiResponse::json(
+            200,
+            &json!({
+                "ok": false,
+                "status": 200,
+                "probe": "auth",
+                "source": resolved.source.as_label(),
+                "error": truncate(&text, 300),
+            }),
+        );
+    }
+    ExtensionApiResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "status": 200,
+            "probe": "ok",
+            "source": resolved.source.as_label(),
+        }),
     )
 }
 
@@ -541,7 +939,10 @@ async fn stt(body: &[u8]) -> ExtensionApiResponse {
             }
             return error_response(
                 502,
-                &format!("DashScope ASR error ({status}): {}", truncate(&text, 400)),
+                &format!(
+                    "DashScope ASR error (upstream auth rejected, {status}): {}",
+                    truncate(&text, 400)
+                ),
             );
         }
         return match extract_dashscope_transcript(&text) {
@@ -602,7 +1003,12 @@ async fn stt(body: &[u8]) -> ExtensionApiResponse {
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        let hint = if deepseek_asr && status.as_u16() == 413 {
+        // Distinguish an upstream key rejection from other upstream errors so
+        // the frontend can point the user at the right fix (issue #725).
+        let auth = status.as_u16() == 401 || status.as_u16() == 403;
+        let hint = if auth {
+            " (upstream rejected the API key)"
+        } else if deepseek_asr && status.as_u16() == 413 {
             " (DeepSeek ASR accepts files up to 8 MiB)"
         } else if deepseek_asr && (status.as_u16() == 408 || status.as_u16() == 504) {
             " (DeepSeek ASR accepts recordings up to 120 seconds and uploads within 10 minutes)"
@@ -678,10 +1084,16 @@ async fn polish(body: &[u8]) -> ExtensionApiResponse {
     let status = response.status();
     let response_text = response.text().await.unwrap_or_default();
     if !status.is_success() {
+        let auth = status.as_u16() == 401 || status.as_u16() == 403;
+        let hint = if auth {
+            " (upstream rejected the API key)"
+        } else {
+            ""
+        };
         return error_response(
             502,
             &format!(
-                "polish API error ({status}): {}",
+                "polish API error ({status}){hint}: {}",
                 truncate(&response_text, 400)
             ),
         );
@@ -946,6 +1358,21 @@ mod tests {
 
     #[test]
     fn config_update_merges_and_clears_keys() {
+        // Isolate from the real ~/.rpi/agent directory: credential inheritance
+        // now consults models.json, and a library provider on 127.0.0.1 would
+        // otherwise satisfy the cleared-key assertion below.
+        let dir = std::env::temp_dir().join(format!(
+            "web-voice-test-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("RPI_AGENT_DIR", &dir);
+        std::env::remove_var("RPI_VOICE_INPUT_STT_API_KEY");
+        std::env::remove_var("RPI_VOICE_INPUT_POLISH_API_KEY");
         let mut config = Config::default();
         config
             .update(&json!({
@@ -958,6 +1385,194 @@ mod tests {
         config.update(&json!({"stt": {"apiKey": ""}})).unwrap();
         assert_eq!(config.effective_stt().api_key, "");
         assert_eq!(config.effective_polish().api_key, "k2");
+        std::env::remove_var("RPI_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Issue #725: unified model library credential inheritance.
+    //
+    // All of these touch the process-global RPI_AGENT_DIR env var and the
+    // global models.json stamp cache, so they MUST share the same ENV_LOCK
+    // the other env-dependent tests use; a second lock would let them run
+    // concurrently and clobber each other's agent dir.
+    // ------------------------------------------------------------------
+
+    fn fresh_agent_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "web-voice-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_models_json(content: &str) {
+        let path = models_json_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, content).unwrap();
+    }
+
+    #[tokio::test]
+    async fn models_json_host_match_beats_explicit_stale_copy() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = fresh_agent_dir("inherit");
+        std::env::set_var("RPI_AGENT_DIR", &dir);
+        std::env::remove_var("RPI_VOICE_INPUT_STT_API_KEY");
+        std::env::remove_var("RPI_VOICE_INPUT_POLISH_API_KEY");
+        write_models_json(
+            r#"{"providers": {"bailian": {"baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1", "apiKey": "rotated-key"}}}"#,
+        );
+
+        let mut config = Config::default();
+        config.stt.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+        // Stale copy of the OLD key — exactly the drift the issue describes.
+        config.stt.api_key = "old-key".into();
+        let resolved = resolve_endpoint_credential(
+            &config.effective_stt().base_url,
+            &config.stt.api_key,
+            "RPI_VOICE_INPUT_STT_API_KEY",
+        );
+        assert_eq!(resolved.key, "rotated-key");
+        assert_eq!(
+            resolved.source,
+            CredentialSource::ModelsJson("bailian".to_owned())
+        );
+
+        // A host with no library provider falls back to the explicit key.
+        config.stt.base_url = "https://asr.example.com/v1".into();
+        let resolved = resolve_endpoint_credential(
+            &config.effective_stt().base_url,
+            &config.stt.api_key,
+            "RPI_VOICE_INPUT_STT_API_KEY",
+        );
+        assert_eq!(resolved.key, "old-key");
+        assert_eq!(resolved.source, CredentialSource::ExplicitConfig);
+
+        std::env::remove_var("RPI_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn environment_key_overrides_everything() {
+        let _guard = ENV_LOCK.lock().await;
+        std::env::set_var("RPI_VOICE_INPUT_STT_API_KEY", "env-key");
+        let resolved = resolve_endpoint_credential(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "explicit-key",
+            "RPI_VOICE_INPUT_STT_API_KEY",
+        );
+        assert_eq!(resolved.key, "env-key");
+        assert_eq!(resolved.source, CredentialSource::Environment);
+        std::env::remove_var("RPI_VOICE_INPUT_STT_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn missing_everything_reports_missing() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = fresh_agent_dir("missing");
+        std::env::set_var("RPI_AGENT_DIR", &dir);
+        std::env::remove_var("RPI_VOICE_INPUT_STT_API_KEY");
+        let _ = std::fs::remove_file(models_json_path());
+        let resolved = resolve_endpoint_credential(
+            "https://asr.example.com/v1",
+            "",
+            "RPI_VOICE_INPUT_STT_API_KEY",
+        );
+        assert_eq!(resolved.key, "");
+        assert_eq!(resolved.source, CredentialSource::Missing);
+        std::env::remove_var("RPI_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn models_json_env_indirection_and_malformed_file() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = fresh_agent_dir("indirect");
+        std::env::set_var("RPI_AGENT_DIR", &dir);
+        std::env::remove_var("RPI_VOICE_INPUT_STT_API_KEY");
+        std::env::set_var("RPI_VOICE_LIBRARY_KEY", "indirect-key");
+        write_models_json(
+            r#"{"providers": {"gateway": {"baseUrl": "https://gw.example.com/v1", "apiKey": "$RPI_VOICE_LIBRARY_KEY"}}}"#,
+        );
+        let resolved = resolve_endpoint_credential(
+            "https://gw.example.com/v1",
+            "",
+            "RPI_VOICE_INPUT_STT_API_KEY",
+        );
+        assert_eq!(resolved.key, "indirect-key");
+        assert_eq!(
+            resolved.source,
+            CredentialSource::ModelsJson("gateway".to_owned())
+        );
+        std::env::remove_var("RPI_VOICE_LIBRARY_KEY");
+
+        // Malformed JSON yields an empty map, so resolution falls through to
+        // the explicit config instead of erroring.
+        write_models_json("this is not json");
+        let resolved = resolve_endpoint_credential(
+            "https://gw.example.com/v1",
+            "explicit-key",
+            "RPI_VOICE_INPUT_STT_API_KEY",
+        );
+        assert_eq!(resolved.key, "explicit-key");
+        assert_eq!(resolved.source, CredentialSource::ExplicitConfig);
+        std::env::remove_var("RPI_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_classifies_missing_key_and_unreachable_host() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = fresh_agent_dir("probe");
+        std::env::set_var("RPI_AGENT_DIR", &dir);
+        std::env::remove_var("RPI_VOICE_INPUT_STT_API_KEY");
+        let _ = std::fs::remove_file(models_json_path());
+        let _ = std::fs::remove_file(Config::path());
+
+        // No key anywhere: probe must say missing-key, not pretend to dial.
+        let (status, body) = call_backend(ExtensionApiMethod::Post, "/probe", b"{}").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["probe"], "missing-key");
+        assert_eq!(body["ok"], false);
+
+        // Unreachable host with a key: probe must say unreachable quickly.
+        let mut config = Config::default();
+        config.stt.base_url = "http://127.0.0.1:1/v1".into();
+        config.stt.model = "whisper-1".into();
+        config.stt.api_key = "some-key".into();
+        config.save().unwrap();
+        let started = std::time::Instant::now();
+        let (status, body) = call_backend(ExtensionApiMethod::Post, "/probe", b"{}").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["probe"], "unreachable");
+        assert_eq!(body["ok"], false);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(PROBE_UPSTREAM_TIMEOUT_SECS + 5),
+            "probe must stay bounded"
+        );
+
+        std::env::remove_var("RPI_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_b64_decodes_to_a_valid_silent_wav() {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(PROBE_WAV_B64)
+            .unwrap();
+        assert!(bytes.len() > 44, "WAV header must be present");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        // All data bytes silent (zero) so the probe carries no speech.
+        assert!(bytes[44..].iter().all(|b| *b == 0));
     }
 
     #[test]

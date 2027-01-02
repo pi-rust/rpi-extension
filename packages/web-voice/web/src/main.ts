@@ -32,6 +32,17 @@ const MIN_RECORD_MS = 450;
 // recording continues until Space is released or the mic button is tapped again.
 const TIMER_TICK_MS = 100;
 const REQUEST_TIMEOUT_MS = 0; // 0 = no client-side timeout on long recordings' STT / polish calls
+// Pre-flight credential/connectivity probe before the mic opens (issue #725):
+// silently send a minimal silent WAV to the STT endpoint so an invalid key or
+// a dead host fails NOW — while the user is about to talk — instead of after
+// they dictated a long paragraph and the transcript is already on screen.
+// The payload is one 16 kHz mono sample (0.0625 ms of audio), so the probe is
+// effectively free for any upstream.
+const PROBE_DEBOUNCE_MS = 15_000;
+const PROBE_TIMEOUT_MS = 8_000;
+// Initial probe after the plugin mounts; keeps first-click honest without
+// competing with page load for bandwidth.
+const PROBE_MOUNT_DELAY_MS = 2_000;
 // Upward swipe-to-cancel gesture while the tap-to-start press is still held.
 const CANCEL_TRACE_START_PX = 8;
 const CANCEL_SWIPE_PX = 64;
@@ -173,10 +184,23 @@ function tr(zh: string, en: string): string {
 }
 
 async function apiRequest<T>(path: string, body?: unknown): Promise<T> {
+  return apiRequestWithSignal(path, body, null);
+}
+
+async function apiRequestWithSignal<T>(
+  path: string,
+  body?: unknown,
+  signal: AbortSignal | null = null,
+): Promise<T> {
   const headers: Record<string, string> = { "x-rpi-web": "1" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   // Long recordings are allowed to transcribe for as long as the backend needs.
   const controller = new AbortController();
+  if (signal) {
+    // Propagate an external abort (the pre-flight probe timeout) into the
+    // fetch without clobbering the internal controller's other duties.
+    signal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
   const timer =
     REQUEST_TIMEOUT_MS > 0
       ? window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
@@ -491,6 +515,10 @@ class VoiceInputPlugin {
   constructor() {
     createStyles();
     void this.loadConfig();
+    // Issue #725: probe the STT endpoint shortly after mount so the first mic
+    // press already has a fresh verdict — an expired session or rotated key
+    // fails at the click, not after the user dictated a paragraph.
+    window.setTimeout(() => this.scheduleProbe(), PROBE_MOUNT_DELAY_MS);
     window.addEventListener("keydown", this.onKeyDown, true);
     window.addEventListener("keyup", this.onKeyUp, true);
     // Fallback in case the composer intercepts `input` from a space key before
@@ -604,6 +632,142 @@ class VoiceInputPlugin {
     } catch {
       /* API may be briefly unavailable; keep defaults. */
     }
+  }
+
+  private probeStartedAt = 0;
+  private probeResult: "ok" | "auth" | "unreachable" | null = null;
+  private probeMessage = "";
+  private probeInFlight: Promise<void> | null = null;
+
+  /** Fire-and-forget probe; results are remembered and shown at mic click. */
+  private scheduleProbe(): void {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const now = Date.now();
+    // A fresh success stays trusted briefly so normal usage does not probe on
+    // every interaction; failures retry sooner.
+    const ttl = this.probeResult === "ok" ? PROBE_DEBOUNCE_MS : 3_000;
+    if (this.probeResult && now - this.probeStartedAt < ttl) return;
+    if (this.probeInFlight) return;
+    this.probeStartedAt = now;
+    this.probeInFlight = this.runProbe();
+  }
+
+  private async runProbe(): Promise<void> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    try {
+      // POST /probe forwards a one-sample silent WAV through the exact STT
+      // request path the real recording takes, so "probe OK" implies the next
+      // dictation will authenticate. The server classifies the outcome;
+      // auth failures carry probe="auth" and keep the HTTP status at 200.
+      const res = await apiRequestWithSignal<{
+        ok: boolean;
+        probe?: string;
+        source?: string;
+        error?: string;
+      }>("/probe", {}, controller.signal);
+      if (res.ok && res.probe === undefined) {
+        // Backend without the probe route (e.g. older host build answering the
+        // generic fallback): do not gate on it.
+        this.probeResult = null;
+        this.probeMessage = "";
+      } else if (res.ok && res.probe === "ok") {
+        this.probeResult = "ok";
+        this.probeMessage = "";
+      } else if (res.probe === "auth") {
+        this.probeResult = "auth";
+        this.probeMessage = res.error ?? "upstream rejected the API key";
+      } else if (res.probe === "missing-key") {
+        this.probeResult = "unreachable";
+        this.probeMessage = res.error ?? "no STT API key configured";
+      } else {
+        this.probeResult = "unreachable";
+        this.probeMessage = res.error ?? "STT endpoint unreachable";
+      }
+    } catch (error) {
+      // The probe route itself failed. An expired web session answers 401
+      // {"error":"unauthorized"} before the backend ever runs — that is a
+      // real blocker. A 404 means the backend predates the probe route: do
+      // not gate on it, the recording will surface any real error itself.
+      const raw = error instanceof Error ? error.message : String(error);
+      if (/^unauthorized$/i.test(raw.trim())) {
+        this.probeResult = "auth";
+        this.probeMessage = raw;
+      } else if (/not found|\(404\)|HTTP 404/i.test(raw)) {
+        this.probeResult = null;
+        this.probeMessage = "";
+      } else {
+        this.probeResult = "unreachable";
+        this.probeMessage = raw;
+      }
+    } finally {
+      window.clearTimeout(timer);
+      this.probeInFlight = null;
+    }
+  }
+
+  /**
+   * Called at mic press (before the mic opens): if the last probe says the
+   * endpoint is unusable, refuse to open the mic and explain immediately —
+   * before the user says anything that would be lost. When no verdict exists
+   * yet (first click before the mount probe fired) the probe runs now and
+   * the click waits for it: probes are bounded (PROBE_TIMEOUT_MS) and cheap
+   * (one silent sample), so the wait is imperceptible on a healthy endpoint
+   * and turns a doomed recording into an immediate explanation otherwise.
+   */
+  private async probeGate(): Promise<boolean> {
+    if (!this.probeInFlight && this.probeResult === null) {
+      this.probeStartedAt = Date.now();
+      this.probeInFlight = this.runProbe();
+    }
+    while (this.probeInFlight) {
+      await this.probeInFlight;
+    }
+    const stale =
+      this.probeResult !== null &&
+      Date.now() - this.probeStartedAt > 2 * PROBE_DEBOUNCE_MS;
+    if (stale) {
+      // The verdict is old: refresh asynchronously and let this recording
+      // proceed — the user should not pay for our bookkeeping twice.
+      this.scheduleProbe();
+      return true;
+    }
+    if (this.probeResult === "ok") return true;
+    this.scheduleProbe();
+    if (this.probeResult === "auth") {
+      if (/^unauthorized$/i.test(this.probeMessage.trim())) {
+        this.notify(
+          tr(
+            "网页登录会话已过期，无法发送语音。请刷新页面重新登录后再录音（API Key 配置并未丢失）。",
+            "Your web login session expired — the recording cannot be sent. Refresh the page and sign in again (the API keys are intact).",
+          ),
+          "error",
+          8000,
+          true,
+        );
+      } else {
+        this.notify(
+          tr(
+            "上游语音识别服务拒绝了 API Key，此次录音将无法转写。请在语音设置或统一模型库中更新 Key 后重试。",
+            "The upstream STT service rejected the API key — this recording would fail. Update the key in voice settings or the unified model library, then retry.",
+          ),
+          "error",
+          8000,
+          true,
+        );
+      }
+    } else {
+      this.notify(
+        tr(
+          "语音接口当前无法连通，录音可能发不出去。请检查主机网络后重试。",
+          "The voice endpoint is unreachable right now — the recording may fail to send. Check the host's network and retry.",
+        ),
+        "error",
+        8000,
+        true,
+      );
+    }
+    return false;
   }
 
   /** Generic host bridge: the host owns dock cells and the settings dialog. */
@@ -1406,6 +1570,9 @@ class VoiceInputPlugin {
       }
       return;
     }
+    // Issue #725: refuse to open the mic when the pre-flight probe says the
+    // endpoint is unusable — fail at click time, not after the dictation.
+    if (!(await this.probeGate())) return;
     if (this.host?.isDisabled()) return;
 
     if (
@@ -1665,6 +1832,28 @@ class VoiceInputPlugin {
   }
 
   private friendlyError(raw: string): string {
+    // The web server guard answers 401 {"error":"unauthorized"} when the
+    // browser login session expired (12h TTL, or the host restarted — e.g.
+    // after a self-update). This is NOT a STT API key failure: point the user
+    // at re-login instead of the settings dialog (issue #725).
+    if (/^unauthorized$/i.test(raw.trim())) {
+      return tr(
+        "网页登录会话已过期（rpi Web 服务重启或超过 12 小时会自动登出）。请刷新页面重新登录后再试；语音接口的 API Key 配置并未丢失。",
+        "Your web login session expired (rpi Web restarts or a 12h TTL sign you out). Refresh the page and sign in again — the voice API keys are intact.",
+      );
+    }
+    // A 401 that carries an upstream error body means the upstream provider
+    // really rejected the key — only here is "check the key" the right advice.
+    if (
+      /\b401\b|InvalidApiKey|invalid_api_key|AuthenticationError|Incorrect API key/i.test(
+        raw,
+      )
+    ) {
+      return tr(
+        "上游语音识别服务拒绝了这个 API Key，请点设置图标检查设置（或在统一模型库中更新该供应商的 Key）",
+        "The upstream STT service rejected the API key — check the settings icon (or update the provider key in the unified model library)",
+      );
+    }
     if (
       /Unsupported audio format|expected 16-bit PCM WAV|Ogg Opus/i.test(raw)
     ) {
@@ -1689,12 +1878,6 @@ class VoiceInputPlugin {
       return tr(
         "录音格式无法识别或录音太短。请按住按钮正常说话至少 1 秒后再松开。",
         "Audio could not be decoded or was too short. Hold and speak for at least 1 second.",
-      );
-    }
-    if (/InvalidApiKey|401|Unauthorized/i.test(raw)) {
-      return tr(
-        "语音识别 API Key 无效，请点设置图标检查设置",
-        "Invalid STT API key — check the settings icon",
       );
     }
     if (/ModelNotFound|model_not_found|Model not exist/i.test(raw)) {
@@ -1841,8 +2024,24 @@ class VoiceInputPlugin {
       this.notify(tr("润色完成", "Prompt polished"), "ok", 2200);
     } catch (error) {
       this.resetToIdle();
+      const raw = error instanceof Error ? error.message : String(error);
+      // A bare 401 "unauthorized" here means the browser login session
+      // expired, not that the polish API key broke — send the user to
+      // re-login instead of implying the settings are wrong (issue #725).
+      if (/^unauthorized$/i.test(raw.trim())) {
+        this.notify(
+          tr(
+            "登录会话已过期，请刷新页面重新登录后再试；润色接口的 API Key 配置并未丢失。",
+            "Login session expired — refresh the page and sign in again; the polish API key is intact.",
+          ),
+          "error",
+          7000,
+          true,
+        );
+        return;
+      }
       this.notify(
-        tr(`润色失败：${String(error)}`, `Polish failed: ${String(error)}`),
+        tr(`润色失败：${raw}`, `Polish failed: ${raw}`),
         "error",
         6000,
         true,

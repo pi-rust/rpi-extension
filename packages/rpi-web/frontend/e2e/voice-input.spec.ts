@@ -94,6 +94,13 @@ async function mockHost(
       if (pathname.endsWith("/stt")) {
         return route.fulfill({ json: { ok: true, text: "识别的文字" } });
       }
+      if (pathname.endsWith("/probe")) {
+        // The pre-flight probe (issue #725) must report the endpoint ready so
+        // recordings proceed; classification tests belong to the backend crate.
+        return route.fulfill({
+          json: { ok: true, status: 200, probe: "ok", source: "models.json:bailian" },
+        });
+      }
       if (pathname.endsWith("/polish")) {
         return route.fulfill({ json: { ok: true, text: "润色后的文字" } });
       }
@@ -1514,5 +1521,50 @@ test.describe("mobile touch tap residue", () => {
     // Only an explicit tap on the composer shows the caret / keyboard.
     await composer.tap();
     expect(await focused()).toBe(true);
+  });
+
+  test("an expired web session fails at mic click, before any recording (issue #725)", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "chromium-only");
+    await mockHost(page);
+    // The pre-flight probe answers the web-server guard's session-expired 401.
+    await page.route("**/api/v1/extensions/web-voice/api/probe", (route) =>
+      route.fulfill({ status: 401, json: { error: "unauthorized" } }),
+    );
+    let sttCalls = 0;
+    await page.route("**/api/v1/extensions/web-voice/api/stt", (route) => {
+      sttCalls += 1;
+      return route.fulfill({ json: { ok: true, text: "不应到达" } });
+    });
+    await page.goto(`/?session=${sessionId}`);
+    const mic = page.locator(".composer-dock .vi-mic");
+    await mic.waitFor({ state: "visible" });
+    // Wait for the mount-time probe to classify the 401, then tap the mic:
+    // it must refuse to open the mic and explain immediately instead of
+    // recording a paragraph that cannot send.
+    await expect.poll(() => sttCalls, { timeout: 5_000 }).toBe(0);
+    await mic.dispatchEvent("pointerdown", {
+      bubbles: true,
+      pointerId: 71,
+      pointerType: "touch",
+      buttons: 1,
+    });
+    await mic.dispatchEvent("pointerup", {
+      bubbles: true,
+      pointerId: 71,
+      pointerType: "touch",
+      buttons: 0,
+    });
+    await page.waitForTimeout(400);
+    expect(sttCalls, "the mic must not record against a dead endpoint").toBe(
+      0,
+    );
+    await expect(mic).not.toHaveClass(/is-recording/);
+    // The toast copy is bilingual; the browser locale decides which one shows.
+    await expect(page.locator(".vi-toast")).toContainText(
+      /登录会话已过期|网页登录会话已过期|login session expired|session expired/i,
+    );
   });
 });
