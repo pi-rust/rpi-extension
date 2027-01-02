@@ -121,12 +121,27 @@ fn discover_web_extensions_in(extensions_root: Option<PathBuf>) -> WebExtensionR
             .api_prefix
             .unwrap_or_else(|| format!("/api/v1/extensions/{}", manifest.name));
         let name = manifest.name.clone();
-        let ui_dir = assets_dir.join("ui");
-        let assets_dir = if ui_dir.is_dir() { ui_dir } else { assets_dir };
         let ui = if manifest.ui.is_empty() {
             format!("/extensions/{name}/ui.js")
         } else {
-            if let Err(problem) = check_ui(&name, &manifest.ui, &assets_dir) {
+            // Legacy `ui/` bundles expose UI files directly at `/extensions/<name>/`.
+            // Status bundles declare `/extensions/<name>/ui/<file>` with a `ui/`
+            // directory; keep both layouts without rewriting the URL.
+            let legacy_ui = manifest
+                .ui
+                .strip_prefix(&format!("/extensions/{name}/"))
+                .unwrap_or_default();
+            let resolved = if !legacy_ui.is_empty()
+                && assets_dir
+                    .join("ui")
+                    .join(legacy_ui.split(['?', '#']).next().unwrap_or_default())
+                    .is_file()
+            {
+                assets_dir.join("ui")
+            } else {
+                assets_dir.clone()
+            };
+            if let Err(problem) = check_ui(&name, &manifest.ui, &resolved) {
                 eprintln!("[rpi-web] warning: plugin {name} {problem}");
             }
             manifest.ui
@@ -170,6 +185,47 @@ mod tests {
             std::os::unix::fs::symlink(root.join("nested"), root.join("alias")).unwrap();
             assert!(check_ui("demo", "/extensions/demo/alias/entry.js", &root).is_err());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn status_bundles_and_legacy_ui_layouts_serve_from_their_declared_paths() {
+        let root = std::env::temp_dir().join(format!("rpi-ui-layouts-{}", uuid::Uuid::new_v4()));
+        let status = root.join("web-assets").join("rpi_goal");
+        std::fs::create_dir_all(status.join("ui")).unwrap();
+        std::fs::write(
+            status.join("manifest.json"),
+            r#"{"name":"rpi-goal","ui":"/extensions/rpi-goal/ui/status.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            status.join("ui").join("status.js"),
+            "export function register(){}",
+        )
+        .unwrap();
+        std::fs::write(status.join("ui").join("style.css"), "body{}").unwrap();
+        let legacy = root.join("web-assets").join("web_voice");
+        std::fs::create_dir_all(legacy.join("ui")).unwrap();
+        std::fs::write(
+            legacy.join("manifest.json"),
+            r#"{"name":"web-voice","ui":"/extensions/web-voice/voice-input.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            legacy.join("ui").join("voice-input.js"),
+            "export function register(){}",
+        )
+        .unwrap();
+        let registry = discover_web_extensions_in(Some(root.clone()));
+        assert!(check_ui("rpi-goal", "/extensions/rpi-goal/ui/status.js", &status).is_ok());
+        assert!(check_ui("rpi-goal", "/extensions/rpi-goal/ui/style.css", &status).is_ok());
+        assert!(check_ui(
+            "web-voice",
+            "/extensions/web-voice/voice-input.js",
+            &legacy.join("ui")
+        )
+        .is_ok());
+        assert_eq!(registry.list().len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add a bounded read-only session bridge (`getSessionId`, `readCommand`, `setToolbarBadge`) and optional toolbar badges so extensions can display live session status without editing host containers; `rpi-todo` and `rpi-goal` ship Web status bundles using it.
+- Serve Web UI extension files from the manifest's declared path for both legacy `ui/` bundles and `/extensions/<name>/ui/...` status bundles.
 
 ## 0.2.25-preview
 
